@@ -60,6 +60,26 @@ final class Host(
     case 0 => ports
     case id => MonitorOutput(id, ports)
 
+  /** Changes the agent made, for checkpoints: the paths its file operations wrote since
+    * the last [[takeWrittenPaths]], and a count of file operations and commands started. */
+  private val writtenPaths = ConcurrentHashMap.newKeySet[Path]().nn
+  private val effectCount = AtomicLong()
+
+  private[host] def noteWrite(path: Path): Unit =
+    writtenPaths.add(path)
+    effectCount.incrementAndGet()
+
+  private[host] def noteCommand(): Unit = effectCount.incrementAndGet()
+
+  /** File operations and commands so far; unchanged means the agent changed nothing meanwhile. */
+  private[atc] def effects: Long = effectCount.get()
+
+  /** The paths written since the last call, and forget them. */
+  private[atc] def takeWrittenPaths(): Set[Path] =
+    val taken = writtenPaths.toArray(Array.empty[Path]).toSet
+    taken.foreach(writtenPaths.remove)
+    taken
+
   /** The permission scope for a capability issued by this host. */
   private[host] def scopeOf(capability: AnyRef): ScopeId = capability match
     case scoped: Scoped => scoped.scope

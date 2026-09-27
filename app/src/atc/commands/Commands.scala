@@ -103,6 +103,7 @@ final class Commands(app: App):
     case Cmd.New => sessionCommands.newSession()
     case Cmd.Reset => sessionCommands.reset()
     case Cmd.Compact => sessionCommands.compact(arg)
+    case Cmd.Undo => sessionCommands.undo(arg)
     case Cmd.Todos => tui.showTodosNow(host.currentTodos)
     case Cmd.Title =>
       tui.info(tui.nameTab(arg).fold("Terminal tab titles are not enabled here (see `terminalTitle`).")("tab title: " +

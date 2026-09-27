@@ -10,6 +10,16 @@ private[atc] trait ToolRunner:
   def tools: List[ToolSpec]
   def run(call: ToolCall): ToolResult
 
+/** Work done around each Scala tool call of a turn, such as recording the files it changes. */
+private[atc] trait ToolCallHooks:
+  def beforeCall(): Unit
+  def afterCall(): Unit
+
+private[atc] object ToolCallHooks:
+  val None: ToolCallHooks = new ToolCallHooks:
+    def beforeCall(): Unit = ()
+    def afterCall(): Unit = ()
+
 /** The model's Scala REPL tool, bound to the sandbox session for one turn. */
 private[atc] final class ScalaToolRunner(
   session: => ReplSession,

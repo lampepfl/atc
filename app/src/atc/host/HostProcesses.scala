@@ -314,6 +314,11 @@ private[host] trait HostProcesses:
     reportBackground()
     started
 
+  /** Whether a process the agent spawned is still running. */
+  private[atc] def hasRunningProcesses: Boolean = spawned.synchronized:
+    reapProcesses()
+    spawned.nonEmpty
+
   /** Return the live processes visible from the caller's scope. */
   def runningProcesses(using ex: Exec): List[Process] =
     val caller = scopeOf(ex)

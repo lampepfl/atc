@@ -317,6 +317,17 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
     if outcome == TurnOutcome.Finished && !hasPendingInput then predictor.start()
     outcome
 
+  /** After a turn: what the agent changed, which `/undo` can revert. */
+  private def showChanges(): Unit =
+    for c <- checkpoints do
+      val changes = c.endTurn()
+      c.takeFailure().foreach(reason => tui.warn(s"Checkpoints are off for this session: $reason"))
+      if changes.nonEmpty then
+        val shown = changes.take(App.ChangesShown).map(Checkpoints.describe).mkString(", ")
+        val more = if changes.size > App.ChangesShown then s" and ${changes.size - App.ChangesShown} more" else ""
+        val files = if changes.size == 1 then "1 file" else s"${changes.size} files"
+        tui.info(s"Changed $files: $shown$more. /undo reverts them.")
+
   private def interactive(): Unit =
     tui.wakeWanted = () => hasPendingInput
     tui.onPromptInterrupt = () => monitorsHeld = true
