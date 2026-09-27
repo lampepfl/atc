@@ -223,6 +223,19 @@ private[host] trait HostProcesses:
     fs: FileSystem
   ): Prepared =
     val pipeline = withArgs(command, args)
+    if writable && !policy.mode.allowsWrite then
+      throw SecurityException(
+        s"Access denied: the sandbox is in ${policy.mode.label} mode; run commands with execReadOnly"
+      )
+    if !writable then
+      if !commandSandbox.confined then
+        throw SecurityException(
+          s"Access denied: execReadOnly needs the OS sandbox to keep the command read-only, and commands here are ${commandSandbox.describe}"
+        )
+      if pipeline.stdoutFile.isDefined then
+        throw IllegalArgumentException(
+          "execReadOnly: a `>`/`>>` redirection writes a file; use exec, or print and write the output from Scala"
+        )
     if options.stdin.nonEmpty && pipeline.stdinFile.isDefined then
       throw IllegalArgumentException(
         s"$caller: both ExecOptions(stdin = ...) and '< file' would feed the command; use one of them"
