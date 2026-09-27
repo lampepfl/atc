@@ -12,7 +12,7 @@ final case class AgentEnvironment(
   operatingSystem: String,
   /** Whether an interactive user can respond to `ask` and permission prompts (`false` in `-p` mode). */
   userPresent: Boolean = true,
-  /** Whether commands run in an OS sandbox (config `commandSandbox`). */
+  /** Whether commands run in an OS sandbox (config `osSandbox`). */
   commandsConfined: Boolean = false,
 )
 

@@ -2,6 +2,8 @@ package atc
 
 import atc.concurrent.StateRef
 import atc.config.Config
+import atc.confine.CommandSandbox
+import atc.evaluator.EvaluatorSession
 import atc.host.Host
 import atc.llm.CancelledException
 import atc.perms.Policy

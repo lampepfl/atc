@@ -2,7 +2,7 @@ package atc.agent
 
 import atc.llm.{SdkJson, ToolCall, ToolResult, ToolSpec}
 import atc.perms.{Decision, Policy}
-import atc.sandbox.{ExecutionResult, ReplSession}
+import atc.sandbox.{ExecutionResult, SandboxSession}
 
 /** Executes the tools exposed to the model. The agent loop owns when a tool may
   * run; a runner owns the tool-specific decoding and effects. */
@@ -22,7 +22,7 @@ private[atc] object ToolCallHooks:
 
 /** The model's Scala REPL tool, bound to the sandbox session for one turn. */
 private[atc] final class ScalaToolRunner(
-  session: => ReplSession,
+  session: => SandboxSession,
   policy: Policy,
   ui: AgentUI,
   maxOutputChars: Int,
@@ -94,7 +94,7 @@ private[atc] object ScalaToolRunner:
     * return it with what the user decided at those prompts. Shared with the user's `/run`.
     * A stop that `cancelled` shows keeps the code from running. */
   def evaluate(
-    session: ReplSession,
+    session: SandboxSession,
     policy: Policy,
     ui: AgentUI,
     code: String,
