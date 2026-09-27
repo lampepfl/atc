@@ -1,5 +1,6 @@
 package atc
 
+import atc.confine.CommandSandbox
 import atc.host.*
 import atc.lib.{Classified, Exec, FileSystem, IOCap, Memory, Network, Todo, UserIO}
 import atc.memory.MemoryStore

@@ -254,16 +254,19 @@ private[host] trait HostProcesses:
     val live = new Processes.LiveOutput:
       def begin(): Unit = port.commandRunning(prepared.line)
       def output(text: String): Unit = port.commandOutput(text)
-    output.whileCommandRuns(
-      Processes.run(
-        prepared.pbs,
-        prepared.stageLines,
-        prepared.line,
-        options.timeoutMs,
-        Some(live),
-        options.stdin
+    try
+      output.whileCommandRuns(
+        Processes.run(
+          prepared.pbs,
+          prepared.stageLines,
+          prepared.line,
+          options.timeoutMs,
+          Some(live),
+          options.stdin,
+          prepared.launch.start,
+        )
       )
-    )
+    finally prepared.launch.cleanup()
 
   // The registry is per host; ids are never reused within a session.
   // `spawnLock` serializes process startup against scope closure and `/kill` so a newly

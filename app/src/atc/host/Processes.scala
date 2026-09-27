@@ -212,13 +212,12 @@ object Processes:
       live: Option[LiveOutput],
       keepHead: Boolean,
       onExit: Int => Unit,
+      starter: List[ProcessBuilder] => List[java.lang.Process] = CommandSandbox.startHere,
     ): ManagedProcess =
       // Enforce strict Windows quoting at the actual launch boundary too:
       // callers of this low-level API may supply ProcessBuilders directly.
       WindowsExecutable.configureProcessRuntime()
-      val procs: List[java.lang.Process] =
-        if pbs.lengthIs == 1 then List(pbs.head.start().nn)
-        else ProcessBuilder.startPipeline(pbs.asJava).nn.asScala.toList
+      val procs: List[java.lang.Process] = starter(pbs)
       val gate = live.map(LiveGate(_))
       val m = ManagedProcess(
         procs,
@@ -286,6 +285,7 @@ object Processes:
     timeoutMs: Long,
     live: Option[LiveOutput],
     stdin: String,
+    starter: List[ProcessBuilder] => List[java.lang.Process],
   ): ProcessResult =
     val m = ManagedProcess.start(pbs, stageLines, name, stdin, closeStdinAfter = true, live, keepHead = true, _ => ())
     var completed = false
