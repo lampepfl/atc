@@ -304,6 +304,10 @@ final class Policy(
     * grant more. `p` must be canonical. */
   def ceiling(p: Path): Access = fileDomain.ceiling(p)
 
+  /** The lowest access any configured rule matching `p` allows: no rule saved for `p` can
+    * grant more. `p` must be canonical. */
+  def ceiling(p: Path): Access = matchingRules(p).flatMap(_.access).reduceOption(_.min(_)).getOrElse(Access.Write)
+
   /** Permission from the configuration only. `p` must be canonical. */
   def configPerm(p: Path): Perm = fileDomain.configPerm(p)
 
