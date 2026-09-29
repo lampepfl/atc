@@ -366,8 +366,10 @@ object Configuration:
       denyEnv = (base.denyEnv ++ n.denyEnv).distinct,
     )
 
-  /** The stricter of two sandbox modes (`readonly` < `local` < `full`); an unset
-    * mode means the most permissive one. Both are already validated per layer. */
+  /** The stricter of two sandbox modes, `readonly` < `isolate` < `local` < `full`: isolate
+    * writes a copy and runs any confined command there, which read-only mode does not, and
+    * leaves the project untouched, which local mode does not. An unset mode means the most
+    * permissive one. Both are already validated per layer. */
   private def stricterMode(a: Option[String], b: Option[String]): Option[String] =
     def parsed(o: Option[String]) = o.map(Mode.parse).getOrElse(Mode.Full)
     Some(parsed(a).min(parsed(b)).label)
