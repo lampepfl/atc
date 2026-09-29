@@ -108,6 +108,7 @@ private[host] trait HostProcesses:
 
   /** A command line ready to start: parsed, authorized, and represented as one
     * `ProcessBuilder` per pipeline stage. Shared by `exec` and `spawn`. */
+  /** `sealedBlock`: started in a `classified` block, whose output stays classified. */
   private final case class Prepared(
     pbs: List[ProcessBuilder],
     stageLines: List[String],
@@ -223,7 +224,19 @@ private[host] trait HostProcesses:
     fs: FileSystem
   ): Prepared =
     val pipeline = withArgs(command, args)
-    if writable && !policy.mode.allowsWrite then
+    // A command in a classified block may read classified files, so it runs sealed: it writes
+    // only its temporary directory and reaches nothing, whatever `fs` could write.
+    val sealedBlock = policy.sealedScope(scopeOf(ex)) || policy.sealedScope(scopeOf(fs))
+    if sealedBlock then
+      if !commandSandbox.confined then
+        throw SecurityException(
+          s"Access denied: a command in a classified block needs the OS sandbox to keep it sealed, and commands here are ${commandSandbox.describe}"
+        )
+      if pipeline.stdoutFile.isDefined then
+        throw IllegalArgumentException(
+          "a command in a classified block cannot redirect to a file; write its output from Scala instead"
+        )
+    else if writable && !policy.mode.allowsWrite then
       throw SecurityException(
         s"Access denied: the sandbox is in ${policy.mode.label} mode; run commands with execReadOnly"
       )
@@ -274,7 +287,7 @@ private[host] trait HostProcesses:
           prepared.stageLines,
           prepared.line,
           options.timeoutMs,
-          Some(live),
+          Option.unless(prepared.sealedBlock)(live),
           options.stdin,
           prepared.launch.start,
         )
