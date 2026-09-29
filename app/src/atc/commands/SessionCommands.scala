@@ -159,7 +159,7 @@ final class SessionCommands(app: App):
       if waiting.isEmpty then Some(keep)
       else
         tui.choose(
-          s"The copy differs from the project in ${waiting.size} files.",
+          s"The copy differs from the project in ${if waiting.size == 1 then "1 file" else s"${waiting.size} files"}.",
           List(applyIt, keep, drop, "Stay here")
         )
     val go = choice match
@@ -226,7 +226,7 @@ final class SessionCommands(app: App):
       )
 
   /** Continue a conversation carried over from the session this one replaced. */
-  def resumeFrom(saved: SessionSnapshot): Unit = restore(saved)
+  def resumeFrom(saved: SessionSnapshot): Unit = restore(saved, withMode = false)
 
   /** `/run`: the user runs Scala in the sandbox with the same API, givens and
     * permissions as the agent. It is shown as a code block like an agent tool
@@ -311,7 +311,15 @@ final class SessionCommands(app: App):
   def saveOnExit(): Unit =
     if checkpoint() then tui.info("Session saved. Start ATC in this directory to resume.")
 
-  private def restore(saved: SessionSnapshot): Unit =
+  /** Continue `saved`, in the mode it was in when `withMode` (unless the command line named a
+    * mode). A mode the REPL takes in place is set before the fresh REPL starts; entering or
+    * leaving isolate mode moves the session once the conversation is restored. */
+  private def restore(saved: SessionSnapshot, withMode: Boolean = true): Unit =
+    val savedMode = Option.when(withMode && app.cliMode.isEmpty)(saved.mode).flatten
+      .flatMap(label => scala.util.Try(Mode.parse(label)).toOption).filter(_ != policy.mode)
+    val inPlace = savedMode.filter(m => m != Mode.Isolate && app.isolatedFrom.isEmpty)
+    val previous = policy.mode
+    inPlace.foreach(m => policy.mode = m)
     if startOver() then
       val (modelHint, successMsg) = SessionCommands.restoreInto(saved, app.models, agent, host)
       tui.nameTab(saved.title.getOrElse(""))
