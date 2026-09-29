@@ -193,7 +193,7 @@ object ReplSession:
           "@assumeSafe implicit val ex: Exec^{io} = atc.lib.Runtime.processes",
           "@assumeSafe implicit val net: Network^{io} = atc.lib.Runtime.network",
         )
-      case Mode.Local =>
+      case Mode.Local | Mode.Isolate =>
         List(
           "@assumeSafe implicit val io: IOCap^ = atc.lib.Runtime.rootIO",
           "@assumeSafe implicit val user: UserIO^ = atc.lib.Runtime.rootUser",

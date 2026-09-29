@@ -1,5 +1,7 @@
 package atc
 
+import atc.agent.SessionSnapshot
+
 import atc.config.{Config, ProjectTrust}
 import atc.ide.{IdeProtocol, IdeServer}
 import atc.platform.PlatformPath./

@@ -12,7 +12,7 @@ import atc.platform.PlatformPath
 import atc.skills.{Skill, Skills, SkillWritePreview}
 import atc.ui.{Notifier, Tui}
 
-import java.nio.file.Path
+import java.nio.file.{Files, Path}
 import java.util.Locale
 import scala.collection.mutable
 import scala.util.control.NonFatal
@@ -327,6 +327,18 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
         val more = if changes.size > App.ChangesShown then s" and ${changes.size - App.ChangesShown} more" else ""
         val files = if changes.size == 1 then "1 file" else s"${changes.size} files"
         tui.info(s"Changed $files: $shown$more. /undo reverts them.")
+
+  /** After a turn in isolate mode: how far the copy is from the project. */
+  private def showUnapplied(): Unit =
+    for i <- isolation do
+      try
+        val count = i.unapplied.size
+        if count > 0 then
+          val files = if count == 1 then "1 file" else s"$count files"
+          tui.info(
+            s"The copy differs from the project in $files: /apply writes the changes there, /discard drops them."
+          )
+      catch case NonFatal(e) => tui.warn(s"Could not compare the copy with the project: ${Debug.message(e)}")
 
   /** After a turn: the requests `auto` rejected in it, which `/perms grant` allows. */
   private def showRejected(since: Int): Unit =
