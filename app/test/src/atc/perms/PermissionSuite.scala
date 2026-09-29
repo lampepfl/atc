@@ -143,7 +143,7 @@ class PermissionSuite extends munit.FunSuite, ReplAssertions:
     env.dir("secrets")
     import env.given
     val secrets = env.root.resolve("secrets").toString
-    val e = intercept[SecurityException](env.host.exec(fixture("pwd"), Nil, secrets))
+    val e = intercept[SecurityException](env.host.exec(fixture("pwd"), Nil, ExecOptions(workingDir = secrets)))
     assert(e.getMessage.nn.contains("classified"), e.getMessage)
     assert(e.getMessage.nn.contains(PlatformPath.portable(Path.of(secrets))), e.getMessage) // the path, not "$dir"
 
@@ -153,12 +153,12 @@ class PermissionSuite extends munit.FunSuite, ReplAssertions:
     import env.given
     env.decisions = List(Decision.AllowOnce)
     val out = env.host.requestFiles(outside.toString, atc.lib.Access.Read, "run there") {
-      env.host.exec(fixture("pwd"), Nil, outside.toString).stdout.trim
+      env.host.exec(fixture("pwd"), Nil, ExecOptions(workingDir = outside.toString)).stdout.trim
     }
     assertEquals(Path.of(out), outside)
     assertEquals(env.requests.size, 1)
     // the grant was for the block only
-    intercept[SecurityException](env.host.exec(fixture("pwd"), Nil, outside.toString))
+    intercept[SecurityException](env.host.exec(fixture("pwd"), Nil, ExecOptions(workingDir = outside.toString)))
 
   test("exec's default working directory is allowed even when cwd is reached through a symlink"):
     val env = TestEnv(commands = permits("pwd"))
@@ -612,9 +612,6 @@ class PermissionSuite extends munit.FunSuite, ReplAssertions:
     // the overloads without secretHeaders
     assertEquals(env.host.httpPost(url("/echo"), "ping", "text/plain", Map("X-A" -> "1")), "ping")
     assertEquals(env.host.httpRequest("POST", url("/echo"), "pong", Map("X-A" -> "1")).body, "pong")
-    // the classified POST stays status-blind: no throw, the body stays classified
-    val c = env.host.httpPostClassified(url("/not-found"), env.host.classify("secret"))
-    assertEquals(c.toString, "Classified(***)")
 
   test("exec splits a command line like a shell, honouring quotes, but runs no shell"):
     val env = TestEnv(commands = permits("echo", "cat"))

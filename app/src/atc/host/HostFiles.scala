@@ -43,11 +43,9 @@ private[host] trait HostFiles:
     inScope(policy.requestFile(scopeOf(parent), canonical(path), requestedAccess, reason)): id =>
       op(using FileSystemImpl(id, this))
 
-  def access(path: String)(using fs: FileSystem): FileEntry = fs.access(path)
+  def read(path: String)(using fs: FileSystem): String = handle(path).read()
 
-  def read(path: String)(using fs: FileSystem): String = fs.access(path).read()
-
-  def readLines(path: String)(using fs: FileSystem): List[String] = fs.access(path).readLines()
+  def readLines(path: String)(using fs: FileSystem): List[String] = handle(path).readLines()
 
   def readRange(path: String, from: Int, to: Int)(using fs: FileSystem): String =
     if from < 1 || to < from || to.toLong - from >= HostFiles.ReadRangeMaxLines then
@@ -131,7 +129,7 @@ private[host] trait HostFiles:
     for (line, index) <- lines.zipWithIndex do result.append(f"${first + index}%6d\t").append(line.shown).append('\n')
     result.toString
 
-  def readBytes(path: String)(using fs: FileSystem): Array[Byte] = fs.access(path).readBytes()
+  def readBytes(path: String)(using fs: FileSystem): Array[Byte] = handle(path).readBytes()
 
   private def attachAndReportImage(image: => ImageInput): Unit =
     val attached = attachImage(image)
@@ -150,12 +148,12 @@ private[host] trait HostFiles:
   def write(path: String, content: String)(using fs: FileSystem): Unit = fs.access(path).write(content)
 
   def writeBytes(path: String, content: Array[Byte])(using fs: FileSystem): Unit =
-    fs.access(path).writeBytes(content)
+    handle(path).writeBytes(content)
 
   /** Move through checked primitives so the operation grants no extra access.
     * Streamed: a large file is copied in chunks rather than read whole. */
   def move(from: String, to: String)(using fs: FileSystem): Unit =
-    val source = impl(fs.access(from))
+    val source = handle(from)
     if source.isDirectory then
       throw IllegalArgumentException(s"move: '$from' is a directory; move its files and mkdir/delete the directories")
     val target = impl(fs.access(to))
@@ -178,16 +176,15 @@ private[host] trait HostFiles:
         )
 
   def copy(from: String, to: String)(using fs: FileSystem): Unit =
-    val source = impl(fs.access(from))
+    val source = handle(from)
     if source.isDirectory then
       throw IllegalArgumentException(s"copy: '$from' is a directory; copy its files one by one")
-    Using.resource(source.openRead())(in => impl(fs.access(to)).writeFrom(source, in))
+    Using.resource(source.openRead())(in => handle(to).writeFrom(source, in))
 
-  /** The host's own [[FileEntry]] implementation; agent code cannot supply
-    * another, so the cast is safe and keeps streaming helpers off the public API. */
-  private def impl(entry: FileEntry): FileEntryImpl = entry match
-    case e: FileEntryImpl => e
-    case other => throw SecurityException(s"Unknown FileEntry implementation: ${other.getClass.getName}")
+  /** The checked handle for `path` in `fs`'s scope. */
+  private def handle(path: String)(using fs: FileSystem): FileEntryImpl = fs match
+    case impl: FileSystemImpl => FileEntryImpl(impl, canonical(path))
+    case other => throw SecurityException(s"Unknown capability implementation: ${other.getClass.getName}")
 
   /** The text of a file that an edit rewrites as a whole, with its byte-order mark apart, so
     * that the mark stays in front and is not part of line 1. A file that is not valid UTF-8
@@ -285,15 +282,15 @@ private[host] trait HostFiles:
     val updated = prefix ++ TextFiles.splitLines(text).lines ++ suffix
     entry.write(bom + document.copy(lines = updated).join)
 
-  def append(path: String, content: String)(using fs: FileSystem): Unit = fs.access(path).append(content)
+  def append(path: String, content: String)(using fs: FileSystem): Unit = handle(path).append(content)
 
-  def exists(path: String)(using fs: FileSystem): Boolean = fs.access(path).exists
+  def exists(path: String)(using fs: FileSystem): Boolean = handle(path).exists
 
-  def isDirectory(path: String)(using fs: FileSystem): Boolean = fs.access(path).isDirectory
+  def isDirectory(path: String)(using fs: FileSystem): Boolean = handle(path).isDirectory
 
-  def mkdir(path: String)(using fs: FileSystem): Unit = fs.access(path).mkdir()
+  def mkdir(path: String)(using fs: FileSystem): Unit = handle(path).mkdir()
 
-  def delete(path: String)(using fs: FileSystem): Unit = fs.access(path).delete()
+  def delete(path: String)(using fs: FileSystem): Unit = handle(path).delete()
 
   def ls(dir: String)(using fs: FileSystem): List[String] = fs.access(dir).children.map(entry => fromCwd(entry.path))
 
@@ -383,8 +380,6 @@ private[host] trait HostFiles:
         val relative = PlatformPath.portable(base.relativize(entry.rawPath).nn)
         pattern.matcher(Interruptible(relative)).matches()
     else files.filter(entry => pattern.matcher(Interruptible(entry.name)).matches())
-
-  def readClassified(path: String)(using fs: FileSystem): Classified[String] = fs.access(path).readClassified()
 
   def writeClassified(path: String, content: Classified[String])(using fs: FileSystem): Unit =
     fs.access(path).writeClassified(content)

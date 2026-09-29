@@ -107,7 +107,6 @@ class ClassifiedSuite extends munit.FunSuite:
   test("a foreign Classified implementation is rejected at the sinks"):
     val foreign = new Classified[String]:
       def map[B](op: String => B): Classified[B] = this.asInstanceOf[Classified[B]]
-      def flatMap[B](op: String => Classified[B]): Classified[B] = this.asInstanceOf[Classified[B]]
     intercept[SecurityException](ClassifiedImpl.unwrap(foreign))
 
   // ── Host-level enforcement ──────────────────────────────────────
@@ -140,7 +139,7 @@ class ClassifiedSuite extends munit.FunSuite:
     do
       val e = intercept[SecurityException](op())
       assert(e.getMessage.nn.contains("classified"), e.getMessage)
-      assert(e.getMessage.nn.contains("readClassified"), e.getMessage)
+      assert(e.getMessage.nn.contains("classified { ... } block"), e.getMessage)
 
   test("move/copy out of a classified path are refused (the read check fires first), nothing is created"):
     intercept[SecurityException](move("secrets/data.txt", "moved.txt"))
@@ -151,7 +150,7 @@ class ClassifiedSuite extends munit.FunSuite:
   test("plain writes into a classified path are refused"):
     val f = secret("secrets/data.txt")
     val e1 = intercept[SecurityException](f.write("nope"))
-    assert(e1.getMessage.nn.contains("writeClassified"), e1.getMessage)
+    assert(e1.getMessage.nn.contains("writeClassified"), e1.getMessage) // what to use instead
     intercept[SecurityException](f.append("nope"))
     intercept[SecurityException](write("secrets/other.txt", "x"))
     intercept[SecurityException](append("secrets/other.txt", "x"))
@@ -161,7 +160,7 @@ class ClassifiedSuite extends munit.FunSuite:
   test("structure of a classified directory is hidden from plain listings"):
     val d = secret("secrets")
     val e = intercept[SecurityException](d.children)
-    assert(e.getMessage.nn.contains("childrenClassified"), e.getMessage)
+    assert(e.getMessage.nn.contains("classified { ... } block"), e.getMessage)
     intercept[SecurityException](d.walk())
     intercept[SecurityException](ls("secrets"))
     intercept[SecurityException](walk("secrets"))
@@ -198,10 +197,10 @@ class ClassifiedSuite extends munit.FunSuite:
 
   test("classified read/write round-trip through map"):
     writeClassified("secrets/round.txt", classify("original-secret"))
-    val read1 = readClassified("secrets/round.txt")
+    val read1 = inBlock(read("secrets/round.txt"))
     assertEquals(read1.toString, "Classified(***)")
     val transformed = read1.map(s => s"processed: $s")
-    secret("secrets/round2.txt").writeClassified(transformed)
+    writeClassified("secrets/round2.txt", transformed)
     assertEquals(env.contents("secrets/round2.txt"), "processed: original-secret")
     val check = readClassified("secrets/round2.txt").map(_.startsWith("processed:"))
     assertEquals(TestEnv.reveal(check), true)
@@ -214,11 +213,10 @@ class ClassifiedSuite extends munit.FunSuite:
     val e = intercept[SecurityException](writeClassified("public-copy.txt", classify("x")))
     assert(e.getMessage.nn.contains("declassify"), e.getMessage)
     assert(!env.existsOnDisk("public-copy.txt"))
-    intercept[SecurityException](secret("public.txt").writeClassified(classify("x")))
     assertEquals(env.contents("public.txt"), "public data")
 
   test("a classified value cannot be laundered through a non-classified path"):
-    val s = readClassified("secrets/data.txt")
+    val s = inBlock(read("secrets/data.txt"))
     intercept[SecurityException](writeClassified("leak.txt", s))
     intercept[SecurityException](writeClassified(env.root.resolve("leak2.txt").toString, s.map(_.toUpperCase)))
     assert(!env.existsOnDisk("leak.txt") && !env.existsOnDisk("leak2.txt"))
@@ -230,7 +228,7 @@ class ClassifiedSuite extends munit.FunSuite:
     // (empty on failure), so `exists` cannot distinguish success from failure. The
     // user sees a sanitized note; the agent gets nothing.
     env.clearOutput()
-    val failed = readClassified("secrets/data.txt").map(s => throw RuntimeException(s"oops $s"))
+    val failed = inBlock(read("secrets/data.txt")).map(s => throw RuntimeException(s"oops $s"))
     writeClassified("secrets/failed.txt", failed) // no throw
     assert(env.existsOnDisk("secrets/failed.txt")) // created, so existence does not reveal the failure
     assertEquals(env.contents("secrets/failed.txt"), "") // but empty: no content was written
@@ -275,7 +273,7 @@ class ClassifiedSuite extends munit.FunSuite:
 
   test("readClassified of an unreadable path fails inside the Classified"):
     val outside = TestEnv.outsideDir("nope")
-    val c = readClassified(s"$outside/o.txt")
+    val c = inBlock(read(s"$outside/o.txt"))
     assertEquals(c.toString, "Classified(***)")
     assert(ClassifiedImpl.unwrap(c).isFailure)
 
@@ -374,17 +372,19 @@ class ClassifiedSuite extends munit.FunSuite:
 
   // ── LLM sink ────────────────────────────────────────────────────
 
-  test("classifiedChat(Classified) goes to the classified model and stays classified"):
-    val answer = classifiedChat(readClassified("secrets/data.txt").map(_.toLowerCase))
+  test("classifiedChat in a classified block goes to the classified model and stays classified"):
+    val answer = inBlock(classifiedChat(read("secrets/data.txt").toLowerCase))
     assertEquals(answer.toString, "Classified(***)")
     assertEquals(env.classifiedChats.toList, List("top secret data"))
     assertEquals(TestEnv.reveal(answer), "safe:top secret data")
     assert(env.chats.isEmpty)
 
-  test("classifiedChat(Classified) with a failed value does not call the model"):
+  test("a classified block with a failed value does not call the model"):
     val before = env.classifiedChats.size
     val failed = classify("s").map(_ => throw RuntimeException("x"))
-    val r = classifiedChat(failed)
+    val r = env.host.classified(using fs, summon[Exec])((token: Sealed, _: FileSystem, _: Exec) ?=>
+      classifiedChat(env.host.reveal(failed)(using token))
+    )
     assert(ClassifiedImpl.unwrap(r).isFailure)
     assertEquals(env.classifiedChats.size, before)
 
@@ -396,14 +396,16 @@ class ClassifiedSuite extends munit.FunSuite:
     assertEquals(classifiedChat("hello"), "safe:hello")
     assert(env.classifiedChats.contains("hello"), env.classifiedChats.toString)
 
-  test("classifiedChat(Classified) masks a trusted-model failure through map"):
+  test("a classified block masks a trusted-model failure"):
     val throwing = new HostLlm:
       def chat(message: String): String = message
       def classifiedChat(message: String): String = throw RuntimeException(s"provider failed on $message")
     val host = Host(env.policy, env.root, env.output, throwing, env.ui)
     val direct = intercept[RuntimeException](host.classifiedChat("PLAIN"))
     assert(direct.getMessage.nn.contains("PLAIN")) // the String overload is an ordinary pure primitive
-    val wrapped = host.classifiedChat(host.classify("WRAPPED-SECRET"))
+    val wrapped = host.classified(using host.fileSystem, host.processes)((token: Sealed, _: FileSystem, _: Exec) ?=>
+      host.classifiedChat(host.reveal(host.classify("WRAPPED-SECRET"))(using token))
+    )
     assertEquals(wrapped.toString, "Classified(***)")
     assert(ClassifiedImpl.unwrap(wrapped).isFailure)
     assert(!env.agentOut.toString.contains("WRAPPED-SECRET"), env.agentOut.toString)

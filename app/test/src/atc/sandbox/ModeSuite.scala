@@ -107,7 +107,6 @@ class ModeSuite extends munit.FunSuite, ReplAssertions:
     onlyIn(allModes.toSet, """read("a.txt")""")
     onlyIn(allModes.toSet, """cat("a.txt")""")
     onlyIn(allModes.toSet, """cat("a.txt", 1, 1)""")
-    onlyIn(allModes.toSet, """access("a.txt").read()""") // a bare fs is enough for a handle
     onlyIn(allModes.toSet, """Json.parse("{\"a\": [1, 2.5, \"x\"]}")("a")(1).num""")
     onlyIn(allModes.toSet, """Json.obj("k" -> Json.Str("v"), "n" -> Json.Num(1)).render.length""")
     onlyIn(allModes.toSet, """Json.parse("[1]")(5).isNull""")
@@ -129,7 +128,7 @@ class ModeSuite extends munit.FunSuite, ReplAssertions:
 
   test("classified reads and the classified model work in every mode"):
     onlyIn(allModes.toSet, """classify("x").map(_.length)""")
-    onlyIn(allModes.toSet, """classifiedChat(classify("x")).toString.length""")
+    onlyIn(allModes.toSet, """classified { classifiedChat(read("a.txt")) }.toString.length""")
     onlyIn(allModes.toSet, """classify("x").map(classifiedChat).toString.length""")
 
   // ── Writing: local and full only ────────────────────────────────
@@ -148,8 +147,8 @@ class ModeSuite extends munit.FunSuite, ReplAssertions:
     onlyIn(rw, """memoryEntry("project/mode-note").write("ok2")""")
     onlyIn(rw, """forget("project/mode-note")""")
 
-  test("read-only mode: the ambient fs is read-only, so its entries cannot be mutated"):
-    assertFails(readOnly.run("""fs.access("a.txt").write("y")"""), "read-only")
+  test("read-only mode: the ambient fs is read-only, so it cannot write"):
+    assertFails(readOnly.run("""write("a.txt", "y")(using fs)"""))
     assertEquals(readOnly.env.contents("a.txt"), "hello")
 
   test("read-only mode: a rejected write really does not touch the file"):

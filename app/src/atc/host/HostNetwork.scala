@@ -58,9 +58,9 @@ private[host] trait HostNetwork:
 
     val normalizedMethod = method.toUpperCase(Locale.ROOT)
 
-    val names = headers.keysIterator.toList ++ secretHeaderNames.toList
     val duplicates =
-      names.groupBy(_.toLowerCase(Locale.ROOT)).collect { case (_, variants) if variants.sizeIs > 1 => variants }.toList
+      headers.keysIterator.toList.groupBy(_.toLowerCase(Locale.ROOT))
+        .collect { case (_, variants) if variants.sizeIs > 1 => variants }.toList
     if duplicates.nonEmpty then
       throw IllegalArgumentException(
         s"HTTP header names are case-insensitive and may be supplied only once: ${duplicates.flatten.distinct.sorted.mkString(", ")}"
@@ -175,11 +175,10 @@ private[host] trait HostNetwork:
     ClassifiedImpl(result)
 
   private val noHeaders = Map.empty[String, String]
-  private val noSecrets = Map.empty[String, Classified[String]]
   private val JsonContentType = "application/json"
 
   /** `httpGet` and `httpPost` throw on HTTP errors so an error page cannot pass
-    * for data. `httpRequest` and classified POSTs return the raw result. */
+    * for data. `httpRequest` returns the raw result. */
   private def checked(method: String, url: String, response: HttpResponse): String =
     if response.status >= 400 then
       val excerpt = TextFiles.takeChars(response.body, Host.HttpErrorBodyChars)

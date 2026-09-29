@@ -150,7 +150,7 @@ Instead of ad-hoc shell strings, the agent calls typed methods on `atc.lib.Inter
 persistent REPL session where `val`s carry across turns:
 
 ```scala
-> which methods in the library can mutate a file?
+> which API methods can change a file?
 
 ● run_scala
   │ grepRecursive("lib/src", "^\\s+update def", "*.scala")
@@ -284,8 +284,9 @@ e.write("hello")                                // compiles only with a full vie
 With a read-only `fs`, the compiler rejects the write directly:
 
 ```
-Cannot call update method write of e
-since its capture set {e} is read-only.
+Found:    (ro : FileSystem^{fs.rd})
+Required: FileSystem^{any}
+… it cannot subsume a read-only capture set of the stateful type
 ```
 
 The requirement propagates to agent-defined helpers, so any `def` that mutates files must declare a
@@ -319,7 +320,7 @@ responses remain `Classified` so remote servers cannot reflect secrets into plai
 > secrets/api.env holds our vendor key. Is it a live key? They start with "sk-live".
 
 ● run_scala
-  │ val key = readClassified("secrets/api.env")
+  │ val key = classified { read("secrets/api.env") }
   │ val live = key.map(_.trim.stripPrefix("API_KEY=").startsWith("sk-live"))
   ├ result
   │ val key: Classified[String]^{} = Classified(***)
