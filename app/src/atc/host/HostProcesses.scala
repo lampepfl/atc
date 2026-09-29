@@ -104,8 +104,8 @@ private[host] trait HostProcesses:
     exec(command, args, ExecOptions())
 
   /** A command line ready to start: parsed, authorized, and represented as one
-    * `ProcessBuilder` per pipeline stage. Shared by `exec` and `spawn`. */
-  /** `sealedBlock`: started in a `classified` block, whose output stays classified. */
+    * `ProcessBuilder` per pipeline stage. Shared by `exec` and `spawn`. `sealedBlock`: started
+    * in a `classified` block, whose output stays classified. */
   private final case class Prepared(
     pbs: List[ProcessBuilder],
     stageLines: List[String],
