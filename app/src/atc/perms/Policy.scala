@@ -141,6 +141,9 @@ final class Policy(
     * (the preamble hands out only the mode's capabilities); the checks below
     * make the host refuse it too, so nothing depends on the REPL alone. */
   @volatile var mode: Mode = Mode.Full
+  /** The `auto` switch: every permission request is rejected without asking the user.
+    * The rejected requests are kept, so the user can grant them after the turn. */
+  @volatile var auto: Boolean = false
 
   /** A child retains references to its ancestors. If an outer block ends first, its
     * grants and all capabilities borrowed through it must expire together. */
@@ -554,10 +557,18 @@ final class Policy(
 
   // ── scopes ────────────────────────────────────────────────────────
 
-  /** Put `request` to the user. Denial throws (`what` names what was refused);
-    * "allow for the session" also runs `remember`, which records the grant on
-    * the base scope. Returns normally when the caller may open its scope. */
-  private def decide(request: PermissionRequest, what: String)(remember: => Unit): Unit =
+  /** Put `request` to the user, or with `auto` reject it without asking. Denial
+    * throws (`what` names what was refused); "allow for the session" also
+    * records the grant on the base scope. Returns normally when the caller may
+    * open its scope. */
+  private def decide(request: PermissionRequest, what: String): Unit =
+    if auto then
+      rejections.synchronized:
+        rejections += (request -> what)
+      throw SecurityException(
+        s"Access denied: auto is on, so permission requests are rejected without asking the user: $what. " +
+          "Do not retry it; work within the current permissions and say what you need."
+      )
     val decision = prompter.ask(request)
     recordDecision(decision, what)
     decision match
@@ -565,7 +576,33 @@ final class Policy(
       case Decision.Revise(_) =>
         throw SecurityException(s"Permission request not approved: $what. The user supplied instructions to revise it.")
       case Decision.AllowOnce => ()
-      case Decision.AllowSession | Decision.AllowAlways => remember
+      case Decision.AllowSession | Decision.AllowAlways => remember(request)
+
+  /** Record `request`'s grant on the base scope, for the rest of the session. */
+  private def remember(request: PermissionRequest): Unit = base.synchronized:
+    request match
+      case FileRequest(path, access, _, _, _) => base.fileGrants ::= (path -> access)
+      case ExecRequest(commands, _) => base.commands ++= commands
+      case NetRequest(hosts, _) => base.hosts ++= hosts
+
+  /** The requests `auto` rejected, in order, with what each was about. */
+  private val rejections = mutable.ListBuffer[(PermissionRequest, String)]()
+  def rejectionCount: Int = rejections.synchronized(rejections.length)
+
+  /** The requests rejected since there were `count`, once each. */
+  def rejectedSince(count: Int): List[(PermissionRequest, String)] = rejections.synchronized:
+    rejections.drop(count).toList.distinctBy(_._2)
+
+  /** The rejected requests the user has not granted since, once each. */
+  def rejected: List[(PermissionRequest, String)] = rejectedSince(0)
+
+  /** Grant a request `auto` rejected for the rest of the session, as "allow for the session" would have. */
+  def grant(request: PermissionRequest): Unit =
+    remember(request)
+    rejections.synchronized:
+      // The same request rejected again with another reason is granted too.
+      val granted = rejections.collect { case (r, what) if r == request => what }.toSet
+      rejections.filterInPlace((_, what) => !granted.contains(what))
 
   /** Record a user approval/denial/revision decision made by a host-mediated prompt
     * (such as skill creation) so the model receives the same fenced decision summary
@@ -674,6 +711,7 @@ final class Policy(
       if !withSession || unique.isEmpty then "" else s"  + session: ${unique.mkString(", ")}"
     val lines = List.newBuilder[String]
     lines += s"Mode: ${mode.label} (${mode.description})"
+    if withSession && auto then lines += "Auto: permission requests are rejected without asking"
     lines += "File rules (strictest matching rule wins; unmatched paths are inaccessible):"
     lines ++= explicit.map(r => s"  ${r.describe}")
     if classifiedOnly.nonEmpty then

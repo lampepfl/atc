@@ -89,6 +89,7 @@ final class Commands(app: App):
     case Cmd.Effort => modelCommands.switchEffort(arg)
     case Cmd.Providers => providersMenu.run(arg)
     case Cmd.Mode => sessionCommands.switchMode(arg)
+    case Cmd.Auto => sessionCommands.switchAuto(arg)
     case Cmd.Perms => statusCommands.permissions(arg)
     case Cmd.Config => configCommands.run(arg)
     case Cmd.Skills => skillCommands.run(arg)

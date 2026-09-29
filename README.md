@@ -371,6 +371,10 @@ Deep capability and sandbox internals are documented in
 
 ---
 
+To work without interruptions, turn on **auto** with `/auto` (or `--auto`, or `"auto": true`
+in the config): every request is rejected without a pop-up, and after the turn
+`/perms grant` allows what was rejected.
+
 ## Configuration
 
 JSON configuration merges across three layers:

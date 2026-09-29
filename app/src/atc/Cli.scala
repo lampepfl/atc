@@ -29,6 +29,7 @@ private[atc] object Cli:
     output: OutputFormat = OutputFormat.Text,
     ide: Boolean = false,
     approveAll: Boolean = false,
+    auto: Boolean = false,
     init: Boolean = false,
     initGlobal: Boolean = false,
     help: Boolean = false,
@@ -68,6 +69,7 @@ private[atc] object Cli:
     case "--output" :: value :: rest => parseRaw(rest, current.copy(output = OutputFormat.parse(value)))
     case "--ide" :: rest => parseRaw(rest, current.copy(ide = true))
     case "--approve-all" :: rest => parseRaw(rest, current.copy(approveAll = true))
+    case "--auto" :: rest => parseRaw(rest, current.copy(auto = true))
     case "--init" :: rest => parseRaw(rest, current.copy(init = true))
     case "--init-global" :: rest => parseRaw(rest, current.copy(initGlobal = true))
     case ("-h" | "--help") :: rest => parseRaw(rest, current.copy(help = true))

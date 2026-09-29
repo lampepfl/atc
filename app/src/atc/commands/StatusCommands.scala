@@ -11,9 +11,11 @@ import atc.ui.Format
 final class StatusCommands(app: App):
   import app.{agent, policy, tui}
 
-  /** `/perms`: session grant selection and revocation; configured policy is unchanged. */
+  /** `/perms`: the permissions, granting requests `auto` rejected, and revoking session
+    * grants; the configured policy is unchanged. */
   def permissions(arg: String): Unit =
     val grants = policy.sessionGrants
+    val rejected = policy.rejected
     def list(): Unit =
       if grants.isEmpty then tui.info("No session grants.")
       else

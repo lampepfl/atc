@@ -328,6 +328,12 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
         val files = if changes.size == 1 then "1 file" else s"${changes.size} files"
         tui.info(s"Changed $files: $shown$more. /undo reverts them.")
 
+  /** After a turn: the requests `auto` rejected in it, which `/perms grant` allows. */
+  private def showRejected(since: Int): Unit =
+    val rejected = policy.rejectedSince(since)
+    if rejected.nonEmpty then
+      tui.info(s"Auto rejected ${rejected.map(_._2).mkString("; ")}. /perms grant allows them for the session.")
+
   private def interactive(): Unit =
     tui.wakeWanted = () => hasPendingInput
     tui.onPromptInterrupt = () => monitorsHeld = true
