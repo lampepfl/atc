@@ -144,6 +144,10 @@ final class Policy(
   /** The `auto` switch: every permission request is rejected without asking the user.
     * The rejected requests are kept, so the user can grant them after the turn. */
   @volatile var auto: Boolean = false
+  /** In isolate mode, the project's copy: nothing outside it may be written, and inside it every
+    * path the rules let the agent read may be written too, since changes reach the project
+    * only when the user applies them. Locked, hidden and classified paths keep their rules. */
+  @volatile var copyRoot: Option[Path] = None
 
   /** A child retains references to its ancestors. If an outer block ends first, its
     * grants and all capabilities borrowed through it must expire together. */
@@ -326,6 +330,10 @@ final class Policy(
     if access == Access.Write && !mode.allowsWrite then
       throw SecurityException(
         s"Access denied: the sandbox is in ${mode.label} mode; writing '$shown' cannot be granted"
+      )
+    if access == Access.Write && copyRoot.exists(copy => !p.startsWith(copy)) then
+      throw SecurityException(
+        s"Access denied: isolate mode writes only the project's copy, so writing '$shown' cannot be granted"
       )
     val current = effective(parentId, p)
     // A grant on `p` would also raise every stricter unlocked rule below it, so
