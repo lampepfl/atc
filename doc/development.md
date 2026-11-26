@@ -25,9 +25,10 @@ bash tests/atc_test.sh
 ```
 
 On Windows, replace `./mill` with `.\mill.bat`. Tests run serially there because Mill's
-parallel queue can duplicate compiler-intensive suites. If the Mill server cannot start,
-use `./mill --no-server ...`. The permission suite starts a local HTTP server and needs
-permission to bind a loopback socket.
+parallel queue can duplicate compiler-intensive suites. Mill waits a fixed 10 seconds for
+its daemon to start, which a cold Windows runner sometimes misses, so CI runs Mill there
+with `--no-daemon`. Pass that flag first whenever the daemon cannot start. The permission
+suite starts a local HTTP server and needs permission to bind a loopback socket.
 
 `dist` writes `atc.jar` and `atc-lib.jar` to `out/dist.dest/`, the files a release carries.
 The Unix `atc` wrapper and the Windows `atc.ps1` wrapper download them and start Java

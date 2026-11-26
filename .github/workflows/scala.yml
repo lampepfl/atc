@@ -53,7 +53,7 @@ jobs:
     - name: Build distribution (Windows)
       if: runner.os == 'Windows'
       shell: pwsh
-      run: ./mill.bat dist
+      run: ./mill.bat --no-daemon dist
     - name: Run tests
       if: ${{ !cancelled() && runner.os != 'Windows' }}
       shell: bash
@@ -61,7 +61,7 @@ jobs:
     - name: Run tests (Windows, serial)
       if: ${{ !cancelled() && runner.os == 'Windows' }}
       shell: pwsh
-      run: ./mill.bat app.test
+      run: ./mill.bat --no-daemon app.test
 
   # Publishing a GitHub release (tag vX.Y.Z) builds the distribution and
   # attaches both jars; the `atc` and `atc.ps1` wrappers download them and check
