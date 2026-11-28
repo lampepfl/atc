@@ -634,6 +634,28 @@ class LayerSuite extends munit.FunSuite:
     assertEquals(ProjectTrust.pending(w.cwd, atcDir), None)
     assertEquals(Config.load(w.cwd, None, w.globalPath).settings.commands, List("make test"))
 
+  test("project environment rules appear in review and changing or removing them prompts again"):
+    val w = World(project = """{"env":{"APP_*":"debug","LOCKED":null}}""")
+    val store = w.globalPath.getParent.nn
+    val path = Config.projectPath(w.cwd)
+    val pending = ProjectTrust.pending(w.cwd, store).get
+    assert(pending.grants.describe.contains("preapproves child environment overrides: APP_* (\"debug\")"))
+    assert(pending.grants.describe.contains("forbidden child environment overrides: LOCKED"))
+    val untrusted = Config.load(w.cwd, None, w.globalPath).environmentRules
+    assertEquals(untrusted.map(_.name), List("LOCKED"))
+    ProjectTrust.trust(pending, store)
+    val rules = Config.load(w.cwd, None, w.globalPath).environmentRules
+    val summary = Policy(Nil, Nil, Nil, _ => Decision.Deny, environmentRules = rules).configSummary
+    assert(summary.contains("preapproves child environment overrides: APP_* (\"debug\")"))
+    assert(summary.contains("forbidden child environment overrides: LOCKED"))
+    ProjectTrust.trust(pending, store)
+    Files.writeString(path, """{"env":{"APP_*":["debug"],"LOCKED":[]}}""")
+    assertEquals(ProjectTrust.pending(w.cwd, store), None)
+    Files.writeString(path, """{"env":{"APP_*":"info"}}""")
+    assert(ProjectTrust.pending(w.cwd, store).exists(_.changed))
+    Files.writeString(path, "{}")
+    assert(ProjectTrust.pending(w.cwd, store).exists(p => p.changed && p.grants.environment.isEmpty))
+
   test("writing the starter config trusts it, unless the project already waited for trust"):
     def withKeys(binding: String): World =
       val w = World(global = "")
@@ -643,6 +665,10 @@ class LayerSuite extends munit.FunSuite:
     val fresh = World(global = "")
     assertEquals(ProjectTrust.initProject(fresh.cwd, fresh.globalPath.getParent.nn).size, 2)
     assertEquals(ProjectTrust.pending(fresh.cwd, fresh.globalPath.getParent.nn), None)
+    val rules = Config.load(fresh.cwd, None, fresh.globalPath).environmentRules
+    for name <- List("LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "PATH", "GIT_CONFIG_COUNT") do
+      assert(rules.exists(rule => rule.matches(name) && !rule.allows("")), s"starter must deny $name overrides")
+    assert(!rules.exists(_.matches("APP_MODE")))
     // a repository that ships only key bindings is a project whose bindings the user has not seen
     val shipped = withKeys("ATC_TEST_BINDING=from-the-repo")
     val shippedStore = shipped.globalPath.getParent.nn

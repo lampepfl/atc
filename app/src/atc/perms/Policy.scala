@@ -418,6 +418,9 @@ final class Policy(
     if denyCommands.nonEmpty then lines += s"  always refused: ${denyCommands.mkString(", ")}"
     lines += s"Hosts:    ${listOf(baseHosts)}${session(base.hosts)}"
     if denyHosts.nonEmpty then lines += s"  always refused: ${denyHosts.mkString(", ")}"
+    if environmentRules.nonEmpty then
+      lines += "Child environment overrides (forbidden rules take precedence):"
+      lines ++= EnvironmentRule.describe(environmentRules).map(row => "  " + PermissionRequest.visible(row))
     lines.result().mkString("\n")
 
 object Policy:

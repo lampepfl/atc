@@ -147,11 +147,11 @@ private[host] trait HostProcesses:
 
   private def environmentPreapproved(name: String, value: String): Boolean =
     val matching = policy.environmentRules.filter(_.matches(name))
-    if matching.exists(!_.allows(value)) then
+    if matching.exists(_.values.isEmpty) then
       throw SecurityException(
         s"Access denied: the env configuration refuses an override of $name. It cannot be granted."
       )
-    matching.exists(_.granting)
+    matching.exists(_.allows(value))
 
   private def commandDirectory(path: String, fs: FileSystem): Path =
     val dir = canonical(path)

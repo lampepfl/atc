@@ -517,8 +517,8 @@ The `env` config also applies to `withEnv` and `spawn`:
 ```
 
 `*` matches any sequence of characters. A string is a single pattern; `null` (or `[]`) forbids
-an override without changing the inherited value. All matching rules must allow the value.
-Only global and explicit configs can preapprove overrides; project configs can narrow them.
+an override without changing the inherited value, even if another rule would approve it.
+A matching value pattern preapproves the override. Project approvals require project trust.
 Unmatched overrides still need `NAME=value command` permission, and the command itself always needs permission.
 
 - Apply least privilege, and start in the most restrictive mode that fits your task

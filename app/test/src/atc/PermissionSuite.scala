@@ -401,11 +401,25 @@ class PermissionSuite extends munit.FunSuite:
     val rules = atc.config.Config.load(dir, None, global).environmentRules
     val env = TestEnv(commands = List(valuePattern, "APP_LOCKED=*"), environmentRules = rules)
     import env.given
-    def show(name: String, value: String): String =
+    def show(name: String, value: String)(using Exec): String =
       env.host.exec(fixture("value", name), Nil, ExecOptions(env = Map(name -> value))).stdout.trim
     assertEquals(show("APP_ROOT", "./local"), "./local")
     assertEquals(show("EXACT", "debug"), "debug")
     intercept[SecurityException](show("APP_ROOT", "/other"))
+    env.decisions = List(Decision.AllowOnce)
+    val overrides = Map("APP_ROOT" -> "/other")
+    assertEquals(
+      env.host.requestExec(List(stageLine(fixture("value", "APP_ROOT"))), "different value", env = overrides) {
+        show("APP_ROOT", "/other")
+      },
+      "/other"
+    )
+    intercept[SecurityException](env.host.requestExec(
+      List(stageLine(fixture("value", "APP_LOCKED"))),
+      "forbidden value",
+      env = Map("APP_LOCKED" -> "./local")
+    ) { fail("must not run") })
+    assertEquals(env.requests.size, 1)
     intercept[SecurityException](show("APP_LOCKED", "./local"))
     intercept[SecurityException](show("UNLISTED", "debug"))
     intercept[SecurityException](env.host.exec("unapproved", Nil, ExecOptions(env = Map("EXACT" -> "debug"))))

@@ -11,6 +11,20 @@
   ],
   "denyCommands": ["git push*", "git reset --hard*", "git *--output*", "git branch *--no-l*"],
 
+  "env": {
+    "LD_*": null,
+    "DYLD_*": null,
+    "PATH": null,
+    "BASH_ENV": null,
+    "ENV": null,
+    "GIT_CONFIG_*": null,
+    "JAVA_TOOL_OPTIONS": null,
+    "JDK_JAVA_OPTIONS": null,
+    "_JAVA_OPTIONS": null,
+    "NODE_OPTIONS": null,
+    "PYTHONPATH": null
+  },
+
   "hosts": [
     "developer.mozilla.org", "man7.org", "git-scm.com",
 
