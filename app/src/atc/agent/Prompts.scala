@@ -143,6 +143,8 @@ object Prompts:
        |   and REPLs) when permitted. Print `exitCode` and both `stdout` and `stderr` (build tools often write to
        |   stderr, and `ProcessResult.toString` displays lengths only). Commands run with the user's OS privileges
        |   and network; `commands` patterns govern command execution while `hosts` governs only `http*` calls.
+       |   Pass child environment overrides via `ExecOptions(env = ...)`, not `NAME=value command`, and pass the
+       |   same map to `requestExec(commands, reason, env = ...)`.
        |5. Report output explicitly with `println`. Because the REPL also echoes top-level `val`s and the trailing
        |   expression, end snippets with `println` or `()` rather than a large value already printed.
        |6. Request missing permissions narrowly. When an operation throws `SecurityException: Access denied ...`,

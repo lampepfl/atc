@@ -2,7 +2,7 @@ package atc.host
 
 import atc.{LauncherEnvironment, ScalaSource, TextFiles}
 import atc.lib.*
-import atc.perms.ScopeId
+import atc.perms.{GlobMatcher, ScopeId}
 import atc.platform.{Platform, WindowsExecutable}
 
 import java.lang.ProcessBuilder.Redirect
@@ -28,6 +28,32 @@ private[host] trait HostProcesses:
 
   def requestExec[T](commands: Iterable[String], reason: String)(op: Exec ?=> T)(using user: UserIO, parent: Exec): T =
     inScope(policy.requestExec(scopeOf(parent), commands.toList, reason))(id => op(using ExecImpl(id, envOf(parent))))
+
+  def requestExec[T](commands: Iterable[String], reason: String, env: Map[String, String])(op: Exec ?=> T)(using
+    user: UserIO,
+    parent: Exec
+  ): T =
+    validateVariables(env)
+    val variables = withVariables(envOf(parent), env).toList.sorted
+    val stages = commands.toList
+    require(
+      !stages.exists(GlobMatcher.startsWithAssignment),
+      "Pass environment overrides in env, not in command patterns"
+    )
+    checkCommandDenials(commandLines(stages, variables))
+    val requested = variables.filterNot((name, value) => environmentPreapproved(name, value))
+    require(
+      !requested.exists(_._2.contains('*')),
+      "An override containing a literal '*' must be preapproved in env config"
+    )
+    val scope = policy.requestExec(
+      scopeOf(parent),
+      commandLines(stages, requested),
+      reason,
+      variables.map(CommandLine.assignment),
+      stages
+    )
+    inScope(scope)(id => op(using ExecImpl(id, envOf(parent))))
 
   /** The block's capability keeps its parent's scope: it grants nothing, since every
     * command it runs is authorized with its variables at use (`authorizeCommands`). */
@@ -84,22 +110,10 @@ private[host] trait HostProcesses:
     * need `NAME=value stage` permission, checked one assignment at a time. Deny rules
     * still see every assignment, including the ones preapproved by `env`. */
   private def authorizeCommands(pipeline: CommandLine.Pipeline, scope: ScopeId, env: List[(String, String)]): Unit =
-    def lines(vars: List[(String, String)]) =
-      val assignments = vars.map(CommandLine.assignment)
-      pipeline.stages.flatMap(stage => stage.line :: assignments.map(a => s"$a ${stage.line}"))
-    for line <- lines(env); pattern <- policy.commandDenied(line) do
-      throw SecurityException(
-        s"Access denied: command '$line' is refused by the configuration (denyCommands pattern '$pattern'). It cannot be granted; do not retry it or work around it, tell the user instead."
-      )
-
-    val needsApproval = env.filterNot: (name, value) =>
-      val matching = policy.environmentRules.filter(_.matches(name))
-      if matching.exists(!_.allows(value)) then
-        throw SecurityException(
-          s"Access denied: the env configuration refuses an override of $name. It cannot be granted."
-        )
-      matching.exists(_.granting)
-    val missing = lines(needsApproval).filterNot(policy.commandAllowed(scope, _)).distinct
+    val stages = pipeline.stages.map(_.line)
+    checkCommandDenials(commandLines(stages, env))
+    val needsApproval = env.filterNot((name, value) => environmentPreapproved(name, value))
+    val missing = commandLines(stages, needsApproval).filterNot(policy.commandAllowed(scope, _)).distinct
     if missing.nonEmpty then
       val listed = missing.map(line => s"'$line'").mkString(", ")
       val target =
@@ -110,10 +124,34 @@ private[host] trait HostProcesses:
       val variables =
         if needsApproval.isEmpty then ""
         else " Each environment override not pre-approved by config needs `NAME=value command` permission."
-      val patterns = missing.map(ScalaSource.stringLiteral).mkString(", ")
+      val patterns = (if env.isEmpty then missing else stages).map(ScalaSource.stringLiteral).mkString(", ")
+      val overrides = env.map((name, value) =>
+        s"${ScalaSource.stringLiteral(name)} -> ${ScalaSource.stringLiteral(value)}"
+      ).mkString(", ")
+      val request = if env.isEmpty then s"requestExec(Set($patterns), reason)"
+      else
+        s"requestExec(Set($patterns), reason, env = Map($overrides))"
       throw SecurityException(
-        s"Access denied: $target $verb no permitted pattern.$variables Use requestExec(Set($patterns), reason) { ... } to ask the user."
+        s"Access denied: $target $verb no permitted pattern.$variables Use $request { ... } to ask the user."
       )
+
+  private def commandLines(stages: List[String], vars: List[(String, String)]): List[String] =
+    val assignments = vars.map(CommandLine.assignment)
+    stages.flatMap(stage => stage :: assignments.map(a => s"$a $stage"))
+
+  private def checkCommandDenials(lines: List[String]): Unit =
+    for line <- lines; pattern <- policy.commandDenied(line) do
+      throw SecurityException(
+        s"Access denied: command '$line' is refused by the configuration (denyCommands pattern '$pattern'). It cannot be granted; do not retry it or work around it, tell the user instead."
+      )
+
+  private def environmentPreapproved(name: String, value: String): Boolean =
+    val matching = policy.environmentRules.filter(_.matches(name))
+    if matching.exists(!_.allows(value)) then
+      throw SecurityException(
+        s"Access denied: the env configuration refuses an override of $name. It cannot be granted."
+      )
+    matching.exists(_.granting)
 
   private def commandDirectory(path: String, fs: FileSystem): Path =
     val dir = canonical(path)

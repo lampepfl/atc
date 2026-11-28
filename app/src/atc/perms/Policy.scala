@@ -226,7 +226,13 @@ final class Policy(
       (!assigning || GlobMatcher.startsWithAssignment(p)) && GlobMatcher.permitsCommand(commandLine, p)
     )
 
-  def requestExec(parentId: ScopeId, requested: List[String], reason: String): ScopeId =
+  def requestExec(
+    parentId: ScopeId,
+    requested: List[String],
+    reason: String,
+    environment: List[String] = Nil,
+    stages: List[String] = Nil
+  ): ScopeId =
     val commands = normalized(requested)
     val parent = scope(parentId)
     if !mode.allowsExec then
@@ -237,7 +243,7 @@ final class Policy(
     // The scope therefore holds only the patterns the user approved.
     val missing = commands.filterNot(permits(commandPatterns(parent), _))
     if missing.nonEmpty then
-      decide(ExecRequest(missing, reason), s"commands ${missing.mkString(", ")}") {
+      decide(ExecRequest(missing, reason, environment, stages), s"commands ${missing.mkString(", ")}") {
         base.synchronized:
           base.commands = (base.commands ++ missing).distinct
       }

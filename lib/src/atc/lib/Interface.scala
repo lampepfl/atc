@@ -550,6 +550,9 @@ trait Interface:
    *  ambient full `FileSystem^`. */
   def requestExec[T](commands: Iterable[String])(op: Exec^ ?=> T)(using UserIO^, Exec^): T
   def requestExec[T](commands: Iterable[String], reason: String)(op: Exec^ ?=> T)(using UserIO^, Exec^): T
+  /** Request commands with the same `env` map you will pass in `ExecOptions`; this does not set the variables itself. */
+  def requestExec[T](commands: Iterable[String], reason: String, env: Map[String, String])
+                    (op: Exec^ ?=> T)(using UserIO^, Exec^): T
 
   /** Set environment variables for the commands run inside `op`: every `exec`,
    *  `execOutput` and `spawn` there, and each stage of a pipeline, starts with
@@ -577,7 +580,7 @@ trait Interface:
   /** Run a command without a general shell. A one-line `command` honors quotes
    *  and supports pipelines with `|`, input `<`, output `>` / `>>`, and `2>&1`.
    *  `&&`, `;`, `||`, `&`, `$(...)`, globs and `$VAR` are not interpreted; run
-   *  separate steps in Scala. A leading `NAME=value` is refused: use `withEnv`.
+   *  separate steps in Scala. A leading `NAME=value` is refused: use `ExecOptions(env = Map(...))`.
    *  With an explicit `args` sequence, `command` must be one program and every
    *  argument is passed verbatim.
    *

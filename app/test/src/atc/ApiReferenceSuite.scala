@@ -33,7 +33,7 @@ class ApiReferenceSuite extends munit.FunSuite:
 
   test("the docs marked to stay whole do, and neither form shows the marker"):
     for kept <- List(
-        "A leading `NAME=value` is refused: use `withEnv`.", // exec
+        "A leading `NAME=value` is refused: use `ExecOptions(env = Map(...))`.", // exec
         "The only supported destinations are `println`", // Classified
         "they MUST be independent", // parallel
       )
