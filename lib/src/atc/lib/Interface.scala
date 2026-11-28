@@ -241,7 +241,8 @@ object HttpResponse
  *  feed to the command's standard input (stdin is closed either way, so a command
  *  that reads it gets EOF instead of hanging). */
 @assumeSafe
-case class ExecOptions(workingDir: String = ".", timeoutMs: Long = 600_000L, stdin: String = "")
+case class ExecOptions(workingDir: String = ".", timeoutMs: Long = 600_000L, stdin: String = "",
+                       env: Map[String, String] = Map.empty)
 @assumeSafe
 object ExecOptions
 
@@ -557,7 +558,7 @@ trait Interface:
    *  back. A nested block adds to the outer one and wins on a shared name. Names
    *  are letters, digits and `_`, not starting with a digit.
    *
-   *  A command needs its own permission and, for each variable, one for
+   *  A command needs its own permission and, for each variable not preapproved by `env` config, one for
    *  `NAME=value command`: running `cargo test` with `RUST_LOG=debug` needs
    *  `cargo test` and `RUST_LOG=debug cargo test` (`RUST_LOG=* cargo *` permits any
    *  value). A refusal names the patterns to request. A process spawned here keeps

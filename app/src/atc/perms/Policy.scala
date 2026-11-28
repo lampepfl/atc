@@ -95,6 +95,7 @@ final class Policy(
   prompter: PermissionPrompter,
   denyCommands: List[String] = Nil,
   denyHosts: List[String] = Nil,
+  private[atc] val environmentRules: List[EnvironmentRule] = Nil,
 ):
   private val base = Scope(ScopeId.Base, None)
   private val scopes = TrieMap[ScopeId, Scope](ScopeId.Base -> base)

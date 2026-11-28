@@ -207,6 +207,8 @@ final case class Config(
   denyCommands: List[String] = Nil,
   /** Host patterns that are always refused, like `denyCommands` for `hosts`. */
   denyHosts: List[String] = Nil,
+  /** Child environment overrides, keyed by variable-name glob. */
+  env: Map[String, ujson.Value] = Map.empty,
   /** Hide paths ignored by `.gitignore` (and `.git` itself) from directory
     * listings and searches; default true. Reading such a path by name still
     * works. This only keeps build output and dependencies out of the way. */

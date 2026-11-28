@@ -509,6 +509,18 @@ your configured permission policy.
 
 ### Permission configuration
 
+Pass child-only overrides with `exec(command, args, ExecOptions(env = Map("APP_ROOT" -> "./build")))`.
+The `env` config also applies to `withEnv` and `spawn`:
+
+```json
+{ "env": { "APP_*": ["/nix/store/*", "./*"], "APP_LOCKED": null, "APP_MODE": "debug" } }
+```
+
+`*` matches any sequence of characters. A string is a single pattern; `null` (or `[]`) forbids
+an override without changing the inherited value. All matching rules must allow the value.
+Only global and explicit configs can preapprove overrides; project configs can narrow them.
+Unmatched overrides still need `NAME=value command` permission, and the command itself always needs permission.
+
 - Apply least privilege, and start in the most restrictive mode that fits your task
   (`readonly`, then `local`, then `full` when network access is required).
 - Do not pre-approve shells or interpreters; list only the exact subcommands needed.

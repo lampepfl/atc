@@ -379,6 +379,25 @@ class PermissionSuite extends munit.FunSuite:
       val e = intercept[IllegalArgumentException](env.host.exec(command))
       assert(e.getMessage.nn.contains("withEnv(Map(\"A\" -> ...))"), e.getMessage)
 
+  test("per-command environment overrides respect config patterns and hard denials"):
+    val dir = TestEnv.tempDir("env-config")
+    val global = dir.resolve("config.json").nn
+    Files.writeString(global, """{"env":{"APP_*":["/nix/store/*","./*"],"APP_LOCKED":null,"EXACT":"debug"}}""")
+    val rules = atc.config.Config.load(dir, None, global).environmentRules
+    val env = TestEnv(commands = List(valuePattern, "APP_LOCKED=*"), environmentRules = rules)
+    import env.given
+    def show(name: String, value: String): String =
+      env.host.exec(fixture("value", name), Nil, ExecOptions(env = Map(name -> value))).stdout.trim
+    assertEquals(show("APP_ROOT", "./local"), "./local")
+    assertEquals(show("EXACT", "debug"), "debug")
+    intercept[SecurityException](show("APP_ROOT", "/other"))
+    intercept[SecurityException](show("APP_LOCKED", "./local"))
+    intercept[SecurityException](show("UNLISTED", "debug"))
+    intercept[SecurityException](env.host.exec("unapproved", Nil, ExecOptions(env = Map("EXACT" -> "debug"))))
+    intercept[SecurityException](env.host.withEnv(Map("APP_LOCKED" -> "./local")) {
+      env.host.exec(fixture("value", "APP_LOCKED"))
+    })
+
   test("every command has git refuse a directory that only looks like a bare repository"):
     val env = TestEnv(commands =
       List(valuePattern, "GIT_CONFIG_COUNT=*", "GIT_CONFIG_KEY_0=*", "GIT_CONFIG_VALUE_0=*", "GIT_CONFIG_PARAMETERS=*")

@@ -27,13 +27,14 @@ final class TestEnv(
   prefix: String = "atc-test",
   denyCommands: List[String] = Nil,
   denyHosts: List[String] = Nil,
+  environmentRules: List[EnvironmentRule] = Nil,
 ):
   val root: Path = TestEnv.tempDir(prefix).toRealPath().nn
 
   val prompter: ScriptedPrompter = ScriptedPrompter()
   export prompter.{decisions, decisions_=, onRequest, onRequest_=, requests}
 
-  val policy: Policy = Policy(mkRules(root), commands, hosts, prompter, denyCommands, denyHosts)
+  val policy: Policy = Policy(mkRules(root), commands, hosts, prompter, denyCommands, denyHosts, environmentRules)
 
   // ── recorded host interactions ──
   val agentOut: StringBuilder = StringBuilder()
