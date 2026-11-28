@@ -4,6 +4,8 @@ import atc.host.Host
 import atc.perms.*
 import atc.sandbox.{ExecutionResult, ReplSession}
 
+import java.nio.file.{Files, StandardCopyOption}
+
 /** Monitors at run time, through a real REPL: their schedule, what reaches the agent and the
   * user, their failures, their permissions and their end. What their callback may capture is
   * in [[CapabilitySuite]]. */
@@ -62,7 +64,12 @@ class MonitorSuite extends munit.FunSuite, ReplAssertions:
     assertEquals(messages().map(_._3), List("1", "2", "3"))
 
   test("a monitor tracks a file over time and reports each change once"):
-    env.file("notes.md", "v1")
+    val notes = env.file("notes.md", "v1")
+    // Publish complete versions so a monitor cannot read between truncation and writing.
+    def publish(content: String): Unit =
+      val staged = env.file("notes.next", content)
+      Files.move(staged, notes, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+      ()
     assertOk(run(
       """addMonitor("notes", Schedule(everyMs = 1000)) { () =>
         |  var last = read("notes.md")
@@ -73,9 +80,9 @@ class MonitorSuite extends munit.FunSuite, ReplAssertions:
         |      last = now
         |}""".stripMargin
     ))
-    env.file("notes.md", "v2")
+    publish("v2")
     eventually("the first change")(messages().nonEmpty)
-    env.file("notes.md", "v3")
+    publish("v3")
     eventually("the second change")(messages().size == 2)
     Thread.sleep(2500) // two more runs that see no change
     assertEquals(messages().map(_._3), List("notes.md is now v2", "notes.md is now v3"))
