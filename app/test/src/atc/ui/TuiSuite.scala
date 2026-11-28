@@ -36,6 +36,15 @@ class TuiSuite extends munit.FunSuite:
       System.setOut(savedOut)
       System.setErr(savedErr)
 
+  test("a scripted diff preserves the markers without terminal escapes"):
+    val out = ByteArrayOutputStream()
+    val tui = scripted(out, out)
+    try
+      import atc.config.ProjectTrust.DiffPart.*
+      tui.diffLine(List(Plain("unchanged, "), Added("added"), Plain(", "), Removed("removed")))
+      assertEquals(out.toString(StandardCharsets.UTF_8), "    unchanged, + added, - removed\n")
+    finally tui.close()
+
   test("a scripted run writes the model's answer to standard output and the rest to standard error"):
     val (answer, rest) = (ByteArrayOutputStream(), ByteArrayOutputStream())
     val tui = scripted(answer, rest)

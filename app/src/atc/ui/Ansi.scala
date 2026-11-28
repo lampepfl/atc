@@ -29,6 +29,9 @@ object Ansi:
   val Blue = 34 // TODO panel, fenced code in prose
   val Magenta = 35 // tool calls
   val Cyan = 36 // the user, questions, inline code in prose
+  val RedBackground = 41
+  val GreenBackground = 42
+  val BrightWhite = 97
 
   /** The SGR sequence selecting `codes`. */
   def sgr(codes: Int*): String = s"$Esc[${codes.mkString(";")}m"

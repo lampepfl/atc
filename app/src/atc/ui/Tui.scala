@@ -260,6 +260,17 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
   /** A plain line supplied by the application. Config values, policy summaries
     * and paths may be repository-controlled, so terminal controls never pass. */
   def println(s: String = ""): Unit = renderedLine(Ansi.sanitize(s))
+  /** Style only changed spans; their markers remain on terminals without color. */
+  def diffLine(row: List[atc.config.ProjectTrust.DiffPart]): Unit =
+    import atc.config.ProjectTrust.DiffPart.*
+    val line = row.map: part =>
+      val text = atc.perms.PermissionRequest.visible(part.text)
+      part match
+        case _: Added => styled(text, Ansi.BrightWhite, Ansi.GreenBackground)
+        case _: Removed => styled(text, Ansi.BrightWhite, Ansi.RedBackground)
+        case _: Plain => text
+    renderedLine("    " + line.mkString)
+
   def info(s: String): Unit = renderedLine(styled(Ansi.sanitize(s), Dim))
   /** One dim line of context, set apart from what came before. */
   def preview(s: String): Unit = frame:

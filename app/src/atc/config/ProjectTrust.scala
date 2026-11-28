@@ -54,7 +54,56 @@ object ProjectTrust:
 
   /** Grants of the project at `root` the user has not trusted, and whether an earlier
     * version of them was trusted. */
-  final case class Pending(root: Path, grants: Grants, changed: Boolean)
+  final case class Pending(root: Path, grants: Grants, changed: Boolean, previous: Option[List[String]] = None):
+    def diff: List[List[DiffPart]] =
+      import DiffPart.*
+      val next = rows(grants)
+      val before = previous.getOrElse(Nil)
+      val nextSet = next.toSet
+      val beforeSet = before.toSet
+      val config = PlatformPath.display(Config.projectPath(root))
+      def grouped(label: String, prefix: String, current: List[String]): Option[List[DiffPart]] =
+        val removed = before.filter(row => row.startsWith(prefix) && !nextSet(row)).map(_.stripPrefix(prefix))
+        val (unchanged, added) = current.distinct.partition(value => beforeSet(prefix + value))
+        val entries = List(
+          Option.when(unchanged.nonEmpty)(Plain(unchanged.mkString(", "))),
+          Option.when(added.nonEmpty)(Added(s"${added.mkString(", ")} (added in $config)")),
+          Option.when(removed.nonEmpty)(Removed(s"${removed.mkString(", ")} (originally in $config)")),
+        ).flatten
+        Option.when(entries.nonEmpty)(Plain(label) :: entries.flatMap(entry => List(Plain(", "), entry)).drop(1))
+
+      def separate(row: String): Boolean = !row.startsWith(CommandPrefix) && !row.startsWith(HostPrefix)
+      def source(row: String): String =
+        if row.startsWith(KeyBindingPrefix) then PlatformPath.display(Config.keysPath(root)) else config
+      val removed = before.filter(row => separate(row) && !nextSet(row))
+        .map(row => List(Removed(s"$row (originally in ${source(row)})")))
+      val rest = next.filter(separate).map: row =>
+        List(if beforeSet(row) then Plain(row) else Added(s"$row (added in ${source(row)})"))
+      List(
+        grouped("pre-approves the commands ", CommandPrefix, grants.commands),
+        grouped("allows the hosts ", HostPrefix, grants.hosts),
+      ).flatten ++ removed ++ rest
+
+  enum DiffPart(val text: String):
+    case Plain(value: String) extends DiffPart(value)
+    case Added(value: String) extends DiffPart("+ " + value)
+    case Removed(value: String) extends DiffPart("- " + value)
+
+  private val CommandPrefix = "command: "
+  private val HostPrefix = "host: "
+
+  private val KeyBindingPrefix = "key binding: "
+
+  private def rows(grants: Grants): List[String] =
+    val classified = grants.classifiedModel.map: model =>
+      val definition = if grants.classifiedAs.isEmpty then "" else s" → ${grants.classifiedAs.mkString(", ")}"
+      s"classified model: $model$definition"
+    grants.commands.distinct.map(CommandPrefix + _) ++
+      grants.hosts.distinct.map(HostPrefix + _) ++
+      grants.keys.map(KeyBindingPrefix + _) ++ classified.toList ++
+      Option.when(grants.webSearch)("provider web search (not limited by allowed hosts)")
+
+  private case class Recorded(fingerprint: String, rows: Option[List[String]])
 
   /** The untrusted grants of the project `cwd` belongs to, with the store in `atcDir`; `None`
     * when it has none or they are trusted. */
@@ -74,16 +123,16 @@ object ProjectTrust:
     else
       val grants = of(config, keys)
       val recorded = read(atcDir).get(key(root))
-      Option.when(!grants.isEmpty && !recorded.contains(grants.fingerprint))(
-        Pending(root, grants, changed = recorded.isDefined)
+      Option.when(!grants.isEmpty && !recorded.exists(_.fingerprint == grants.fingerprint))(
+        Pending(root, grants, changed = recorded.isDefined, previous = recorded.flatMap(_.rows))
       )
 
   /** Trust what the project `cwd` belongs to grants now. */
   def trust(cwd: Path, atcDir: Path): Unit =
-    Config.projectRoot(cwd).foreach(root => record(root, of(readConfig(root), readKeys(root)).fingerprint, atcDir))
+    Config.projectRoot(cwd).foreach(root => record(root, of(readConfig(root), readKeys(root)), atcDir))
 
   /** Trust the grants `pending` describes, and not a later version of the files. */
-  def trust(pending: Pending, atcDir: Path): Unit = record(pending.root, pending.grants.fingerprint, atcDir)
+  def trust(pending: Pending, atcDir: Path): Unit = record(pending.root, pending.grants, atcDir)
 
   /** Write the starter project config in `dir` ([[Config.initProject]]) and trust it, since ATC
     * wrote what it grants. A key file that `dir` already had and the user has not trusted keeps
@@ -92,13 +141,15 @@ object ProjectTrust:
     val root = dir.toAbsolutePath.nn.normalize.nn
     val waiting = pending(root, atcDir).exists(p => Config.samePath(p.root, root))
     val created = Config.initProject(root, atcDir.resolve("config.json").nn)
-    if created.nonEmpty && !waiting then
-      record(root, of(readConfig(root), readKeys(root)).fingerprint, atcDir)
+    if created.nonEmpty && !waiting then record(root, of(readConfig(root), readKeys(root)), atcDir)
     created
 
-  private def record(root: Path, fingerprint: String, atcDir: Path): Unit =
-    val store = read(atcDir).updated(key(root), fingerprint)
-    val text = ujson.write(ujson.Obj.from(store.toList.sortBy(_._1).map((k, v) => k -> ujson.Str(v))), indent = 2)
+  private def record(root: Path, grants: Grants, atcDir: Path): Unit =
+    val store = read(atcDir).updated(key(root), Recorded(grants.fingerprint, Some(rows(grants))))
+    val entries = store.toList.sortBy(_._1).map: (path, entry) =>
+      path -> entry.rows.fold[ujson.Value](ujson.Str(entry.fingerprint)): previous =>
+        ujson.Obj("fingerprint" -> entry.fingerprint, "rows" -> ujson.Arr.from(previous))
+    val text = ujson.write(ujson.Obj.from(entries), indent = 2)
     OwnerOnlyFiles.replace(atcDir.resolve(StoreFile).nn, TextFiles.strictUtf8(text + "\n"), keepPermissions = false)
 
   /** `layer` without the settings that need trust. */
@@ -106,11 +157,11 @@ object ProjectTrust:
     val json = new ujson.Obj(ujson.copy(layer.json).obj)
     // A `null` stays: only `classifiedModel` may be null, which unsets the global one and so
     // sends classified data to no model.
-    for key <- Removed if json.value.get(key).exists(!_.isNull) do json.value.remove(key)
+    for key <- GrantFields if json.value.get(key).exists(!_.isNull) do json.value.remove(key)
     for entry <- webSearchEntries(json) do entry.remove("webSearch")
     layer.copy(json = json, config = ConfigLayer.settings(json, layer.path.fold("")(_.toString)))
 
-  private val Removed = Set("commands", "hosts", "classifiedModel", "env")
+  private val GrantFields = Set("commands", "hosts", "classifiedModel", "env")
 
   /** The top-level object and the model entries of `json` that turn web search on. */
   private def webSearchEntries(json: ujson.Obj): List[mutable.Map[String, ujson.Value]] =
@@ -204,11 +255,19 @@ object ProjectTrust:
   private def key(root: Path): String = PlatformPath.portable(PlatformPath.canonical(root))
 
   /** The recorded fingerprints; an unreadable store trusts nothing. */
-  private def read(atcDir: Path): Map[String, String] =
+  private def read(atcDir: Path): Map[String, Recorded] =
     val file = atcDir.resolve(StoreFile).nn
     try
       if !Files.isRegularFile(file) then Map.empty
-      else ujson.read(Files.readString(file).nn).obj.toMap.collect { case (k, ujson.Str(v)) => k -> v }
+      else
+        ujson.read(Files.readString(file).nn).obj.iterator.flatMap:
+          case (path, ujson.Str(hash)) => Some(path -> Recorded(hash, None))
+          case (path, value) =>
+            for
+              fields <- value.objOpt
+              hash <- fields.get("fingerprint").flatMap(_.strOpt)
+            yield path -> Recorded(hash, fields.get("rows").flatMap(_.arrOpt).map(_.toList.flatMap(_.strOpt)))
+        .toMap
     catch
       case NonFatal(e) =>
         Debug.log(s"ignoring $file: ${Debug.message(e)}")

@@ -685,6 +685,35 @@ class LayerSuite extends munit.FunSuite:
     assertEquals(cfg.granting.environmentRules.map(_.name), List("GLOBAL_*", "EXTRA"))
     assertEquals(cfg.granting.settings.denyEnv, List("LD_*", "EXTRA_LOCKED"))
 
+  test("project grant diffs show additions and removals without exposing key values"):
+    val w = World(project = """{ "commands": ["old command", "keep command"], "hosts": ["old.example"] }""")
+    val atcDir = w.globalPath.getParent.nn
+    val keys = Config.keysPath(w.cwd)
+    Files.writeString(keys, "OLD_KEY=private-old\n")
+    ProjectTrust.trust(w.cwd, atcDir)
+    Files.writeString(Config.projectPath(w.cwd), """{ "commands": ["keep command", "new command"] }""")
+    Files.writeString(keys, "NEW_KEY=private-new\n")
+    val pending = ProjectTrust.pending(w.cwd, atcDir).get
+    import ProjectTrust.DiffPart.*
+    val config = PlatformPath.display(Config.projectPath(w.cwd))
+    assertEquals(
+      pending.diff,
+      List(
+        List(
+          Plain("pre-approves the commands "),
+          Plain("keep command"),
+          Plain(", "),
+          Added(s"new command (added in $config)"),
+          Plain(", "),
+          Removed(s"old command (originally in $config)")
+        ),
+        List(Plain("allows the hosts "), Removed(s"old.example (originally in $config)")),
+        List(Removed(s"key binding: OLD_KEY (originally in ${PlatformPath.display(keys)})")),
+        List(Added(s"key binding: NEW_KEY (added in ${PlatformPath.display(keys)})")),
+      )
+    )
+    assert(!Files.readString(atcDir.resolve(ProjectTrust.StoreFile)).nn.contains("private-old"))
+
   test("writing the starter config trusts it, unless the project already waited for trust"):
     def withKeys(binding: String): World =
       val w = World(global = "")
