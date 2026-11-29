@@ -15,6 +15,7 @@
         { "include_thoughts": true, "thinking_level": "{effort}" } } } },
       "requestOff": { "extra_body": { "google": { "thinking_config": { "thinking_level": "low" } } } },
       "tags": ["<thought>", "</thought>"] } },
+  { "name": "antigravity", "label": "Gemini (through your Antigravity)", "api": "antigravity" },
   { "name": "deepseek", "label": "DeepSeek", "api": "openai-responses", "url": "https://api.deepseek.com",
     "key": "${DEEPSEEK_API_KEY}", "keyUrl": "https://platform.deepseek.com/api_keys" },
   { "name": "openrouter", "label": "OpenRouter", "api": "openai", "url": "https://openrouter.ai/api/v1",

@@ -179,6 +179,7 @@ object ChatModel:
       case Some("openai") => OpenAIChatModel(spec)
       case Some("chatgpt") => ChatGPTModel(spec, ChatGPTAuth.default)
       case Some("claude-code") => ClaudeCodeModel(spec)
+      case Some("antigravity") => AntigravityModel(spec)
       case Some("echo") => EchoModel(spec.alias, spec.ref, spec.settings.contextWindow.map(_.toInt))
       case _ => throw IllegalArgumentException(
           s"Unknown api '${spec.api.trim}' for provider '${spec.provider}' (expected ${ProviderConfig.apiNames})"
