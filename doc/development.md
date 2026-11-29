@@ -889,8 +889,8 @@ order. Saving to the project config in force or to the global config also writes
 with `Config.setTopLevel`, and the note on a saved value names a later file that sets the
 same key and wins at the next start. `App.useSettings` applies the combined settings to the
 agent, the notifier and the predictor, and `Models.reload` switches web search on the cached
-clients (`ChatModel.useWebSearch`); clients are not recreated, since a Claude Code client
-holds a CLI session. The sandbox keeps the policy it started with.
+clients (`ChatModel.useWebSearch`); clients are not recreated, since Claude Code and
+Antigravity clients hold a CLI session. The sandbox keeps the policy it started with.
 
 Every config edit ATC makes (`/config`, `/providers`, and the `/model`, `/effort` and
 `/classifiedmodel` saves) goes through `ConfigCommands.editConfigs`: it writes the files,
@@ -926,8 +926,9 @@ The user-facing settings not covered by the README.
 through `url`), `openai` (Chat Completions: Ollama, vLLM, OpenRouter, …), `chatgpt` (the
 models of a ChatGPT plan, signed in through the browser; see
 [Models and providers](#models-and-providers)), `claude-code` (the models of a Claude plan,
-through the user's signed-in Claude Code CLI; same section) or `echo` (keyless, for smoke
-tests). `key` is a literal or `${VAR}`, and `keyEnv` names a variable; variables resolve from
+through the user's signed-in Claude Code CLI; same section), `antigravity` (the models of an
+Antigravity plan, through the user's signed-in `agy` CLI; same section) or `echo` (keyless, for
+smoke tests). `key` is a literal or `${VAR}`, and `keyEnv` names a variable; variables resolve from
 the project's `.atc/keys.properties` (once the project is trusted), then
 `~/.atc/keys.properties`, then the environment. When neither `key` nor `keyEnv` resolves, the
 SDK's own variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`) applies only when `url` is unset
@@ -975,7 +976,8 @@ window. Without `-m` or `model`, a session starts with the model last chosen wit
 **First run.** An interactive start without `~/.atc/config.json` or `-c` runs `FirstRun`:
 the user chooses one of the `atc/providers.json` presets, gives its key unless one is
 already bound (read by `Tui.askSecret`, masked and kept out of the prompt history) or signs
-in (`chatgpt`, see `FirstRun.signIn`; `claude-code` needs `claude auth login` beforehand), and
+in (`chatgpt`, see `FirstRun.signIn`; `claude-code` needs `claude auth login` beforehand, and
+`antigravity` needs `agy` or `agy acp --login` beforehand), and
 chooses a model from the provider's list, which also checks the key. A saved ChatGPT
 sign-in is used as it is; when the list cannot be fetched with it, setup offers to sign in
 again, which replaces a sign-in the backend no longer accepts. `Setup.load` then
@@ -984,7 +986,7 @@ writes a global config naming only that provider, binds the key in
 list and records the model as the last one, so the session starts without another fetch.
 *Configure providers myself* writes the starting config with every preset and exits;
 *Not now* or Esc runs on the built-in starting config, whose providers that need no key (a
-ChatGPT sign-in, a signed-in Claude Code) are then the ones in use. `-p` runs never ask, and a
+ChatGPT sign-in, a signed-in Claude Code or Antigravity CLI) are then the ones in use. `-p` runs never ask, and a
 terminal without menus is asked only whether to write the starting config.
 
 The first run and `/providers` → *Add a provider* also offer a custom OpenAI-compatible
@@ -1139,20 +1141,21 @@ sometimes BOM-marked UTF-16 on Windows).
 `displayName` affects presentation only. A provider with no configured `models` discovers
 its models via `ChatModel.listModels` at most once per catalog, running concurrently
 across providers on dedicated daemon threads (`ModelCatalog.Listing`) because discovery
-blocks on HTTP or the Claude Code CLI. HTTP discovery uses `Providers.ListTimeout` (20
-seconds); Claude Code discovery sends several CLI control requests, each with a 60-second
-timeout. `App` triggers `refresh()` after the banner, and `models` (`/models`) waits up to
-30 seconds (`ModelCatalog.ListWait`); providers whose fetch has not finished continue
-using their cached list. Failed fetches are logged only under `ATC_DEBUG` and preserve the
-cached list. Lookups and Tab completion (`labels`) never block: they consult this
-session's discovered list if available, then `ModelListStore` (`~/.atc/model-lists.json`,
-reused only when provider name, `api`, and `url` match), falling back to treating an
-explicit `provider/model-id` as given (with an unknown context window until a later fetch
-records it). Bare IDs absent from every list are rejected as unknown. A reference starting
-with a configured provider's name (enabled or disabled) followed by `/` resolves strictly
-within that provider, never against another provider's listed IDs such as OpenRouter's
-`anthropic/...`. Discovered models are always labeled with their full `provider/id`
-reference so background discovery never alters configured model labels.
+blocks on HTTP or the Claude Code or Antigravity CLI. HTTP discovery uses
+`Providers.ListTimeout` (20 seconds); CLI discovery sends control/ACP requests, each with
+a 60-second timeout. `App` triggers `refresh()` after the banner, and `models` (`/models`)
+waits up to 30 seconds (`ModelCatalog.ListWait`); providers whose fetch has not finished
+continue using their cached list. Failed fetches are logged only under `ATC_DEBUG` and
+preserve the cached list. Lookups and Tab completion (`labels`) never block: they consult
+this session's discovered list if available, then `ModelListStore`
+(`~/.atc/model-lists.json`, reused only when provider name, `api`, and `url` match),
+falling back to treating an explicit `provider/model-id` as given (with an unknown context
+window until a later fetch records it). Bare IDs absent from every list are rejected as
+unknown. A reference starting with a configured provider's name (enabled or disabled)
+followed by `/` resolves strictly within that provider, never against another provider's
+listed IDs such as OpenRouter's `anthropic/...`. Discovered models are always labeled with
+their full `provider/id` reference so background discovery never alters configured model
+labels.
 
 Configuration validation does not check `model` or `classifiedModel`. At the start,
 `Models.configured` resolves them, and one that names no model is ignored with a warning that
@@ -1321,6 +1324,41 @@ before that question, so an interrupt during it leaves a process that `close` or
 session ends. On Windows, `WindowsExecutable` resolves `claude` from the PATH only, so a
 `claude.exe` in the project cannot run in its place. `ClaudeCodeSuite` covers the
 protocol against a scripted CLI.
+
+The `antigravity` api (alias `agy`) reaches Gemini and other models of an Antigravity plan
+through the `agy` CLI the user installed and signed in to; ATC never reads its credentials.
+`AntigravityCli` starts `agy acp` (Agent Client Protocol v1 over stdio JSON-RPC) with
+`--agent atc --include-default-customizations=false --disable-telemetry` (and
+`--process-per-session` when tools are offered) in an isolated temporary directory cleaned up
+on process exit (and via a shared shutdown hook). The temporary workspace holds only a custom
+agent definition (`.agents/agents/atc/agent.md`) whose frontmatter sets `tools: []` (or
+`tools: [search_web]` when `webSearch` is on) so all built-in file, shell, browser and subagent
+tools are removed, and whose Markdown body carries ATC's system prompt. The process environment
+drops `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_GENAI_USE_VERTEXAI` and `NODE_OPTIONS` so the
+user's Antigravity plan is used rather than an API key. Plain text blocks in ACP `session/prompt`
+do not expand `@path` file mentions, and any `session/request_permission` request from the CLI
+is allowed only for ATC's own `mcp_atc_*` tools (and `search_web` when enabled) and rejected
+for everything else.
+
+When tools are offered, `AntigravityCli.McpServer` starts an in-process Streamable HTTP MCP
+server on `127.0.0.1:0` protected by a random 256-bit Bearer token (verified in constant time)
+and registers it in `session/new`'s `mcpServers`, which Antigravity exposes eagerly as
+`mcp_atc_<tool>`. `AntigravityModel` keeps ATC's agent loop in charge the same way
+`ClaudeCodeModel` does: each incoming HTTP `tools/call` pauses its response on a
+`CompletableFuture` and returns as a `Completion` with that `ToolCall`, and the next `complete`
+answers it with the sandbox's `ToolResult`. Thinking (`agent_thought_chunk`), answer text
+(`agent_message_chunk`), web search notes (`search_web` tool calls), and per-turn token usage
+(normalizing `inputTokens + cachedReadTokens + cachedWriteTokens`) stream from ACP notifications
+and `session/prompt` responses. Any history that does not extend the session's last turn
+(replayed through `ClaudeCodeModel.transcript`), or a changed system prompt, tool list, effort
+or web search setting, ends the process and starts a new one. One-shot calls run in their own
+process without MCP and choose the model's lowest thinking level when `thinking` is false.
+`listModels` reads `configOptions("model")` from `session/new` (falling back to
+`models.availableModels`) and queries each model's supported `thought_level` values through
+`session/set_config_option` without making a model request; unauthenticated `-32000` errors
+prompt the user to sign in with `agy` or `agy acp --login`. On Windows, `WindowsExecutable`
+resolves `agy` from the PATH only. `AntigravitySuite` covers the ACP protocol, permission gate,
+and loopback HTTP MCP server against a scripted CLI.
 
 ## Conversation context and agent loop
 
@@ -1809,8 +1847,8 @@ Tests use munit under `app/test/src/atc`. Extend the suite responsible for the b
 - `ConfigSuite`, `LayerSuite`, `ProviderEditsSuite`, `commands.ConfigCommandsSuite`: configuration
   files, layers and project trust, key bindings, and the edits `/providers` and `/config` make.
 - `ModelSuite`, `ModelRequestSuite`, `ProviderRequestSuite`, `ProviderCancellationSuite`,
-  `ChatGPTSuite`, `ClaudeCodeSuite`, `LlmJsonSuite`: the model catalog, provider requests and
-  cancellation, and each provider's adapter.
+  `ChatGPTSuite`, `ClaudeCodeSuite`, `AntigravitySuite`, `LlmJsonSuite`: the model catalog,
+  provider requests and cancellation, and each provider's adapter.
 - `AgentCoreLoopSuite`, `AgentLoopSuite`, `AgentSuite`, `CompletionPolicySuite`,
   `ContextManagerSuite`, `AgentMessagesSuite`: loop decisions, transcript repair, context
   fitting and compaction, with the real REPL where Scala runs and end to end with the echo model.

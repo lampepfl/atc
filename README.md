@@ -137,11 +137,12 @@ first run, ATC guides you through selecting a provider, entering its API key, an
 a model. Keys are saved in `~/.atc/keys.properties` with owner-only permissions on macOS
 and Linux (and inside your user profile on Windows). With a ChatGPT plan, you can sign in
 through the browser instead of providing a key; with a Claude plan, ATC can use your
-signed-in [Claude Code](https://claude.com/claude-code) CLI. Any other OpenAI-compatible
-or Anthropic-compatible endpoint (such as a local Ollama server) can be configured by its
-base URL. To configure providers manually instead, choose *Configure providers myself*;
-ATC writes `~/.atc/config.json` and exits. On Windows, `~/.atc` maps to
-`%USERPROFILE%\.atc`.
+signed-in [Claude Code](https://claude.com/claude-code) CLI; and with an Antigravity plan,
+ATC can use your signed-in [Antigravity](https://antigravity.google) CLI (`agy`). Any
+other OpenAI-compatible or Anthropic-compatible endpoint (such as a local Ollama server)
+can be configured by its base URL. To configure providers manually instead, choose
+*Configure providers myself*; ATC writes `~/.atc/config.json` and exits. On Windows,
+`~/.atc` maps to `%USERPROFILE%\.atc`.
 
 **2. Open the project.** If no configuration grants access to the current directory and
 no `.atc/config.json` exists there, ATC offers to generate and apply a starter project
