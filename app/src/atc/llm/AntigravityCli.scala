@@ -19,7 +19,7 @@ import java.util.concurrent.{
   TimeUnit,
   TimeoutException,
 }
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
 import scala.util.control.NonFatal
@@ -39,11 +39,11 @@ private[atc] final class AntigravityCli private (
   import AntigravityCli.*
 
   private val events = LinkedBlockingQueue[Event]()
-  private val nextId = AtomicLong(0)
+  private val nextId = AtomicInteger(0)
   /** Pending synchronous JSON-RPC requests sent to the CLI, by request id. */
-  private val replies = mutable.Map[Long, CompletableFuture[ujson.Value]]()
+  private val replies = mutable.Map[Int, CompletableFuture[ujson.Value]]()
   /** Request id of the `session/prompt` currently in flight, if any. */
-  private var promptRequest: Option[Long] = None
+  private var promptRequest: Option[Int] = None
   /** Pending tool calls from the loopback MCP server (or scripted tests), by call id. */
   private val pendingCalls = mutable.Map[String, CompletableFuture[ToolResult]]()
   /** The reader has ended, so no reply will come. Guarded by `this`. */
@@ -215,10 +215,10 @@ private[atc] final class AntigravityCli private (
           update <- params.get("update")
         do events.put(Event.Update(update))
       case (None, Some(respId)) =>
-        respId.numOpt.map(_.toLong).foreach(handleResponse(_, obj))
+        respId.numOpt.map(_.toInt).foreach(handleResponse(_, obj))
       case _ => ()
 
-  private def handleResponse(id: Long, obj: collection.Map[String, ujson.Value]): Unit =
+  private def handleResponse(id: Int, obj: collection.Map[String, ujson.Value]): Unit =
     val isPrompt = synchronized:
       if promptRequest.contains(id) then
         promptRequest = None
