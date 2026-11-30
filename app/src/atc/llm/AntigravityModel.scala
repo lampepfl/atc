@@ -139,7 +139,7 @@ final class AntigravityModel(
           result =
             Some(Completion(text.toString, List(call), native, TokenUsage(), "tool_use", CompletionStop.Complete))
         case AntigravityCli.Event.TurnFinished(stop, usage) =>
-          result = Some(Completion(text.toString, Nil, native, usage, stop, CompletionStop.fromReason(stop)))
+          result = Some(Completion(text.toString, Nil, native, usage, stop, stopOf(stop)))
         case AntigravityCli.Event.TurnError(code, message) =>
           if AntigravityCli.isAuthError(code, message) then throw IOException(AntigravityCli.AuthErrorMessage)
           else throw IOException(s"Antigravity: $message")
@@ -252,6 +252,13 @@ private[atc] object AntigravityModel:
 
   private def chunkText(update: ujson.Value): Option[String] =
     update.objOpt.flatMap(_.get("content")).flatMap(AntigravityCli.string(_, "text")).filter(_.nonEmpty)
+
+  /** Normalize an ACP `stopReason`: `"cancelled"` and `"max_turn_requests"` ended the turn
+    * before the model finished, so they must not count as a complete answer. */
+  private def stopOf(reason: String): CompletionStop =
+    reason.trim.toLowerCase(java.util.Locale.ROOT).replace('-', '_') match
+      case "cancelled" | "max_turn_requests" => CompletionStop.Incomplete
+      case _ => CompletionStop.fromReason(reason)
 
   private def lowestEffort(levels: List[String]): Option[String] =
     Efforts.find(levels.contains).orElse(levels.headOption)

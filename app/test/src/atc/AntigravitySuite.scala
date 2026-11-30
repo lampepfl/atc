@@ -863,6 +863,20 @@ class AntigravitySuite extends munit.FunSuite:
   test("token usage includes cached read and write tokens in input"):
     assertEquals(AntigravityCli.usageOf(DefaultUsage), TokenUsage(17, 4, 5))
 
+  test("ACP stopReason values map to CompletionStop, keeping cancelled and max_turn_requests incomplete"):
+    val cases = List(
+      "end_turn" -> CompletionStop.Complete,
+      "max_tokens" -> CompletionStop.Truncated,
+      "refusal" -> CompletionStop.Blocked,
+      "cancelled" -> CompletionStop.Incomplete,
+      "max_turn_requests" -> CompletionStop.Incomplete,
+    )
+    for (reason, expected) <- cases do
+      val h = Harness(spec, cli => { cli.handshake(); cli.nextPrompt(); cli.answer("partial", stopReason = reason) })
+      val c = completion(h, List(Msg.User("hi")))
+      assertEquals(c.stop, expected, reason)
+      assertEquals(c.stopReason, reason)
+
   test("null JSON-RPC notification id and null MCP tool arguments are handled safely"):
     val h = Harness(
       spec,
