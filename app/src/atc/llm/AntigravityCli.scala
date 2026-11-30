@@ -33,6 +33,7 @@ import scala.util.control.NonFatal
   * and its HTTP response waits until [[answer]] supplies the result ATC's sandbox produced. */
 private[atc] final class AntigravityCli private (
   process: AntigravityCli.Process,
+  allowedTools: Set[String],
   allowWebSearch: Boolean,
   mcp: Option[AntigravityCli.McpServer],
 ):
@@ -247,15 +248,15 @@ private[atc] final class AntigravityCli private (
             done.complete(obj.getOrElse("result", ujson.Obj()))
 
   /** Handle server-to-client JSON-RPC requests. Only `session/request_permission` is handled:
-    * ATC's own MCP tools (and `search_web` when enabled) are allowed; every other tool is denied. */
+    * ATC's offered MCP tools (and `search_web` when enabled) are allowed once; every other tool is denied. */
   private def handleServerRequest(id: ujson.Value, method: String, params: ujson.Value): Unit = method match
     case "session/request_permission" =>
       val toolName = params.objOpt.flatMap(_.get("toolCall")).flatMap(string(_, "name")).getOrElse("")
       val options = params.objOpt.flatMap(_.get("options")).flatMap(_.arrOpt).toList.flatten
-      val permitted = toolName.startsWith(ToolPrefix) || (allowWebSearch && toolName == WebSearchTool)
+      val permitted = allowedTools.contains(toolName) || (allowWebSearch && toolName == WebSearchTool)
       val chosen =
-        if permitted then findOption(options, "allow_once", "allow")
-        else findOption(options, "reject_once", "reject")
+        if permitted then findOption(options, "allow_once", None)
+        else findOption(options, "reject_once", Some("reject"))
       val outcome = chosen match
         case Some(optId) => ujson.Obj("outcome" -> "selected", "optionId" -> optId)
         case None => ujson.Obj("outcome" -> "cancelled")
@@ -267,9 +268,13 @@ private[atc] final class AntigravityCli private (
         "error" -> ujson.Obj("code" -> -32601, "message" -> s"ATC does not handle $method"),
       ))
 
-  private def findOption(options: List[ujson.Value], preferredKind: String, kindPrefix: String): Option[String] =
+  private def findOption(
+    options: List[ujson.Value],
+    preferredKind: String,
+    fallbackPrefix: Option[String],
+  ): Option[String] =
     options.find(o => string(o, "kind").contains(preferredKind))
-      .orElse(options.find(o => string(o, "kind").exists(_.startsWith(kindPrefix))))
+      .orElse(fallbackPrefix.flatMap(prefix => options.find(o => string(o, "kind").exists(_.startsWith(prefix)))))
       .flatMap(string(_, "optionId"))
 
 private[atc] object AntigravityCli:
@@ -330,7 +335,8 @@ private[atc] object AntigravityCli:
             process.stop()
             throw e
       else None
-    val cli = new AntigravityCli(process, allowWebSearch, server)
+    val allowedTools = if server.isDefined then tools.map(t => s"$ToolPrefix${t.name}").toSet else Set.empty
+    val cli = new AntigravityCli(process, allowedTools, allowWebSearch, server)
     cliRef.set(cli)
     try
       server.foreach(_.start())

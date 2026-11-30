@@ -149,8 +149,14 @@ class AntigravitySuite extends munit.FunSuite:
             reply(msg("id"), ujson.Obj("configOptions" -> configOptionsFor(activeModel, None)))
           case _ => reply(msg("id"), ujson.Obj())
 
-    /** Ask the host for permission on `toolName`; returns the chosen `optionId`. */
-    def askPermission(toolName: String): String =
+    /** Ask the host for permission on `toolName`; returns the chosen `optionId` (or `"cancelled"`). */
+    def askPermission(
+      toolName: String,
+      options: ujson.Arr = ujson.Arr(
+        ujson.Obj("optionId" -> "allow-1", "kind" -> "allow_once", "name" -> "Allow"),
+        ujson.Obj("optionId" -> "reject-1", "kind" -> "reject_once", "name" -> "Reject"),
+      ),
+    ): String =
       nextServerId += 1
       val id = nextServerId
       send(ujson.Obj(
@@ -160,15 +166,22 @@ class AntigravitySuite extends munit.FunSuite:
         "params" -> ujson.Obj(
           "sessionId" -> "sess-1",
           "toolCall" -> ujson.Obj("name" -> toolName, "toolCallId" -> s"tc-$id"),
-          "options" -> ujson.Arr(
-            ujson.Obj("optionId" -> "allow-1", "kind" -> "allow_once", "name" -> "Allow"),
-            ujson.Obj("optionId" -> "reject-1", "kind" -> "reject_once", "name" -> "Reject"),
-          ),
+          "options" -> options,
         ),
       ))
       val resp = read()
       assertEquals(resp("id").num.toInt, id)
-      resp("result")("outcome")("optionId").str
+      val outcome = resp("result")("outcome")
+      outcome.obj.get("optionId").flatMap(_.strOpt).getOrElse(outcome("outcome").str)
+
+    /** Send an unsupported server-to-client JSON-RPC request and return its error code. */
+    def askUnsupported(method: String): Int =
+      nextServerId += 1
+      val id = nextServerId
+      send(ujson.Obj("jsonrpc" -> "2.0", "id" -> id, "method" -> method, "params" -> ujson.Obj()))
+      val resp = read()
+      assertEquals(resp("id").num.toInt, id)
+      resp("error")("code").num.toInt
 
     /** Stream thinking, text, and finish the current `session/prompt`. */
     def answer(
@@ -495,24 +508,38 @@ class AntigravitySuite extends munit.FunSuite:
     assertEquals(h.launches.size, 2)
     assertEquals(h.launches.asScala.toList.map(_.launch.webSearch), List(true, false))
 
-  test("permission requests allow only ATC MCP tools and optional search_web, rejecting everything else"):
+  test(
+    "permission requests allow only offered ATC MCP tools (allow_once) and optional search_web, rejecting everything else"
+  ):
     val decisionsOff = AtomicReference[List[String]]()
+    val unsupportedCode = AtomicReference[Int]()
     val h1 = Harness(
       spec,
       cli =>
         cli.handshake()
         cli.nextPrompt()
+        val allowAlwaysOnly = ujson.Arr(
+          ujson.Obj("optionId" -> "always-1", "kind" -> "allow_always", "name" -> "Always"),
+          ujson.Obj("optionId" -> "reject-1", "kind" -> "reject_once", "name" -> "Reject"),
+        )
         decisionsOff.set(List(
           cli.askPermission("mcp_atc_run_scala"),
+          cli.askPermission("mcp_atc_run_scala", allowAlwaysOnly),
+          cli.askPermission("mcp_atc_other"),
           cli.askPermission("search_web"),
           cli.askPermission("run_command"),
           cli.askPermission("write_to_file"),
         ))
+        unsupportedCode.set(cli.askUnsupported("fs/read_text_file"))
         cli.answer("done")
       ,
     )
     completion(h1, List(Msg.User("hi")))
-    assertEquals(decisionsOff.get(), List("allow-1", "reject-1", "reject-1", "reject-1"))
+    assertEquals(
+      decisionsOff.get(),
+      List("allow-1", "cancelled", "reject-1", "reject-1", "reject-1", "reject-1"),
+    )
+    assertEquals(unsupportedCode.get(), -32601)
 
     val decisionSearchOn = AtomicReference[String]()
     val h2 = Harness(
@@ -527,6 +554,25 @@ class AntigravitySuite extends munit.FunSuite:
     h2.model.useWebSearch(true)
     completion(h2, List(Msg.User("hi")))
     assertEquals(decisionSearchOn.get(), "allow-1")
+
+    val decisionsNoTools = AtomicReference[List[String]]()
+    val h3 = Harness(
+      spec,
+      cli =>
+        cli.handshake(connectMcp = false)
+        cli.nextPrompt()
+        decisionsNoTools.set(List(
+          cli.askPermission("mcp_atc_run_scala"),
+          cli.askPermission("search_web"),
+        ))
+        cli.answer("summary")
+      ,
+    )
+    h3.model.useWebSearch(true)
+    h3.model.complete("compact", List(Msg.User("summarize")), Nil, quiet, () => false)
+    h3.check()
+    assertEquals(h3.launches.peek().nn.launch.webSearch, false)
+    assertEquals(decisionsNoTools.get(), List("reject-1", "reject-1"))
 
   test("a history the session has not seen starts a new one, given the history as a transcript"):
     val transcript = AtomicReference[String]()
