@@ -686,11 +686,14 @@ class AntigravitySuite extends munit.FunSuite:
     assertEquals(h.launches.size, 2)
     assert(h.launches.asScala.last.configCalls.contains("thought_level" -> "xhigh"))
 
-  test("a variant model id falls back to session/set_model"):
+  test("a variant model id falls back to session/set_model without sending thought_level"):
     val variantSpec = spec.copy(modelId = "gemini-4-neon-xhigh")
     val h = Harness(variantSpec, cli => { cli.handshake(); cli.nextPrompt(); cli.answer("hi") })
+    h.model.effort = Some("high")
     completion(h, List(Msg.User("hello")))
-    assertEquals(h.launches.peek().nn.setModelCalls, List("gemini-4-neon-xhigh"))
+    val launched = h.launches.peek().nn
+    assertEquals(launched.setModelCalls, List("gemini-4-neon-xhigh"))
+    assertEquals(launched.configCalls, Nil)
 
   test("a failed ACP turn is an error with the CLI's message, and ends the session"):
     val h = Harness(

@@ -193,8 +193,8 @@ final class AntigravityModel(
 
   /** Select `modelId` via `session/set_config_option` when it matches a base model id, returning
     * the `thought_level` values that model supports; otherwise fall back to `session/set_model`
-    * for explicit variant slugs such as `gemini-4-neon-high`. */
-  private def selectModel(cli: AntigravityCli, sessionId: String, sess: ujson.Value): Option[List[String]] =
+    * for explicit variant slugs such as `gemini-4-neon-high` (returning `Nil`). */
+  private def selectModel(cli: AntigravityCli, sessionId: String, sess: ujson.Value): List[String] =
     if modelId.isEmpty then thoughtLevelsOf(sess)
     else
       val baseOptions = configOptions(sess, "model")
@@ -204,19 +204,19 @@ final class AntigravityModel(
           thoughtLevelsOf(updated)
         case None =>
           cli.setModel(sessionId, modelId)
-          None
+          Nil
 
   private def selectEffort(
     cli: AntigravityCli,
     sessionId: String,
-    availableLevels: Option[List[String]],
+    availableLevels: List[String],
     thinking: Boolean,
   ): Unit =
     if !thinking || settings.thinking.contains(false) then
-      availableLevels.flatMap(lowestEffort).foreach(cli.setConfigOption(sessionId, "thought_level", _))
+      lowestEffort(availableLevels).foreach(cli.setConfigOption(sessionId, "thought_level", _))
     else
       effort.foreach: e =>
-        if availableLevels.forall(_.contains(e)) then
+        if availableLevels.contains(e) then
           cli.setConfigOption(sessionId, "thought_level", e)
           ()
 
@@ -266,8 +266,8 @@ private[atc] object AntigravityModel:
           SelectOption(v, AntigravityCli.string(o, "name").map(_.trim).filter(_.nonEmpty))
     options.getOrElse(Nil)
 
-  private def thoughtLevelsOf(response: ujson.Value): Option[List[String]] =
-    Some(configOptions(response, "thought_level").map(_.value))
+  private def thoughtLevelsOf(response: ujson.Value): List[String] =
+    configOptions(response, "thought_level").map(_.value)
 
   private def queryEfforts(cli: AntigravityCli, sessionId: String, id: String): List[String] =
     try configOptions(cli.setConfigOption(sessionId, "model", id), "thought_level").map(_.value)
