@@ -847,6 +847,37 @@ class AntigravitySuite extends munit.FunSuite:
   test("token usage includes cached read and write tokens in input"):
     assertEquals(AntigravityCli.usageOf(DefaultUsage), TokenUsage(17, 4, 5))
 
+  test("null JSON-RPC notification id and null MCP tool arguments are handled safely"):
+    val h = Harness(
+      spec,
+      cli =>
+        cli.handshake()
+        cli.nextPrompt()
+        cli.send(ujson.Obj(
+          "jsonrpc" -> "2.0",
+          "id" -> ujson.Null,
+          "method" -> "session/update",
+          "params" -> ujson.Obj(
+            "sessionId" -> "sess-1",
+            "update" -> ujson.Obj(
+              "sessionUpdate" -> "agent_message_chunk",
+              "content" -> ujson.Obj("type" -> "text", "text" -> "Before call."),
+            ),
+          ),
+        ))
+        val res = cli.mcpPost("tools/call", ujson.Obj("name" -> "run_scala", "arguments" -> ujson.Null))("result")
+        if res("content")(0)("text").str != "ok" then throw IOException(s"unexpected tool result: $res")
+        cli.answer("After call.")
+      ,
+    )
+    val first = List(Msg.User("hi"))
+    val call1 = completion(h, first)
+    assertEquals(call1.text, "Before call.")
+    assertEquals(call1.toolCalls.map(_.arguments), List("{}"))
+    val step2 = first :+ assistant(call1) :+
+      Msg.ToolResults(List(ToolResult(call1.toolCalls.head.id, "ok", isError = false)))
+    assertEquals(completion(h, step2).text, "After call.")
+
   test("ChatModel.create builds AntigravityModel for antigravity and agy APIs"):
     for api <- List("antigravity", "Antigravity", "agy", " AGY ") do
       val created = ChatModel.create(spec.copy(api = api))

@@ -226,7 +226,7 @@ private[atc] final class AntigravityCli private (
       case Some(o) => o
       case None => return
     val method = obj.get("method").flatMap(_.strOpt)
-    val id = obj.get("id")
+    val id = obj.get("id").filterNot(_.isNull)
     (method, id) match
       case (Some(m), Some(reqId)) => handleServerRequest(reqId, m, obj.getOrElse("params", ujson.Obj()))
       case (Some("session/update"), None) =>
@@ -550,7 +550,7 @@ private[atc] object AntigravityCli:
             case Some("tools/call") =>
               val params = msg.objOpt.flatMap(_.get("params")).getOrElse(ujson.Obj())
               val name = string(params, "name").getOrElse("")
-              val args = params.objOpt.flatMap(_.get("arguments")).getOrElse(ujson.Obj())
+              val args = params.objOpt.flatMap(_.get("arguments")).filterNot(_.isNull).getOrElse(ujson.Obj())
               val callId = s"agy-${CallSeq.incrementAndGet()}"
               val toolResult =
                 try onCall(ToolCall(callId, name, ujson.write(args))).get()
