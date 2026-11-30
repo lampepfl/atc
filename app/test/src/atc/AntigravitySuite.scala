@@ -645,6 +645,32 @@ class AntigravitySuite extends munit.FunSuite:
     val error = intercept[IOException](cli.initialize())
     assertEquals(error.getMessage, "Antigravity exited: fake stderr line")
 
+  test("close unblocks pending requests immediately and rejects later tool calls"):
+    val stalled = Pipe()
+    val process = AntigravityCli.Process(
+      java.io.ByteArrayOutputStream(),
+      stalled.in,
+      "/tmp/fake",
+      () => (), // intentionally does not close stdout
+      () => "still running",
+    )
+    val cli = AntigravityCli.start(process, Nil, allowWebSearch = false)
+    val failure = AtomicReference[Throwable]()
+    val caller = Thread(() =>
+      try cli.initialize()
+      catch case NonFatal(e) => failure.set(e)
+      ()
+    )
+    caller.start()
+    Thread.sleep(50)
+    cli.close()
+    caller.join(2000)
+    assert(!caller.isAlive, "close() should unblock initialize() even when stdout stays open")
+    assert(failure.get().isInstanceOf[IOException], String.valueOf(failure.get()))
+    val late = cli.enqueueToolCall(ToolCall("agy-late", "run_scala", "{}")).get(1, TimeUnit.SECONDS)
+    assert(late.isError)
+    stalled.out.close()
+
   test("cancelling a request stops its CLI"):
     val waiting = CountDownLatch(1)
     val h = Harness(spec, cli => { cli.handshake(); cli.nextPrompt(); waiting.countDown() })

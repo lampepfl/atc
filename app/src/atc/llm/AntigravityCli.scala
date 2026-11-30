@@ -39,7 +39,11 @@ private[atc] final class AntigravityCli private (
 ):
   import AntigravityCli.*
 
-  private val events = LinkedBlockingQueue[Event]()
+  private enum QueueItem:
+    case Item(event: Event)
+    case Ended
+
+  private val events = LinkedBlockingQueue[QueueItem]()
   private val nextId = AtomicInteger(0)
   /** Pending synchronous JSON-RPC requests sent to the CLI, by request id. */
   private val replies = mutable.Map[Int, CompletableFuture[ujson.Value]]()
@@ -47,7 +51,7 @@ private[atc] final class AntigravityCli private (
   private var promptRequest: Option[Int] = None
   /** Pending tool calls from the loopback MCP server (or scripted tests), by call id. */
   private val pendingCalls = mutable.Map[String, CompletableFuture[ToolResult]]()
-  /** The reader has ended, so no reply will come. Guarded by `this`. */
+  /** The reader has ended or the client was closed, so no reply will come. Guarded by `this`. */
   private var gone = false
   @volatile private var ended = false
 
@@ -104,7 +108,7 @@ private[atc] final class AntigravityCli private (
   def prompt(sessionId: String, text: String): Unit =
     val id = nextId.incrementAndGet()
     synchronized:
-      if gone then throw exited()
+      if ended || gone then throw exited()
       promptRequest = Some(id)
     val message = ujson.Obj(
       "jsonrpc" -> "2.0",
@@ -138,27 +142,33 @@ private[atc] final class AntigravityCli private (
     if closed then
       future.complete(ToolResult(call.id, "Session closed before tool could run.", isError = true))
     else
-      events.put(Event.ToolCallEvent(call))
+      events.put(QueueItem.Item(Event.ToolCallEvent(call)))
     future
 
   /** The next event from the CLI or MCP server, waiting for it. Throws `IOException` once the CLI has exited. */
   def next(): Event =
     events.take() match
-      case Event.Ended =>
-        events.put(Event.Ended)
+      case QueueItem.Ended =>
+        events.put(QueueItem.Ended)
         throw exited()
-      case other => other
+      case QueueItem.Item(event) => event
 
   private def exited(): IOException =
     IOException(s"Antigravity exited${process.diagnostics().trim.linesIterator.toList.lastOption.fold("")(": " + _)}")
 
   def close(): Unit =
     ended = true
-    val pending = synchronized:
-      val calls = pendingCalls.values.toList
+    val (waitingReplies, waitingCalls) = synchronized:
+      gone = true
+      promptRequest = None
+      val rs = replies.values.toList
+      val cs = pendingCalls.values.toList
       pendingCalls.clear()
-      calls
-    pending.foreach(_.complete(ToolResult("", "Cancelled.", isError = true)))
+      (rs, cs)
+    events.put(QueueItem.Ended)
+    val err = exited()
+    waitingReplies.foreach(_.completeExceptionally(err))
+    waitingCalls.foreach(_.complete(ToolResult("", "Cancelled.", isError = true)))
     mcp.foreach(_.close())
     process.stop()
 
@@ -166,7 +176,7 @@ private[atc] final class AntigravityCli private (
     val id = nextId.incrementAndGet()
     val done = CompletableFuture[ujson.Value]()
     synchronized:
-      if gone then throw exited()
+      if ended || gone then throw exited()
       replies(id) = done
     try
       val message = ujson.Obj("jsonrpc" -> "2.0", "id" -> id, "method" -> method, "params" -> params)
@@ -197,7 +207,7 @@ private[atc] final class AntigravityCli private (
         val cs = pendingCalls.values.toList
         pendingCalls.clear()
         (rs, cs)
-      events.put(Event.Ended)
+      events.put(QueueItem.Ended)
       val err = exited()
       waitingReplies.foreach(_.completeExceptionally(err))
       waitingCalls.foreach(_.complete(ToolResult("", err.getMessage.nn, isError = true)))
@@ -214,7 +224,7 @@ private[atc] final class AntigravityCli private (
         for
           params <- obj.get("params").flatMap(_.objOpt)
           update <- params.get("update")
-        do events.put(Event.Update(update))
+        do events.put(QueueItem.Item(Event.Update(update)))
       case (None, Some(respId)) =>
         respId.numOpt.map(_.toInt).foreach(handleResponse(_, obj))
       case _ => ()
@@ -230,12 +240,12 @@ private[atc] final class AntigravityCli private (
         case Some(err) =>
           val code = err.objOpt.flatMap(_.get("code")).flatMap(_.numOpt).map(_.toInt).getOrElse(-1)
           val msg = string(err, "message").getOrElse("the request failed")
-          events.put(Event.TurnError(code, msg))
+          events.put(QueueItem.Item(Event.TurnError(code, msg)))
         case None =>
           val result = obj.getOrElse("result", ujson.Obj())
           val stop = string(result, "stopReason").getOrElse("end_turn")
           val usage = result.objOpt.flatMap(_.get("usage")).map(usageOf).getOrElse(TokenUsage())
-          events.put(Event.TurnFinished(stop, usage))
+          events.put(QueueItem.Item(Event.TurnFinished(stop, usage)))
     else
       val waiting = synchronized(replies.get(id))
       waiting.foreach: done =>
@@ -295,7 +305,6 @@ private[atc] object AntigravityCli:
     case ToolCallEvent(call: ToolCall)
     case TurnFinished(stopReason: String, usage: TokenUsage)
     case TurnError(code: Int, message: String)
-    case Ended
 
   /** JSON-RPC error returned by `agy acp`. */
   final class RpcError(val code: Int, val reason: String) extends IOException(s"Antigravity: $reason")
@@ -406,9 +415,30 @@ private[atc] object AntigravityCli:
       process.getOutputStream.nn,
       process.getInputStream.nn,
       dir.toAbsolutePath.nn.toString,
-      () => { process.destroy(); () },
+      () => stopProcess(process),
       () => errors.synchronized(errors.toString),
     )
+
+  private def stopProcess(process: java.lang.Process): Unit =
+    try process.getOutputStream.nn.close()
+    catch case NonFatal(_) => ()
+    val children =
+      try
+        val stream = process.descendants().nn
+        try stream.iterator().nn.asScala.toList
+        finally stream.close()
+      catch case NonFatal(_) => Nil
+    children.reverse.foreach(_.destroy())
+    process.destroy()
+    if process.isAlive || children.exists(_.isAlive) then
+      Threads.daemon("atc-antigravity-reap"): () =>
+        try
+          val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1000)
+          while (process.isAlive || children.exists(_.isAlive)) && System.nanoTime() < deadline do Thread.sleep(20)
+          children.reverse.filter(_.isAlive).foreach(_.destroyForcibly())
+          if process.isAlive then process.destroyForcibly()
+        catch case NonFatal(_) => ()
+      .start()
 
   /** Minimal Streamable HTTP MCP server bound to loopback (`127.0.0.1:0`) with Bearer-token
     * authentication. Serves `tools` to the local `agy acp` process and blocks each `tools/call`
@@ -505,7 +535,9 @@ private[atc] object AntigravityCli:
               val toolResult =
                 try onCall(ToolCall(callId, name, ujson.write(args))).get()
                 catch
-                  case _: InterruptedException => ToolResult(callId, "Cancelled.", isError = true)
+                  case _: InterruptedException =>
+                    Thread.currentThread().interrupt()
+                    ToolResult(callId, "Cancelled.", isError = true)
                   case NonFatal(e) => ToolResult(callId, Debug.message(e), isError = true)
               ujson.Obj(
                 "content" -> ujson.Arr(ujson.Obj("type" -> "text", "text" -> toolResult.output)),
@@ -539,7 +571,8 @@ private[atc] object AntigravityCli:
 
   private val tempDirs = java.util.concurrent.ConcurrentHashMap.newKeySet[Path]().nn
   private lazy val cleanupHook: Unit =
-    Runtime.getRuntime.nn.addShutdownHook(Thread(() => tempDirs.asScala.foreach(deleteTreeQuietly)))
+    try Runtime.getRuntime.nn.addShutdownHook(Thread(() => tempDirs.asScala.foreach(deleteTreeQuietly)))
+    catch case _: IllegalStateException => ()
 
   private def registerDeleteOnExit(dir: Path): Unit =
     cleanupHook

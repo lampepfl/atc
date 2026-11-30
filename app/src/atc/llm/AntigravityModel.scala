@@ -141,7 +141,6 @@ final class AntigravityModel(
           result = Some(Completion(text.toString, Nil, native, usage, stop, CompletionStop.fromReason(stop)))
         case AntigravityCli.Event.TurnError(_, message) =>
           throw IOException(s"Antigravity: $message")
-        case AntigravityCli.Event.Ended => ()
     val done = result.get
     Debug.log(s"$ref: stop=${done.stopReason} calls=${done.toolCalls.size} thinking chars=$thought")
     done
