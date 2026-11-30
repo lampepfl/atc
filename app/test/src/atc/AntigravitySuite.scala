@@ -590,6 +590,89 @@ class AntigravitySuite extends munit.FunSuite:
     assert(transcript.get().contains("[user]\nsummary of hello"), transcript.get())
     assert(transcript.get().endsWith("[user, the latest message]\nnext"), transcript.get())
 
+  test("an out-of-turn MCP tool call is rejected and does not leak into the next turn"):
+    val early = AtomicReference[ujson.Value]()
+    val h = Harness(
+      spec,
+      cli =>
+        cli.handshake()
+        early.set(cli.mcpCall("1 + 1"))
+        assertEquals(cli.nextPrompt(), "hello")
+        cli.answer("hi")
+      ,
+    )
+    assertEquals(completion(h, List(Msg.User("hello"))).text, "hi")
+    assertEquals(early.get()("isError").bool, true)
+    assert(early.get()("content")(0)("text").str.contains("only within a model turn"), early.get())
+
+  test("a CLI that exits while idle recovers by starting a fresh session with a transcript"):
+    val transcript = AtomicReference[String]()
+    val idleExited = CountDownLatch(1)
+    val h = Harness(
+      spec,
+      cli =>
+        cli.handshake()
+        cli.nextPrompt()
+        cli.answer("first")
+        cli.process.stop()
+        idleExited.countDown()
+      ,
+      cli =>
+        cli.handshake()
+        transcript.set(cli.nextPrompt())
+        cli.answer("second")
+      ,
+    )
+    val first = List(Msg.User("hello"))
+    val reply = completion(h, first)
+    assert(idleExited.await(5, TimeUnit.SECONDS))
+    // Wait until the reader thread observes EOF on the stopped fake CLI.
+    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+    while !h.launches.peek().nn.stopped.get() && System.nanoTime() < deadline do Thread.sleep(10)
+    Thread.sleep(50)
+    assertEquals(completion(h, first :+ assistant(reply) :+ Msg.User("again")).text, "second")
+    assertEquals(h.launches.size, 2)
+    assert(transcript.get().contains("[assistant]\nfirst"), transcript.get())
+    assert(transcript.get().endsWith("[user, the latest message]\nagain"), transcript.get())
+
+  test("a turn that finishes with an unanswered MCP call recovers on the next completion"):
+    val orphaned = AtomicReference[ujson.Value]()
+    val transcript = AtomicReference[String]()
+    val callSeen = CountDownLatch(1)
+    val desyncedDone = CountDownLatch(1)
+    val h = Harness(
+      spec,
+      cli =>
+        cli.handshake()
+        cli.nextPrompt()
+        val callThread = Thread(() => orphaned.set(cli.mcpCall("1 + 1")))
+        callThread.start()
+        if !callSeen.await(5, TimeUnit.SECONDS) then throw IOException("host did not receive MCP call")
+        cli.answer("gave up")
+        callThread.join(5000)
+        if callThread.isAlive then throw IOException("orphaned MCP call did not unblock when turn finished")
+        desyncedDone.countDown()
+      ,
+      cli =>
+        cli.handshake()
+        transcript.set(cli.nextPrompt())
+        cli.answer("recovered")
+      ,
+    )
+    val first = List(Msg.User("compute"))
+    val call1 = completion(h, first)
+    assertEquals(call1.toolCalls.map(_.name), List("run_scala"))
+    callSeen.countDown()
+    val finished = desyncedDone.await(5, TimeUnit.SECONDS)
+    h.check()
+    assert(finished, "desynced CLI script should finish")
+    assertEquals(orphaned.get()("isError").bool, true)
+    val nextHistory = first :+ assistant(call1) :+
+      Msg.ToolResults(List(ToolResult(call1.toolCalls.head.id, "2", isError = false)))
+    assertEquals(completion(h, nextHistory).text, "recovered")
+    assertEquals(h.launches.size, 2)
+    assert(transcript.get().contains("[tool result, id " + call1.toolCalls.head.id + "]\n2"), transcript.get())
+
   test("another system prompt or effort starts a new session"):
     val h = Harness(
       spec,

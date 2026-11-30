@@ -53,7 +53,16 @@ private[atc] final class AntigravityCli private (
   private val pendingCalls = mutable.Map[String, CompletableFuture[ToolResult]]()
   /** The reader has ended or the client was closed, so no reply will come. Guarded by `this`. */
   private var gone = false
+  /** The CLI ended a turn while ATC still had unanswered MCP tool calls. Guarded by `this`. */
+  private var desynced = false
   @volatile private var ended = false
+
+  /** Whether this session is still alive and synchronized with ATC's agent loop. */
+  def isHealthy: Boolean = synchronized(!ended && !gone && !desynced)
+
+  /** Whether every tool call id in `callIds` is still waiting on this session's MCP server. */
+  def canAnswer(callIds: List[String]): Boolean =
+    synchronized(!ended && !gone && !desynced && callIds.forall(pendingCalls.contains))
 
   /** The loopback MCP server endpoint passed to `session/new`, when tools are offered. */
   def mcpEndpoint: Option[McpEndpoint] = mcp.map(_.endpoint)
@@ -134,15 +143,15 @@ private[atc] final class AntigravityCli private (
     * that completes once [[answer]] supplies its result. */
   private[atc] def enqueueToolCall(call: ToolCall): CompletableFuture[ToolResult] =
     val future = CompletableFuture[ToolResult]()
-    val closed = synchronized:
-      if ended || gone then true
+    val rejected = synchronized:
+      if ended || gone then Some("Session closed before tool could run.")
+      else if promptRequest.isEmpty then Some("ATC runs its tools only within a model turn.")
       else
         pendingCalls(call.id) = future
-        false
-    if closed then
-      future.complete(ToolResult(call.id, "Session closed before tool could run.", isError = true))
-    else
-      events.put(QueueItem.Item(Event.ToolCallEvent(call)))
+        None
+    rejected match
+      case Some(reason) => future.complete(ToolResult(call.id, reason, isError = true))
+      case None => events.put(QueueItem.Item(Event.ToolCallEvent(call)))
     future
 
   /** The next event from the CLI or MCP server, waiting for it. Throws `IOException` once the CLI has exited. */
@@ -230,11 +239,22 @@ private[atc] final class AntigravityCli private (
       case _ => ()
 
   private def handleResponse(id: Int, obj: collection.Map[String, ujson.Value]): Unit =
-    val isPrompt = synchronized:
+    val (isPrompt, orphanedCalls) = synchronized:
       if promptRequest.contains(id) then
         promptRequest = None
-        true
-      else false
+        val orphaned =
+          if pendingCalls.nonEmpty then
+            desynced = true
+            val calls = pendingCalls.values.toList
+            pendingCalls.clear()
+            calls
+          else Nil
+        (true, orphaned)
+      else (false, Nil)
+    if orphanedCalls.nonEmpty then
+      orphanedCalls.foreach(
+        _.complete(ToolResult("", "Antigravity ended the turn before the tool result arrived.", isError = true))
+      )
     if isPrompt then
       obj.get("error") match
         case Some(err) =>

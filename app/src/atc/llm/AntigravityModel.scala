@@ -92,13 +92,14 @@ final class AntigravityModel(
     * the results of the calls it waits on, or the next user message after a finished answer. */
   private def continuation(s: Session, history: List[Msg]): Option[Input] =
     val seen = s.seen.length
-    if seen == 0 || history.length <= seen + 1 || !history.startsWith(s.seen) then None
+    if !s.cli.isHealthy || seen == 0 || history.length <= seen + 1 || !history.startsWith(s.seen) then None
     else
       history(seen) match
         case Msg.Assistant(_, _, native) if s.reply.exists(r => native.exists(_.payload == r)) =>
           history.drop(seen + 1) match
             case List(Msg.ToolResults(results))
-                if s.pending.nonEmpty && results.map(_.callId).toSet == s.pending.toSet =>
+                if s.pending.nonEmpty && results.map(_.callId).toSet == s.pending.toSet &&
+                  s.cli.canAnswer(s.pending) =>
               Some(Input.Results(results))
             case added if s.pending.isEmpty && added.forall(userText(_).isDefined) =>
               Some(Input.Prompt(added.flatMap(userText).mkString("\n\n")))
