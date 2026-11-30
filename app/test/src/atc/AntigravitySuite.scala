@@ -7,7 +7,7 @@ import java.io.{BufferedReader, IOException, InputStream, InputStreamReader, Out
 import java.net.{HttpURLConnection, URI}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, LinkedBlockingQueue, TimeUnit}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import scala.jdk.CollectionConverters.*
 import scala.util.control.NonFatal
 
@@ -197,10 +197,10 @@ class AntigravitySuite extends munit.FunSuite:
     def mcpCall(code: String): ujson.Value =
       mcpPost("tools/call", ujson.Obj("name" -> "run_scala", "arguments" -> ujson.Obj("code" -> code)))("result")
 
-    private var mcpReqId = 0
+    private val mcpReqId = AtomicInteger(0)
     def mcpPost(method: String, params: ujson.Obj, authOverride: Option[String] = None): ujson.Value =
-      mcpReqId += 1
-      val payload = ujson.Obj("jsonrpc" -> "2.0", "id" -> mcpReqId, "method" -> method, "params" -> params)
+      val payload =
+        ujson.Obj("jsonrpc" -> "2.0", "id" -> mcpReqId.incrementAndGet(), "method" -> method, "params" -> params)
       val (status, body) = httpPost(mcpUrl.get, authOverride.orElse(mcpAuth), ujson.write(payload))
       assertEquals(status, 200, s"MCP $method returned HTTP $status: $body")
       ujson.read(body)
@@ -212,6 +212,14 @@ class AntigravitySuite extends munit.FunSuite:
 
     def rawMcpPost(auth: Option[String], body: String): Int =
       httpPost(mcpUrl.get, auth, body)._1
+
+    def rawMcpRequest(method: String, auth: Option[String]): Int =
+      val conn = URI.create(mcpUrl.get).toURL.openConnection().nn.asInstanceOf[HttpURLConnection]
+      conn.setRequestMethod(method)
+      auth.foreach(conn.setRequestProperty("Authorization", _))
+      val status = conn.getResponseCode
+      conn.disconnect()
+      status
 
     private def httpPost(url: String, auth: Option[String], body: String): (Int, String) =
       val conn = URI.create(url).toURL.openConnection().nn.asInstanceOf[HttpURLConnection]
@@ -400,21 +408,58 @@ class AntigravitySuite extends munit.FunSuite:
     assertEquals(completion(h, step3 :+ assistant(answer) :+ Msg.User("thanks")).text, "welcome")
     assertEquals(h.launches.size, 1)
 
-  test("the loopback HTTP MCP server rejects missing or wrong bearer tokens with 401"):
-    val statuses = AtomicReference[(Int, Int)]()
+  test("the loopback HTTP MCP server enforces bearer auth and HTTP methods"):
+    val statuses = AtomicReference[(Int, Int, Int, Int)]()
     val h = Harness(
       spec,
       cli =>
         cli.handshake()
         val noAuth = cli.rawMcpPost(None, """{"jsonrpc":"2.0","id":1,"method":"tools/list"}""")
         val badAuth = cli.rawMcpPost(Some("Bearer wrong-token"), """{"jsonrpc":"2.0","id":1,"method":"tools/list"}""")
-        statuses.set((noAuth, badAuth))
+        val getStatus = cli.rawMcpRequest("GET", cli.mcpAuth)
+        val deleteStatus = cli.rawMcpRequest("DELETE", cli.mcpAuth)
+        statuses.set((noAuth, badAuth, getStatus, deleteStatus))
         cli.nextPrompt()
         cli.answer("ok")
       ,
     )
     completion(h, List(Msg.User("hi")))
-    assertEquals(statuses.get(), (401, 401))
+    assertEquals(statuses.get(), (401, 401, 405, 200))
+
+  test("concurrent MCP tool calls are served one by one without losing either result"):
+    val r1 = AtomicReference[ujson.Value]()
+    val r2 = AtomicReference[ujson.Value]()
+    val h = Harness(
+      spec,
+      cli =>
+        cli.handshake()
+        assertEquals(cli.nextPrompt(), "both")
+        val t1 = Thread(() => r1.set(cli.mcpCall("1 + 1")))
+        val t2 = Thread(() => r2.set(cli.mcpCall("2 + 2")))
+        t1.start()
+        t2.start()
+        t1.join(5000)
+        t2.join(5000)
+        assert(!t1.isAlive && !t2.isAlive, "both concurrent MCP calls should finish")
+        cli.answer("done")
+      ,
+    )
+    val first = List(Msg.User("both"))
+    val call1 = completion(h, first)
+    val code1 = ujson.read(call1.toolCalls.head.arguments)("code").str
+    val out1 = if code1 == "1 + 1" then "2" else "4"
+    val step2 = first :+ assistant(call1) :+
+      Msg.ToolResults(List(ToolResult(call1.toolCalls.head.id, out1, isError = false)))
+    val call2 = completion(h, step2)
+    val code2 = ujson.read(call2.toolCalls.head.arguments)("code").str
+    val out2 = if code2 == "1 + 1" then "2" else "4"
+    val step3 = step2 :+ assistant(call2) :+
+      Msg.ToolResults(List(ToolResult(call2.toolCalls.head.id, out2, isError = false)))
+    assertEquals(completion(h, step3).text, "done")
+    assertEquals(Set(code1, code2), Set("1 + 1", "2 + 2"))
+    assertEquals(r1.get()("content")(0)("text").str, "2")
+    assertEquals(r2.get()("content")(0)("text").str, "4")
+    assertEquals(h.launches.size, 1)
 
   test("thinking streams to the sink and stays out of the answer"):
     val h = Harness(spec, cli => { cli.handshake(); cli.nextPrompt(); cli.answer("ten", thinking = "Count primes.") })

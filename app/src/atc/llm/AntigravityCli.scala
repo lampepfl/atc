@@ -19,7 +19,7 @@ import java.util.concurrent.{
   TimeUnit,
   TimeoutException,
 }
-import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
+import java.util.concurrent.atomic.{AtomicInteger, AtomicLong, AtomicReference}
 import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
 import scala.util.control.NonFatal
@@ -314,22 +314,31 @@ private[atc] object AntigravityCli:
     val diagnostics: () => String,
   )
 
-  /** Start an ACP client over `process`. When `tools` is non-empty and `startMcp` is true, starts
-    * an in-process loopback HTTP MCP server offering `tools`. */
+  /** Start an ACP client over `process`. When `tools` is non-empty, starts an in-process
+    * loopback HTTP MCP server offering `tools`. */
   def start(
     process: Process,
     tools: List[ToolSpec],
     allowWebSearch: Boolean,
-    startMcp: Boolean = true,
   ): AntigravityCli =
-    var cliRef: Option[AntigravityCli] = None
+    val cliRef = AtomicReference[AntigravityCli]()
     val server =
-      if tools.nonEmpty && startMcp then
-        Some(McpServer.start(tools, call => cliRef.get.enqueueToolCall(call)))
+      if tools.nonEmpty then
+        try Some(McpServer.create(tools, call => cliRef.get().nn.enqueueToolCall(call)))
+        catch
+          case e =>
+            process.stop()
+            throw e
       else None
     val cli = new AntigravityCli(process, allowWebSearch, server)
-    cliRef = Some(cli)
-    cli.begin()
+    cliRef.set(cli)
+    try
+      server.foreach(_.start())
+      cli.begin()
+    catch
+      case e =>
+        cli.close()
+        throw e
     cli
 
   /** Environment variables that would replace the user's Antigravity plan or leak parent CLI settings. */
@@ -403,6 +412,8 @@ private[atc] object AntigravityCli:
     executor: java.util.concurrent.ExecutorService,
     val endpoint: McpEndpoint,
   ):
+    def start(): Unit = server.start()
+
     def close(): Unit =
       try server.stop(0)
       catch case NonFatal(_) => ()
@@ -413,19 +424,19 @@ private[atc] object AntigravityCli:
     private val Random = SecureRandom()
     private val CallSeq = AtomicLong()
 
-    def start(tools: List[ToolSpec], onCall: ToolCall => CompletableFuture[ToolResult]): McpServer =
+    def create(tools: List[ToolSpec], onCall: ToolCall => CompletableFuture[ToolResult]): McpServer =
       val bytes = new Array[Byte](32)
       Random.nextBytes(bytes)
       val token = Base64.getUrlEncoder.nn.withoutPadding().nn.encodeToString(bytes).nn
       val expectedAuth = s"Bearer $token".getBytes(UTF_8)
-      val server = HttpServer.create(InetSocketAddress(InetAddress.getLoopbackAddress, 0), 0).nn
+      val ipv4Loopback = InetAddress.getByAddress(Array[Byte](127, 0, 0, 1)).nn
+      val server = HttpServer.create(InetSocketAddress(ipv4Loopback, 0), 0).nn
       val executor = Executors.newCachedThreadPool(Threads.daemon("atc-antigravity-mcp")(_)).nn
       server.setExecutor(executor)
       server.createContext(
         "/mcp",
         (exchange: HttpExchange) => handle(exchange, expectedAuth, tools, onCall),
       )
-      server.start()
       val port = server.getAddress.nn.getPort
       new McpServer(server, executor, McpEndpoint(s"http://127.0.0.1:$port/mcp", token))
 
