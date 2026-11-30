@@ -140,8 +140,9 @@ final class AntigravityModel(
             Some(Completion(text.toString, List(call), native, TokenUsage(), "tool_use", CompletionStop.Complete))
         case AntigravityCli.Event.TurnFinished(stop, usage) =>
           result = Some(Completion(text.toString, Nil, native, usage, stop, CompletionStop.fromReason(stop)))
-        case AntigravityCli.Event.TurnError(_, message) =>
-          throw IOException(s"Antigravity: $message")
+        case AntigravityCli.Event.TurnError(code, message) =>
+          if AntigravityCli.isAuthError(code, message) then throw IOException(AntigravityCli.AuthErrorMessage)
+          else throw IOException(s"Antigravity: $message")
     val done = result.get
     Debug.log(s"$ref: stop=${done.stopReason} calls=${done.toolCalls.size} thinking chars=$thought")
     done

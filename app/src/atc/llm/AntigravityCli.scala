@@ -576,8 +576,10 @@ private[atc] object AntigravityCli:
         out.write(body)
         out.flush()
 
-  private def isAuthError(e: RpcError): Boolean =
-    e.code == -32000 || e.reason.toLowerCase(java.util.Locale.ROOT).contains("authentication required")
+  private[atc] def isAuthError(code: Int, reason: String): Boolean =
+    code == -32000 || reason.toLowerCase(java.util.Locale.ROOT).contains("authentication required")
+
+  private def isAuthError(e: RpcError): Boolean = isAuthError(e.code, e.reason)
 
   /** `input` is the whole prompt (non-cached + cache reads + cache writes), matching ATC's accounting. */
   private[atc] def usageOf(u: ujson.Value): TokenUsage =

@@ -847,6 +847,19 @@ class AntigravitySuite extends munit.FunSuite:
     assert(error.getMessage.contains("agy"), error.getMessage)
     assert(error.getMessage.contains("agy acp --login"), error.getMessage)
 
+  test("unauthenticated session/prompt tells the user how to sign in to Antigravity"):
+    val h = Harness(
+      spec,
+      cli =>
+        cli.handshake()
+        cli.nextPrompt()
+        cli.failPrompt(-32000, "Authentication required")
+      ,
+    )
+    val error = intercept[IOException](h.model.complete("system", List(Msg.User("hi")), tools, quiet, () => false))
+    assertEquals(error.getMessage, AntigravityCli.AuthErrorMessage)
+    assert(h.launches.peek().nn.stopped.get())
+
   test("token usage includes cached read and write tokens in input"):
     assertEquals(AntigravityCli.usageOf(DefaultUsage), TokenUsage(17, 4, 5))
 
