@@ -1,7 +1,7 @@
 package atc
 
 import atc.config.*
-import atc.perms.{Access, Decision, GlobMatcher, Mode, Policy}
+import atc.perms.{Access, Decision, EnvironmentRule, GlobMatcher, Mode, Policy}
 
 import java.nio.charset.CharacterCodingException
 import java.nio.file.{Files, Path}
@@ -56,8 +56,8 @@ class ConfigSuite extends munit.FunSuite:
     assertEquals(c.executionTimeoutMs, Some(300000L))
     assertEquals(c.maxToolCalls, 200)
     assertEquals(c.maxToolOutputChars, 40000)
-    assert(c.files.isEmpty && c.commands.isEmpty && c.hosts.isEmpty)
-    assert(c.denyCommands.isEmpty && c.denyHosts.isEmpty)
+    assert(c.files.isEmpty && c.commands.isEmpty && c.hosts.isEmpty && c.env.isEmpty)
+    assert(c.denyCommands.isEmpty && c.denyHosts.isEmpty && c.denyEnv.isEmpty)
     assertEquals(c.respectGitignore, true)
 
   test("the starting global config protects the usual secrets and its own directory"):
@@ -100,6 +100,32 @@ class ConfigSuite extends munit.FunSuite:
           denied.exists(GlobMatcher.matchesCommand(command, _)),
           s"the starting denyCommands must refuse shell invocation `$command`: ${denied.mkString(", ")}",
         )
+
+  test("the starting global config denies dangerous environment overrides"):
+    val denied = upickle.default.read[Config](ujson.read(Config.globalTemplate)).denyEnv
+    for
+      name <- List(
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "PATH",
+        "BASH_ENV",
+        "ENV",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_SSH_COMMAND",
+        "GIT_EXEC_PATH",
+        "GIT_EXTERNAL_DIFF",
+        "JAVA_TOOL_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "_JAVA_OPTIONS",
+        "NODE_OPTIONS",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+      )
+    do
+      assert(denied.exists(EnvironmentRule.matchesName(name, _)), s"starter global config must deny $name overrides")
+    assert(!denied.exists(EnvironmentRule.matchesName("APP_MODE", _)))
 
   test("a provider may list no models: an endpoint whose models are listed or filled in later"):
     val json = """{ "providers": { "openrouter": { "api": "openai", "url": "https://openrouter.ai/api/v1" } } }"""
@@ -225,7 +251,19 @@ class ConfigSuite extends munit.FunSuite:
       val e = intercept[IllegalArgumentException](load(cfg))
       assert(e.getMessage.nn.startsWith(s"Invalid config $cfg: "), e.getMessage)
       e.getMessage.nn
-    for key <- List("files", "denyCommands", "commands", "providers", "notifications", "safeMode", "maxToolCalls") do
+    for
+      key <- List(
+        "files",
+        "denyCommands",
+        "denyEnv",
+        "commands",
+        "env",
+        "providers",
+        "notifications",
+        "safeMode",
+        "maxToolCalls"
+      )
+    do
       val message = rejected(s"""{ "$key": null }""")
       assert(message.endsWith(s": $key must not be null"), message)
     def model(settings: String) = s"""{ "providers": { "p": { "api": "echo", "models": { "m": $settings } } } }"""
@@ -296,6 +334,7 @@ class ConfigSuite extends munit.FunSuite:
       rejected("""{ "hosts": ["a.example", 2130706433] }""").endsWith("hosts[1] must be a string (was 2130706433)")
     )
     assert(rejected("""{ "commands": [7] }""").endsWith("commands[0] must be a string (was 7)"))
+    assert(rejected("""{ "denyEnv": [7] }""").endsWith("denyEnv[0] must be a string (was 7)"))
     assert(rejected("""{ "maxToolCalls": "7" }""").endsWith("maxToolCalls must be a number (was \"7\")"))
     assert(rejected("""{ "autoCompactThreshold": "0.5" }""").contains("autoCompactThreshold must be a number"))
     assert(rejected(model("""{ "maxTokens": "4096" }""")).contains("providers.p.models.m.maxTokens must be a number"))
@@ -304,6 +343,17 @@ class ConfigSuite extends munit.FunSuite:
     val settings = load(ok).settings.providers("p").models("m")
     assertEquals(settings.contextWindow.map(_.toInt), Some(256000))
     assertEquals(settings.temperature, Some(1.0))
+
+  test("malformed env and denyEnv rules are rejected"):
+    assert(loadError("""{ "env": { "APP_LOCKED": null } }""").contains("use denyEnv"))
+    assert(loadError("""{ "env": { "APP_LOCKED": [] } }""").contains("use denyEnv"))
+    assert(loadError("""{ "env": { "1BAD": "x" } }""").contains("invalid environment variable name pattern"))
+    assert(loadError("""{ "env": { "A-B": "x" } }""").contains("invalid environment variable name pattern"))
+    assert(loadError("""{ "env": { "FOO": 123 } }""").contains("expected a string or non-empty array of strings"))
+    assert(loadError("""{ "env": { "FOO": ["ok", 1] } }""").contains("value patterns must be strings"))
+    assert(loadError("""{ "env": { "FOO": "a\u0000b" } }""").contains("may not contain NUL"))
+    assert(loadError("""{ "denyEnv": ["LD_PRELOAD=*"] }""").contains("invalid environment variable name pattern"))
+    assert(loadError("""{ "denyEnv": [""] }""").contains("invalid environment variable name pattern"))
 
   test("a files entry with an unknown access level or an unusable pattern is rejected while loading"):
     val access = loadError("""{ "files": [ { "path": ".", "access": "rw2" } ] }""")
@@ -509,7 +559,8 @@ class ConfigSuite extends munit.FunSuite:
   test("the settings the starting config shows are the code defaults"):
     val start = ConfigLayer.bundled.config
     assertEquals(start.mode, Some(Mode.Full.label), "the mode an unset one stands for")
-    val shown = start.copy(providers = Map.empty, files = Nil, denyCommands = Nil, denyHosts = Nil, mode = None)
+    val shown =
+      start.copy(providers = Map.empty, files = Nil, denyCommands = Nil, denyHosts = Nil, denyEnv = Nil, mode = None)
     assertEquals(shown, Config())
 
   // ── editing a config in place (`/model` remembers the choice) ───

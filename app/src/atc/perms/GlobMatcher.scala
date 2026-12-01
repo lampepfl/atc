@@ -139,9 +139,13 @@ object GlobMatcher:
   def startsWithAssignment(value: String): Boolean =
     assignmentEnd(value.trim, allowWildcardName = true).isDefined
 
-  private[perms] def leadingAssignment(value: String): Option[String] =
+  private[atc] def leadingAssignment(value: String): Option[String] =
     val trimmed = value.trim
     assignmentEnd(trimmed, allowWildcardName = true).map(trimmed.substring(0, _))
+
+  private[atc] def leadingAssignmentName(value: String): Option[String] =
+    val trimmed = value.trim
+    assignmentEnd(trimmed, allowWildcardName = true).map(_ => trimmed.substring(0, trimmed.indexOf('=')))
 
   /** Where a leading `NAME=value` word ends (at the space after it, or the end): the
     * value as `CommandLine.assignment` renders it, plain or in `"..."` with `\` escapes.

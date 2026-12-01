@@ -93,7 +93,7 @@ final case class ExecRequest(
       (environment ++ commands.flatMap(GlobMatcher.leadingAssignment)).distinct.map("env override" -> _) ++
       Option.when(commands.exists(_.contains('*')))("note" ->
         "* matches any arguments; for an interpreter, any code") ++
-      Option.when(commands.exists(GlobMatcher.startsWithAssignment))(
+      Option.when(environment.nonEmpty || commands.exists(GlobMatcher.startsWithAssignment))(
         "note" ->
           "NAME=value sets a variable for the command; PATH, LD_PRELOAD or GIT_CONFIG_* can make it run other code"
       )

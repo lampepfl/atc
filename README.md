@@ -444,14 +444,18 @@ working directory, or the project root in a project config), an `access` level (
 matched path and its entire subtree; effective access is the strictest matching ceiling,
 and unmatched paths receive no access. `commands` matches full command lines (`"git status"`
 also allows `git status --short`; `*` is a wildcard), and `hosts` matches hostnames by
-glob. `denyCommands` and `denyHosts` use the same syntax and override all allow rules,
-session grants, and open scopes. Because pre-approved commands execute with your OS
+glob. `denyCommands`, `denyHosts`, and `denyEnv` override all allow rules, session grants,
+and open scopes. Because pre-approved commands execute with your OS
 privileges outside file rules, allow specific subcommands rather than wildcards like
 `git *`, and inspect their options: `git diff` and `git blame` can read arbitrary files,
-and `git log --output` can write them. Environment variables set via `withEnv` are
-authorized separately as `NAME=value command` (`"RUST_LOG=*"` permits any `RUST_LOG` value
-on already permitted commands); treat `PATH`, `LD_PRELOAD`, and `GIT_CONFIG_*` with the
-same caution as arbitrary code execution. Pattern semantics and Windows details are
+and `git log --output` can write them. Child environment overrides passed via
+`ExecOptions(env = ...)` or `withEnv` are governed by `env` (variable-name glob to
+allowed value glob(s)) and `denyEnv` (variable-name globs that can never be overridden;
+the global template blocks `LD_*`, `DYLD_*`, `PATH`, `BASH_ENV`, `GIT_CONFIG*`,
+`JAVA_TOOL_OPTIONS`, `NODE_OPTIONS`, `PYTHONPATH`, etc.). Unmatched overrides are
+authorized separately as `NAME=value command` (`"RUST_LOG=*"` permits any `RUST_LOG`
+value on already permitted commands); treat `PATH`, `LD_PRELOAD`, and `GIT_CONFIG_*` with
+the same caution as arbitrary code execution. Pattern semantics and Windows details are
 documented in
 [doc/development.md](doc/development.md#file-rules-and-command-patterns).
 
@@ -473,8 +477,8 @@ your configured permission policy.
 - **Typed confidentiality.** `Classified` values can be processed inside read-only
   computations without exposing their contents, and failures inside classified
   computations are contained rather than leaking as observable exceptions.
-- **Deny precedence.** `denyCommands` and `denyHosts` override every allow rule, session
-  grant, open scope, and `--approve-all`.
+- **Deny precedence.** `denyCommands`, `denyHosts`, and `denyEnv` override every allow rule,
+  session grant, open scope, and `--approve-all`.
 
 ### Assumptions and limits
 
@@ -510,16 +514,21 @@ your configured permission policy.
 ### Permission configuration
 
 Pass child-only overrides with `exec(command, args, ExecOptions(env = Map("APP_ROOT" -> "./build")))`.
-The `env` config also applies to `withEnv` and `spawn`:
+`env` and `denyEnv` also apply to `withEnv` and `spawn`:
 
 ```json
-{ "env": { "APP_*": ["/nix/store/*", "./*"], "APP_LOCKED": null, "APP_MODE": "debug" } }
+{
+  "env": { "APP_DIR_*": ["/nix/store/*", "./*"], "APP_MODE": "debug" },
+  "denyEnv": ["APP_LOCKED", "LD_*"]
+}
 ```
 
-`*` matches any sequence of characters. A string is a single pattern; `null` (or `[]`) forbids
-an override without changing the inherited value, even if another rule would approve it.
-A matching value pattern preapproves the override. Project approvals require project trust.
-Unmatched overrides still need `NAME=value command` permission, and the command itself always needs permission.
+`*` matches any sequence of characters. Each `env` entry is a string or non-empty array of
+value patterns; matching rules pre-approve the override across active layers (project `env`
+rules require project trust). `denyEnv` unconditionally forbids overriding matching variables
+without changing inherited values, even if `env`, `commands`, or a prompt would allow them.
+Unmatched overrides still need `NAME=value command` permission (via
+`requestExec(commands, reason, env = ...)`), and the command itself always needs permission.
 
 - Apply least privilege, and start in the most restrictive mode that fits your task
   (`readonly`, then `local`, then `full` when network access is required).
@@ -527,7 +536,7 @@ Unmatched overrides still need `NAME=value command` permission, and the command 
 - Keep configurations concise and auditable; prefer targeted rules over broad wildcards.
 - Keep credentials `classified`, keep `.atc` inaccessible to the agent (both templates do
   this), and leave `safeMode` enabled.
-- Use `denyCommands` and `denyHosts` to block sensitive operations unconditionally.
+- Use `denyCommands`, `denyHosts`, and `denyEnv` to block sensitive operations unconditionally.
 - For risky operations, prefer one-time grants over standing session grants. Reserve
   `--approve-all` for isolated sandboxes and CI environments.
 

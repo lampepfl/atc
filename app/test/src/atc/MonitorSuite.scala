@@ -4,7 +4,7 @@ import atc.host.Host
 import atc.perms.*
 import atc.sandbox.{ExecutionResult, ReplSession}
 
-import java.nio.file.{Files, StandardCopyOption}
+import java.nio.file.{AtomicMoveNotSupportedException, Files, StandardCopyOption}
 
 /** Monitors at run time, through a real REPL: their schedule, what reaches the agent and the
   * user, their failures, their permissions and their end. What their callback may capture is
@@ -68,7 +68,10 @@ class MonitorSuite extends munit.FunSuite, ReplAssertions:
     // Publish complete versions so a monitor cannot read between truncation and writing.
     def publish(content: String): Unit =
       val staged = env.file("notes.next", content)
-      Files.move(staged, notes, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+      try Files.move(staged, notes, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+      catch
+        case _: AtomicMoveNotSupportedException =>
+          Files.move(staged, notes, StandardCopyOption.REPLACE_EXISTING)
       ()
     assertOk(run(
       """addMonitor("notes", Schedule(everyMs = 1000)) { () =>

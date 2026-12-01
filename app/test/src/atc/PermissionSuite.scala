@@ -397,9 +397,16 @@ class PermissionSuite extends munit.FunSuite:
   test("per-command environment overrides respect config patterns and hard denials"):
     val dir = TestEnv.tempDir("env-config")
     val global = dir.resolve("config.json").nn
-    Files.writeString(global, """{"env":{"APP_*":["/nix/store/*","./*"],"APP_LOCKED":null,"EXACT":"debug"}}""")
-    val rules = atc.config.Config.load(dir, None, global).environmentRules
-    val env = TestEnv(commands = List(valuePattern, "APP_LOCKED=*"), environmentRules = rules)
+    Files.writeString(
+      global,
+      """{"env":{"APP_*":["/nix/store/*","./*"],"EXACT":"debug"},"denyEnv":["APP_LOCKED"]}"""
+    )
+    val loaded = atc.config.Config.load(dir, None, global)
+    val env = TestEnv(
+      commands = List(valuePattern, "APP_LOCKED=*"),
+      environmentRules = loaded.environmentRules,
+      denyEnv = loaded.settings.denyEnv,
+    )
     import env.given
     def show(name: String, value: String)(using Exec): String =
       env.host.exec(fixture("value", name), Nil, ExecOptions(env = Map(name -> value))).stdout.trim
@@ -419,6 +426,15 @@ class PermissionSuite extends munit.FunSuite:
       "forbidden value",
       env = Map("APP_LOCKED" -> "./local")
     ) { fail("must not run") })
+    // 2-arg requestExec must also refuse denyEnv variables (and wildcards covering them) before prompting.
+    intercept[SecurityException](env.host.requestExec(
+      Set(s"APP_LOCKED=./local ${stageLine(fixture("value", "APP_LOCKED"))}"),
+      "forbidden via 2-arg"
+    ) { fail("must not run") })
+    intercept[SecurityException](env.host.requestExec(
+      Set(s"*=./local ${stageLine(fixture("value", "APP_LOCKED"))}"),
+      "wildcard covering denyEnv"
+    ) { fail("must not run") })
     assertEquals(env.requests.size, 1)
     intercept[SecurityException](show("APP_LOCKED", "./local"))
     intercept[SecurityException](show("UNLISTED", "debug"))
@@ -426,6 +442,94 @@ class PermissionSuite extends munit.FunSuite:
     intercept[SecurityException](env.host.withEnv(Map("APP_LOCKED" -> "./local")) {
       env.host.exec(fixture("value", "APP_LOCKED"))
     })
+
+  test("requestExec with env ignores blank stages so no command-less override grant is created"):
+    val showA = fixture("value", "LEVEL")
+    val showB = fixture("value", "OTHER")
+    val env = TestEnv(commands = List(stageLine(showB)))
+    import env.given
+    // All-blank stages request nothing and never prompt.
+    env.host.requestExec(List("", "   "), "empty", env = Map("LEVEL" -> "debug")) {
+      intercept[SecurityException](env.host.exec(showB, Nil, ExecOptions(env = Map("LEVEL" -> "debug"))))
+    }
+    assert(env.requests.isEmpty)
+    // Mixing a blank stage with a real command must grant only for the real command, not other permitted commands.
+    env.decisions = List(Decision.AllowOnce)
+    env.host.requestExec(List("", "  ", stageLine(showA)), "debug logs", env = Map("LEVEL" -> "debug")) {
+      assertEquals(env.host.exec(showA, Nil, ExecOptions(env = Map("LEVEL" -> "debug"))).stdout.trim, "debug")
+      intercept[SecurityException](env.host.exec(showB, Nil, ExecOptions(env = Map("LEVEL" -> "debug"))))
+    }
+    assertEquals(env.requests.size, 1)
+    val details = env.requests.head.details
+    assert(!details.exists(_.matches("command \\d+:\\s*")), details)
+    assert(details.exists(row => row.startsWith("command 1:") && row.endsWith(stageLine(showA))), details)
+
+  test("requestExec with pre-approved env still enforces bidirectional denyCommands checks"):
+    val env = TestEnv(
+      commands = Nil,
+      denyCommands = List("APP_MODE=debug git push*"),
+      environmentRules = List(EnvironmentRule("APP_MODE", List("debug"))),
+    )
+    import env.given
+    intercept[SecurityException]:
+      env.host.requestExec(List("git *"), "run git", env = Map("APP_MODE" -> "debug")) { fail("must not run") }
+    assert(env.requests.isEmpty)
+
+  test("prompt and refusal messages list only missing stages and non-pre-approved overrides"):
+    val allowed = fixture("value", "APP_MODE")
+    val blocked = fixture("echo", "ok")
+    val env = TestEnv(
+      commands = List(stageLine(allowed)),
+      environmentRules = List(EnvironmentRule("APP_MODE", List("debug"))),
+    )
+    import env.given
+    // Pipeline where stage 1 and APP_MODE are already permitted: refusal suggests only the missing stage.
+    val denied = intercept[SecurityException]:
+      env.host.exec(s"$allowed | $blocked", Nil, ExecOptions(env = Map("APP_MODE" -> "debug")))
+    assert(
+      denied.getMessage.nn.contains(s"requestExec(Set(${ScalaSource.stringLiteral(stageLine(blocked))}), reason)"),
+      denied.getMessage
+    )
+    assert(!denied.getMessage.nn.contains("env = Map"), denied.getMessage)
+    // Structured requestExec with an already-allowed stage and pre-approved override prompts only for the missing stage.
+    env.decisions = List(Decision.AllowOnce)
+    env.host.requestExec(
+      List(stageLine(allowed), stageLine(blocked)),
+      "run blocked",
+      env = Map("APP_MODE" -> "debug")
+    ) {
+      assertEquals(env.host.exec(blocked, Nil, ExecOptions(env = Map("APP_MODE" -> "debug"))).stdout.trim, "ok")
+    }
+    val details = env.requests.head.details
+    assert(details.exists(row => row.startsWith("command 1:") && row.endsWith(stageLine(blocked))), details)
+    assert(!details.exists(_.contains(stageLine(allowed))), details)
+    assert(!details.exists(_.startsWith("env override:")), details)
+
+  test("unapproved env overrides with literal '*' report config guidance instead of an unusable requestExec"):
+    val show = fixture("value", "PAT")
+    val env = TestEnv(commands = List(stageLine(show)))
+    import env.given
+    val e = intercept[SecurityException](env.host.exec(show, Nil, ExecOptions(env = Map("PAT" -> "a*b"))))
+    assert(e.getMessage.nn.contains("cannot be requested interactively"), e.getMessage)
+    assert(!e.getMessage.nn.contains("requestExec("), e.getMessage)
+    intercept[IllegalArgumentException]:
+      env.host.requestExec(List(stageLine(show)), "star", env = Map("PAT" -> "a*b")) { () }
+
+  test("invalid env variable errors name the caller and EnvironmentRule respects case sensitivity"):
+    val env = TestEnv(commands = List(valuePattern))
+    import env.given
+    assert(
+      intercept[IllegalArgumentException](env.host.exec("echo", Nil, ExecOptions(env = Map("1BAD" -> "x"))))
+        .getMessage.nn.startsWith("exec:")
+    )
+    assert(
+      intercept[IllegalArgumentException](env.host.requestExec(List("echo"), "r", env = Map("1BAD" -> "x")) { () })
+        .getMessage.nn.startsWith("requestExec:")
+    )
+    assert(EnvironmentRule.matchesName("path", "PATH", ignoreCase = true))
+    assert(!EnvironmentRule.matchesName("path", "PATH", ignoreCase = false))
+    assert(EnvironmentRule.matchesName("ld_preload", "LD_*", ignoreCase = true))
+    assert(!EnvironmentRule.matchesName("ld_preload", "LD_*", ignoreCase = false))
 
   test("every command has git refuse a directory that only looks like a bare repository"):
     val env = TestEnv(commands =

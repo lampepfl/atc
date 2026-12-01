@@ -1,39 +1,51 @@
 package atc.perms
 
 import atc.platform.Platform
+
 import java.util.Locale
 
-/** Nonempty patterns preapprove matching values; an empty list overrides any approval. */
+/** A pre-approval rule for child-process environment overrides: any variable whose
+  * name matches `name` (case-insensitive on Windows) may be overridden to any value
+  * matching one of `values` without an additional `NAME=value command` prompt. */
 final case class EnvironmentRule(name: String, values: List[String]):
-  def matches(variable: String): Boolean =
-    def normalize(s: String) = if Platform.isWindows then s.toUpperCase(Locale.ROOT) else s
-    GlobMatcher.matches(normalize(variable), normalize(name))
+  def matches(variable: String): Boolean = EnvironmentRule.matchesName(variable, name)
 
   def allows(value: String): Boolean = values.exists(GlobMatcher.matches(value, _))
 
-  private def describePatterns: String =
+  def describe: String =
     val patterns = values.map(value => ujson.write(ujson.Str(value))).mkString(", ")
     s"$name ($patterns)"
 
 object EnvironmentRule:
-  def describe(rules: List[EnvironmentRule]): List[String] =
-    val (forbidden, grants) = rules.partition(_.values.isEmpty)
-    List(
-      Option.when(grants.nonEmpty)(
-        s"preapproves child environment overrides: ${grants.map(_.describePatterns).distinct.mkString(", ")}"
-      ),
-      Option.when(forbidden.nonEmpty)(
-        s"forbidden child environment overrides: ${forbidden.map(_.name).distinct.mkString(", ")}"
-      ),
-    ).flatten
+  private val NamePatternRe = "[A-Za-z_*][A-Za-z0-9_*]*".r
+
+  /** Whether `variable` matches the variable-name glob `pattern` (case-insensitive on Windows). */
+  def matchesName(variable: String, pattern: String): Boolean =
+    matchesName(variable, pattern, Platform.isWindows)
+
+  private[atc] def matchesName(variable: String, pattern: String, ignoreCase: Boolean): Boolean =
+    def normalize(s: String) = if ignoreCase then s.toUpperCase(Locale.ROOT) else s
+    GlobMatcher.matches(normalize(variable), normalize(pattern))
+
+  /** Validate a variable-name glob pattern (used by `env` keys and `denyEnv` entries). */
+  def validateNamePattern(pattern: String, where: String): String =
+    if !NamePatternRe.matches(pattern) then
+      throw IllegalArgumentException(s"$where: invalid environment variable name pattern '$pattern'")
+    pattern
 
   def parse(name: String, value: ujson.Value): EnvironmentRule =
     def invalid(message: String): Nothing = throw IllegalArgumentException(s"env.$name: $message")
-    if !name.matches("[A-Za-z_*][A-Za-z0-9_*]*") then invalid("invalid environment variable name pattern")
+    validateNamePattern(name, s"env.$name")
     val patterns = value match
-      case ujson.Null => Nil
       case ujson.Str(pattern) => List(pattern)
-      case a: ujson.Arr => a.value.toList.map(_.strOpt.getOrElse(invalid("value patterns must be strings")))
-      case _ => invalid("expected a string, array of strings, or null")
+      case a: ujson.Arr =>
+        val items = a.value.toList.map(_.strOpt.getOrElse(invalid("value patterns must be strings")))
+        if items.isEmpty then
+          invalid("expected a string or non-empty array of strings; use denyEnv to forbid overrides")
+        items
+      case _ => invalid("expected a string or non-empty array of strings; use denyEnv to forbid overrides")
     if patterns.exists(_.contains('\u0000')) then invalid("value patterns may not contain NUL")
     EnvironmentRule(name, patterns)
+
+  def describe(rules: List[EnvironmentRule]): String =
+    rules.map(_.describe).distinct.mkString(", ")

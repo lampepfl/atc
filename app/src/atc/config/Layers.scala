@@ -91,6 +91,9 @@ object ConfigLayer:
       val config = upickle.default.read[Config](json)
       ConfigValidation.requireExact(json, config)
       config.env.foreach((name, value) => atc.perms.EnvironmentRule.parse(name, value))
+      config.denyEnv.zipWithIndex.foreach((pattern, index) =>
+        atc.perms.EnvironmentRule.validateNamePattern(pattern, s"denyEnv[$index]")
+      )
       config
     catch case NonFatal(e) => throw IllegalArgumentException(s"Invalid config $where: ${failure(e, "")}")
 
@@ -121,10 +124,12 @@ final case class LayeredRule(rule: FileRuleConfig, base: Option[Path])
 
 /** The configuration in force: every layer, combined.
   *
-  * The file rules are [[rules]], kept per layer with their anchor; the `files`
-  * field of [[settings]] holds only the granting layers' entries and must not
-  * be used to build the policy. `settings.commands` / `settings.hosts` are the
-  * union over every layer and are what the policy uses.
+  * The file rules are [[rules]], kept per layer with their anchor, and the
+  * environment pre-approvals are [[environmentRules]], kept from every active
+  * layer; the `files` / `env` fields of [[settings]] must not be used to build
+  * the policy. `settings.commands` / `settings.hosts` and `settings.denyCommands`
+  * / `settings.denyHosts` / `settings.denyEnv` are the union over every layer and
+  * are what the policy uses.
   */
 final case class Configuration(
   layers: List[ConfigLayer],
@@ -163,7 +168,7 @@ final case class Configuration(
   def catalog(discover: ModelSpec => List[ModelSpec], store: ModelListStore): ModelCatalog =
     ModelCatalog.from(settings, keys, Some(discover), Some(store))
 
-  /** Keep rules from each layer so an overlapping restriction cannot be replaced. */
+  /** Configured child-process environment override pre-approvals from every active layer. */
   def environmentRules: List[atc.perms.EnvironmentRule] = layers.flatMap: layer =>
     layer.config.env.toList.sortBy(_._1).map((name, value) =>
       atc.perms.EnvironmentRule.parse(name, value)
@@ -175,13 +180,13 @@ final case class Configuration(
 object Configuration:
   /** Settings that are policy: a narrowing layer may only make these stricter,
     * so they are taken from the granting layers and then tightened. Everything
-    * else (models, providers, instructions, and the `commands` / `hosts` lists,
-    * which every layer may add to) merges in layer order. */
+    * else (models, providers, instructions, and the `commands` / `hosts` / `env`
+    * grants, which every trusted layer may add to) merges in layer order. */
   private val PolicyKeys = Set(
     "files",
     "denyCommands",
     "denyHosts",
-    "env",
+    "denyEnv",
     "mode",
     "safeMode",
     "respectGitignore",
@@ -197,9 +202,10 @@ object Configuration:
     *    provider and then per model alias, so a project config can add a model
     *    to a provider the global config defined. A project config may set
     *    nothing else of a provider (see [[requireOwnProviders]]).
-    *  - **`commands` / `hosts`** are the union of every layer's list: a project
-    *    config may pre-approve the commands and hosts its work needs, the way
-    *    it may open its own files. Deny rules restrict all grants.
+    *  - **`commands` / `hosts` / `env`** are additive grants across active
+    *    layers: a trusted project config may pre-approve the commands, hosts,
+    *    and child environment overrides its work needs, the way it may open
+    *    its own files. Deny rules restrict all grants.
     *  - **policy settings** come from the *granting* layers (global, `-c`)
     *    merged the same way, and are then narrowed by the project layer:
     *    limits and the sandbox mode by the stricter value, `safeMode` /
@@ -207,8 +213,9 @@ object Configuration:
     *  - **file rules** from every layer are kept with their anchor: a project
     *    layer's rules grant only inside its own folder, and clamp everywhere
     *    (see [[LayeredRule]] and `Policy.configPerm`).
-    *  - **`denyCommands` / `denyHosts`** are refusals, so every layer's patterns
-    *    apply; a narrowing layer can add to them but never drop one.
+    *  - **`denyCommands` / `denyHosts` / `denyEnv`** are refusals, so every
+    *    layer's patterns apply; a narrowing layer can add to them but never
+    *    drop one.
     *
     * Narrowing is order-independent (every combination is a minimum, a logical
     * `or`, or a union of restrictions), so only the granting layers care about
@@ -280,6 +287,7 @@ object Configuration:
       // Refusals only ever add (the same pattern in two layers is still one rule).
       denyCommands = (base.denyCommands ++ n.denyCommands).distinct,
       denyHosts = (base.denyHosts ++ n.denyHosts).distinct,
+      denyEnv = (base.denyEnv ++ n.denyEnv).distinct,
     )
 
   /** The stricter of two sandbox modes (`readonly` < `local` < `full`); an unset
@@ -290,7 +298,7 @@ object Configuration:
 
   /** List settings extend rather than replace (a later layer can add a deny
     * pattern, and cannot drop one an earlier layer set). */
-  private val ListKeys = Set("files", "commands", "hosts", "denyCommands", "denyHosts")
+  private val ListKeys = Set("files", "commands", "hosts", "denyCommands", "denyHosts", "denyEnv")
 
   /** `over` on top of `base`: list settings are concatenated, `providers` are
     * merged by name (and within one, its `models` by alias, a redefined alias

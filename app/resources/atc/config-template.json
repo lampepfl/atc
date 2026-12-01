@@ -26,6 +26,12 @@
     "sh", "bash", "dash", "ash", "ksh", "ksh93", "mksh", "zsh", "csh", "tcsh", "fish",
     "cmd", "powershell", "pwsh", "wsl", "git-bash"
   ],
+  "denyEnv": [
+    "LD_*", "DYLD_*", "PATH", "BASH_ENV", "ENV",
+    "GIT_CONFIG", "GIT_CONFIG_*", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXEC_PATH", "GIT_EXTERNAL_DIFF",
+    "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS",
+    "NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP"
+  ],
 
   "mode": "full",
   "safeMode": true,

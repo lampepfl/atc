@@ -33,44 +33,47 @@ private[host] trait HostProcesses:
     user: UserIO,
     parent: Exec
   ): T =
-    validateVariables(env)
-    val variables = withVariables(envOf(parent), env).toList.sorted
-    val stages = commands.toList
+    validateVariables(env, "requestExec")
+    val stages = commands.toList.map(_.trim).filter(_.nonEmpty).distinct.sorted
     require(
       !stages.exists(GlobMatcher.startsWithAssignment),
       "Pass environment overrides in env, not in command patterns"
     )
-    checkCommandDenials(commandLines(stages, variables))
-    val requested = variables.filterNot((name, value) => environmentPreapproved(name, value))
+    val variables = withVariables(envOf(parent), env).toList.sorted
+    if !policy.mode.allowsExec then
+      throw SecurityException(s"Access denied: the sandbox is in ${policy.mode.label} mode; commands cannot be run")
+    checkEnvDenials(variables)
+    policy.refuseDeniedCommands(commandLines(stages, variables))
+    val requested = variables.filterNot((name, value) => policy.envPreapproved(name, value))
     require(
       !requested.exists(_._2.contains('*')),
-      "An override containing a literal '*' must be preapproved in env config"
+      "An override containing a literal '*' must be pre-approved in the `env` configuration"
     )
     val scope = policy.requestExec(
       scopeOf(parent),
       commandLines(stages, requested),
       reason,
-      variables.map(CommandLine.assignment),
-      stages
+      requested.map(CommandLine.assignment),
+      stages,
     )
     inScope(scope)(id => op(using ExecImpl(id, envOf(parent))))
 
   /** The block's capability keeps its parent's scope: it grants nothing, since every
     * command it runs is authorized with its variables at use (`authorizeCommands`). */
   def withEnv[T](vars: Map[String, String])(op: Exec ?=> T)(using parent: Exec): T =
-    validateVariables(vars)
+    validateVariables(vars, "withEnv")
     op(using ExecImpl(scopeOf(parent), withVariables(envOf(parent), vars)))
 
-  private def validateVariables(vars: Map[String, String]): Unit =
+  private def validateVariables(vars: Map[String, String], caller: String): Unit =
     for (name, value) <- vars do
       if !CommandLine.isVariableName(name) then
         throw IllegalArgumentException(
-          s"withEnv: ${ScalaSource.stringLiteral(name)} is not a variable name (letters, digits and _, not starting with a digit)"
+          s"$caller: ${ScalaSource.stringLiteral(name)} is not a variable name (letters, digits and _, not starting with a digit)"
         )
-      if value.contains('\u0000') then throw IllegalArgumentException(s"withEnv: the value of $name contains NUL")
+      if value.contains('\u0000') then throw IllegalArgumentException(s"$caller: the value of $name contains NUL")
     if Platform.isWindows then
       vars.keys.groupBy(_.toUpperCase(Locale.ROOT)).values.find(_.sizeIs > 1).foreach: names =>
-        throw IllegalArgumentException(s"withEnv: ${names.toList.sorted.mkString(" and ")} are one variable on Windows")
+        throw IllegalArgumentException(s"$caller: ${names.toList.sorted.mkString(" and ")} are one variable on Windows")
 
   private def envOf(ex: Exec): Map[String, String] = ex match
     case impl: ExecImpl => impl.env
@@ -106,13 +109,14 @@ private[host] trait HostProcesses:
         "exec(command, args, ...): `command` must be one program when args are given; write a pipeline or redirection in the one-line form exec(\"...\")"
       )
 
-  /** Every stage needs command permission. Overrides not preapproved by config also
-    * need `NAME=value stage` permission, checked one assignment at a time. Deny rules
-    * still see every assignment, including the ones preapproved by `env`. */
+  /** Every stage needs command permission. Overrides not pre-approved by `env` config also
+    * need `NAME=value stage` permission, checked one assignment at a time. `denyEnv` and
+    * `denyCommands` still see every override, including ones matching `env`. */
   private def authorizeCommands(pipeline: CommandLine.Pipeline, scope: ScopeId, env: List[(String, String)]): Unit =
     val stages = pipeline.stages.map(_.line)
+    checkEnvDenials(env)
     checkCommandDenials(commandLines(stages, env))
-    val needsApproval = env.filterNot((name, value) => environmentPreapproved(name, value))
+    val needsApproval = env.filterNot((name, value) => policy.envPreapproved(name, value))
     val missing = commandLines(stages, needsApproval).filterNot(policy.commandAllowed(scope, _)).distinct
     if missing.nonEmpty then
       val listed = missing.map(line => s"'$line'").mkString(", ")
@@ -121,37 +125,48 @@ private[host] trait HostProcesses:
         else if missing.lengthIs == 1 then s"command $listed"
         else s"commands $listed"
       val verb = if missing.lengthIs == 1 then "matches" else "match"
+      val missingAssignments = missing.flatMap(GlobMatcher.leadingAssignment).toSet
+      val missingEnv =
+        needsApproval.filter((name, value) => missingAssignments.contains(CommandLine.assignment(name, value)))
+      val missingStages = stages.filter: stage =>
+        missing.contains(stage) ||
+          missingEnv.exists((name, value) => missing.contains(s"${CommandLine.assignment(name, value)} $stage"))
       val variables =
-        if needsApproval.isEmpty then ""
+        if missingEnv.isEmpty then ""
         else " Each environment override not pre-approved by config needs `NAME=value command` permission."
-      val patterns = (if env.isEmpty then missing else stages).map(ScalaSource.stringLiteral).mkString(", ")
-      val overrides = env.map((name, value) =>
-        s"${ScalaSource.stringLiteral(name)} -> ${ScalaSource.stringLiteral(value)}"
-      ).mkString(", ")
-      val request = if env.isEmpty then s"requestExec(Set($patterns), reason)"
-      else
-        s"requestExec(Set($patterns), reason, env = Map($overrides))"
-      throw SecurityException(
-        s"Access denied: $target $verb no permitted pattern.$variables Use $request { ... } to ask the user."
-      )
+      val literalStars = missingEnv.filter(_._2.contains('*')).map(_._1)
+      val guidance =
+        if literalStars.nonEmpty then
+          s"Overrides containing a literal '*' (${literalStars.mkString(", ")}) cannot be requested interactively; " +
+            "pre-approve them in the `env` configuration."
+        else
+          val patterns = missingStages.distinct.map(ScalaSource.stringLiteral).mkString(", ")
+          val request =
+            if missingEnv.isEmpty then s"requestExec(Set($patterns), reason)"
+            else
+              val overrides = missingEnv.map((name, value) =>
+                s"${ScalaSource.stringLiteral(name)} -> ${ScalaSource.stringLiteral(value)}"
+              ).mkString(", ")
+              s"requestExec(Set($patterns), reason, env = Map($overrides))"
+          s"Use $request { ... } to ask the user."
+      throw SecurityException(s"Access denied: $target $verb no permitted pattern.$variables $guidance")
 
   private def commandLines(stages: List[String], vars: List[(String, String)]): List[String] =
     val assignments = vars.map(CommandLine.assignment)
     stages.flatMap(stage => stage :: assignments.map(a => s"$a $stage"))
+
+  private def checkEnvDenials(vars: List[(String, String)]): Unit =
+    for (name, _) <- vars; pattern <- policy.envDenied(name) do
+      throw SecurityException(
+        s"Access denied: overriding environment variable '$name' is refused by the configuration (denyEnv pattern '$pattern'). " +
+          "It cannot be granted; do not retry it or work around it, tell the user instead."
+      )
 
   private def checkCommandDenials(lines: List[String]): Unit =
     for line <- lines; pattern <- policy.commandDenied(line) do
       throw SecurityException(
         s"Access denied: command '$line' is refused by the configuration (denyCommands pattern '$pattern'). It cannot be granted; do not retry it or work around it, tell the user instead."
       )
-
-  private def environmentPreapproved(name: String, value: String): Boolean =
-    val matching = policy.environmentRules.filter(_.matches(name))
-    if matching.exists(_.values.isEmpty) then
-      throw SecurityException(
-        s"Access denied: the env configuration refuses an override of $name. It cannot be granted."
-      )
-    matching.exists(_.allows(value))
 
   private def commandDirectory(path: String, fs: FileSystem): Path =
     val dir = canonical(path)
@@ -194,16 +209,16 @@ private[host] trait HostProcesses:
       if stage.mergeErr then builder.redirectErrorStream(true)
       builder
 
-  private def prepare(command: String, args: Seq[String], options: ExecOptions)(using
+  private def prepare(command: String, args: Seq[String], options: ExecOptions, caller: String)(using
     ex: Exec,
     fs: FileSystem
   ): Prepared =
     val pipeline = withArgs(command, args)
     if options.stdin.nonEmpty && pipeline.stdinFile.isDefined then
       throw IllegalArgumentException(
-        "exec: both ExecOptions(stdin = ...) and '< file' would feed the command; use one of them"
+        s"$caller: both ExecOptions(stdin = ...) and '< file' would feed the command; use one of them"
       )
-    validateVariables(options.env)
+    validateVariables(options.env, caller)
     val env = withVariables(envOf(ex), options.env)
     val variables = env.toList.sorted
     val assignments = variables.map(CommandLine.assignment)
@@ -221,7 +236,7 @@ private[host] trait HostProcesses:
     Prepared(pbs, pipeline.stages.map(_.line), (assignments :+ pipeline.line).mkString(" "))
 
   def exec(command: String, args: Seq[String], options: ExecOptions)(using ex: Exec, fs: FileSystem): ProcessResult =
-    execPrepared(prepare(command, args, options), options)._1
+    execPrepared(prepare(command, args, options, "exec"), options)._1
 
   private def execPrepared(prepared: Prepared, options: ExecOptions): (ProcessResult, String) =
     if options.timeoutMs <= 0 then
@@ -257,7 +272,7 @@ private[host] trait HostProcesses:
 
   def spawn(command: String, options: ExecOptions)(using ex: Exec, fs: FileSystem): Process =
     checkProcessRoom()
-    val prepared = prepare(command, Nil, options)
+    val prepared = prepare(command, Nil, options, "spawn")
     val announced = CountDownLatch(1)
     val port = output
     val started = spawned.synchronized:
@@ -369,7 +384,7 @@ private[host] trait HostProcesses:
 
   def execOutput(command: String, args: Seq[String], options: ExecOptions)(using Exec, FileSystem): String =
     val pipeline = withArgs(command, args)
-    val (result, _) = execPrepared(prepare(command, args, options), options)
+    val (result, _) = execPrepared(prepare(command, args, options, "execOutput"), options)
     if result.exitCode != 0 then
       val error = result.stderr.trim
       val tail = if error.isEmpty then "" else s"; stderr: ${TextFiles.takeRightChars(error, Host.ExecErrorTailChars)}"

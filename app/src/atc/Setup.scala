@@ -20,9 +20,9 @@ object Setup:
     *    the bundled template.
     *  - Unreachable working directory without `.atc/config.json`: offers to initialize
     *    a starter project configuration and applies it immediately.
-    *  - Untrusted project grants (commands, hosts, classified model, web search, or
-    *    key files via [[ProjectTrust]]): prompts to trust, run without those grants,
-    *    or exit. Non-interactive runs omit them unless `--approve-all` is set.
+    *  - Untrusted project grants (commands, hosts, env overrides, classified model,
+    *    web search, or key files via [[ProjectTrust]]): prompts to trust, run without
+    *    those grants, or exit. Non-interactive runs omit them unless `--approve-all` is set.
     *
     * Throws [[App.Exit]] when the user opts to edit the starter config manually or quit. */
   def load(args: Cli.Args, tui: Tui): Configuration =
@@ -105,9 +105,7 @@ object Setup:
           val config = PlatformPath.display(file)
           val state = if pending.changed then "has changed since you trusted it" else "is not one you have trusted"
           // The rows repeat what the repository wrote: show hidden characters as escapes.
-          val details = pending.grants.describe ++
-            Option.when(pending.environmentRemoved)("no longer defines child environment override rules")
-          val rows = details.map(row => "    " + PermissionRequest.visible(row))
+          val rows = pending.grants.describe.map(row => "    " + PermissionRequest.visible(row))
           if !interactive then
             tui.warn(s"$config $state, so this run goes without what it adds (--approve-all takes it):")
             rows.foreach(tui.println)

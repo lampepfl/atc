@@ -46,6 +46,7 @@ final class App(args: Cli.Args, val tui: Tui):
       config.denyCommands,
       config.denyHosts,
       configuration.environmentRules,
+      config.denyEnv,
     )
   policy.mode = args.mode.orElse(config.mode.map(Mode.parse)).getOrElse(Mode.Full)
   models.useMode(policy.mode)
