@@ -45,6 +45,8 @@ class AntigravitySuite extends munit.FunSuite:
     private val toCli = Pipe()
     private val fromCli = Pipe()
     val stopped = AtomicBoolean(false)
+    /** Latches once the host's reader thread observes EOF and runs shutdown diagnostics. */
+    val exited = CountDownLatch(1)
     private val lines = BufferedReader(InputStreamReader(toCli.in, UTF_8))
     val process = AntigravityCli.Process(
       toCli.out,
@@ -54,7 +56,10 @@ class AntigravitySuite extends munit.FunSuite:
         stopped.set(true)
         fromCli.out.close()
       ,
-      () => "fake stderr line",
+      () =>
+        exited.countDown()
+        "fake stderr line"
+      ,
     )
 
     var mcpUrl: Option[String] = None
@@ -369,6 +374,8 @@ class AntigravitySuite extends munit.FunSuite:
     val on = AntigravityCli.agentDefinition("Be helpful.\n---\nMore.", webSearch = true)
     assert(on.contains("tools:\n  - search_web"), on)
     assert(on.endsWith("---\nBe helpful.\n---\nMore.\n"), on)
+    val piped = AntigravityCli.agentDefinition("Header\n  | pipe line\n|second", webSearch = false)
+    assert(piped.endsWith("---\nHeader\n  | pipe line\n|second\n"), piped)
 
   test("the CLI environment strips API key variables so the user's Antigravity plan is used"):
     for name <- List("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "NODE_OPTIONS") do
@@ -626,10 +633,8 @@ class AntigravitySuite extends munit.FunSuite:
     val first = List(Msg.User("hello"))
     val reply = completion(h, first)
     assert(idleExited.await(5, TimeUnit.SECONDS))
-    // Wait until the reader thread observes EOF on the stopped fake CLI.
-    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
-    while !h.launches.peek().nn.stopped.get() && System.nanoTime() < deadline do Thread.sleep(10)
-    Thread.sleep(50)
+    // Wait until the reader thread observes EOF and marks the CLI gone.
+    assert(h.launches.peek().nn.exited.await(5, TimeUnit.SECONDS))
     assertEquals(completion(h, first :+ assistant(reply) :+ Msg.User("again")).text, "second")
     assertEquals(h.launches.size, 2)
     assert(transcript.get().contains("[assistant]\nfirst"), transcript.get())
@@ -733,8 +738,13 @@ class AntigravitySuite extends munit.FunSuite:
 
   test("close unblocks pending requests immediately and rejects later tool calls"):
     val stalled = Pipe()
+    val sent = CountDownLatch(1)
+    val input = new java.io.ByteArrayOutputStream:
+      override def flush(): Unit =
+        super.flush()
+        sent.countDown()
     val process = AntigravityCli.Process(
-      java.io.ByteArrayOutputStream(),
+      input,
       stalled.in,
       "/tmp/fake",
       () => (), // intentionally does not close stdout
@@ -748,7 +758,7 @@ class AntigravitySuite extends munit.FunSuite:
       ()
     )
     caller.start()
-    Thread.sleep(50)
+    assert(sent.await(5, TimeUnit.SECONDS), "initialize() should write its request before close()")
     cli.close()
     caller.join(2000)
     assert(!caller.isAlive, "close() should unblock initialize() even when stdout stays open")
@@ -913,3 +923,152 @@ class AntigravitySuite extends munit.FunSuite:
       val created = ChatModel.create(spec.copy(api = api))
       assert(created.isInstanceOf[AntigravityModel], api)
       created.close()
+
+  test("loopback MCP server rejects unknown tools and methods, handles ping, and validates JSON"):
+    val pingRes = AtomicReference[ujson.Value]()
+    val unknownMethodRes = AtomicReference[ujson.Value]()
+    val unknownToolRes = AtomicReference[ujson.Value]()
+    val nonObjToolRes = AtomicReference[ujson.Value]()
+    val badStatuses = AtomicReference[(Int, Int)]()
+    val h = Harness(
+      spec,
+      cli =>
+        cli.handshake()
+        cli.nextPrompt()
+        pingRes.set(cli.mcpPost("ping", ujson.Obj()))
+        unknownMethodRes.set(cli.mcpPost("resources/list", ujson.Obj()))
+        unknownToolRes.set(cli.mcpPost("tools/call", ujson.Obj("name" -> "run_command", "arguments" -> ujson.Obj())))
+        badStatuses.set((
+          cli.rawMcpPost(cli.mcpAuth, "{not valid json"),
+          cli.rawMcpPost(cli.mcpAuth, "[1, 2, 3]"),
+        ))
+        nonObjToolRes.set(
+          cli.mcpPost("tools/call", ujson.Obj("name" -> "run_scala", "arguments" -> ujson.Str("nope")))("result")
+        )
+        cli.answer("done")
+      ,
+    )
+    val first = List(Msg.User("test"))
+    val call1 = completion(h, first)
+    assertEquals(call1.toolCalls.map(_.name), List("run_scala"))
+    assertEquals(call1.toolCalls.map(_.arguments), List("{}"))
+    val step2 = first :+ assistant(call1) :+
+      Msg.ToolResults(List(ToolResult(call1.toolCalls.head.id, "ok", isError = false)))
+    assertEquals(completion(h, step2).text, "done")
+    assertEquals(pingRes.get()("result"), ujson.Obj())
+    assertEquals(unknownMethodRes.get()("error")("code").num.toInt, -32601)
+    assertEquals(unknownToolRes.get()("result")("isError").bool, true)
+    assert(unknownToolRes.get()("result")("content")(0)("text").str.contains("Unknown tool"), unknownToolRes.get())
+    assertEquals(nonObjToolRes.get()("content")(0)("text").str, "ok")
+    assertEquals(badStatuses.get(), (400, 400))
+
+  test("JSON-RPC responses with explicit null error succeed"):
+    val h = Harness(
+      spec,
+      cli =>
+        val init = cli.read()
+        cli.send(ujson.Obj(
+          "jsonrpc" -> "2.0",
+          "id" -> init("id"),
+          "result" -> ujson.Obj("protocolVersion" -> 1),
+          "error" -> ujson.Null
+        ))
+        val sess = cli.read()
+        cli.send(ujson.Obj("jsonrpc" -> "2.0", "id" -> sess("id"), "result" -> DefaultSession, "error" -> ujson.Null))
+        val setModel = cli.read()
+        cli.send(ujson.Obj(
+          "jsonrpc" -> "2.0",
+          "id" -> setModel("id"),
+          "result" -> ujson.Obj("configOptions" -> configOptionsFor("gemini-4-neon", Some("high"))),
+          "error" -> ujson.Null
+        ))
+        val prompt = cli.read()
+        cli.notifyUpdate(ujson.Obj(
+          "sessionUpdate" -> "agent_message_chunk",
+          "content" -> ujson.Obj("type" -> "text", "text" -> "ok"),
+        ))
+        cli.send(ujson.Obj(
+          "jsonrpc" -> "2.0",
+          "id" -> prompt("id"),
+          "result" -> ujson.Obj("stopReason" -> "end_turn", "usage" -> DefaultUsage),
+          "error" -> ujson.Null
+        ))
+      ,
+    )
+    assertEquals(completion(h, List(Msg.User("hi"))).text, "ok")
+
+  test("listed models sanitize multiline display names and normalize/filter effort levels"):
+    val rawSession = ujson.Obj(
+      "sessionId" -> "sess-1",
+      "configOptions" -> ujson.Arr(
+        ujson.Obj(
+          "id" -> "model",
+          "options" -> ujson.Arr(
+            ujson.Obj("value" -> "gemini-4-neon", "name" -> "  Gemini 4 Neon\nwith extra line  "),
+          ),
+        ),
+      ),
+    )
+    val listed = AntigravityModel.models(
+      spec.copy(alias = "", modelId = ""),
+      rawSession,
+      _ => List("LOW", "turbo-invalid", "minimal", "low", "High"),
+    )
+    assertEquals(listed.map(_.displayName), List(Some("Gemini 4 Neon")))
+    assertEquals(listed.map(_.settings.efforts), List(Some(List("low", "minimal", "high"))))
+
+    val fallback = ujson.Obj(
+      "sessionId" -> "sess-1",
+      "models" -> ujson.Obj(
+        "availableModels" -> ujson.Arr(
+          ujson.Obj("modelId" -> "m1", "name" -> "Line one\nLine two"),
+        ),
+      ),
+    )
+    val fallbackListed = AntigravityModel.models(spec.copy(alias = "", modelId = ""), fallback, _ => Nil)
+    assertEquals(fallbackListed.map(_.displayName), List(Some("Line one")))
+
+  test("continuation requires matching native turn identity and exact tool result count"):
+    val h = Harness(
+      spec,
+      cli =>
+        cli.handshake()
+        cli.nextPrompt()
+        cli.answer("first")
+      ,
+      cli =>
+        cli.handshake()
+        cli.nextPrompt()
+        cli.answer("second")
+      ,
+      cli =>
+        cli.handshake()
+        cli.nextPrompt()
+        // Intentionally aborted when the next completion rejects duplicated tool results and replaces this session.
+        val _ = cli.rawMcpPost(
+          cli.mcpAuth,
+          """{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"run_scala","arguments":{"code":"1 + 1"}}}""",
+        )
+      ,
+      cli =>
+        cli.handshake()
+        cli.nextPrompt()
+        cli.answer("fresh-after-dup")
+      ,
+    )
+    val first = List(Msg.User("hello"))
+    val reply1 = completion(h, first)
+    val foreignNative = reply1.native.map(_.copy(providerKey = "other-provider"))
+    val foreignHistory = first :+ Msg.Assistant(reply1.text, reply1.toolCalls, foreignNative) :+ Msg.User("next")
+    assertEquals(completion(h, foreignHistory).text, "second")
+    assertEquals(h.launches.size, 2)
+
+    val callStart = List(Msg.User("run"))
+    val call1 = completion(h, callStart)
+    val callId = call1.toolCalls.head.id
+    val duplicated = callStart :+ assistant(call1) :+ Msg.ToolResults(List(
+      ToolResult(callId, "2", isError = false),
+      ToolResult(callId, "2", isError = false),
+    ))
+    assertEquals(completion(h, duplicated).text, "fresh-after-dup")
+    assertEquals(h.launches.size, 4)

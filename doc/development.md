@@ -1340,7 +1340,7 @@ do not expand `@path` file mentions, and any `session/request_permission` reques
 is allowed only for ATC's own `mcp_atc_*` tools (and `search_web` when enabled) and rejected
 for everything else.
 
-When tools are offered, `AntigravityCli.McpServer` starts an in-process Streamable HTTP MCP
+When tools are offered, `AntigravityMcp` starts an in-process Streamable HTTP MCP
 server on `127.0.0.1:0` protected by a random 256-bit Bearer token (verified in constant time)
 and registers it in `session/new`'s `mcpServers`, which Antigravity exposes eagerly as
 `mcp_atc_<tool>`. `AntigravityModel` keeps ATC's agent loop in charge the same way
@@ -1350,7 +1350,7 @@ answers it with the sandbox's `ToolResult`. Thinking (`agent_thought_chunk`), an
 (`agent_message_chunk`), web search notes (`search_web` tool calls), and per-turn token usage
 (normalizing `inputTokens + cachedReadTokens + cachedWriteTokens`) stream from ACP notifications
 and `session/prompt` responses. Any history that does not extend the session's last turn
-(replayed through `ClaudeCodeModel.transcript`), or a changed system prompt, tool list, effort
+(replayed through `Providers.transcript`), or a changed system prompt, tool list, effort
 or web search setting, ends the process and starts a new one. One-shot calls run in their own
 process without MCP and choose the model's lowest thinking level when `thinking` is false.
 `listModels` reads `configOptions("model")` from `session/new` (falling back to

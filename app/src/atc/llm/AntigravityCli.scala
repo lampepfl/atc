@@ -3,39 +3,36 @@ package atc.llm
 import atc.{Debug, Main, Threads}
 import atc.platform.WindowsExecutable
 
-import com.sun.net.httpserver.{HttpExchange, HttpServer}
-
 import java.io.{BufferedReader, IOException, InputStream, InputStreamReader, OutputStream}
-import java.net.{InetAddress, InetSocketAddress}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
-import java.security.{MessageDigest, SecureRandom}
-import java.util.Base64
+import java.util.{Comparator, Locale}
 import java.util.concurrent.{
   CompletableFuture,
+  ConcurrentHashMap,
   ExecutionException,
-  Executors,
   LinkedBlockingQueue,
   TimeUnit,
   TimeoutException,
 }
-import java.util.concurrent.atomic.{AtomicInteger, AtomicLong, AtomicReference}
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
+import scala.util.Using
 import scala.util.control.NonFatal
 
 /** One running `agy acp` speaking the Agent Client Protocol (ACP) v1 over stdio JSON-RPC.
   *
   * A reader thread handles JSON-RPC responses and server-to-client permission requests, and
   * queues `session/update` notifications and prompt completions for [[next]]. When tools are
-  * offered, an in-process loopback Streamable HTTP MCP server (`[[AntigravityCli.McpServer]]`)
-  * exposes them to the CLI; each incoming `tools/call` is queued as [[AntigravityCli.Event.ToolCallEvent]]
+  * offered, an in-process loopback Streamable HTTP MCP server ([[AntigravityMcp]]) exposes
+  * them to the CLI; each incoming `tools/call` is queued as [[AntigravityCli.Event.ToolCallEvent]]
   * and its HTTP response waits until [[answer]] supplies the result ATC's sandbox produced. */
 private[atc] final class AntigravityCli private (
   process: AntigravityCli.Process,
   allowedTools: Set[String],
   allowWebSearch: Boolean,
-  mcp: Option[AntigravityCli.McpServer],
+  mcp: Option[AntigravityMcp],
 ):
   import AntigravityCli.*
 
@@ -65,7 +62,7 @@ private[atc] final class AntigravityCli private (
     synchronized(!ended && !gone && !desynced && callIds.forall(pendingCalls.contains))
 
   /** The loopback MCP server endpoint passed to `session/new`, when tools are offered. */
-  def mcpEndpoint: Option[McpEndpoint] = mcp.map(_.endpoint)
+  def mcpEndpoint: Option[AntigravityMcp.Endpoint] = mcp.map(_.endpoint)
 
   /** The isolated workspace directory the CLI runs in, passed as `cwd` to `session/new`. */
   def workspace: String = process.cwd
@@ -139,7 +136,7 @@ private[atc] final class AntigravityCli private (
     val waiting = synchronized(pendingCalls.remove(result.callId))
     waiting.foreach(_.complete(result))
 
-  /** Register an incoming tool call (called by [[McpServer]] or tests) and return the future
+  /** Register an incoming tool call (called by [[AntigravityMcp]] or tests) and return the future
     * that completes once [[answer]] supplies its result. */
   private[atc] def enqueueToolCall(call: ToolCall): CompletableFuture[ToolResult] =
     val future = CompletableFuture[ToolResult]()
@@ -167,19 +164,24 @@ private[atc] final class AntigravityCli private (
 
   def close(): Unit =
     ended = true
+    finish(_ => "Cancelled.")
+    process.stop()
+    mcp.foreach(_.close())
+
+  private def finish(callReason: IOException => String): Unit =
     val (waitingReplies, waitingCalls) = synchronized:
       gone = true
       promptRequest = None
       val rs = replies.values.toList
-      val cs = pendingCalls.values.toList
+      replies.clear()
+      val cs = pendingCalls.toList
       pendingCalls.clear()
       (rs, cs)
     events.put(QueueItem.Ended)
     val err = exited()
+    val reason = callReason(err)
     waitingReplies.foreach(_.completeExceptionally(err))
-    waitingCalls.foreach(_.complete(ToolResult("", "Cancelled.", isError = true)))
-    mcp.foreach(_.close())
-    process.stop()
+    waitingCalls.foreach((id, f) => f.complete(ToolResult(id, reason, isError = true)))
 
   private def request(method: String, params: ujson.Obj): ujson.Value =
     val id = nextId.incrementAndGet()
@@ -193,7 +195,7 @@ private[atc] final class AntigravityCli private (
       catch case _: IOException => throw exited()
       done.get(RequestTimeoutSeconds, TimeUnit.SECONDS)
     catch
-      case e: ExecutionException => throw e.getCause.nn
+      case e: ExecutionException => throw Option(e.getCause).getOrElse(e)
       case _: TimeoutException => throw IOException(s"Antigravity did not answer its $method request")
     finally synchronized(replies.remove(id))
 
@@ -203,28 +205,14 @@ private[atc] final class AntigravityCli private (
 
   private def readAll(): Unit =
     try
-      val in = BufferedReader(InputStreamReader(process.output, UTF_8))
-      Iterator.continually(in.readLine()).takeWhile(_ != null).map(_.nn).filter(_.trim.nonEmpty).foreach: text =>
-        try receive(ujson.read(text))
-        catch case NonFatal(e) => Debug.log(s"antigravity: unreadable message ${text.take(200)}: ${Debug.message(e)}")
+      Using.resource(BufferedReader(InputStreamReader(process.output, UTF_8))): in =>
+        Iterator.continually(in.readLine()).takeWhile(_ != null).map(_.nn).filter(_.trim.nonEmpty).foreach: text =>
+          try receive(ujson.read(text))
+          catch case NonFatal(e) => Debug.log(s"antigravity: unreadable message ${text.take(200)}: ${Debug.message(e)}")
     catch case NonFatal(e) => if !ended then Debug.log(s"antigravity: reading failed: ${Debug.message(e)}")
-    finally
-      val (waitingReplies, waitingCalls) = synchronized:
-        gone = true
-        promptRequest = None
-        val rs = replies.values.toList
-        val cs = pendingCalls.values.toList
-        pendingCalls.clear()
-        (rs, cs)
-      events.put(QueueItem.Ended)
-      val err = exited()
-      waitingReplies.foreach(_.completeExceptionally(err))
-      waitingCalls.foreach(_.complete(ToolResult("", err.getMessage.nn, isError = true)))
+    finally finish(err => Option(err.getMessage).getOrElse("Antigravity exited"))
 
-  private def receive(message: ujson.Value): Unit =
-    val obj = message.objOpt match
-      case Some(o) => o
-      case None => return
+  private def receive(message: ujson.Value): Unit = message.objOpt.foreach: obj =>
     val method = obj.get("method").flatMap(_.strOpt)
     val id = obj.get("id").filterNot(_.isNull)
     (method, id) match
@@ -235,7 +223,10 @@ private[atc] final class AntigravityCli private (
           update <- params.get("update")
         do events.put(QueueItem.Item(Event.Update(update)))
       case (None, Some(respId)) =>
-        respId.numOpt.map(_.toInt).foreach(handleResponse(_, obj))
+        respId.numOpt
+          .filter(n => n.isWhole && n >= Int.MinValue && n <= Int.MaxValue)
+          .map(_.toInt)
+          .foreach(handleResponse(_, obj))
       case _ => ()
 
   private def handleResponse(id: Int, obj: collection.Map[String, ujson.Value]): Unit =
@@ -245,44 +236,45 @@ private[atc] final class AntigravityCli private (
         val orphaned =
           if pendingCalls.nonEmpty then
             desynced = true
-            val calls = pendingCalls.values.toList
+            val calls = pendingCalls.toList
             pendingCalls.clear()
             calls
           else Nil
         (true, orphaned)
       else (false, Nil)
     if orphanedCalls.nonEmpty then
-      orphanedCalls.foreach(
-        _.complete(ToolResult("", "Antigravity ended the turn before the tool result arrived.", isError = true))
-      )
+      orphanedCalls.foreach: (callId, future) =>
+        future.complete(ToolResult(
+          callId,
+          "Antigravity ended the turn before the tool result arrived.",
+          isError = true,
+        ))
+    val result = obj.get("result").filterNot(_.isNull).getOrElse(ujson.Obj())
     if isPrompt then
-      obj.get("error") match
-        case Some(err) =>
-          val code = err.objOpt.flatMap(_.get("code")).flatMap(_.numOpt).map(_.toInt).getOrElse(-1)
-          val msg = string(err, "message").getOrElse("the request failed")
-          events.put(QueueItem.Item(Event.TurnError(code, msg)))
+      parseError(obj, "the request failed") match
+        case Some((code, msg)) => events.put(QueueItem.Item(Event.TurnError(code, msg)))
         case None =>
-          val result = obj.getOrElse("result", ujson.Obj())
-          val stop = string(result, "stopReason").getOrElse("end_turn")
-          val usage = result.objOpt.flatMap(_.get("usage")).map(usageOf).getOrElse(TokenUsage())
+          val stop = SdkJson.strField(result, "stopReason").getOrElse("end_turn")
+          val usage = SdkJson.field(result, "usage").map(usageOf).getOrElse(TokenUsage())
           events.put(QueueItem.Item(Event.TurnFinished(stop, usage)))
     else
-      val waiting = synchronized(replies.get(id))
-      waiting.foreach: done =>
-        obj.get("error") match
-          case Some(err) =>
-            val code = err.objOpt.flatMap(_.get("code")).flatMap(_.numOpt).map(_.toInt).getOrElse(-1)
-            val msg = string(err, "message").getOrElse("request failed")
-            done.completeExceptionally(RpcError(code, msg))
-          case None =>
-            done.complete(obj.getOrElse("result", ujson.Obj()))
+      synchronized(replies.get(id)).foreach: done =>
+        parseError(obj, "request failed") match
+          case Some((code, msg)) => done.completeExceptionally(RpcError(code, msg))
+          case None => done.complete(result)
+
+  private def parseError(obj: collection.Map[String, ujson.Value], fallback: String): Option[(Int, String)] =
+    obj.get("error").filterNot(_.isNull).map: err =>
+      val code = SdkJson.numField(err, "code").map(_.toInt).getOrElse(-1)
+      val msg = SdkJson.strField(err, "message").getOrElse(fallback)
+      (code, msg)
 
   /** Handle server-to-client JSON-RPC requests. Only `session/request_permission` is handled:
     * ATC's offered MCP tools (and `search_web` when enabled) are allowed once; every other tool is denied. */
   private def handleServerRequest(id: ujson.Value, method: String, params: ujson.Value): Unit = method match
     case "session/request_permission" =>
-      val toolName = params.objOpt.flatMap(_.get("toolCall")).flatMap(string(_, "name")).getOrElse("")
-      val options = params.objOpt.flatMap(_.get("options")).flatMap(_.arrOpt).toList.flatten
+      val toolName = SdkJson.field(params, "toolCall").flatMap(SdkJson.strField(_, "name")).getOrElse("")
+      val options = SdkJson.arrField(params, "options").getOrElse(Nil)
       val permitted = allowedTools.contains(toolName) || (allowWebSearch && toolName == WebSearchTool)
       val chosen =
         if permitted then findOption(options, "allow_once", None)
@@ -303,9 +295,11 @@ private[atc] final class AntigravityCli private (
     preferredKind: String,
     fallbackPrefix: Option[String],
   ): Option[String] =
-    options.find(o => string(o, "kind").contains(preferredKind))
-      .orElse(fallbackPrefix.flatMap(prefix => options.find(o => string(o, "kind").exists(_.startsWith(prefix)))))
-      .flatMap(string(_, "optionId"))
+    options.find(o => SdkJson.strField(o, "kind").contains(preferredKind))
+      .orElse(fallbackPrefix.flatMap(prefix =>
+        options.find(o => SdkJson.strField(o, "kind").exists(_.startsWith(prefix)))
+      ))
+      .flatMap(SdkJson.strField(_, "optionId"))
 
 private[atc] object AntigravityCli:
   /** The MCP server name; Antigravity names its eagerly registered tools `mcp_<server>_<tool>`. */
@@ -313,7 +307,6 @@ private[atc] object AntigravityCli:
   val ToolPrefix = s"mcp_${Server}_"
   val WebSearchTool = "search_web"
   val AgentName = "atc"
-  private val McpVersion = "2025-11-25"
   private val RequestTimeoutSeconds = 60L
 
   val AuthErrorMessage: String =
@@ -328,9 +321,6 @@ private[atc] object AntigravityCli:
 
   /** JSON-RPC error returned by `agy acp`. */
   final class RpcError(val code: Int, val reason: String) extends IOException(s"Antigravity: $reason")
-
-  /** Connection details of the in-process loopback MCP server. */
-  final case class McpEndpoint(url: String, token: String)
 
   /** Configuration passed to a process launcher. */
   final case class LaunchSpec(
@@ -358,22 +348,21 @@ private[atc] object AntigravityCli:
     val cliRef = AtomicReference[AntigravityCli]()
     val server =
       if tools.nonEmpty then
-        try Some(McpServer.create(tools, call => cliRef.get().nn.enqueueToolCall(call)))
-        catch
-          case e =>
-            process.stop()
-            throw e
+        var created: Option[AntigravityMcp] = None
+        try
+          created = Some(AntigravityMcp.create(tools, call => cliRef.get().nn.enqueueToolCall(call)))
+          created
+        finally if created.isEmpty then process.stop()
       else None
     val allowedTools = if server.isDefined then tools.map(t => s"$ToolPrefix${t.name}").toSet else Set.empty
     val cli = new AntigravityCli(process, allowedTools, allowWebSearch, server)
     cliRef.set(cli)
+    var started = false
     try
       server.foreach(_.start())
       cli.begin()
-    catch
-      case e =>
-        cli.close()
-        throw e
+      started = true
+    finally if !started then cli.close()
     cli
 
   /** Environment variables that would replace the user's Antigravity plan or leak parent CLI settings. */
@@ -389,64 +378,71 @@ private[atc] object AntigravityCli:
     * `tools: [search_web]` enables web search only. The Markdown body becomes the system prompt. */
   private[atc] def agentDefinition(system: String, webSearch: Boolean): String =
     val toolsYaml = if webSearch then "tools:\n  - search_web" else "tools: []"
-    s"""---
-       |name: $AgentName
-       |description: ATC host agent
-       |$toolsYaml
-       |mainAgent: true
-       |subagent: false
-       |---
-       |$system
-       |""".stripMargin
+    val header =
+      s"""---
+         |name: $AgentName
+         |description: ATC host agent
+         |$toolsYaml
+         |mainAgent: true
+         |subagent: false
+         |---
+         |""".stripMargin
+    s"$header$system\n"
 
   /** Start `agy` in an isolated temporary directory containing only our custom agent definition,
     * so no files of the user's project can configure or be read by it. */
   def launch(spec: LaunchSpec): Process =
     val dir = Files.createTempDirectory("atc-antigravity").nn
     registerDeleteOnExit(dir)
-    val agentDir = dir.resolve(".agents").nn.resolve("agents").nn.resolve(AgentName).nn
-    Files.createDirectories(agentDir)
-    Files.writeString(agentDir.resolve("agent.md").nn, agentDefinition(spec.system, spec.webSearch), UTF_8)
-    val builder = ProcessBuilder().directory(dir.toFile)
-    val env = builder.environment().nn
-    Removed.foreach(env.remove)
     val process =
-      // Windows would otherwise search ATC's working directory, the project, before the PATH.
-      try builder.command(WindowsExecutable.resolve("agy" :: spec.args, dir).asJava).nn.start().nn
+      try
+        val agentDir = dir.resolve(".agents").nn.resolve("agents").nn.resolve(AgentName).nn
+        Files.createDirectories(agentDir)
+        Files.writeString(agentDir.resolve("agent.md").nn, agentDefinition(spec.system, spec.webSearch), UTF_8)
+        val builder = ProcessBuilder().directory(dir.toFile)
+        val env = builder.environment().nn
+        Removed.foreach(env.remove)
+        // Windows would otherwise search ATC's working directory, the project, before the PATH.
+        try builder.command(WindowsExecutable.resolve("agy" :: spec.args, dir).asJava).nn.start().nn
+        catch
+          case e: IOException =>
+            throw IOException(
+              "Antigravity CLI (`agy`) is not on the PATH; install it from https://antigravity.google and sign in",
+              e,
+            )
       catch
-        case e: IOException =>
+        case NonFatal(e) =>
           deleteTreeQuietly(dir)
-          throw IOException(
-            "Antigravity CLI (`agy`) is not on the PATH; install it from https://antigravity.google and sign in",
-            e,
-          )
+          throw e
     process.onExit().nn.thenRun(() => deleteTreeQuietly(dir))
     val errors = StringBuilder()
     val drain = Threads.daemon("atc-antigravity-stderr"): () =>
       try
-        val in = BufferedReader(InputStreamReader(process.getErrorStream.nn, UTF_8))
-        Iterator.continually(in.readLine()).takeWhile(_ != null).foreach: line =>
-          errors.synchronized:
-            errors.append(line.nn).append('\n')
-            if errors.length > 8000 then errors.delete(0, errors.length - 8000)
+        Using.resource(BufferedReader(InputStreamReader(process.getErrorStream.nn, UTF_8))): in =>
+          Iterator.continually(in.readLine()).takeWhile(_ != null).foreach: line =>
+            errors.synchronized:
+              errors.append(line.nn).append('\n')
+              if errors.length > 8000 then errors.delete(0, errors.length - 8000)
       catch case NonFatal(_) => ()
     drain.start()
+    def readDiagnostics(): String =
+      if !process.isAlive then
+        try drain.join(200)
+        catch case _: InterruptedException => Thread.currentThread().interrupt()
+      errors.synchronized(errors.toString)
     Process(
       process.getOutputStream.nn,
       process.getInputStream.nn,
       dir.toAbsolutePath.nn.toString,
       () => stopProcess(process),
-      () => errors.synchronized(errors.toString),
+      readDiagnostics,
     )
 
   private def stopProcess(process: java.lang.Process): Unit =
     try process.getOutputStream.nn.close()
     catch case NonFatal(_) => ()
     val children =
-      try
-        val stream = process.descendants().nn
-        try stream.iterator().nn.asScala.toList
-        finally stream.close()
+      try Using.resource(process.descendants().nn)(_.iterator().nn.asScala.toList)
       catch case NonFatal(_) => Nil
     children.reverse.foreach(_.destroy())
     process.destroy()
@@ -460,138 +456,19 @@ private[atc] object AntigravityCli:
         catch case NonFatal(_) => ()
       .start()
 
-  /** Minimal Streamable HTTP MCP server bound to loopback (`127.0.0.1:0`) with Bearer-token
-    * authentication. Serves `tools` to the local `agy acp` process and blocks each `tools/call`
-    * until ATC's agent loop supplies the corresponding [[ToolResult]]. */
-  private[atc] final class McpServer private (
-    server: HttpServer,
-    executor: java.util.concurrent.ExecutorService,
-    val endpoint: McpEndpoint,
-  ):
-    def start(): Unit = server.start()
-
-    def close(): Unit =
-      try server.stop(0)
-      catch case NonFatal(_) => ()
-      executor.shutdownNow()
-      ()
-
-  private[atc] object McpServer:
-    private val Random = SecureRandom()
-    private val CallSeq = AtomicLong()
-
-    def create(tools: List[ToolSpec], onCall: ToolCall => CompletableFuture[ToolResult]): McpServer =
-      val bytes = new Array[Byte](32)
-      Random.nextBytes(bytes)
-      val token = Base64.getUrlEncoder.nn.withoutPadding().nn.encodeToString(bytes).nn
-      val expectedAuth = s"Bearer $token".getBytes(UTF_8)
-      val ipv4Loopback = InetAddress.getByAddress(Array[Byte](127, 0, 0, 1)).nn
-      val server = HttpServer.create(InetSocketAddress(ipv4Loopback, 0), 0).nn
-      val executor = Executors.newCachedThreadPool(Threads.daemon("atc-antigravity-mcp")(_)).nn
-      server.setExecutor(executor)
-      server.createContext(
-        "/mcp",
-        (exchange: HttpExchange) => handle(exchange, expectedAuth, tools, onCall),
-      )
-      val port = server.getAddress.nn.getPort
-      new McpServer(server, executor, McpEndpoint(s"http://127.0.0.1:$port/mcp", token))
-
-    private def handle(
-      exchange: HttpExchange,
-      expectedAuth: Array[Byte],
-      tools: List[ToolSpec],
-      onCall: ToolCall => CompletableFuture[ToolResult],
-    ): Unit =
-      try
-        val auth = Option(exchange.getRequestHeaders.nn.getFirst("Authorization")).getOrElse("")
-        if !MessageDigest.isEqual(auth.getBytes(UTF_8), expectedAuth) then
-          respond(exchange, 401, Array.emptyByteArray)
-        else
-          exchange.getRequestMethod.nn match
-            case "DELETE" => respond(exchange, 200, Array.emptyByteArray)
-            case "POST" => handlePost(exchange, tools, onCall)
-            case _ => respond(exchange, 405, Array.emptyByteArray)
-      catch
-        case NonFatal(e) =>
-          Debug.log(s"antigravity mcp: ${Debug.message(e)}")
-          try respond(exchange, 500, Array.emptyByteArray)
-          catch case NonFatal(_) => ()
-      finally exchange.close()
-
-    private def handlePost(
-      exchange: HttpExchange,
-      tools: List[ToolSpec],
-      onCall: ToolCall => CompletableFuture[ToolResult],
-    ): Unit =
-      val raw = String(exchange.getRequestBody.nn.readAllBytes().nn, UTF_8)
-      val msg = ujson.read(raw)
-      val idOpt = msg.objOpt.flatMap(_.get("id")).filterNot(_.isNull)
-      idOpt match
-        case None =>
-          // JSON-RPC notification (e.g. notifications/initialized, notifications/roots/list_changed).
-          respond(exchange, 202, Array.emptyByteArray)
-        case Some(id) =>
-          val result = string(msg, "method") match
-            case Some("initialize") =>
-              val version = msg.objOpt.flatMap(_.get("params")).flatMap(string(_, "protocolVersion"))
-              ujson.Obj(
-                "protocolVersion" -> version.getOrElse(McpVersion),
-                "capabilities" -> ujson.Obj("tools" -> ujson.Obj()),
-                "serverInfo" -> ujson.Obj("name" -> Server, "version" -> Main.Version),
-              )
-            case Some("tools/list") =>
-              val listed = tools.map: t =>
-                ujson.Obj(
-                  "name" -> t.name,
-                  "description" -> t.description,
-                  "inputSchema" -> ujson.read(t.parametersJson)
-                )
-              ujson.Obj("tools" -> ujson.Arr.from(listed))
-            case Some("tools/call") =>
-              val params = msg.objOpt.flatMap(_.get("params")).getOrElse(ujson.Obj())
-              val name = string(params, "name").getOrElse("")
-              val args = params.objOpt.flatMap(_.get("arguments")).filterNot(_.isNull).getOrElse(ujson.Obj())
-              val callId = s"agy-${CallSeq.incrementAndGet()}"
-              val toolResult =
-                try onCall(ToolCall(callId, name, ujson.write(args))).get()
-                catch
-                  case _: InterruptedException =>
-                    Thread.currentThread().interrupt()
-                    ToolResult(callId, "Cancelled.", isError = true)
-                  case NonFatal(e) => ToolResult(callId, Debug.message(e), isError = true)
-              ujson.Obj(
-                "content" -> ujson.Arr(ujson.Obj("type" -> "text", "text" -> toolResult.output)),
-                "isError" -> toolResult.isError,
-              )
-            case _ => ujson.Obj()
-          val body = ujson.write(ujson.Obj("jsonrpc" -> "2.0", "id" -> id, "result" -> result)).getBytes(UTF_8)
-          exchange.getResponseHeaders.nn.set("Content-Type", "application/json")
-          respond(exchange, 200, body)
-
-    private def respond(exchange: HttpExchange, status: Int, body: Array[Byte]): Unit =
-      if body.isEmpty then exchange.sendResponseHeaders(status, -1)
-      else
-        exchange.sendResponseHeaders(status, body.length.toLong)
-        val out = exchange.getResponseBody.nn
-        out.write(body)
-        out.flush()
-
   private[atc] def isAuthError(code: Int, reason: String): Boolean =
-    code == -32000 || reason.toLowerCase(java.util.Locale.ROOT).contains("authentication required")
+    code == -32000 || reason.toLowerCase(Locale.ROOT).contains("authentication required")
 
   private def isAuthError(e: RpcError): Boolean = isAuthError(e.code, e.reason)
 
   /** `input` is the whole prompt (non-cached + cache reads + cache writes), matching ATC's accounting. */
   private[atc] def usageOf(u: ujson.Value): TokenUsage =
-    def count(key: String) = u.objOpt.flatMap(_.get(key)).flatMap(_.numOpt).fold(0L)(_.toLong)
+    def count(key: String) = SdkJson.numField(u, key).fold(0L)(_.toLong)
     val cacheRead = count("cachedReadTokens")
     val cacheWrite = count("cachedWriteTokens")
     TokenUsage(count("inputTokens") + cacheRead + cacheWrite, count("outputTokens"), cacheRead)
 
-  def string(value: ujson.Value, key: String): Option[String] =
-    value.objOpt.flatMap(_.get(key)).flatMap(_.strOpt)
-
-  private val tempDirs = java.util.concurrent.ConcurrentHashMap.newKeySet[Path]().nn
+  private val tempDirs = ConcurrentHashMap.newKeySet[Path]().nn
   private lazy val cleanupHook: Unit =
     try Runtime.getRuntime.nn.addShutdownHook(Thread(() => tempDirs.asScala.foreach(deleteTreeQuietly)))
     catch case _: IllegalStateException => ()
@@ -605,7 +482,8 @@ private[atc] object AntigravityCli:
     tempDirs.remove(dir)
     try
       if Files.exists(dir) then
-        val walk = Files.walk(dir).nn
-        try walk.sorted(java.util.Comparator.reverseOrder()).nn.forEach(p => { Files.deleteIfExists(p); () })
-        finally walk.close()
+        Using.resource(Files.walk(dir).nn): walk =>
+          walk.sorted(Comparator.reverseOrder()).nn.forEach: p =>
+            try Files.deleteIfExists(p)
+            catch case NonFatal(_) => ()
     catch case NonFatal(_) => ()

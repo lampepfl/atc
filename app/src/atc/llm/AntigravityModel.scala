@@ -1,10 +1,12 @@
 package atc.llm
 
 import atc.Debug
-import atc.config.{ModelSpec, Tokens}
+import atc.config.{ModelConfig, ModelSpec, Tokens}
 
 import java.io.IOException
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
+import scala.annotation.tailrec
 import scala.util.control.NonFatal
 
 /** Gemini and Antigravity models through the user's own Antigravity CLI (`"api": "antigravity"`).
@@ -48,11 +50,13 @@ final class AntigravityModel(
 
   private var session: Option[Session] = None
 
-  override def close(): Unit = synchronized(end(session))
+  override def close(): Unit = end(synchronized(session))
 
-  private def end(ending: Option[Session]): Unit = synchronized:
-    ending.foreach(_.cli.close())
-    if session == ending then session = None
+  private def end(ending: Option[Session]): Unit =
+    val toClose = synchronized:
+      if session == ending then session = None
+      ending
+    toClose.foreach(_.cli.close())
 
   def complete(
     system: SystemPrompt,
@@ -61,32 +65,35 @@ final class AntigravityModel(
     sink: StreamSink,
     cancelled: () => Boolean
   ): Completion =
+    if cancelled() then throw CancelledException()
     val setup = Setup(system, tools, effort, webSearch)
     val continued = synchronized(session.filter(_.setup == setup).flatMap(s => continuation(s, history).map(s -> _)))
     val (active, input) = continued.getOrElse:
       Debug.log(s"$ref: new Antigravity session for ${history.size} messages")
-      synchronized(end(session))
+      end(synchronized(session))
       val (cli, sessionId) = start(system, tools, thinking = true)
       val started = Session(cli, sessionId, setup)
+      // Published first, so that `close` or the next session ends it if interrupted below.
       synchronized { session = Some(started) }
-      started -> Input.Prompt(ClaudeCodeModel.transcript(history))
-    val guard = Guard(() => end(Some(active)))
+      started -> Input.Prompt(Providers.transcript(history))
+    val guard = Providers.CancelGuard(() => end(Some(active)))
+    var completed = false
     try
-      ModelRequest.withResource(guard): _ =>
+      val completion = ModelRequest.withResource(guard): _ =>
         input match
           case Input.Prompt(text) => active.cli.prompt(active.sessionId, text)
           case Input.Results(results) => results.foreach(active.cli.answer)
         val turn = Turn(Turns.incrementAndGet())
-        val completion = read(active.cli, sink, cancelled, Some(NativeTurn(providerKey, ref, turn)))
-        active.seen = history
-        active.reply = Some(turn)
-        active.pending = completion.toolCalls.map(_.id)
+        val result = read(active.cli, sink, cancelled, Some(NativeTurn(providerKey, ref, turn)))
+        synchronized:
+          active.seen = history
+          active.reply = Some(turn)
+          active.pending = result.toolCalls.map(_.id)
         guard.finished = true
-        completion
-    catch
-      case e =>
-        end(Some(active))
-        throw e
+        result
+      completed = true
+      completion
+    finally if !completed then end(Some(active))
 
   /** What `history` adds to what `s` has seen, when that is something the CLI can continue with:
     * the results of the calls it waits on, or the next user message after a finished answer. */
@@ -95,14 +102,14 @@ final class AntigravityModel(
     if !s.cli.isHealthy || seen == 0 || history.length <= seen + 1 || !history.startsWith(s.seen) then None
     else
       history(seen) match
-        case Msg.Assistant(_, _, native) if s.reply.exists(r => native.exists(_.payload == r)) =>
+        case Msg.Assistant(_, _, native) if s.reply.exists(r => replay[Turn](native).contains(r)) =>
           history.drop(seen + 1) match
             case List(Msg.ToolResults(results))
-                if s.pending.nonEmpty && results.map(_.callId).toSet == s.pending.toSet &&
-                  s.cli.canAnswer(s.pending) =>
+                if s.pending.nonEmpty && results.size == s.pending.size &&
+                  results.map(_.callId).toSet == s.pending.toSet && s.cli.canAnswer(s.pending) =>
               Some(Input.Results(results))
-            case added if s.pending.isEmpty && added.forall(userText(_).isDefined) =>
-              Some(Input.Prompt(added.flatMap(userText).mkString("\n\n")))
+            case added if s.pending.isEmpty && added.forall(_.userText.isDefined) =>
+              Some(Input.Prompt(added.flatMap(_.userText).mkString("\n\n")))
             case _ => None
         case _ => None
 
@@ -112,12 +119,17 @@ final class AntigravityModel(
     val text = StringBuilder()
     var thought = 0
     var inText = false
-    var result: Option[Completion] = None
-    while result.isEmpty do
+
+    def done(calls: List[ToolCall], usage: TokenUsage, reason: String, stop: CompletionStop): Completion =
+      Debug.log(s"$ref: stop=$reason calls=${calls.size} thinking chars=$thought")
+      Completion(text.toString, calls, native, usage, reason, stop)
+
+    @tailrec
+    def loop(): Completion =
       if cancelled() then throw CancelledException()
       cli.next() match
         case AntigravityCli.Event.Update(update) =>
-          AntigravityCli.string(update, "sessionUpdate") match
+          SdkJson.strField(update, "sessionUpdate") match
             case Some("agent_thought_chunk") =>
               inText = false
               chunkText(update).foreach: t =>
@@ -131,21 +143,20 @@ final class AntigravityModel(
                 text.append(t)
                 sink.text(t)
             case Some("tool_call")
-                if AntigravityCli.string(update, "name").contains(AntigravityCli.WebSearchTool) =>
+                if SdkJson.strField(update, "name").contains(AntigravityCli.WebSearchTool) =>
               inText = false
               sink.note("web search")
             case _ => ()
+          loop()
         case AntigravityCli.Event.ToolCallEvent(call) =>
-          result =
-            Some(Completion(text.toString, List(call), native, TokenUsage(), "tool_use", CompletionStop.Complete))
+          done(List(call), TokenUsage(), "tool_use", CompletionStop.Complete)
         case AntigravityCli.Event.TurnFinished(stop, usage) =>
-          result = Some(Completion(text.toString, Nil, native, usage, stop, stopOf(stop)))
+          done(Nil, usage, stop, stopOf(stop))
         case AntigravityCli.Event.TurnError(code, message) =>
           if AntigravityCli.isAuthError(code, message) then throw IOException(AntigravityCli.AuthErrorMessage)
           else throw IOException(s"Antigravity: $message")
-    val done = result.get
-    Debug.log(s"$ref: stop=${done.stopReason} calls=${done.toolCalls.size} thinking chars=$thought")
-    done
+
+    loop()
 
   def simple(system: Option[String], prompt: String, thinking: Boolean): Reply =
     val (cli, sessionId) = start(system.getOrElse(Providers.DefaultInstructions), Nil, thinking)
@@ -167,7 +178,7 @@ final class AntigravityModel(
     try
       cli.initialize()
       val sess = cli.newSession()
-      val sessionId = AntigravityCli.string(sess, "sessionId").getOrElse("")
+      val sessionId = SdkJson.strField(sess, "sessionId").getOrElse("")
       models(spec, sess, id => queryEfforts(cli, sessionId, id))
     finally cli.close()
 
@@ -178,19 +189,18 @@ final class AntigravityModel(
       tools,
       allowSearch,
     )
+    var initialized = false
     try
       cli.initialize()
       val sess = cli.newSession()
-      val sessionId = AntigravityCli.string(sess, "sessionId").getOrElse(
+      val sessionId = SdkJson.strField(sess, "sessionId").getOrElse(
         throw IOException("Antigravity did not return a session id")
       )
       val levels = selectModel(cli, sessionId, sess)
       selectEffort(cli, sessionId, levels, thinking)
+      initialized = true
       (cli, sessionId)
-    catch
-      case e =>
-        cli.close()
-        throw e
+    finally if !initialized then cli.close()
 
   /** Select `modelId` via `session/set_config_option` when it matches a base model id, returning
     * the `thought_level` values that model supports; otherwise fall back to `session/set_model`
@@ -216,10 +226,9 @@ final class AntigravityModel(
     if !thinking || settings.thinking.contains(false) then
       lowestEffort(availableLevels).foreach(cli.setConfigOption(sessionId, "thought_level", _))
     else
-      effort.foreach: e =>
-        if availableLevels.contains(e) then
-          cli.setConfigOption(sessionId, "thought_level", e)
-          ()
+      effort.flatMap(e => availableLevels.find(_.equalsIgnoreCase(e))).foreach: level =>
+        cli.setConfigOption(sessionId, "thought_level", level)
+        ()
 
   private def arguments(withTools: Boolean): List[String] =
     List(
@@ -233,45 +242,37 @@ final class AntigravityModel(
 private[atc] object AntigravityModel:
   /** The thinking levels Antigravity models take, lowest first. */
   val Efforts: List[String] = List("low", "medium", "high", "xhigh", "max")
+  private val AllowedEfforts: Set[String] = ModelConfig.ReasoningEfforts.toSet
 
   /** Marks an assistant turn an ACP session produced; the payload of its [[NativeTurn]]. */
   final case class Turn(id: Long)
   private val Turns = AtomicLong()
 
-  /** Ends a CLI session when a cancelled request closes it before it finished. */
-  private final class Guard(onCancel: () => Unit) extends AutoCloseable:
-    @volatile var finished = false
-    def close(): Unit = if !finished then onCancel()
-
   private final case class SelectOption(value: String, name: Option[String])
 
-  private def userText(m: Msg): Option[String] = m match
-    case Msg.User(text) => Some(text)
-    case Msg.Continuation(text) => Some(text)
-    case _ => None
-
   private def chunkText(update: ujson.Value): Option[String] =
-    update.objOpt.flatMap(_.get("content")).flatMap(AntigravityCli.string(_, "text")).filter(_.nonEmpty)
+    SdkJson.field(update, "content").flatMap(SdkJson.strField(_, "text")).filter(_.nonEmpty)
 
   /** Normalize an ACP `stopReason`: `"cancelled"` and `"max_turn_requests"` ended the turn
     * before the model finished, so they must not count as a complete answer. */
   private def stopOf(reason: String): CompletionStop =
-    reason.trim.toLowerCase(java.util.Locale.ROOT).replace('-', '_') match
+    reason.trim.toLowerCase(Locale.ROOT).replace('-', '_') match
       case "cancelled" | "max_turn_requests" => CompletionStop.Incomplete
       case _ => CompletionStop.fromReason(reason)
 
   private def lowestEffort(levels: List[String]): Option[String] =
-    Efforts.find(levels.contains).orElse(levels.headOption)
+    ModelConfig.ReasoningEfforts.flatMap(e => levels.find(_.equalsIgnoreCase(e))).headOption
+      .orElse(levels.headOption)
 
   private def configOptions(response: ujson.Value, id: String): List[SelectOption] =
     val options =
       for
-        configs <- response.objOpt.flatMap(_.get("configOptions")).flatMap(_.arrOpt)
-        entry <- configs.find(c => AntigravityCli.string(c, "id").contains(id))
-        opts <- entry.objOpt.flatMap(_.get("options")).flatMap(_.arrOpt)
-      yield opts.toList.flatMap: o =>
-        AntigravityCli.string(o, "value").filter(_.nonEmpty).map: v =>
-          SelectOption(v, AntigravityCli.string(o, "name").map(_.trim).filter(_.nonEmpty))
+        configs <- SdkJson.arrField(response, "configOptions")
+        entry <- configs.find(c => SdkJson.strField(c, "id").contains(id))
+        opts <- SdkJson.arrField(entry, "options")
+      yield opts.flatMap: o =>
+        SdkJson.strField(o, "value").filter(_.nonEmpty).map: v =>
+          SelectOption(v, SdkJson.strField(o, "name").flatMap(Providers.singleLine))
     options.getOrElse(Nil)
 
   private def thoughtLevelsOf(response: ujson.Value): List[String] =
@@ -291,27 +292,28 @@ private[atc] object AntigravityModel:
     val fromConfig = configOptions(sess, "model")
     if fromConfig.nonEmpty then
       fromConfig.map: opt =>
+        val valid = Providers.validEfforts(efforts(opt.value), AllowedEfforts).getOrElse(Nil)
         spec.listed(
           opt.value,
           spec.settings.copy(
             displayName = opt.name,
-            efforts = Some(efforts(opt.value)),
+            efforts = Some(valid),
             contextWindow = spec.settings.contextWindow,
           ),
         )
     else
       val available =
         for
-          m <- sess.objOpt.flatMap(_.get("models"))
-          arr <- m.objOpt.flatMap(_.get("availableModels")).flatMap(_.arrOpt)
-        yield arr.toList
+          m <- SdkJson.field(sess, "models")
+          arr <- SdkJson.arrField(m, "availableModels")
+        yield arr
       available.getOrElse(Nil).flatMap: m =>
-        AntigravityCli.string(m, "modelId").filter(_.nonEmpty).map: id =>
-          val window = m.objOpt.flatMap(_.get("contextWindow")).flatMap(_.numOpt).map(_.toLong).flatMap(Tokens.from)
+        SdkJson.strField(m, "modelId").filter(_.nonEmpty).map: id =>
+          val window = SdkJson.numField(m, "contextWindow").map(_.toLong).flatMap(Tokens.from)
           spec.listed(
             id,
             spec.settings.copy(
-              displayName = AntigravityCli.string(m, "name").map(_.trim).filter(_.nonEmpty),
+              displayName = SdkJson.strField(m, "name").flatMap(Providers.singleLine),
               efforts = Some(Nil),
               contextWindow = spec.settings.contextWindow.orElse(window),
             ),

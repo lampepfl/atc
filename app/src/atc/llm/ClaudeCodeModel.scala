@@ -81,7 +81,7 @@ final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => ClaudeCli.P
         // Published first, so that `close` or the next session ends it if interrupted below.
         synchronized { session = Some(started) }
         (started, Input.Prompt(transcript(history)), true)
-    val guard = Guard(() => end(Some(active)))
+    val guard = Providers.CancelGuard(() => end(Some(active)))
     var completed = false
     try
       val completion = ModelRequest.withResource(guard): _ =>
@@ -316,11 +316,6 @@ private[atc] object ClaudeCodeModel:
         Debug.log(s"claude-code: no context window for $id: ${Debug.message(e)}")
         None
 
-  /** Ends a CLI session when a cancelled request closes it before it finished. */
-  private final class Guard(onCancel: () => Unit) extends AutoCloseable:
-    @volatile var finished = false
-    def close(): Unit = if !finished then onCancel()
-
   private def userText(m: Msg): Option[String] = m.userText
 
   /** `input` is the whole prompt, as for the Anthropic adapter. */
@@ -347,25 +342,7 @@ private[atc] object ClaudeCodeModel:
 
   /** The first message of a new session: the request itself, or the history as a transcript
     * followed by the latest user message. */
-  private[atc] def transcript(history: List[Msg]): String = history match
-    case List(message) if userText(message).isDefined => userText(message).get
-    case _ =>
-      val latest = history.lastOption.flatMap(userText)
-      val earlier = if latest.isDefined then history.init else history
-      val entries = earlier.flatMap:
-        case Msg.User(text) => List(s"[user]\n$text")
-        case Msg.Continuation(text) => List(s"[user]\n$text")
-        case Msg.Assistant(text, calls, _) =>
-          Option.when(text.nonEmpty)(s"[assistant]\n$text").toList ++
-            calls.map(c => s"[tool call ${c.name}, id ${c.id}]\n${c.arguments}")
-        case Msg.ToolResults(results) =>
-          results.map(r => s"[tool result, id ${r.callId}${if r.isError then ", error" else ""}]\n${r.output}")
-      val ending = latest.fold("Continue from where the transcript ends.")(text => s"[user, the latest message]\n$text")
-      (TranscriptIntro :: (entries :+ ending)).mkString("\n\n")
-
-  private val TranscriptIntro =
-    "This conversation continues from an earlier session, whose transcript follows. The tool calls in it " +
-      "have run and their results are shown; do not run them again."
+  private[atc] def transcript(history: List[Msg]): String = Providers.transcript(history)
 
   /** The models of an `initialize` answer, as listed models of `spec`'s provider, with the
     * context window `window` reports for a model id. `default` stands for one of the others
