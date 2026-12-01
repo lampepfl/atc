@@ -132,7 +132,7 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
   def setContext(mode: String, model: String, directory: String): Unit = screen.synchronized:
     directoryTitle = s"atc ${g.dot} $directory"
     alerts.title = directoryTitle
-    statusLine.setContext(s"$mode ${g.dot} $model ${g.dot} $directory")
+    statusLine.setContext(mode, model, directory)
     showTitle()
 
   /** Update the context usage indicator shown in the footer between turns. */
@@ -296,24 +296,17 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
     val shortcutFields = shortcuts.map((keys, description) => styled(keys, Cyan) -> description)
     TextLayout.fields(shortcutFields, width).foreach(renderedLine)
 
-  /** The start-up banner: a title, aligned `label → value` rows and the dim key hints. */
-  def banner(title: String, rows: List[(String, String)], hints: List[String]): Unit = frame:
+  /** The start-up banner: ATC tower emblem, title, aligned metadata rows and key hints. */
+  def banner(
+    title: String,
+    version: String,
+    subtitle: String,
+    rows: List[Tui.BannerRow],
+    hints: List[(String, String)],
+  ): Unit = frame:
     screen.stopSpinner()
     blankLine()
-    write(styled(s"${g.bullet} ${Ansi.sanitize(title)}", Cyan, Bold) + "\n")
-    // Values can be paths (possibly named by an attacker in a cloned repo): sanitize.
-    TextLayout.fields(rows.map((label, value) => styled(Ansi.sanitize(label), Dim) -> Ansi.sanitize(value)), width)
-      .foreach(line => write(line + "\n"))
-    val controls =
-      hints.map(Ansi.sanitize).map(c => if g == Glyphs.ascii then c.replace("→", "Right") else c)
-    // Rows of whole controls: a row break inside one would split a key from what it does.
-    val hintRows = controls.foldLeft(List.empty[String]):
-      case (row :: done, control) if Screen.displayWidth(row) + 3 + Screen.displayWidth(control) <= width - 3 =>
-        s"$row ${g.dot} $control" :: done
-      case (done, control) => control :: done
-    hintRows.reverse.foreach(row =>
-      TextLayout.wrap(row, width - 3).foreach(line => write(Indent + styled(line, Dim) + "\n"))
-    )
+    Banner.render(screen, title, version, subtitle, rows, hints).foreach(line => write(line + "\n"))
 
   // ── model output: reasoning and prose ─────────────────────────────
 
@@ -770,6 +763,26 @@ object Tui:
   private[ui] def glyphs(encoding: Charset | Null, forceAscii: Boolean): Glyphs =
     if !forceAscii && Option(encoding).exists(_.name.nn.toUpperCase(Locale.ROOT).contains("UTF")) then Glyphs.unicode
     else Glyphs.ascii
+
+  /** Semantic color role for a start-up banner field value. */
+  enum BannerTone:
+    case Default, Accent, Safe, Caution, Warning
+
+  /** One metadata row in the start-up banner: `label`, its `value` (optionally colored by
+    * `tone`), and any unstyled `rest` that follows on the same value line. */
+  final case class BannerRow(
+    label: String,
+    value: String,
+    tone: BannerTone = BannerTone.Default,
+    rest: String = "",
+  )
+
+  /** Semantic color for a sandbox mode label (`read-only`, `local`, `full`). */
+  private[ui] def modeColor(mode: String): Option[Int] = mode match
+    case "read-only" => Some(Green)
+    case "local" => Some(Cyan)
+    case "full" => Some(Yellow)
+    case _ => None
 
   /** One span of an inline diff line: unchanged text, an addition (`+ `), or a removal (`- `). */
   enum DiffSpan(val text: String):

@@ -66,28 +66,75 @@ class StatusLineSuite extends munit.FunSuite:
     status.background = (0, 3)
     assertEquals(status.label, "full · echo · proj · 3 monitors")
 
-  test("the footer shows context usage, expanded-view badge, warning tint, and draft clear hint"):
-    val screen = TestTerminal.screen()
-    val status = StatusLine(screen, () => false, () => false, () => 0)
-    status.setContext("full · echo · proj")
+  test("the footer right-aligns context usage, colors fields semantically, and hides ctx on drafts/hints"):
+    val screen = TestTerminal.screen(width = 80)
+    var busy = false
+    val status = StatusLine(screen, () => busy, () => false, () => 0)
+    status.setContext("full", "echo", "proj")
     status.contextUsage = Some(46_000L -> Some(200_000))
-    assertEquals(status.label, "full · echo · proj · 23% ctx")
-    assert(!status.renderedLabel.contains("\u001b["), status.renderedLabel)
+    assertEquals(Screen.displayWidth(status.label), 79)
+    assert(status.label.startsWith("full · echo · proj  "), status.label)
+    assert(status.label.endsWith("  23% ctx"), status.label)
+    assertEquals(Screen.displayWidth(status.renderedLabel), 79)
+    assert(status.renderedLabel.contains(Ansi.styled("full", Ansi.Yellow)), status.renderedLabel)
+    assert(status.renderedLabel.contains(Ansi.styled("echo", Ansi.Cyan)), status.renderedLabel)
+    assert(status.renderedLabel.contains(Ansi.styled("proj", Ansi.Dim)), status.renderedLabel)
+    assert(status.renderedLabel.endsWith(Ansi.styled("23% ctx", Ansi.Green)), status.renderedLabel)
+
+    status.setContext("read-only", "echo", "proj")
+    assert(status.renderedLabel.contains(Ansi.styled("read-only", Ansi.Green)), status.renderedLabel)
 
     status.contextUsage = Some(150_000L -> Some(200_000))
-    assertEquals(status.label, "full · echo · proj · 75% ctx")
-    assert(status.renderedLabel.contains(Ansi.styled("75% ctx", Ansi.Yellow)), status.renderedLabel)
+    assertEquals(Screen.displayWidth(status.label), 79)
+    assert(status.label.endsWith("  75% ctx"), status.label)
+    assertEquals(Screen.displayWidth(status.renderedLabel), 79)
+    assert(status.renderedLabel.endsWith(Ansi.styled("75% ctx", Ansi.Yellow)), status.renderedLabel)
 
     status.contextUsage = Some(184_000L -> Some(200_000))
-    assert(status.renderedLabel.contains(Ansi.styled("92% ctx", Ansi.Red, Ansi.Bold)), status.renderedLabel)
+    assertEquals(Screen.displayWidth(status.renderedLabel), 79)
+    assert(status.renderedLabel.endsWith(Ansi.styled("92% ctx", Ansi.Red, Ansi.Bold)), status.renderedLabel)
 
+    status.setContext("full · echo · proj")
     status.contextUsage = Some(12_000L -> None)
     status.expandedView = true
-    assertEquals(status.label, "full · echo · proj · ~12k ctx · expanded")
+    assertEquals(Screen.displayWidth(status.label), 79)
+    assert(status.label.startsWith("full · echo · proj · expanded  "), status.label)
+    assert(status.label.endsWith("  ~12k ctx"), status.label)
     assert(status.renderedLabel.contains(Ansi.styled("expanded", Ansi.Dim)), status.renderedLabel)
+    assert(status.renderedLabel.endsWith(Ansi.styled("~12k ctx", Ansi.Dim)), status.renderedLabel)
 
+    // Active turns keep context usage pinned on the right edge and style the spinner.
+    busy = true
+    status.beginTurn()
+    status.setOperation("reasoning")
+    assertEquals(Screen.displayWidth(status.label), 79)
+    assert(status.label.endsWith("  ~12k ctx"), status.label)
+    assertEquals(Screen.displayWidth(status.renderedLabel), 79)
+    assert(status.renderedLabel.contains(Ansi.sgr(Ansi.Cyan, Ansi.Bold)), status.renderedLabel)
+
+    // Drafts and pop-up key hints replace the footer without a right-aligned ctx badge.
     status.draft = "stop there"
     assertEquals(status.label, "Update: stop there · Enter send · Esc clear")
+    assert(status.renderedLabel.contains(Ansi.styled("Update:", Ansi.Cyan, Ansi.Bold)), status.renderedLabel)
+    status.draft = ""
+    status.withHint("↑↓ select · Enter confirm"):
+      assertEquals(status.label, "↑↓ select · Enter confirm")
+
+  test("a long left footer truncates to preserve the right-aligned context badge, and drops it on tiny terminals"):
+    val narrow = TestTerminal.screen(width = 36)
+    val status = StatusLine(narrow, () => false, () => false, () => 0)
+    status.setContext("full · anthropic/claude-sonnet · /very/long/project/path")
+    status.contextUsage = Some(150_000L -> Some(200_000))
+    assertEquals(Screen.displayWidth(status.label), 35)
+    assert(status.label.contains("…  75% ctx"), status.label)
+    assertEquals(Screen.displayWidth(status.renderedLabel), 35)
+    assert(status.renderedLabel.endsWith(Ansi.styled("75% ctx", Ansi.Yellow)), status.renderedLabel)
+
+    val tiny = TestTerminal.screen(width = 10)
+    val tinyStatus = StatusLine(tiny, () => false, () => false, () => 0)
+    tinyStatus.setContext("full · echo")
+    tinyStatus.contextUsage = Some(46_000L -> Some(200_000))
+    assertEquals(tinyStatus.label, "full · echo")
 
   test("a program status report encodes its message on one line"):
     val report = StatusLine.programStatus("blocked", "permission", "Run command\n(sbt test)")

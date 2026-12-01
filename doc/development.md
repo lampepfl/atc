@@ -1565,7 +1565,8 @@ never looks sent after Ctrl-D or Enter.
 `Tui` implements `AgentUI` and owns the turn lifecycle, prose, the TODO panel, input and
 the framing of pop-ups. It composes parts that live in their own files: `Screen` (writes
 that track line boundaries, styles, width, live regions and the spinner; its monitor is the
-TUI's lock), `StatusLine` (the footer and the window title), `TmuxWindow` (the name of the
+TUI's lock), `Banner` (the start-up ATC tower emblem, title, aligned metadata rows and key
+hints, stacking on narrow terminals), `StatusLine` (the footer and the window title), `TmuxWindow` (the name of the
 tmux window, which follows the title), `ToolBlock` (one tool call's
 block, its live output, its summary and the `/output` history), `ThinkingView` (the
 reasoning window), `Dialogs` (what pop-ups show and read, through `ListMenu`), `KeyReader`
@@ -1661,11 +1662,14 @@ mode, model, and directory; spinner output and footer updates share the TUI lock
 footer row is reserved before the first content line so adding it never scrolls the banner
 away. Its activity indicator replaces a standalone spinner whenever the terminal exposes
 the scroll-region and cursor capabilities listed in `StatusLine.FooterCapabilities` (JLine
-silently skips status rendering otherwise). When idle, the footer shows the mode, model, directory, and current context usage (tinted
-yellow from 70% and bold red from 90% when a context window is known); menus and answer
-prompts replace it with active key hints, and unsent mid-turn drafts show `Enter send ·
-Esc clear`. Live spawned process and monitor counts (`· 2 processes · 1 monitor`) and a dim
-`expanded` badge when Ctrl-O is active append to the label, including during active turns.
+silently skips status rendering otherwise). When idle, the footer shows the mode (green `read-only`, cyan `local`, yellow `full`),
+model (cyan), and directory (dim) on the left and right-aligns current context usage at the
+right edge (tinted green below 70%, yellow from 70%, and bold red from 90% when a context
+window is known, dim when only an estimate is available, and kept on the right during active
+turns, truncating the left side first on narrow terminals); menus and answer prompts replace
+it with active key hints, and unsent mid-turn drafts show `Enter send · Esc clear`. Live
+spawned process and monitor counts (`· 2 processes · 1 monitor`, magenta) and a dim
+`expanded` badge when Ctrl-O is active append to the left side, including during active turns.
 `StatusLine.draw` parses ANSI SGR attributes via `AttributedString.fromAnsi` after
 sanitizing all untrusted text segments individually.
 
@@ -1858,7 +1862,7 @@ Tests use munit under `app/test/src/atc`. Extend the suite responsible for the b
 - `ToolOutputSuite`, `PromptsSuite`, `InputPredictorSuite`, `SessionStoreSuite`: tool results, the
   system prompt, input prediction and saved conversations.
 - The suites in `ui` test the terminal, each the class it is named after: `TuiSuite`,
-  `ScreenSuite`, `StatusLineSuite`, `TmuxWindowSuite`, `PromptReaderSuite`, `KeyReaderSuite`,
+  `BannerSuite`, `ScreenSuite`, `StatusLineSuite`, `TmuxWindowSuite`, `PromptReaderSuite`, `KeyReaderSuite`,
   `DialogsSuite`, `ListMenuSuite`, `ToolBlockSuite`, `ToolHistorySuite`, `RenderSuite`,
   `TextLayoutSuite`, `PastedTextSuite`, `AlertsSuite` and `NotifierSuite`.
 - `MainSuite`, `FirstRunSuite`, `commands.SlashCommandSuite`, `ApiReferenceSuite`, `JsonSuite`,

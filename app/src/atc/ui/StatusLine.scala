@@ -12,8 +12,9 @@ import scala.jdk.CollectionConverters.*
 
 /** The footer (JLine `Status`), the window title, and the program status. The footer shows
   * what the turn is doing, an unsent correction, or the keys a pop-up takes; between turns
-  * it shows the mode, model, directory, context usage, live processes and monitors, and an
-  * expanded-view indicator. The title is `atc · <directory>`, or the name `/title` gave the tab,
+  * it shows the mode, model, directory, live processes and monitors, and an expanded-view
+  * indicator on the left, with context usage right-aligned at the right edge (and retained
+  * during turns). The title is `atc · <directory>`, or the name `/title` gave the tab,
   * marked while a turn runs (`●`) or a pop-up waits during one (`?`), so a tab that needs
   * the user stands out. The terminal's own title is saved first (xterm's title stack) and
   * restored by `close`. Inside tmux the title also names the `window`, which is what tmux
@@ -39,6 +40,7 @@ private[ui] final class StatusLine(
   private var footerSize = (0, 0)
   private var lastFooter = ""
   private var context = ""
+  private var contextFields: Option[(mode: String, model: String, directory: String)] = None
   /** The tab's name; `None` leaves the title alone (config `terminalTitle`, and before it is read). */
   private var titleBase: Option[String] = None
   private var titlePushed = false
@@ -56,7 +58,7 @@ private[ui] final class StatusLine(
   @volatile private var hint = ""
   /** How many spawned processes and monitors are live. */
   @volatile var background: (processes: Int, monitors: Int) = (0, 0)
-  /** Current conversation context usage, shown in the idle footer once non-zero. */
+  /** Current conversation context usage, right-aligned in the footer once non-zero. */
   @volatile var contextUsage: Option[(tokens: Long, window: Option[Int])] = None
   /** Whether expanded view (`Ctrl-O`) is active. */
   @volatile var expandedView: Boolean = false
@@ -71,9 +73,16 @@ private[ui] final class StatusLine(
   /** Whether there is a footer to show progress in (otherwise a spinner line shows it). */
   def shown: Boolean = footer.isDefined
 
-  /** What the footer shows between turns: the mode, model and directory. */
+  /** What the footer shows between turns: a plain label. */
   def setContext(label: String): Unit =
     context = label
+    contextFields = None
+    refresh()
+
+  /** What the footer shows between turns: the mode, model and directory, styled individually. */
+  def setContext(mode: String, model: String, directory: String): Unit =
+    context = s"$mode ${g.dot} $model ${g.dot} $directory"
+    contextFields = Some((mode, model, directory))
     refresh()
 
   /** Name the tab `title`; `None` leaves the terminal's title and the tmux window's name alone. */
@@ -164,50 +173,101 @@ private[ui] final class StatusLine(
 
   private def clean(text: String): String = Ansi.sanitize(text).replace('\t', ' ')
 
+  private def sep(useStyle: Boolean): String =
+    val raw = s" ${g.dot} "
+    if useStyle then screen.styled(raw, Ansi.Dim) else raw
+
+  private def formatContext(useStyle: Boolean): String =
+    contextFields match
+      case Some((mode, model, directory)) =>
+        val cleanMode = clean(mode)
+        val cleanModel = clean(model)
+        val cleanDir = clean(directory)
+        if !useStyle then s"$cleanMode ${g.dot} $cleanModel ${g.dot} $cleanDir"
+        else
+          val s = sep(useStyle = true)
+          val styledMode = Tui.modeColor(cleanMode).fold(cleanMode)(screen.styled(cleanMode, _))
+          val styledModel = screen.styled(cleanModel, Ansi.Cyan)
+          val styledDir = screen.styled(cleanDir, Ansi.Dim)
+          s"$styledMode$s$styledModel$s$styledDir"
+      case None => clean(context)
+
   private def contextBadge(useStyle: Boolean): String =
     contextUsage match
       case Some((tokens, Some(w))) if tokens > 0 && w > 0 =>
         val pct = ((tokens * 100L + w / 2) / w).max(0L)
         val text = s"$pct% ctx"
-        val badge =
-          if !useStyle then text
-          else if pct >= 90 then screen.styled(text, Ansi.Red, Ansi.Bold)
-          else if pct >= 70 then screen.styled(text, Ansi.Yellow)
-          else text
-        s" ${g.dot} $badge"
+        if !useStyle then text
+        else if pct >= 90 then screen.styled(text, Ansi.Red, Ansi.Bold)
+        else if pct >= 70 then screen.styled(text, Ansi.Yellow)
+        else screen.styled(text, Ansi.Green)
       case Some((tokens, None)) if tokens > 0 =>
-        s" ${g.dot} ~${Format.count(tokens)} ctx"
+        val text = s"~${Format.count(tokens)} ctx"
+        if useStyle then screen.styled(text, Ansi.Dim) else text
       case _ => ""
 
   private def expandedBadge(useStyle: Boolean): String =
     if !expandedView then ""
     else
       val text = if useStyle then screen.styled("expanded", Ansi.Dim) else "expanded"
-      s" ${g.dot} $text"
+      s"${sep(useStyle)}$text"
+
+  /** Place `right` flush at the right edge of the footer (`width - 1` cells), truncating
+    * `left` first when needed so the right badge stays visible whenever room permits. */
+  private def placeRight(left: String, right: String): String =
+    if right.isEmpty then left
+    else
+      val room = width - 1
+      val rightWidth = Screen.displayWidth(right)
+      val minGap = 2
+      val leftBudget = room - rightWidth - minGap
+      if leftBudget < 4 then left
+      else
+        val fittedLeft = screen.fit(left, rightWidth + minGap)
+        val pad = (room - Screen.displayWidth(fittedLeft) - rightWidth).max(minGap)
+        fittedLeft + (" " * pad) + right
 
   private[ui] def label: String = formatLabel(useStyle = false)
 
   private[ui] def renderedLabel: String = formatLabel(useStyle = true)
 
   private def formatLabel(useStyle: Boolean): String =
-    val elapsed = if busy() then s" ${Format.duration((System.nanoTime() - turnStarted) / 1e9)}" else ""
+    val s = sep(useStyle)
+    val elapsedText = if busy() then Format.duration((System.nanoTime() - turnStarted) / 1e9) else ""
+    val elapsed =
+      if elapsedText.isEmpty then ""
+      else if useStyle then s" ${screen.styled(elapsedText, Ansi.Dim)}"
+      else s" $elapsedText"
     val queued = queuedInputs()
-    val waiting = if queued > 0 then s" ${g.dot} ${Format.plural(queued, "message")} queued" else ""
+    val waiting =
+      if queued <= 0 then ""
+      else
+        val text = s"${Format.plural(queued, "message")} queued"
+        s"$s${if useStyle then screen.styled(text, Ansi.Yellow) else text}"
     val (processes, monitors) = background
     val live = List(
       Option.when(processes > 0)(Format.plural(processes, "process", "processes")),
       Option.when(monitors > 0)(Format.plural(monitors, "monitor")),
-    ).flatten.map(count => s" ${g.dot} $count").mkString
+    ).flatten.map(count => s"$s${if useStyle then screen.styled(count, Ansi.Magenta) else count}").mkString
     val ctx = contextBadge(useStyle)
     val exp = expandedBadge(useStyle)
+    val ctxText = formatContext(useStyle)
     if hint.nonEmpty then clean(hint)
     else if draft.nonEmpty then
-      s"Update: ${TextFiles.takeRightChars(clean(draft), (width - 38).max(10))} ${g.dot} Enter send ${g.dot} Esc clear$waiting"
+      val snippet = TextFiles.takeRightChars(clean(draft), (width - 38).max(10))
+      if !useStyle then s"Update: $snippet ${g.dot} Enter send ${g.dot} Esc clear$waiting"
+      else
+        s"${screen.styled("Update:", Ansi.Cyan, Ansi.Bold)} $snippet$s" +
+          s"${screen.styled("Enter", Ansi.Cyan)} ${screen.styled("send", Ansi.Dim)}$s" +
+          s"${screen.styled("Esc", Ansi.Cyan)} ${screen.styled("clear", Ansi.Dim)}$waiting"
     else if busy() then
       val step = Math.floorMod((System.nanoTime() - turnStarted) / 100_000_000L, g.spinner.length.toLong).toInt
-      val frame = g.spinner(step)
-      s"$frame ${TextFiles.takeChars(clean(operation), (width / 2).max(20))}$elapsed$waiting ${g.dot} ${clean(context)}$live$exp"
-    else s"${clean(context)}$ctx$live$exp"
+      val rawFrame = g.spinner(step)
+      val frame = if useStyle then screen.styled(rawFrame, Ansi.Cyan, Ansi.Bold) else rawFrame
+      val left =
+        s"$frame ${TextFiles.takeChars(clean(operation), (width / 2).max(20))}$elapsed$waiting$s$ctxText$live$exp"
+      placeRight(left, ctx)
+    else placeRight(s"$ctxText$live$exp", ctx)
 
   /** Restore the terminal's title and the tmux window's name, clear the program status and
     * take the footer down; later updates draw nothing. */

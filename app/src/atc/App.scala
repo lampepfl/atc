@@ -204,16 +204,30 @@ final class App(args: Cli.Args, val tui: Tui):
       cleanup(ChatGPTAuth.closeDefault())
 
   private def banner(): Unit =
+    import Tui.{BannerRow, BannerTone}
+    val modeTone = policy.mode match
+      case Mode.ReadOnly => BannerTone.Safe
+      case Mode.Local => BannerTone.Accent
+      case Mode.Full => BannerTone.Caution
     tui.banner(
-      s"atc ${Main.Version}",
+      "ATC",
+      Main.Version,
+      "Agent with Tracked Capabilities",
       List(
-        "model" -> models.describe(agent.model),
-        "mode" -> policy.mode.describe,
-        "directory" -> PlatformPath.display(cwd),
-      ) ++ agent.classifiedModel.map(model => "classified model" -> models.describe(model))
-        ++ Option.when(args.approveAll)("permissions" -> "every request approved without asking (--approve-all)"),
-      List("/help commands", "Shift-Tab mode", "Ctrl-C interrupt", "Ctrl-O details", "Ctrl-D quit")
-        ++ Option.when(predictor.enabled)("Tab or → accept a suggestion"),
+        BannerRow("model", models.describe(agent.model), BannerTone.Accent),
+        BannerRow("mode", policy.mode.label, modeTone, s": ${policy.mode.description}"),
+        BannerRow("directory", PlatformPath.display(cwd)),
+      ) ++ agent.classifiedModel.map(model => BannerRow("classified model", models.describe(model), BannerTone.Caution))
+        ++ Option.when(args.approveAll)(
+          BannerRow("permissions", "every request approved without asking (--approve-all)", BannerTone.Warning)
+        ),
+      List(
+        "/help" -> "commands",
+        "Shift-Tab" -> "mode",
+        "Ctrl-C" -> "interrupt",
+        "Ctrl-O" -> "details",
+        "Ctrl-D" -> "quit",
+      ) ++ Option.when(predictor.enabled)("Tab or →" -> "accept a suggestion"),
     )
 
   /** Run one turn and retain its outcome for the terminal summary and scripted exit code. */
