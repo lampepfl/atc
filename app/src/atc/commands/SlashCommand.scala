@@ -35,14 +35,35 @@ enum SlashCommand(val usage: String, val help: String, val aliases: String*):
 
   /** The name as typed, e.g. `/help`. */
   val name: String = usage.takeWhile(_ != ' ')
+  /** Usage line with aliases shown for `/help`, e.g. `/quit (/exit, /q)`. */
+  val helpUsage: String = if aliases.isEmpty then usage else s"$usage (${aliases.mkString(", ")})"
+  /** Group under which `/help` displays this command. */
+  def section: SlashCommand.Section = this match
+    case Model | ClassifiedModel | Models | Providers | Effort | Config | Title => SlashCommand.Section.ModelsConfig
+    case New | Reset | Compact | Save | Resume | Task | Cost | Quit => SlashCommand.Section.SessionContext
+    case Mode | Perms | Interface => SlashCommand.Section.SandboxPerms
+    case Run | Output | Todos | Ps | Kill | Monitors | Help => SlashCommand.Section.ToolsBackground
+
   private def answersTo(typed: String): Boolean = typed == name || aliases.contains(typed)
 
 object SlashCommand:
+  /** Functional grouping for `/help`. */
+  enum Section(val title: String):
+    case ModelsConfig extends Section("Models & config")
+    case SessionContext extends Section("Session & context")
+    case SandboxPerms extends Section("Sandbox & permissions")
+    case ToolsBackground extends Section("Tools & background")
+
   /** The names, in `/help` order, for Tab completion (aliases are accepted but not offered). */
   val names: List[String] = values.toList.map(_.name)
 
-  /** Usage and description of each command, as `/help` and the prompt's command list show them. */
+  /** Usage and description of each command, as the prompt's command list shows them. */
   val table: List[(String, String)] = values.toList.map(command => command.usage -> command.help)
+
+  /** Commands grouped by section for `/help`, showing aliases. */
+  def helpSections(): List[(String, List[(String, String)])] =
+    Section.values.toList.map: sec =>
+      sec.title -> values.toList.filter(_.section == sec).map(c => c.helpUsage -> c.help)
 
   /** Split a command's argument string into whitespace-delimited tokens. */
   def words(arg: String): List[String] = arg.trim.split("\\s+").toList.filter(_.nonEmpty)

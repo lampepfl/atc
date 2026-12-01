@@ -36,7 +36,10 @@ private[ui] final class StatusLine(
     * shows progress instead. */
   private val footer =
     val capable = StatusLine.FooterCapabilities.forall(terminal.getStringCapability(_) != null)
-    if plain || !capable then None else Option(Status.getStatus(terminal))
+    val size = terminal.getSize
+    val validSize = size != null && size.getRows > 0 && size.getRows < 1000 &&
+      size.getColumns > 0 && size.getColumns < 1000
+    if plain || !capable || !validSize then None else Option(Status.getStatus(terminal))
   private var footerSize = (0, 0)
   private var lastFooter = ""
   private var context = ""
@@ -171,7 +174,7 @@ private[ui] final class StatusLine(
     lastFooter = ""
     refresh()
 
-  private def clean(text: String): String = Ansi.sanitize(text).replace('\t', ' ')
+  private def clean(text: String): String = Ansi.sanitize(text).replace('\n', ' ').replace('\t', ' ')
 
   private def sep(useStyle: Boolean): String =
     val raw = s" ${g.dot} "
@@ -281,7 +284,10 @@ private[ui] final class StatusLine(
           titlePushed = false
         screen.writeStyle(s"${Ansi.Esc}]7501;state=clear${Ansi.Bel}")
       screen.flush()
-      footer.foreach(_.close())
+      footer.foreach: status =>
+        status.hide()
+        status.close()
+        terminal.writer().flush()
 
 private[ui] object StatusLine:
   /** What JLine's `Status` needs to draw (its constructor's `supported` check). */

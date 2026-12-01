@@ -13,6 +13,8 @@ private[ui] object Banner:
   private val SideMinWidth = 54
   private val TowerMinWidth = Indent.length + TowerWidth + 1
 
+  private def cleanLine(text: String): String = Ansi.sanitize(text).replace('\n', ' ').replace('\t', ' ')
+
   /** Render the complete banner as lines (without trailing newlines) for `screen`. */
   def render(
     screen: Screen,
@@ -23,13 +25,13 @@ private[ui] object Banner:
     hints: List[(String, String)],
   ): List[String] =
     import screen.{g, styled, width}
-    val cleanTitle = Ansi.sanitize(title)
-    val cleanVersion = Ansi.sanitize(version)
-    val cleanSubtitle = Ansi.sanitize(subtitle)
+    val cleanTitle = cleanLine(title)
+    val cleanVersion = cleanLine(version)
+    val cleanSubtitle = cleanLine(subtitle)
     val header =
       if cleanVersion.isEmpty then styled(cleanTitle, Cyan, Bold)
       else s"${styled(cleanTitle, Cyan, Bold)} ${styled(cleanVersion, Dim)}"
-    val cleanRows = rows.map(row => styled(Ansi.sanitize(row.label), Dim) -> styleValue(screen, row))
+    val cleanRows = rows.map(row => styled(cleanLine(row.label), Dim) -> styleValue(screen, row))
     val art = tower(screen)
 
     val body =
@@ -63,9 +65,9 @@ private[ui] object Banner:
 
     val sep = styled(s" ${g.dot} ", Dim)
     val controls = hints.map: (key, action) =>
-      val cleanKey = Ansi.sanitize(key)
+      val cleanKey = cleanLine(key)
       val k = if g == Glyphs.ascii then cleanKey.replace("→", "Right") else cleanKey
-      val a = Ansi.sanitize(action)
+      val a = cleanLine(action)
       if a.isEmpty then styled(k, Cyan) else s"${styled(k, Cyan)} ${styled(a, Dim)}"
     // Rows of whole controls: a row break inside one would split a key from what it does.
     val hintRows = controls.foldLeft(List.empty[String]):
@@ -78,8 +80,8 @@ private[ui] object Banner:
     if hintLines.isEmpty then body else body ++ ("" :: hintLines)
 
   private def styleValue(screen: Screen, row: BannerRow): String =
-    val cleanVal = Ansi.sanitize(row.value)
-    val cleanRest = Ansi.sanitize(row.rest)
+    val cleanVal = cleanLine(row.value)
+    val cleanRest = cleanLine(row.rest)
     val accented = row.tone match
       case BannerTone.Default => cleanVal
       case BannerTone.Accent =>

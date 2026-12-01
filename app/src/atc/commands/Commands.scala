@@ -5,13 +5,14 @@ import atc.agent.Prompts
 import atc.commands.SlashCommand as Cmd
 import atc.perms.Mode
 
+import java.util.Locale
 import scala.util.control.NonFatal
 
 /** The slash commands of a session: Tab completion, and running a typed
   * command line. [[SlashCommand]] is the table of commands; the `*Commands`
   * classes and [[ProvidersMenu]] implement them. */
 final class Commands(app: App):
-  import app.{agent, host, models, tui}
+  import app.{agent, host, models, policy, tui}
 
   private val modelCommands = ModelCommands(app)
   private val statusCommands = StatusCommands(app)
@@ -28,6 +29,10 @@ final class Commands(app: App):
       modelCommands.effortChoices,
       modelCommands.classifiedLabels,
       configCommands.availableScopeNames,
+      "all" :: (1 to policy.sessionGrants.size).map(_.toString).toList,
+      "all" :: host.runningProcessIds,
+      "all" :: host.runningMonitorIds,
+      "last" :: tui.outputHistory.ids.map(_.toString),
     )
 
   /** Handle a slash command line; returns false to quit. */
@@ -46,7 +51,7 @@ final class Commands(app: App):
         true
 
   private def dispatch(cmd: SlashCommand, arg: String): Unit = cmd match
-    case Cmd.Help => tui.showHelp(SlashCommand.table)
+    case Cmd.Help => tui.showHelpSections(SlashCommand.helpSections())
     case Cmd.Model => modelCommands.switchModel(arg)
     case Cmd.ClassifiedModel => modelCommands.switchClassified(arg)
     case Cmd.Models => modelCommands.show()
@@ -99,6 +104,10 @@ object Commands:
     efforts: => List[String],
     classifiedLabels: => List[String],
     scopes: => List[String],
+    grantTargets: => List[String] = Nil,
+    processIds: => List[String] = Nil,
+    monitorIds: => List[String] = Nil,
+    outputIds: => List[String] = Nil,
   ): List[String] = words match
     case _ :: Nil => SlashCommand.names
     case typed :: args =>
@@ -109,7 +118,11 @@ object Commands:
           case (Cmd.ClassifiedModel, _ :: Nil) => "none" +: classifiedLabels
           case (Cmd.Mode, _ :: Nil) => Mode.values.toList.map(_.label)
           case (Cmd.Perms, _ :: Nil) => List("revoke")
+          case (Cmd.Perms, sub :: _ :: Nil) if sub.toLowerCase(Locale.ROOT) == "revoke" => grantTargets
+          case (Cmd.Kill, _ :: Nil) => processIds
           case (Cmd.Monitors, _ :: Nil) => List("stop")
+          case (Cmd.Monitors, sub :: _ :: Nil) if sub.toLowerCase(Locale.ROOT) == "stop" => monitorIds
+          case (Cmd.Output, _ :: Nil) => outputIds
           case (Cmd.Config, _ :: Nil) => "show" :: ConfigCommands.Setting.values.toList.map(_.key)
           case (Cmd.Config, key :: _ :: Nil) => ConfigCommands.Setting.named(key).fold(Nil)(_.choices)
           case (Cmd.Config, key :: _ :: _ :: Nil) if ConfigCommands.Setting.named(key).isDefined => scopes

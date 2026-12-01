@@ -49,6 +49,8 @@ private[ui] final class ToolHistory(maxChars: Int = 8 * 1024 * 1024, maxEntries:
 
   /** The retained calls, oldest first. */
   def entries: Vector[Entry] = retained
+  /** Retained call IDs, newest first, for `/output` Tab completion. */
+  def ids: List[Int] = retained.reverseIterator.map(_.id).toList
   def get(id: Int): Option[Entry] = retained.find(_.id == id)
   def latest: Option[Entry] = retained.lastOption
   def clear(): Unit =

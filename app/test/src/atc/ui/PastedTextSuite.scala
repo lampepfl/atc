@@ -50,3 +50,9 @@ class PastedTextSuite extends munit.FunSuite:
     assertEquals(pasted.endingAt(line, 3 + placeholder.length), None)
     assertEquals(pasted.endingAt(line, line.length), None)
     assertEquals(pasted.endingAt(line, 2), None)
+
+  test("endingWith finds a placeholder after non-BMP characters"):
+    val pasted = PastedText()
+    val placeholder = pasted.collapse(fourLines).get
+    assertEquals(pasted.endingWith(s"😀 $placeholder"), Some(placeholder))
+    assertEquals(pasted.endingWith(s"😀 $placeholder "), None)

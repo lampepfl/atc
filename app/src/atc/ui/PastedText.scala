@@ -31,9 +31,14 @@ private[ui] final class PastedText:
   def expand(line: String): String =
     pattern.fold(line)(_.matcher(line).nn.replaceAll(found => Matcher.quoteReplacement(held(found.group().nn))).nn)
 
-  /** The placeholder that ends at `cursor` in `line`, which Backspace removes whole. */
+  /** The placeholder that ends at `cursor` (UTF-16 offset) in `line`, which Backspace removes whole. */
   def endingAt(line: String, cursor: Int): Option[String] =
-    held.keysIterator.find(placeholder => line.startsWith(placeholder, cursor - placeholder.length))
+    if cursor <= 0 || cursor > line.length then None
+    else endingWith(line.substring(0, cursor).nn)
+
+  /** The placeholder that ends `prefix` (code-point safe when callers slice via `Buffer.substring(0, cursor)`). */
+  def endingWith(prefix: String): Option[String] =
+    held.keysIterator.find(prefix.endsWith)
 
   /** What matches the placeholders, to expand and to highlight them; `None` without any. */
   def pattern: Option[Pattern] =

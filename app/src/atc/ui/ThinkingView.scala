@@ -1,6 +1,6 @@
 package atc.ui
 
-import Ansi.{Dim, Reset}
+import Ansi.Dim
 
 /** The model's reasoning as it streams. Compact view: a live window over the
   * last lines that collapses to a one-line summary when the reasoning ends.
@@ -19,11 +19,15 @@ private[ui] final class ThinkingView(screen: Screen, expanded: () => Boolean, be
 
   def resize(): Unit = region.foreach(_.redraw(window(), force = true))
 
+  private def dimChunk(text: String): String =
+    if screen.colors <= 0 || text.isEmpty then text
+    else text.split("\n", -1).map(seg => if seg.isEmpty then "" else styled(seg, Dim)).mkString("\n")
+
   def delta(text: String): Unit = if text.nonEmpty then
     screen.stopSpinner()
     if started == 0L then started = System.nanoTime()
     buf.append(text)
-    if streaming then screen.writeGuttered(text, Indent) else render()
+    if streaming then screen.writeGuttered(dimChunk(text), Indent) else render()
 
   /** (Re)draw everything gathered so far in the current view. */
   def render(): Unit =
@@ -31,9 +35,8 @@ private[ui] final class ThinkingView(screen: Screen, expanded: () => Boolean, be
       clearRegion()
       beginBlock()
       screen.write(styled(g.bullet, Dim) + " " + styled("thinking", Dim) + "\n")
-      if screen.colors > 0 then screen.writeStyle(Ansi.sgr(Dim))
       streaming = true
-      screen.writeGuttered(buf.text.dropWhile(_ == '\n'), Indent)
+      screen.writeGuttered(dimChunk(buf.text.dropWhile(_ == '\n')), Indent)
     else
       val live = region.getOrElse { beginBlock(); val r = screen.LiveRegion(); region = Some(r); r }
       live.redraw(window())
@@ -42,7 +45,6 @@ private[ui] final class ThinkingView(screen: Screen, expanded: () => Boolean, be
   def detach(): Unit =
     clearRegion()
     if streaming then
-      if screen.colors > 0 then screen.writeStyle(Reset)
       screen.ensureNewline()
       streaming = false
 

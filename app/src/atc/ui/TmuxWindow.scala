@@ -1,7 +1,7 @@
 package atc.ui
 
 import atc.{Debug, Threads}
-import atc.platform.Platform
+import atc.platform.{Platform, PlatformPath, WindowsExecutable}
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.concurrent.{Executor, LinkedBlockingQueue, ThreadPoolExecutor, TimeUnit}
@@ -36,10 +36,12 @@ private[ui] final class TmuxWindow(
   private var named = false
   @volatile private var restored = false
 
-  /** Name the window `name`, unless the user named it. */
+  /** Name the window `name`, unless the user named it. Strip `#` so tmux never evaluates
+    * `#(...)` shell commands or `#{...}` format expansions from untrusted titles or repo paths. */
   def rename(name: String): Unit = executor.execute: () =>
     // `--`: a name that starts with `-` is not an option.
-    if !restored && before.isDefined then named = run(List("rename-window", "-t", pane, "--", name)).isDefined || named
+    val safe = name.replace("#", "")
+    if !restored && before.isDefined then named = run(List("rename-window", "-t", pane, "--", safe)).isDefined || named
 
   /** Let tmux name the window again, as it did before; later names are ignored. */
   def restore(): Unit =
@@ -104,7 +106,10 @@ private[ui] object TmuxWindow:
     * is a word or nothing, so it is read once the command has ended. */
   private def tmux(arguments: List[String]): Option[String] =
     try
-      val process = ProcessBuilder(("tmux" :: arguments)*)
+      val home = PlatformPath.userHome
+      val command = WindowsExecutable.resolve("tmux" :: arguments, home)
+      val process = ProcessBuilder(command*)
+        .directory(home.toFile)
         .redirectInput(ProcessBuilder.Redirect.from(Platform.nullDevice))
         .redirectError(ProcessBuilder.Redirect.DISCARD)
         .start()

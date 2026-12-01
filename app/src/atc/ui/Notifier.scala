@@ -1,7 +1,7 @@
 package atc.ui
 
 import atc.{Debug, ProcessEnvironment, TextFiles, Threads}
-import atc.platform.Platform
+import atc.platform.{Platform, PlatformPath, WindowsExecutable}
 
 import java.nio.charset.StandardCharsets
 import java.util.{Base64, Locale}
@@ -38,7 +38,10 @@ enum Notifier:
         val command = Notifier.systemCommand(t, b)
         val show: Runnable = () =>
           try
-            ProcessBuilder(command*)
+            val home = PlatformPath.userHome
+            val resolved = WindowsExecutable.resolve(command, home)
+            ProcessBuilder(resolved*)
+              .directory(home.toFile)
               .redirectInput(ProcessBuilder.Redirect.from(Platform.nullDevice))
               .redirectOutput(ProcessBuilder.Redirect.DISCARD)
               .redirectError(ProcessBuilder.Redirect.DISCARD)
@@ -137,6 +140,7 @@ object Notifier:
         "display notification (item 2 of argv) with title (item 1 of argv)",
         "-e",
         "end run",
+        "--",
         title,
         body
       )

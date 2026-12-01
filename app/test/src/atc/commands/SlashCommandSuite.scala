@@ -52,3 +52,38 @@ class SlashCommandSuite extends munit.FunSuite:
   test("parse reports an unknown command by what was typed"):
     assertEquals(parse("/bogus 1 2"), Left("/bogus"))
     assertEquals(parse("/helpme"), Left("/helpme"))
+
+  test("helpSections groups every command with aliases"):
+    val sections = SlashCommand.helpSections()
+    val builtInRows = sections.flatMap(_._2)
+    assertEquals(builtInRows.size, SlashCommand.values.length)
+    assert(builtInRows.exists(_._1 == "/quit (/exit, /q)"), builtInRows.toString)
+    assert(builtInRows.exists(_._1 == "/help (/h, /?)"), builtInRows.toString)
+
+  test("rich completions offer grant indices, process/monitor IDs, and output IDs"):
+    def complete(words: String*) = Commands.complete(
+      words.toList,
+      labels = List("gpt"),
+      efforts = List("high"),
+      classifiedLabels = List("local"),
+      scopes = List("session"),
+      grantTargets = List("all", "1", "2"),
+      processIds = List("all", "p1"),
+      monitorIds = List("all", "m2"),
+      outputIds = List("last", "3", "2"),
+    )
+    assertEquals(complete("/perms", "revoke", ""), List("all", "1", "2"))
+    assertEquals(complete("/permissions", "REVOKE", "1"), List("all", "1", "2"))
+    assertEquals(complete("/kill", ""), List("all", "p1"))
+    assertEquals(complete("/monitors", "stop", ""), List("all", "m2"))
+    assertEquals(complete("/output", ""), List("last", "3", "2"))
+
+  test("StatusCommands.formatUsage includes cache hit percentage"):
+    assertEquals(
+      StatusCommands.formatUsage(atc.llm.TokenUsage(input = 1000, output = 200, cacheRead = 750)),
+      "input 1,000 (cached 750, 75%), output 200",
+    )
+    assertEquals(
+      StatusCommands.formatUsage(atc.llm.TokenUsage(input = 100, output = 50, cacheRead = 0)),
+      "input 100, output 50",
+    )

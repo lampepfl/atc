@@ -121,7 +121,7 @@ final class SessionCommands(app: App):
         // The session first: starting it reports progress of its own, and when it fails the
         // code block would otherwise stay open without its closing verdict line.
         val s = sandbox.ensure()
-        tui.toolStart(code, "/run")
+        tui.toolStart(code, "/run", inlineOutput = true)
         val (result, decisions) = ScalaToolRunner.evaluate(s, policy, tui, code, Map.empty, () => tui.isInterrupted)
         agent.noteUserRan(code, result, decisions)
         if tui.isInterrupted then restoreQueuedInput()

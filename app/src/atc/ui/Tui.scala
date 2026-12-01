@@ -15,6 +15,7 @@ import java.io.{InputStream, OutputStream, PrintStream}
 import java.nio.charset.{Charset, StandardCharsets}
 import java.nio.file.Path
 import java.util.Locale
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import java.util.concurrent.locks.ReentrantLock
 import scala.collection.mutable
@@ -27,9 +28,18 @@ import Ansi.{Blue, Bold, Cyan, Dim, Green, Red, Yellow}
   * The views it composes ([[StatusLine]], [[ThinkingView]], [[ToolBlock]], [[Dialogs]])
   * write through one [[Screen]], whose monitor is the TUI's lock. See
   * `doc/development.md` for the layout and keyboard controls. */
-final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends AgentUI:
+final class Tui private (
+  historyFile: Path,
+  private val terminal: Terminal,
+  answerStream: Option[PrintStream],
+) extends AgentUI:
+  def this(historyFile: Path, nonInteractive: Boolean = false) = this(
+    historyFile,
+    Tui.openTerminal(nonInteractive),
+    Option.when(nonInteractive)(PrintStream(System.out, true, StandardCharsets.UTF_8)),
+  )
+
   private val historyPath = PromptReader.secureHistoryFile(historyFile)
-  private val terminal: Terminal = Tui.openTerminal(nonInteractive)
   Debug.log(
     s"terminal: ${terminal.getClass.getSimpleName} type=${terminal.getType} size=${terminal.getSize} encoding=${terminal.encoding()}"
   )
@@ -41,7 +51,7 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
       plain,
       Tui.glyphs(terminal.encoding(), ProcessEnvironment.contains("ATC_ASCII")),
       // A scripted run's terminal is its standard error; the answer alone goes to standard output.
-      Option.when(nonInteractive)(PrintStream(System.out, true, StandardCharsets.UTF_8)),
+      answerStream,
     )
   import screen.{Indent, blankLine, ensureNewline, frame, g, styled, width, write, writeGuttered}
 
@@ -91,7 +101,7 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
     alerts,
     () => toggleExpanded(),
     text => onSubmit(text),
-    text => frame { statusLine.draft = text; statusLine.refresh() },
+    text => frame { if busy then { statusLine.draft = text; statusLine.refresh() } },
     Some(text => frame(screen.writeStyle(text))),
   )
   private val statusLine =
@@ -252,6 +262,7 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
 
   private def renderedLine(s: String): Unit = frame:
     screen.stopSpinner()
+    thinking.detach() // a notice must not collide with a live thinking window
     tool.endOutput() // a running block's live region stays above the line
     ensureNewline()
     val lines = if plain then s.split("\n", -1).toList else TextLayout.wrap(s, width - 1)
@@ -276,15 +287,28 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
     if busy then alerts.turnError(s)
     renderedLine(styled(s"${g.cross} ${Ansi.sanitize(s)}", Red))
 
-  def showHelp(rows: List[(String, String)]): Unit = frame:
-    println("Commands:")
-    val fields = rows.map((command, description) => styled(Ansi.sanitize(command), Cyan) -> Ansi.sanitize(description))
-    TextLayout.fields(fields, width).foreach(renderedLine)
+  /** Print a multi-line block with hanging-indent wrapping on interactive terminals. */
+  def showIndented(s: String): Unit = frame:
+    val clean = Ansi.sanitize(s)
+    val lines = if plain then clean.split("\n", -1).toList else TextLayout.hanging(clean, width)
+    lines.foreach(renderedLine)
+
+  def showHelp(rows: List[(String, String)]): Unit = showHelpSections(List("Commands" -> rows))
+
+  def showHelpSections(sections: List[(String, List[(String, String)])]): Unit = frame:
+    sections.filter(_._2.nonEmpty).zipWithIndex.foreach:
+      case ((heading, rows), idx) =>
+        if idx > 0 then blankLine()
+        println(s"$heading:")
+        val fields =
+          rows.map((command, description) => styled(Ansi.sanitize(command), Cyan) -> Ansi.sanitize(description))
+        TextLayout.fields(fields, width).foreach(renderedLine)
     val rightKey = if g == Glyphs.ascii then "Right" else "→"
     val shortcuts = List(
       "Shift-Tab" -> "Cycle sandbox mode (or move backward in completions)",
-      "Shift-Enter / \\ + Enter" -> "Insert a newline without sending",
+      "Shift-Enter / Alt-Enter / \\ + Enter" -> "Insert a newline without sending",
       s"Tab / $rightKey" -> "Complete a command or accept a suggestion",
+      "1..9" -> "Pick a menu item directly (in short single-choice pop-ups)",
       "Ctrl-O" -> "Toggle expanded tool output and reasoning",
       "Ctrl-C" -> "Interrupt the current turn, or clear the prompt",
       "Ctrl-U / Ctrl-W / Esc" -> "Clear draft or delete a word while steering mid-turn",
@@ -381,17 +405,20 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
 
   // ── tool blocks ───────────────────────────────────────────────────
 
-  def toolStart(code: String, texts: List[(String, String)]): Unit = toolStart(code, "run_scala", texts)
+  def toolStart(code: String, texts: List[(String, String)]): Unit =
+    toolStart(code, "run_scala", texts, inlineOutput = false)
 
   /** Open a code block titled `title`: the agent's `run_scala`, or the user's own `/run`. */
-  def toolStart(code: String, title: String): Unit = toolStart(code, title, Nil)
+  def toolStart(code: String, title: String, inlineOutput: Boolean = false): Unit =
+    toolStart(code, title, Nil, inlineOutput)
 
-  private def toolStart(code: String, title: String, texts: List[(String, String)]): Unit = frame:
-    statusLine.setOperation("running Scala")
-    beginBlock()
-    tool.start(code, title, texts)
-    flushProcessEvents()
-    if !plain && !statusLine.shown then screen.spin(Indent, "running")
+  private def toolStart(code: String, title: String, texts: List[(String, String)], inlineOutput: Boolean): Unit =
+    frame:
+      statusLine.setOperation("running Scala")
+      beginBlock()
+      tool.start(code, title, texts, inlineOutput)
+      flushProcessEvents()
+      if !plain && !statusLine.shown then screen.spin(Indent, "running")
 
   /** Live output of the agent's `println` (see `HostOutput.print`); `userText` differs
     * from `agentText` for classified content. */
@@ -417,13 +444,19 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
         if popupDepth == 0 && !busy && !tool.isOpen then
           val items = pendingProcessEvents.toList
           pendingProcessEvents.clear()
-          items.map(e => styled(Ansi.sanitize(e), Cyan))
+          items.map(e => e -> styled(Ansi.sanitize(e), Cyan))
         else
           flushProcessEvents()
           Nil
       // Call `prompt.printAbove` outside `screen`'s lock so it never inverts lock order with JLine widgets.
-      above.foreach: line =>
-        if !prompt.printAbove(line) then renderedLine(line)
+      above.foreach: (raw, line) =>
+        if !prompt.printAbove(line) then
+          frame:
+            if popupDepth == 0 && !busy && !tool.isOpen then renderedLine(line)
+            else if tool.isOpen && popupDepth == 0 then tool.emit(line + "\n")
+            else
+              if pendingProcessEvents.size >= 100 then pendingProcessEvents.dequeue()
+              pendingProcessEvents.enqueue(raw)
 
   private def flushProcessEvents(): Unit =
     if popupDepth == 0 && (!busy || tool.isOpen) then
@@ -559,6 +592,28 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
 
   /** Ask for a secret such as an API key (see [[Dialogs.secret]]). */
   def askSecret(question: String): Option[String] = popupBlock("auth", question)(dialogs.secret(question))
+
+  /** Ask for a secret while automatically returning `None` if `done` completes in the background
+    * (e.g., a browser OAuth callback arriving while offering manual callback URL paste). */
+  def askSecretOrWait(question: String, done: CompletableFuture[?]): Option[String] =
+    if done.isDone then None
+    else
+      popupBlock("auth", question):
+        val lock = new AnyRef
+        var active: Thread | Null = Thread.currentThread
+        val hook = done.whenComplete: (_, _) =>
+          lock.synchronized:
+            val t = active
+            if t != null then t.interrupt()
+        try
+          if done.isDone then None
+          else dialogs.secret(question)
+        finally
+          lock.synchronized:
+            active = null
+          hook.cancel(false)
+          Thread.interrupted()
+          ()
 
   /** Ask for a line of text in setup (see [[Dialogs.text]]). */
   def askText(question: String): Option[String] = popupBlock("question", question)(dialogs.text(question))
@@ -743,6 +798,11 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
 object Tui:
   /** How much of a monitor's message the window shows; the model reads all of it. */
   private val MonitorShownChars = 500
+
+  /** A non-interactive plain TUI writing to `out` without claiming `System.out` for answers.
+    * Used by `--output json`, where stdout carries the JSONL event stream exclusively. */
+  def plainOn(out: OutputStream, historyFile: Path): Tui =
+    new Tui(historyFile, openTerminal(nonInteractive = true, InputStream.nullInputStream().nn, out), None)
 
   /** A scripted `-p` run never needs console discovery or raw mode, and its terminal is its
     * standard error: standard output is kept for the answer ([[Screen.writeAnswer]]). Giving it

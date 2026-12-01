@@ -321,3 +321,30 @@ class ToolBlockSuite extends munit.FunSuite:
     val raw = out.toString(UTF_8)
     assert(raw.contains(Ansi.styled("- old", Ansi.Red)), raw)
     assert(raw.contains(Ansi.styled("+ fresh", Ansi.Green)), raw)
+
+  test("inlineOutput shows /run output and REPL values directly in compact view and caps long output"):
+    val (screen, tool, out) = block(expanded = false)
+    screen.frame(tool.start("println(\"hi\"); 1 + 1", "/run", Nil, inlineOutput = true))
+    screen.frame(tool.print("hi\n", "hi\n"))
+    screen.frame(tool.end(ExecutionResult(success = true, output = "hi\nval res0: Int = 2"), 4))
+    assertEquals(
+      rows(out),
+      List(
+        "● /run  println(\"hi\"); 1 + 1",
+        "  │ hi",
+        "  │ val res0: Int = 2",
+        "  └ ok 4 ms · /output 1",
+      ),
+    )
+
+    out.reset()
+    screen.frame(tool.start("(1 to 20).foreach(println)", "/run", Nil, inlineOutput = true))
+    val twenty = (1 to 20).map(i => s"row $i").mkString("", "\n", "\n")
+    screen.frame(tool.print(twenty, twenty))
+    screen.frame(tool.end(ExecutionResult(success = true, output = twenty), 8))
+    val capped = rows(out)
+    assert(capped.exists(_.contains("row 1")), capped)
+    assert(capped.exists(_.contains("row 12")), capped)
+    assert(!capped.exists(_.contains("row 13")), capped)
+    assert(capped.exists(_.contains("… 8 more lines · /output 2")), capped)
+    assertEquals(tool.history.ids, List(2, 1))

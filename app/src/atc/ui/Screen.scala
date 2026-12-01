@@ -320,6 +320,33 @@ object Screen:
       if k < s.length && s.charAt(k) == 'm' then k + 1 else -1
     else -1
 
+  /** Split `text` on `\n`, closing any active SGR style before each break and reopening it
+    * on the next line so multi-line styled strings never leak or lose color across lines. */
+  private[ui] def splitLinesCarrying(text: String): List[String] =
+    if !text.contains('\u001b') || !text.contains('\n') then text.split("\n", -1).toList
+    else
+      val lines = List.newBuilder[String]
+      val current = java.lang.StringBuilder()
+      var active = ""
+      var i = 0
+      while i < text.length do
+        val styleEnd = sgrEnd(text, i)
+        if styleEnd > 0 then
+          current.append(text, i, styleEnd)
+          active = nextSgr(text, i, styleEnd)
+          i = styleEnd
+        else if text.charAt(i) == '\n' then
+          if active.nonEmpty then current.append(Reset)
+          lines += current.toString
+          current.setLength(0)
+          if active.nonEmpty then current.append(active)
+          i += 1
+        else
+          current.append(text.charAt(i))
+          i += 1
+      lines += current.toString
+      lines.result()
+
   /** Active SGR sequence after applying `s[start, end)`: empty for reset (`ESC[0m` or `ESC[m`). */
   private[ui] def nextSgr(s: String, start: Int, end: Int): String =
     val isReset = (end == start + 3 && s.charAt(start + 2) == 'm') ||
