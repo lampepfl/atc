@@ -6,6 +6,7 @@ import atc.lib.{TaskNotes, Todo}
 import atc.llm.*
 import atc.perms.{Decision, Policy}
 import atc.sandbox.{ExecutionResult, ReplSession}
+import atc.skills.Skill
 import atc.ui.Format
 
 import java.util.Locale
@@ -32,6 +33,8 @@ final class Agent(
   taskState: () => (TaskNotes, List[Todo]) = () => (TaskNotes(), Nil),
   /** Auto-discovered project convention files (`AGENTS.md`, `CLAUDE.md`) framed as untrusted data. */
   projectConventions: List[(String, String)] = Nil,
+  /** Discovered user/project skills; model-visible entries are summarized in the system prompt. */
+  skills: () => List[Skill] = () => Nil,
 ):
   @volatile private var currentModel = initialModel
   private val conversation = Conversation()
@@ -175,10 +178,12 @@ final class Agent(
     respectGitignore: Boolean,
     compactReference: Boolean,
     tools: List[ToolSpec],
+    skills: List[(String, String, Skill.Source, Boolean)],
   )
   @volatile private var cachedPrompt: Option[(PromptKey, SystemPrompt, Long)] = None
 
   private def promptAndFixedTokens: (SystemPrompt, Long) =
+    val modelSkills = skills().filter(_.modelInvocable)
     val key = PromptKey(
       policy.mode,
       classifiedModel.isDefined,
@@ -186,6 +191,7 @@ final class Agent(
       config.respectGitignore,
       config.apiReference.equalsIgnoreCase("compact"),
       tools,
+      modelSkills.map(s => (s.name, s.description, s.source, s.resourceFiles.nonEmpty)),
     )
     cachedPrompt match
       case Some((k, p, tokens)) if k == key => (p, tokens)
@@ -199,6 +205,7 @@ final class Agent(
           compactReference = key.compactReference,
           extraInstructions,
           projectConventions,
+          modelSkills,
         )
         val tokens = ContextManager.estimateTokens(p) +
           key.tools.map(tool => ContextManager.estimateTokens(tool.description + tool.parametersJson)).sum

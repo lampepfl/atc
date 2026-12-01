@@ -8,6 +8,7 @@ import atc.lib.Todo
 import atc.llm.{CancelledException, ChatGPTAuth, ChatModel, TokenUsage}
 import atc.perms.*
 import atc.platform.PlatformPath
+import atc.skills.{Skill, Skills}
 import atc.ui.{Notifier, Tui}
 
 import java.nio.file.Path
@@ -101,10 +102,26 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
       if args.prompt.isDefined then None else withClockPaused(tui.askUser(question, options, multiple))
     def showTodos(items: List[Todo]): Unit = tui.showTodos(items)
     def setTitle(title: String): Unit = tui.nameTab(title)
+  /** Discover global (`~/.atc/skills`) and project (`.atc/skills`) skills dynamically. */
+  def loadSkills(): List[Skill] =
+    val projectRoot = Config.projectRoot(cwd)
+      .filterNot(r => Config.samePath(r.resolve(".atc").nn, Config.globalDir))
+      .orElse(Some(cwd))
+    Skills.load(Config.globalDir, projectRoot, SlashCommand.reservedNames)
+
   /** Listings hide what git ignores unless the config turns that off. */
   private val gitIgnore: GitIgnore = if config.respectGitignore then GitIgnore(cwd, policy) else GitIgnore.Disabled
   val host: Host =
-    Host(policy, cwd, output, llm, hostUi, gitIgnore, () => models.configuration.hiddenEnvironmentVariables)
+    Host(
+      policy,
+      cwd,
+      output,
+      llm,
+      hostUi,
+      gitIgnore,
+      () => models.configuration.hiddenEnvironmentVariables,
+      () => loadSkills(),
+    )
 
   // ── agent ─────────────────────────────────────────────────────────
 
@@ -120,6 +137,7 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
     config.instructions,
     () => (host.currentTaskNotes, host.currentTodos),
     projectConventions = conventions,
+    skills = () => loadSkills(),
   )
   // A line typed while the agent works is a correction for it. A slash command is not one:
   // sent on, `/mode read` would reach the model as text and change nothing.
@@ -179,7 +197,7 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
   def run(): Int =
     updateStatus()
     tui.completions = commands.complete
-    tui.commandList = SlashCommand.table
+    tui.commandList = commands.commandTable
     try
       args.prompt match
         case Some(p) =>
@@ -226,6 +244,13 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
       case Mode.ReadOnly => BannerTone.Safe
       case Mode.Local => BannerTone.Accent
       case Mode.Full => BannerTone.Caution
+    val discoveredSkills = loadSkills()
+    val skillsSummary =
+      if discoveredSkills.isEmpty then ""
+      else
+        val shown = discoveredSkills.take(8).map(_.slashName).mkString(", ")
+        val extra = if discoveredSkills.size > 8 then s" (+${discoveredSkills.size - 8} more)" else ""
+        shown + extra
     tui.banner(
       "ATC",
       Main.Version,
@@ -236,6 +261,8 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
         BannerRow("directory", PlatformPath.display(cwd)),
       ) ++ Option.when(conventions.nonEmpty)(
         BannerRow("conventions", conventions.map(_._1).mkString(", "))
+      ) ++ Option.when(skillsSummary.nonEmpty)(
+        BannerRow("skills", skillsSummary)
       ) ++ agent.classifiedModel.map(model => BannerRow("classified model", models.describe(model), BannerTone.Caution))
         ++ Option.when(args.approveAll)(
           BannerRow("permissions", "every request approved without asking (--approve-all)", BannerTone.Warning)
@@ -318,7 +345,15 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
         case Some(line) if line.trim.isEmpty => ()
         // Typed out of habit; not listed in /help.
         case Some(line) if App.QuitWords.contains(line.trim.toLowerCase(Locale.ROOT)) => running = false
-        case Some(line) if SlashCommand.isCommandLine(line) => running = commands.run(line.trim)
+        case Some(line) if SlashCommand.isCommandLine(line) =>
+          commands.run(line.trim) match
+            case Commands.Action.Continue =>
+              tui.commandList = commands.commandTable
+            case Commands.Action.Quit =>
+              running = false
+            case Commands.Action.SendPrompt(expanded) =>
+              monitorsHeld = false
+              afterTurn(runTurn(expanded))
         case Some(line) =>
           monitorsHeld = false
           afterTurn(runTurn(line))
@@ -334,6 +369,7 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
     if outcome == TurnOutcome.Interrupted then
       val queued = agent.takeQueuedInput()
       if queued.nonEmpty then tui.draft(queued.mkString("\n"))
+    tui.commandList = commands.commandTable
     if tui.menusAvailable then commands.sessionCommands.checkpoint()
 
   /** The input prompt names the mode unless it is the full one. */

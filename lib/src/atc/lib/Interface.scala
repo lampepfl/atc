@@ -382,6 +382,21 @@ trait Interface:
    *  (`help("Process.read")`). An unknown name lists similar ones. */
   def help(name: String)(using UserIO^): Unit
 
+  // ── Skills ──────────────────────────────────────────────────────
+
+  /** Load the full Markdown instructions of an available skill by name (as listed
+   *  in `Available skills` in the system prompt). Throws `IllegalArgumentException`
+   *  when no model-visible skill has that name. */
+  def readSkill(name: String)(using UserIO): String
+
+  /** List companion resource files (relative paths) bundled inside a folder-based
+   *  skill directory (empty for flat single-file skills). */
+  def skillFiles(name: String)(using UserIO): List[String]
+
+  /** Read a companion resource file (such as `references/guide.md`) bundled inside
+   *  an available skill directory, without needing file-system access to `.atc`. */
+  def readSkillFile(name: String, path: String)(using UserIO): String
+
   // ── Texts of this call ──────────────────────────────────────────
 
   /** The `texts` argument of the `run_scala` call being run: each name to its

@@ -4,6 +4,7 @@ import atc.{App, Debug}
 import atc.agent.Prompts
 import atc.commands.SlashCommand as Cmd
 import atc.perms.Mode
+import atc.skills.Skill
 
 import java.util.Locale
 import scala.util.control.NonFatal
@@ -21,6 +22,12 @@ final class Commands(app: App):
   /** Also used at the start and end of an interactive run, to resume and save the session. */
   val sessionCommands: SessionCommands = SessionCommands(app)
 
+  private def skills: List[Skill] = app.loadSkills()
+
+  /** Combined usage/description rows for the interactive `/` prompt popup. */
+  def commandTable: List[(String, String)] =
+    SlashCommand.table ++ skills.map(s => s.usage -> s.helpDescription)
+
   /** Completion candidates for the words typed so far: command names, then a command's choices. */
   def complete(words: List[String]): List[String] =
     Commands.complete(
@@ -29,29 +36,38 @@ final class Commands(app: App):
       modelCommands.effortChoices,
       modelCommands.classifiedLabels,
       configCommands.availableScopeNames,
+      skills.map(_.slashName),
       "all" :: (1 to policy.sessionGrants.size).map(_.toString).toList,
       "all" :: host.runningProcessIds,
       "all" :: host.runningMonitorIds,
       "last" :: tui.outputHistory.ids.map(_.toString),
     )
 
-  /** Handle a slash command line; returns false to quit. */
-  def run(line: String): Boolean =
+  /** Handle a slash command line; returns [[Commands.Action]] indicating whether to continue,
+    * quit, or send a skill-expanded prompt to the agent. */
+  def run(line: String): Commands.Action =
     SlashCommand.parse(line) match
       case Left(typed) =>
-        tui.error(s"unknown command $typed (try /help)")
-        true
-      case Right((Cmd.Quit, _)) => false
+        skills.find(_.slashName == typed) match
+          case Some(skill) =>
+            val parts = line.trim.split("\\s+", 2)
+            val arg = if parts.length > 1 then parts(1).trim else ""
+            tui.info(s"running skill ${skill.slashName}")
+            Commands.Action.SendPrompt(skill.expand(arg))
+          case None =>
+            tui.error(s"unknown command $typed (try /help)")
+            Commands.Action.Continue
+      case Right((Cmd.Quit, _)) => Commands.Action.Quit
       case Right((cmd, arg)) =>
         try dispatch(cmd, arg)
         catch
           case NonFatal(error) =>
             tui.error(Debug.message(error))
             Debug.trace(error)
-        true
+        Commands.Action.Continue
 
   private def dispatch(cmd: SlashCommand, arg: String): Unit = cmd match
-    case Cmd.Help => tui.showHelpSections(SlashCommand.helpSections())
+    case Cmd.Help => tui.showHelpSections(SlashCommand.helpSections(skills))
     case Cmd.Model => modelCommands.switchModel(arg)
     case Cmd.ClassifiedModel => modelCommands.switchClassified(arg)
     case Cmd.Models => modelCommands.show()
@@ -92,6 +108,12 @@ final class Commands(app: App):
     case Cmd.Quit => () // `run` ends the loop instead
 
 object Commands:
+  /** Outcome of executing one slash command line. */
+  enum Action:
+    case Continue
+    case Quit
+    case SendPrompt(prompt: String)
+
   /** As [[Commands.complete]], with the model labels and the agent model's efforts, each read
     * only for the command that offers them. A command is named as [[SlashCommand.parse]] reads
     * it, so its aliases complete too. */
@@ -104,12 +126,13 @@ object Commands:
     efforts: => List[String],
     classifiedLabels: => List[String],
     scopes: => List[String],
+    skillNames: => List[String] = Nil,
     grantTargets: => List[String] = Nil,
     processIds: => List[String] = Nil,
     monitorIds: => List[String] = Nil,
     outputIds: => List[String] = Nil,
   ): List[String] = words match
-    case _ :: Nil => SlashCommand.names
+    case _ :: Nil => SlashCommand.names ++ skillNames
     case typed :: args =>
       SlashCommand.parse(typed).toOption.fold(Nil): (command, _) =>
         (command, args) match

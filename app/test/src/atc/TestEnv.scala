@@ -29,6 +29,7 @@ final class TestEnv(
   denyHosts: List[String] = Nil,
   environmentRules: List[EnvironmentRule] = Nil,
   denyEnv: List[String] = Nil,
+  skills: () => List[atc.skills.Skill] = () => Nil,
 ):
   val root: Path = TestEnv.tempDir(prefix).toRealPath().nn
 
@@ -116,7 +117,7 @@ final class TestEnv(
     def showTodos(items: List[Todo]): Unit = shownTodos = items
     def setTitle(title: String): Unit = titles += title
 
-  val host: Host = Host(policy, root, output, llm, ui)
+  val host: Host = Host(policy, root, output, llm, ui, skills = skills)
 
   /** Root capabilities for calling the host directly from tests. */
   given io: IOCap = new IOCap()

@@ -2,6 +2,7 @@ package atc.host
 
 import atc.lib.*
 import atc.perms.{GitIgnore, Policy, ScopeId}
+import atc.skills.Skill
 
 import java.nio.file.Path
 import java.util.concurrent.{ExecutionException, Executors, ThreadFactory, TimeUnit}
@@ -21,7 +22,17 @@ final class Host(
   private[host] val gitIgnore: GitIgnore = GitIgnore.Disabled,
   /** The environment variables holding provider keys, removed from every command's environment. */
   private[host] val keyVariables: () => Set[String] = () => Set.empty,
-) extends Interface, Derivations, HostPaths, HostFiles, HostProcesses, HostNetwork, HostInteraction, HostMonitors:
+  /** Discovered user/project skills exposed read-only via `readSkill` / `readSkillFile`. */
+  private[host] val skills: () => List[Skill] = () => Nil,
+) extends Interface,
+      Derivations,
+      HostPaths,
+      HostFiles,
+      HostProcesses,
+      HostNetwork,
+      HostInteraction,
+      HostMonitors,
+      HostSkills:
 
   /** Report how many spawned processes and monitors are live, after either changed. Never
     * called holding a registry's lock: the port draws on the screen, whose lock is held while
