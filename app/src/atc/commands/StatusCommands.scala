@@ -42,11 +42,20 @@ final class StatusCommands(app: App):
 
   /** `/cost`: token usage in total and, when there is more than one purpose, by purpose. */
   def showCost(): Unit =
-    def show(u: TokenUsage) = s"input=${u.input} (cached ${u.cacheRead}) output=${u.output}"
+    def show(u: TokenUsage): String =
+      val cache = if u.cacheRead > 0 then s" (cached ${Format.grouped(u.cacheRead)})" else ""
+      s"input ${Format.grouped(u.input)}$cache, output ${Format.grouped(u.output)}"
     val by = agent.usageByPurpose
     val total = by.foldLeft(TokenUsage())((acc, entry) => acc + entry._2)
-    tui.println(s"tokens: ${show(total)}; tool calls: ${agent.toolCalls}")
-    if by.size > 1 then by.foreach((purpose, u) => tui.println(f"  $purpose%-22s ${show(u)}"))
+    val totalSum = total.input + total.output
+    val summary =
+      if totalSum >= 1000 then s"${Format.count(totalSum)} total (${show(total)})"
+      else show(total)
+    tui.println(s"Tokens: $summary; tool calls: ${Format.grouped(agent.toolCalls)}")
+    if by.size > 1 then
+      val pad = by.map(_._1.length).max.max(12)
+      by.foreach: (purpose, u) =>
+        tui.println(s"  ${purpose.padTo(pad, ' ')}  ${show(u)}")
     val context = agent.contextUsage
     val window = context.window.fold(" (no contextWindow configured for this model)")(_ => "")
     tui.println(s"${Format.contextUsage(context.tokens, context.window)} estimated for the next request$window")

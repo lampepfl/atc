@@ -145,11 +145,13 @@ final class App(args: Cli.Args, val tui: Tui):
     predictor.enabled = settings.predictInput && canPredict
     if !predictor.enabled then predictor.invalidate()
 
-  /** Show the mode, the model with its effort, and the directory in the status line. */
+  /** Show the mode, the model with its effort, the directory, and current context usage in the status line. */
   def updateStatus(): Unit =
     val directory = Option(cwd.getFileName).fold(PlatformPath.display(cwd))(_.toString)
     val effort = agent.model.effort.fold("")(e => s" ($e)")
     tui.setContext(policy.mode.label, models.label(agent.model) + effort, directory)
+    val ctx = agent.contextUsage
+    tui.setContextUsage(ctx.tokens, ctx.window)
 
   // ── commands ──────────────────────────────────────────────────────
 

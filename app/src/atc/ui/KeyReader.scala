@@ -90,6 +90,16 @@ private[ui] final class KeyReader(
         alerts.reportFocus(true) // an answer read by the line reader turned it off
         writeControl(Ansi.PasteOn)
 
+  /** Remove trailing spaces/tabs and the preceding word from the unsent draft. */
+  private def deleteLastWord(): Unit = typeAhead.synchronized:
+    var end = typeAhead.length
+    while end > 0 && (typeAhead.charAt(end - 1) == ' ' || typeAhead.charAt(end - 1) == '\t') do end -= 1
+    while end > 0 && !typeAhead.charAt(end - 1).isWhitespace do
+      val step =
+        if end >= 2 && Character.isSurrogatePair(typeAhead.charAt(end - 2), typeAhead.charAt(end - 1)) then 2 else 1
+      end -= step
+    typeAhead.setLength(end)
+
   /** Hand the type-ahead to the next prompt. */
   def takeTypeAhead(): String = typeAhead.synchronized:
     val text = typeAhead.toString
@@ -143,12 +153,16 @@ private[ui] final class KeyReader(
               skipLf = false
               other match
                 case 15 if !pasting => toggle = true // Ctrl-O
-                // Swallow the rest of an escape sequence (arrow keys, function keys): its
-                // bytes are all >= 32 and would otherwise land in the type-ahead as stray
-                // `[A` text.
+                case 21 if !pasting => typeAhead.synchronized(typeAhead.clear()) // Ctrl-U
+                case 23 if !pasting => deleteLastWord() // Ctrl-W
+                // Swallow escape sequences (arrow and function keys) so their bytes do not
+                // enter the type-ahead buffer; a lone Esc discards the unsent draft.
                 case 27 => KeyReader.readEscapeSequence(() => in.read(30L)) match
                     case "[I" => alerts.focusChanged(true)
                     case "[O" => alerts.focusChanged(false)
+                    case "" if !pasting =>
+                      alerts.touch()
+                      typeAhead.synchronized(typeAhead.clear())
                     case sequence =>
                       alerts.touch()
                       if sequence == "[200~" then pasting = true

@@ -46,6 +46,7 @@ final class SessionCommands(app: App):
       // The next start must not offer the conversation the user just discarded.
       try Files.deleteIfExists(autoSaveFile)
       catch case NonFatal(error) => Debug.trace(error)
+      app.updateStatus()
       tui.clearScreen()
       tui.success("new session: conversation, task notes and session grants cleared")
 
@@ -75,6 +76,7 @@ final class SessionCommands(app: App):
         tui.info("Compaction cancelled; history unchanged.")
     finally
       tui.endTurn()
+      app.updateStatus()
       predictor.start()
 
   /** `/mode`: cycle (no argument) or set the sandbox mode. A new REPL starts
@@ -201,6 +203,7 @@ final class SessionCommands(app: App):
     if startOver() then
       host.restoreTaskState(saved.task, saved.todos)
       agent.restore(saved)
+      app.updateStatus()
       if saved.model != agent.model.ref then
         tui.info(s"Using ${agent.model.ref}; the saved session used ${saved.model}.")
       tui.success(

@@ -49,8 +49,8 @@ private[ui] final class Dialogs(screen: Screen, alerts: Alerts, status: StatusLi
     val scrolled = screen.frame:
       // The request embeds model-chosen paths and command lines: sanitize.
       write(Indent + styled(s"${g.warn} Permission request: ${Ansi.sanitize(req.title)}", Yellow, Bold) + "\n")
-      val rows = req.details.flatMap(detail => TextLayout.wrap(Ansi.sanitize(detail), width - 5, Under.length))
-      rows.foreach(line => write(Under + styled(line, Yellow) + "\n"))
+      val rows = req.details.flatMap(detail => stylePermissionDetail(Ansi.sanitize(detail)))
+      rows.foreach(line => write(Under + line + "\n"))
       // A request with more rows than the window has scrolls its first ones out of sight, the
       // title among them, and its patterns are sorted, so filler can choose which. The menu
       // then says so and opens on the denial: Enter alone must not allow what was not read.
@@ -150,6 +150,23 @@ private[ui] final class Dialogs(screen: Screen, alerts: Alerts, status: StatusLi
       case Some(_) => ()
       case None => screen.frame(write(Under + styled(s"${g.arrow} No answer", Dim) + "\n"))
     reply
+
+  /** Wrap and style one permission detail row: dim field labels, highlight values, and
+    * emphasize `note:` warnings in bold yellow so risky patterns stand out. */
+  private def stylePermissionDetail(detail: String): List[String] =
+    val colon = detail.indexOf(':')
+    val styledDetail =
+      if colon <= 0 then styled(detail, Yellow)
+      else
+        var valueStart = colon + 1
+        while valueStart < detail.length && detail.charAt(valueStart) == ' ' do valueStart += 1
+        val prefix = detail.substring(0, valueStart)
+        val value = detail.substring(valueStart)
+        val key = detail.substring(0, colon).trim.toLowerCase(Locale.ROOT)
+        if key == "note" then styled(prefix, Yellow, Bold) + styled(value, Yellow, Bold)
+        else if key == "reason" then styled(prefix, Dim) + value
+        else styled(prefix, Dim) + styled(value, Yellow)
+    TextLayout.wrap(styledDetail, width - 5, Under.length)
 
   private def freeText(promptText: String): Option[String] = answerField(prompt.readAnswer(promptText))
 

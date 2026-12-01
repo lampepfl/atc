@@ -66,6 +66,29 @@ class StatusLineSuite extends munit.FunSuite:
     status.background = (0, 3)
     assertEquals(status.label, "full · echo · proj · 3 monitors")
 
+  test("the footer shows context usage, expanded-view badge, warning tint, and draft clear hint"):
+    val screen = TestTerminal.screen()
+    val status = StatusLine(screen, () => false, () => false, () => 0)
+    status.setContext("full · echo · proj")
+    status.contextUsage = Some(46_000L -> Some(200_000))
+    assertEquals(status.label, "full · echo · proj · 23% ctx")
+    assert(!status.renderedLabel.contains("\u001b["), status.renderedLabel)
+
+    status.contextUsage = Some(150_000L -> Some(200_000))
+    assertEquals(status.label, "full · echo · proj · 75% ctx")
+    assert(status.renderedLabel.contains(Ansi.styled("75% ctx", Ansi.Yellow)), status.renderedLabel)
+
+    status.contextUsage = Some(184_000L -> Some(200_000))
+    assert(status.renderedLabel.contains(Ansi.styled("92% ctx", Ansi.Red, Ansi.Bold)), status.renderedLabel)
+
+    status.contextUsage = Some(12_000L -> None)
+    status.expandedView = true
+    assertEquals(status.label, "full · echo · proj · ~12k ctx · expanded")
+    assert(status.renderedLabel.contains(Ansi.styled("expanded", Ansi.Dim)), status.renderedLabel)
+
+    status.draft = "stop there"
+    assertEquals(status.label, "Update: stop there · Enter send · Esc clear")
+
   test("a program status report encodes its message on one line"):
     val report = StatusLine.programStatus("blocked", "permission", "Run command\n(sbt test)")
     val msg = java.util.Base64.getEncoder.nn.encodeToString("Run command (sbt test)".getBytes(UTF_8))

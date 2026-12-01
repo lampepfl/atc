@@ -1538,8 +1538,9 @@ took its model itself, because neither `-m` nor a config named one, says which.
 `Continuation` handles open brackets, strings and comments for `/run`. Shift-Enter and
 backslash followed by Enter insert a newline. An empty line submits a code block; Ctrl-C
 cancels block input. During a turn, a separate reader collects corrections and unsent
-draft text and handles escape sequences, stopping on timeout or EOF. Menu reads pause that
-reader.
+draft text (supporting Backspace, Ctrl-W to delete the last word, and Ctrl-U or lone Esc
+to discard the draft) and handles escape sequences, stopping on timeout or EOF. Menu reads
+pause that reader.
 
 Slash-command menus follow a consistent navigation model through `Tui`. Single-selection
 pickers (`/model`, `/effort`, `/perms revoke`) apply the chosen option and close.
@@ -1561,11 +1562,15 @@ terminals) so the menu never overflows viewport height, scrolling around the cur
 off-screen counts. Longer lists filter incrementally by whitespace-separated substrings.
 Checkmarks are indexed by item identity so selections survive filter changes, and initially
 checked items appear first. Menus open on the active value (or the last chosen item in
-`menuLoop`) and print a one-line summary upon exit. Menus handle focus reports and redraw
-on terminal resize. Bracketed paste is enabled while reading so pasted newlines cannot act
-as confirmations, and Enter is ignored for 300 ms after opening (`ListMenu.EnterDelayNanos`,
-restarted by premature Enter or unsolicited typing in non-filterable menus) so stray input
-typed as a permission dialog opens cannot accidentally approve the first option. Project
+`menuLoop`) and print a one-line summary upon exit. Short non-filterable single-choice
+menus (2 to 9 options) number their rows and accept `1` through `N` as direct selection
+shortcuts. Menus handle focus reports and redraw on terminal resize. Bracketed paste is
+enabled while reading so pasted newlines or digits cannot act as confirmations, and both
+Enter and number shortcuts are ignored for 300 ms after opening (`ListMenu.EnterDelayNanos`,
+restarted by premature confirmations or unsolicited typing in non-filterable menus) so
+stray input typed as a permission dialog opens cannot accidentally approve an option.
+Permission detail rows dim field labels, keep `reason:` values unstyled, tint target paths
+or commands yellow, and bold-highlight `note:` warnings. Project
 trust dialogs default to running without untrusted grants and display each classified
 model's resolved `provider/alias` and model ID. If a permission request has more detail
 rows than fit on screen (which would scroll initial patterns out of view), the dialog
@@ -1609,10 +1614,13 @@ mode, model, and directory; spinner output and footer updates share the TUI lock
 footer row is reserved before the first content line so adding it never scrolls the banner
 away. Its activity indicator replaces a standalone spinner whenever the terminal exposes
 the scroll-region and cursor capabilities listed in `StatusLine.FooterCapabilities` (JLine
-silently skips status rendering otherwise). When idle, the footer shows the mode, model,
-and directory; menus and answer prompts replace it with active key hints. Live spawned
-process and monitor counts append to the label (`· 2 processes · 1 monitor`), including
-during active turns.
+silently skips status rendering otherwise). When idle, the footer shows the mode, model, directory, and current context usage (tinted
+yellow from 70% and bold red from 90% when a context window is known); menus and answer
+prompts replace it with active key hints, and unsent mid-turn drafts show `Enter send ·
+Esc clear`. Live spawned process and monitor counts (`· 2 processes · 1 monitor`) and a dim
+`expanded` badge when Ctrl-O is active append to the label, including during active turns.
+`StatusLine.draw` parses ANSI SGR attributes via `AttributedString.fromAnsi` after
+sanitizing all untrusted text segments individually.
 
 The host pushes count updates through `HostOutput.backgroundChanged` whenever a process
 starts, exits, or is killed and whenever a monitor starts or ends, rather than letting the
@@ -1711,8 +1719,10 @@ gutter. Help and banner fields retain aligned continuation lines; when their val
 would be too narrow, values move below labels. Tool code, diagnostics, permission details
 and TODOs use the same wrapping rules.
 
-`MarkdownStream` incrementally renders supported Markdown and buffers tables until column
-widths are known. It wraps paragraph, heading, list and quote text at word boundaries to the
+`MarkdownStream` incrementally renders supported Markdown (tiered `#`/`##`/`###` headings,
+lists, quotes, rules, fenced code blocks with dim language labels on tagged fences, tables,
+and inline `**bold**`, `*italic*`, `~~strikethrough~~`, `` `code` ``, and `[label](url)`
+links) and buffers tables until column widths are known. It wraps paragraph, heading, list and quote text at word boundaries to the
 width, a list item or quote continuing under its text, since the terminal's own wrapping
 would continue a long line at column 0, outside the prose gutter, and break inside words.
 The word being written, and the spaces before it, are held until the word ends, since only
@@ -1733,9 +1743,11 @@ In compact view (the terminal default), an active tool block renders in a single
 `LiveRegion`: the header, up to eight lines of code, and the last ten lines of output,
 trimmed further so the region always fits on screen and redraws cleanly in place. When the
 call finishes, the region collapses into a summary showing the title, first line of code,
-changed files, and verdict (either output size or the first failure line from
+changed files (with bounded colored inline diff previews for text edits up to
+`ToolBlock.CompactDiffRows`, and consecutive preview-less identical changes coalesced into
+one counted row), and verdict (either output size or the first failure line from
 `ToolBlock.firstProblem`, simplifying compiler headers and `java.lang` exception names).
-Consecutive identical changes to the same file coalesce into one row with a count. Opening
+Opening
 a dialog or writing external output freezes the region and continues the block below.
 Output produced by `parallel` tasks while a dialog is open buffers up to one million
 characters and flushes when the dialog closes. Ctrl-O clears the live region and prints
@@ -1743,8 +1755,8 @@ the active block in full; at a prompt, `PromptReader` binds Ctrl-O (overriding J
 accept-and-hold default) to toggle the view mode for subsequent blocks. Shift-Tab binds
 mode cycling only at the main prompt so answer and secret fields never receive `/mode` as
 input. Expanded view and plain terminals render every block completely, including the
-result panel; expanded view wraps long output lines inside the gutter via
-`Screen.breakLines`, maintaining column state and active SGR styles across chunks. Result
+result panel and full colored file diffs; expanded view wraps long output lines inside the
+gutter via `Screen.breakLines`, maintaining column state and active SGR styles across chunks. Result
 lines wrap inside the gutter as well, truncating compiler header divider rules to fit.
 
 The TODO panel updates once per tool call. A new list renders in full; when only item

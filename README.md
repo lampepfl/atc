@@ -88,10 +88,10 @@ You approve or deny the request in an interactive dialog:
     reason:    install dependencies and run the test suite
     command 1: npm *
     note:      * matches any arguments; for an interpreter, any code
-    ❯ Allow once
-      Allow for this session
-      Deny this request
-      Tell the agent what to change
+    ❯ 1. Allow once
+      2. Allow for this session
+      3. Deny this request
+      4. Tell the agent what to change
 ```
 
 ## Setup
@@ -521,19 +521,23 @@ your configured permission policy.
 
 ## The terminal
 
-Use `/help` to list slash commands; typing `/` opens an inline completion menu below the
-prompt (Tab cycles candidates, ↑/↓ navigate, Enter executes). Press Ctrl-C to interrupt a
-turn, Shift-Tab to cycle modes, and Shift-Enter to insert a newline. Completed tool runs
-collapse to compact summaries, and `/output <n>` displays any retained run in full. Press
-Ctrl-O to toggle expanded streaming of code, output, and reasoning. While the agent is
-working, you can type and submit a steering message; it is delivered before the next tool
-call. Long pastes collapse into placeholders such as `[Pasted text #1: 120 lines]` in the
-input buffer while sending the full text. Interactive sessions auto-save after each turn,
-and the next interactive start in the same directory offers to resume. ATC notifies you
-when a turn finishes or awaits input, and emits Program Status Protocol updates for
-supporting terminals. Background monitor messages trigger a turn when the agent is idle
-and the prompt is empty; use `/monitors` to inspect or stop them, and check the status
-footer for live process and monitor counts.
+Use `/help` to list slash commands and keyboard shortcuts; typing `/` opens an inline
+completion menu below the prompt (Tab cycles candidates, ↑/↓ navigate, Enter executes).
+Press Ctrl-C to interrupt a turn, Shift-Tab to cycle modes, and Shift-Enter to insert a
+newline. Short single-choice dialogs such as permission prompts accept `1` through `N`
+shortcuts in addition to arrow navigation. Completed tool runs collapse to compact
+summaries with bounded inline diff previews for text file edits, and `/output <n>` displays
+any retained run in full. Press Ctrl-O to toggle expanded streaming of code, output, full
+diffs, and reasoning. While the agent is working, you can type and submit a steering
+message (using Backspace, Ctrl-W, Ctrl-U, or Esc to edit or discard the draft); it is
+delivered before the next tool call. Long pastes collapse into placeholders such as
+`[Pasted text #1: 120 lines]` in the input buffer while sending the full text. Interactive
+sessions auto-save after each turn, and the next interactive start in the same directory
+offers to resume. ATC notifies you when a turn finishes or awaits input, and emits Program
+Status Protocol updates for supporting terminals. Background monitor messages trigger a
+turn when the agent is idle and the prompt is empty; use `/monitors` to inspect or stop
+them, and check the status footer for context usage, expanded-view status, and live
+process and monitor counts.
 
 The terminal tab (and the tmux window when running inside tmux) is titled
 `atc · <directory>` with status indicators while working or waiting for input; `/title

@@ -135,6 +135,11 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
     statusLine.setContext(s"$mode ${g.dot} $model ${g.dot} $directory")
     showTitle()
 
+  /** Update the context usage indicator shown in the footer between turns. */
+  def setContextUsage(tokens: Long, window: Option[Int]): Unit = frame:
+    statusLine.contextUsage = Option.when(tokens > 0)(tokens -> window)
+    statusLine.refresh()
+
   /** Whether atc names the terminal tab, and the tmux window (config `terminalTitle`). */
   @volatile private var showTerminalTitle: Boolean = true
   def terminalTitle: Boolean = showTerminalTitle
@@ -221,6 +226,7 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
       flushTodos()
       flushProcessEvents()
       stats.foreach: s =>
+        statusLine.contextUsage = Option.when(s.context > 0)(s.context -> s.window)
         blankLine()
         val calls = Format.plural(s.toolCalls, "tool call")
         val context = Format.contextUsage(s.context, s.window)
@@ -269,6 +275,21 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
     println("Commands:")
     val fields = rows.map((command, description) => styled(Ansi.sanitize(command), Cyan) -> Ansi.sanitize(description))
     TextLayout.fields(fields, width).foreach(renderedLine)
+    val rightKey = if g == Glyphs.ascii then "Right" else "→"
+    val shortcuts = List(
+      "Shift-Tab" -> "Cycle sandbox mode (or move backward in completions)",
+      "Shift-Enter / \\ + Enter" -> "Insert a newline without sending",
+      s"Tab / $rightKey" -> "Complete a command or accept a suggestion",
+      "Ctrl-O" -> "Toggle expanded tool output and reasoning",
+      "Ctrl-C" -> "Interrupt the current turn, or clear the prompt",
+      "Ctrl-U / Ctrl-W / Esc" -> "Clear draft or delete a word while steering mid-turn",
+      "Ctrl-L" -> "Clear the screen",
+      "Ctrl-D" -> "Quit on an empty prompt",
+    )
+    blankLine()
+    println("Shortcuts:")
+    val shortcutFields = shortcuts.map((keys, description) => styled(keys, Cyan) -> description)
+    TextLayout.fields(shortcutFields, width).foreach(renderedLine)
 
   /** The start-up banner: a title, aligned `label → value` rows and the dim key hints. */
   def banner(title: String, rows: List[(String, String)], hints: List[String]): Unit = frame:
@@ -421,6 +442,7 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
   /** Ctrl-O: switch between the compact and the expanded view. */
   private def toggleExpanded(): Unit = frame:
     expanded = !expanded
+    statusLine.expandedView = expanded
     // Take down what is live, say what happened, then re-render it in the new view.
     val wasThinking = thinking.active
     thinking.detach()
@@ -428,6 +450,7 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
     info(viewNote)
     if wasThinking then thinking.render() // the whole reasoning (expanded) or a window over it (compact)
     tool.reattach()
+    statusLine.refresh()
 
   private def viewNote: String =
     if expanded then "expanded view (Ctrl-O to collapse)" else "compact view (Ctrl-O to expand)"
@@ -437,6 +460,9 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
   prompt.onToggle = () =>
     expanded = !expanded
     prompt.printAbove(styled(viewNote, Dim))
+    frame:
+      statusLine.expandedView = expanded
+      statusLine.refresh()
     ()
 
   // ── pop-ups: permission requests and questions from the agent ─────

@@ -4,14 +4,15 @@ import java.util.Locale
 import scala.collection.mutable
 
 /** Incremental Markdown-to-ANSI renderer tuned for model output in a terminal:
-  * headings, `- `/`* `/`1. ` lists, `> ` blockquotes, `---` rules, fenced code blocks
-  * (syntax-highlighted for `scala`/`sc`; other languages and untagged blocks stay
-  * verbatim), pipe tables, and inline `**bold**` / `` `code` ``. Accepts arbitrary
-  * streaming chunks: `push` emits ready output while buffering only ambiguous prefixes
-  * (line-leading markers, trailing odd `*`, incomplete fenced lines, and tables awaiting
-  * column widths); `finish` flushes remaining buffered content.
+  * tiered headings (`#`, `##`, `###`), `- `/`* `/`1. ` lists, `> ` blockquotes, `---` rules,
+  * fenced code blocks (with a dim language label when tagged, and syntax highlighting for
+  * `scala`/`sc`; other languages and untagged blocks stay verbatim), pipe tables, and inline
+  * `**bold**`, `*italic*`, `~~strikethrough~~`, `` `code` ``, and `[label](url)` links.
+  * Accepts arbitrary streaming chunks: `push` emits ready output while buffering only ambiguous
+  * prefixes (line-leading markers, trailing odd `*` or `~`, incomplete links, incomplete fenced
+  * lines, and tables awaiting column widths); `finish` flushes remaining buffered content.
   *
-  * Inline styles are scoped to one line so an unclosed `**` never leaks into subsequent
+  * Inline styles are scoped to one line so an unclosed marker never leaks into subsequent
   * lines. All styling emits raw SGR escape sequences.
   *
   * Paragraphs, headings, lists, and blockquotes wrap at word boundaries to `columns` with
@@ -28,13 +29,18 @@ class MarkdownStream(
   columns: () => Int = () => Int.MaxValue,
 ):
   import MarkdownStream.*
-  import Ansi.{sgr, Bold, Dim, Reset}
+  import Ansi.{sgr, Bold, Cyan, Dim, Italic, Reset, Strike, Underline}
 
   private val pending = StringBuilder()
   private var decided = false
-  private var lineStyle: List[Int] = Nil // heading → bold, quote → dim
+  private var lineStyle: List[Int] = Nil // heading → bold/cyan, quote → dim
   private var bold = false
+  private var italic = false
+  private var strike = false
+  private var link = false
   private var code = false
+  /** Last character processed by `spans` on the current line, used to guard single-`*` italics. */
+  private var prevChar: Char = '\n'
   private var inFence = false
   /** Inside a dropped ```markdown wrapper: its bare closing fence must not open a code block. */
   private var droppedFence = false
@@ -108,6 +114,7 @@ class MarkdownStream(
     decided = false
     inFence = false
     droppedFence = false
+    prevChar = '\n'
     hang = ""
     hangCells = 0
     out.toString
@@ -148,6 +155,7 @@ class MarkdownStream(
     restStart = 0
     lineStyle = Nil
     dropLine = false
+    prevChar = '\n'
     val prefix = linePrefix(line)
     col = Screen.displayWidth(prefix)
     hang = if lineStyle == List(Dim) && prefix.nonEmpty then sgr(Dim) + glyphs.quote + " " else " " * col
@@ -166,7 +174,7 @@ class MarkdownStream(
           inFence = true
           fenceScala = lang == "scala" || lang == "sc" // other languages render verbatim
           fenceLines.clear()
-          ""
+          if lang.nonEmpty then glyphs.codeGutter + sgr(Dim) + lang + Reset + "\n" else ""
       case RuleRe() =>
         restStart = line.length
         sgr(Dim) + glyphs.rule * 40 + Reset
@@ -174,8 +182,11 @@ class MarkdownStream(
         val hashes = hashes0.nn
         restStart = line.indexOf(hashes) + hashes.length
         while restStart < line.length && line(restStart) == ' ' do restStart += 1
-        lineStyle = List(Bold)
-        sgr(Bold)
+        lineStyle = hashes.length match
+          case 1 => List(Bold, Cyan, Underline)
+          case 2 => List(Bold, Cyan)
+          case _ => List(Bold)
+        sgr(lineStyle*)
       case BulletRe(indent0) =>
         val indent = indent0.nn
         restStart = indent.length + 2
@@ -194,8 +205,9 @@ class MarkdownStream(
   /** Close inline styles at the end of a line so mistakes stay local. */
   private def endLine(): String =
     val rest = endWord()
-    val close = if bold || code || lineStyle.nonEmpty then Reset else ""
-    bold = false; code = false; lineStyle = Nil
+    val close = if bold || italic || strike || link || code || lineStyle.nonEmpty then Reset else ""
+    bold = false; italic = false; strike = false; link = false; code = false; lineStyle = Nil
+    prevChar = '\n'
     col = 0
     hang = ""
     hangCells = 0
@@ -270,9 +282,6 @@ class MarkdownStream(
     else if d.endsWith(":") then Align.Right
     else Align.Left
 
-  /** Terminal cell width after removing inline style markers. */
-  private def visibleLength(cell: String): Int = Screen.displayWidth(cell.replace("**", "").replace("`", ""))
-
   /** Draw the collected table: bold header, a rule with junctions, cells
     * padded to the column width and aligned as the delimiter row says. */
   private def renderTable(): String =
@@ -281,14 +290,17 @@ class MarkdownStream(
     val aligns = rows(1).map(alignmentOf)
     val (header, body) = (rows.head, rows.drop(2))
     val count = (header :: body).map(_.length).max
-    val natural = (0 until count).map(c => (header :: body).map(r => visibleLength(r.lift(c).getOrElse(""))).max)
-    val available = columns().max(10) - (count - 1) * 3
-    val minimum = natural.map(_.min(12))
     def renderCell(text: String, isHeader: Boolean): String =
       lineStyle = if isHeader then List(Bold) else Nil
+      prevChar = '\n'
       val rendered = current() + spans(text) + Reset
-      bold = false; code = false; lineStyle = Nil
+      bold = false; italic = false; strike = false; link = false; code = false; lineStyle = Nil
+      prevChar = '\n'
       rendered
+    val natural = (0 until count).map: c =>
+      (header :: body).map(r => Screen.displayWidth(renderCell(r.lift(c).getOrElse(""), isHeader = false))).max
+    val available = columns().max(10) - (count - 1) * 3
+    val minimum = natural.map(_.min(12))
     val cramped = natural.sum > available && count >= 3 && available / count < 24
     if body.nonEmpty && (minimum.sum > available || cramped) then
       renderTableRecords(header, body, renderCell)
@@ -348,16 +360,24 @@ class MarkdownStream(
 
   // ── inline ────────────────────────────────────────────────────────
 
-  /** Keep a trailing unpaired `*` (maybe half of `**`) for the next chunk. */
+  /** Hold back trailing syntax prefixes that may complete in the next chunk:
+    * an incomplete `[label](url)` link, or a trailing odd `*` or `~` outside inline code. */
   private def withhold(text: String): String =
-    var stars = 0
-    var i = text.length - 1
-    while i >= 0 && text.charAt(i) == '*' do
-      stars += 1
-      i -= 1
-    if stars % 2 == 1 then
-      pending.insert(0, "*")
-      text.dropRight(1)
+    var cut = incompleteLinkStart(text, code).getOrElse(text.length)
+    val prefix = text.substring(0, cut)
+    val endsInCode = prefix.foldLeft(code)((inCode, ch) => if ch == '`' then !inCode else inCode)
+    if !endsInCode && cut > 0 then
+      val last = text.charAt(cut - 1)
+      if last == '*' || last == '~' then
+        var count = 0
+        var i = cut - 1
+        while i >= 0 && text.charAt(i) == last do
+          count += 1
+          i -= 1
+        if count % 2 == 1 then cut -= 1
+    if cut < text.length then
+      pending.insert(0, text.substring(cut))
+      text.substring(0, cut)
     else text
 
   private def spans(text: String): String =
@@ -368,19 +388,62 @@ class MarkdownStream(
       if c == '`' then
         code = !code
         out.append(current())
+        prevChar = c
         i += 1
-      else if c == '*' && i + 1 < text.length && text(i + 1) == '*' && !code then
+      else if !code && c == '*' && i + 1 < text.length && text(i + 1) == '*' then
         bold = !bold
         out.append(current())
+        prevChar = c
         i += 2
+      else if !code && c == '~' && i + 1 < text.length && text(i + 1) == '~' then
+        strike = !strike
+        out.append(current())
+        prevChar = c
+        i += 2
+      else if !code && c == '*' && canToggleItalic(text, i) then
+        italic = !italic
+        out.append(current())
+        prevChar = c
+        i += 1
+      else if !code && c == '[' then
+        inspectLink(text, i) match
+          case Some(Right((label, url, next))) =>
+            val saved = (bold, italic, strike, code)
+            link = true
+            prevChar = '\n'
+            out.append(current()).append(spans(label))
+            bold = saved._1; italic = saved._2; strike = saved._3; code = saved._4
+            link = false
+            if url.nonEmpty && url != label then
+              out.append(Reset).append(sgr(Dim)).append(" (").append(url).append(')').append(current())
+            else out.append(current())
+            prevChar = ')'
+            i = next
+          case _ =>
+            out.append(c)
+            prevChar = c
+            i += 1
       else
         out.append(c)
+        prevChar = c
         i += 1
     out.toString
 
+  /** Require a non-alphanumeric left boundary and non-space right boundary to open italic so
+    * arithmetic like `2 * 3` or `2*3` stays literal. */
+  private def canToggleItalic(text: String, i: Int): Boolean =
+    if italic then !prevChar.isWhitespace
+    else !prevChar.isLetterOrDigit && i + 1 < text.length && !text.charAt(i + 1).isWhitespace
+
   /** The SGR sequence for the styles in force (reset first: SGR has no portable "bold off"). */
   private def current(): String =
-    val codes = lineStyle ++ (if bold then List(Bold) else Nil) ++ (if code then List(CodeColor) else Nil)
+    val codes =
+      (lineStyle ++
+        Option.when(bold)(Bold) ++
+        Option.when(italic)(Italic) ++
+        Option.when(strike)(Strike) ++
+        Option.when(link)(Underline) ++
+        Option.when(code || link)(CodeColor)).distinct
     if codes.isEmpty then Reset else Reset + sgr(codes*)
 
 object MarkdownStream:
@@ -413,8 +476,69 @@ object MarkdownStream:
   private enum Align:
     case Left, Right, Center
 
-  /** Inline `` `code` ``. */
+  /** Inline `` `code` `` and link labels. */
   private val CodeColor = Ansi.Cyan
+  private val MaxLinkLabel = 200
+  private val MaxLinkUrl = 500
+
+  /** Inspect a `[` at `start`:
+    * `Some(Right(...))` for a complete `[label](url)`,
+    * `Some(Left(()))` for a prefix that may complete in a later chunk,
+    * `None` when it cannot be a link. */
+  private def inspectLink(text: String, start: Int): Option[Either[Unit, (label: String, url: String, next: Int)]] =
+    var i = start + 1
+    var inBacktick = false
+    var closeBracket = -1
+    var aborted = false
+    while i < text.length && closeBracket < 0 && !aborted do
+      val ch = text.charAt(i)
+      if ch == '`' then inBacktick = !inBacktick
+      else if !inBacktick && ch == '[' then aborted = true
+      else if !inBacktick && ch == ']' then closeBracket = i
+      if i - start > MaxLinkLabel then aborted = true
+      i += 1
+    if aborted then None
+    else if closeBracket < 0 then Some(Left(()))
+    else if closeBracket == start + 1 then None
+    else if closeBracket == text.length - 1 then Some(Left(()))
+    else if text.charAt(closeBracket + 1) != '(' then None
+    else
+      var u = closeBracket + 2
+      var closeParen = -1
+      var parenDepth = 0
+      while u < text.length && closeParen < 0 && !aborted do
+        val ch = text.charAt(u)
+        if ch.isWhitespace then aborted = true
+        else if ch == '(' then parenDepth += 1
+        else if ch == ')' then
+          if parenDepth == 0 then closeParen = u
+          else parenDepth -= 1
+        if u - closeBracket > MaxLinkUrl then aborted = true
+        u += 1
+      if aborted then None
+      else if closeParen < 0 then Some(Left(()))
+      else if closeParen == closeBracket + 2 then None
+      else
+        val label = text.substring(start + 1, closeBracket)
+        val url = text.substring(closeBracket + 2, closeParen)
+        Some(Right((label, url, closeParen + 1)))
+
+  /** Index of an incomplete link at the tail of `text` outside inline code, if any. */
+  private def incompleteLinkStart(text: String, initialCode: Boolean): Option[Int] =
+    var inCode = initialCode
+    var i = 0
+    while i < text.length do
+      val ch = text.charAt(i)
+      if ch == '`' then
+        inCode = !inCode
+        i += 1
+      else if !inCode && ch == '[' then
+        inspectLink(text, i) match
+          case Some(Left(())) => return Some(i)
+          case Some(Right((_, _, next))) => i = next
+          case None => i += 1
+      else i += 1
+    None
 
   private val FenceRe = """^ {0,3}```+\s*([A-Za-z0-9_+-]*).*$""".r
   private val CloseFenceRe = """^ {0,3}```+\s*$""".r

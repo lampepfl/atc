@@ -20,6 +20,9 @@ object Ansi:
 
   val Bold = 1
   val Dim = 2
+  val Italic = 3
+  val Underline = 4
+  val Strike = 9
   val Red = 31
   val Green = 32
   val Yellow = 33 // warnings, permissions, classified

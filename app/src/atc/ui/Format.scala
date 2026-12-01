@@ -32,3 +32,6 @@ object Format:
     if n < 1000 then n.toString
     else if n < 999_950 then short(n / 1e3, "k")
     else short(n / 1e6, "M")
+
+  /** `123456` -> `123,456` (locale-independent grouping for exact counts). */
+  def grouped(n: Long): String = String.format(Locale.ROOT, "%,d", n)

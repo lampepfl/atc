@@ -222,7 +222,7 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
         ToolBlock.firstProblem(r, printed.toString).map(Ansi.sanitize).fold(""): problem =>
           val used = Screen.displayWidth(start) + Screen.displayWidth(link) + 3
           styled(s" ${g.dot} ", Red) + styled(screen.fit(problem, used), Red)
-    head.toList ++ changeRows(fileChanges.toList) :+ (start + detail + link)
+    head.toList ++ compactChangeRows(fileChanges.toList) :+ (start + detail + link)
 
   /** The start of the verdict row: `└ ok 12 ms` or `└ failed 12 ms`. */
   private def verdict(success: Boolean, millis: Long): String =
@@ -232,14 +232,61 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
   /** Where the whole result can be read again. */
   private def outputLink(id: Int): String = styled(s" ${g.dot} /output $id", Dim)
 
+  /** One-line sanitized heading text for a file change. */
+  private def changeLabel(change: FileChange): String =
+    Ansi.sanitize(s"${change.path}: ${change.summary}").map(c => if c == '\n' || c == '\t' then ' ' else c)
+
   /** A row per file change, with a change repeated in a row (four one-line edits of a
     * file) folded into one row that counts them. */
   private def changeRows(changes: List[FileChange]): List[String] =
     val folded =
-      changes.map(change => s"${change.path}: ${change.summary}").foldRight(List.empty[(String, Int)]):
+      changes.map(changeLabel).foldRight(List.empty[(String, Int)]):
         case (line, (same, n) :: rest) if same == line => (same, n + 1) :: rest
         case (line, rest) => (line, 1) :: rest
-    folded.map((line, n) => Indent + styled(Ansi.sanitize(if n == 1 then line else s"$line, $n times"), Cyan))
+    folded.map((line, n) => Indent + styled(if n == 1 then line else s"$line, $n times", Cyan))
+
+  /** Compact file-change rows: show a bounded inline colored diff for text edits, and
+    * fold consecutive preview-less or over-budget changes into counted summary rows. */
+  private def compactChangeRows(changes: List[FileChange]): List[String] =
+    val out = mutable.ListBuffer[String]()
+    var remaining = ToolBlock.CompactDiffRows
+    val plainBatch = mutable.ListBuffer[FileChange]()
+    def flushPlain(): Unit =
+      if plainBatch.nonEmpty then
+        out ++= changeRows(plainBatch.toList)
+        plainBatch.clear()
+    changes.foreach: change =>
+      val lines =
+        if change.preview.nonEmpty && !change.preview.startsWith("[text preview unavailable") then
+          change.preview.linesIterator.map(Ansi.sanitize).toList
+        else Nil
+      if lines.nonEmpty && remaining > 0 then
+        flushPlain()
+        out += Indent + styled(s"${g.tee} ${changeLabel(change)}", Cyan)
+        val shown = lines.take(remaining)
+        shown.foreach(line => out += gutter(Dim) + diffLine(line))
+        if lines.size > shown.size then
+          out += gutter(Dim) + styled(s"${g.ellipsis} ${Format.plural(lines.size - shown.size, "more diff line")}", Dim)
+        remaining -= shown.size
+      else plainBatch += change
+    flushPlain()
+    out.toList
+
+  /** Expanded file-change sections: full colored diff previews when available, summary rows otherwise. */
+  private def writeChanges(changes: List[FileChange]): Unit =
+    val plainBatch = mutable.ListBuffer[FileChange]()
+    def flushPlain(): Unit =
+      if plainBatch.nonEmpty then
+        changeRows(plainBatch.toList).foreach(row => write(row + "\n"))
+        plainBatch.clear()
+    changes.foreach: change =>
+      val lines = change.preview.linesIterator.map(Ansi.sanitize).toList
+      if lines.nonEmpty then
+        flushPlain()
+        write(section(changeLabel(change), Cyan))
+        lines.map(diffLine).flatMap(outputRows).foreach(row => write(gutter(Dim) + row + "\n"))
+      else plainBatch += change
+    flushPlain()
 
   // ── the end of a block ────────────────────────────────────────────
 
@@ -289,7 +336,7 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
       else
         write(section("error", Red))
         cleaned.foreach(l => write(gutter(Red) + l + "\n"))
-    changeRows(fileChanges.toList).foreach(row => write(row + "\n"))
+    writeChanges(fileChanges.toList)
     write(verdict(r.success, millis) + outputLink(id) + "\n")
 
   /** A line of output in rows inside the gutter. A compiler heading wider than the row
@@ -382,7 +429,7 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
         (Some(section(result, resultBar)), resultBar, lines(e.output)) ::
         Option.when(e.live.nonEmpty)((Some(section("command output", Dim)), Dim, lines(e.live))).toList :::
         e.changes.map: c =>
-          (Some(section(Ansi.sanitize(s"${c.path}: ${c.summary}"), Cyan)), Dim, lines(c.preview).map(diffLine))
+          (Some(section(changeLabel(c), Cyan)), Dim, lines(c.preview).map(diffLine))
     val total = parts.map(_._3.size).sum
     val start = from.max(1)
     if start <= total then
@@ -413,6 +460,8 @@ private[ui] object ToolBlock:
   /** Rows of code and of output tail a running block shows in the compact view. */
   private val CodePreviewRows = 8
   private val OutputTailRows = 10
+  /** Maximum inline diff lines shown in a compact summary before truncating to `/output`. */
+  private val CompactDiffRows = 8
   /** Lines of a retained call that one `/output` page shows. */
   val RetainedPage = 200
 

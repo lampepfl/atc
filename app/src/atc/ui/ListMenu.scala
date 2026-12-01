@@ -53,6 +53,8 @@ private[ui] final class MenuState(
 ):
   /** A list longer than a window is filtered by typing. */
   val filterable: Boolean = labels.size > MenuState.MaxRows
+  /** Short single-choice menus expose 1..N number hotkeys. */
+  val numbered: Boolean = !multi && !filterable && labels.size >= 2 && labels.size <= 9
   private val validTicked: Set[Int] = ticked.filter(labels.indices.contains)
   private val order: IndexedSeq[Int] =
     if multi then labels.indices.filter(validTicked) ++ labels.indices.filterNot(validTicked) else labels.indices
@@ -68,6 +70,10 @@ private[ui] final class MenuState(
   def matches: IndexedSeq[Int] = shown
   /** The item under the cursor, if any matches. */
   def current: Option[Int] = shown.lift(at)
+  /** Item index selected by single-digit hotkey `text`, if applicable. */
+  def hotkey(text: String): Option[Int] =
+    if numbered && text.length == 1 && text.head >= '1' && text.head <= '9' then shown.lift(text.head - '1')
+    else None
 
   /** Act on `key`, with `page` rows in view. */
   def apply(key: MenuKey, page: Int): MenuState.Outcome =
@@ -91,7 +97,10 @@ private[ui] final class MenuState(
         current.foreach(i => checked = if checked(i) then checked - i else checked + i)
         Continue
       case Space => filterBy(query + " ")
-      case Text(text) => filterBy(query + text)
+      case Text(text) =>
+        hotkey(text) match
+          case Some(item) => Chosen(List(item))
+          case None => filterBy(query + text)
       case Backspace =>
         val drop = if query.length >= 2 && query.last.isLowSurrogate then 2 else 1
         if query.nonEmpty then refilter(query.dropRight(drop))
@@ -226,6 +235,12 @@ private[ui] final class ListMenu(screen: Screen, status: StatusLine, alerts: Ale
             // must not land on the row the menu opened on.
             case MenuKey.Enter if System.nanoTime() - quietSince < ListMenu.EnterDelayNanos =>
               quietSince = System.nanoTime()
+            case MenuKey.Text(t) if state.hotkey(t).isDefined =>
+              alerts.touch()
+              if System.nanoTime() - quietSince < ListMenu.EnterDelayNanos then quietSince = System.nanoTime()
+              else
+                outcome = state(MenuKey.Text(t), page())
+                if outcome == MenuState.Outcome.Continue then draw(false)
             case MenuKey.Text(_) | MenuKey.Backspace if !state.filterable =>
               alerts.touch()
               quietSince = System.nanoTime()
@@ -246,7 +261,10 @@ private[ui] object ListMenu:
 
   /** The keys a menu takes, for the footer, separated by `dot`. */
   def hint(state: MenuState, escape: String, dot: String): String =
-    val choose = if state.multi then s"Space tick $dot Enter save" else "Enter choose"
+    val choose =
+      if state.multi then s"Space tick $dot Enter save"
+      else if state.numbered then s"1..${state.labels.size} / Enter choose"
+      else "Enter choose"
     val filter = if state.filterable then s" $dot type to filter" else ""
     s"Arrows move $dot $choose$filter $dot Esc $escape"
 
@@ -291,11 +309,12 @@ private[ui] object ListMenu:
           val item = shown(position)
           val here = state.current.contains(item)
           val pointer = if here then styled(g.pointer, Cyan, Bold) else " " * Screen.displayWidth(g.pointer)
+          val number = if state.numbered then styled(s"${position + 1}. ", if here then Cyan else Dim) else ""
           val box =
             if !state.multi then ""
             else (if state.checked(item) then styled(g.ticked, Cyan) else g.unticked) + " "
           val label = Ansi.sanitize(state.labels(item))
-          s"$pointer $box" + (if here then styled(label, Cyan, Bold) else label)
+          s"$pointer $number$box" + (if here then styled(label, Cyan, Bold) else label)
     val lines =
       head.toList ++ filterLine.toList ++ above.toList ++ items ++ below.toList ++
         Option.when(keysInMenu)(styled(s"  $keys", Dim)).toList
