@@ -78,16 +78,16 @@ class PromptsSuite extends munit.FunSuite:
       extra = None,
     )
     assert(prompt.contains(s"```scala\n${source.stripTrailing}\n```"), "the API source must reach the prompt verbatim")
-    assert(prompt.contains("read its doc comment\nbefore the first use"), prompt)
+    assert(prompt.contains("read its doc comment before the\nfirst use"), prompt)
 
   test("the prompt holds the compact reference by default, and the whole source when the config says full"):
     val compact = agentPrompt()
     assert(compact.contains(s"```scala\n${ApiReference.compact.stripTrailing}\n```"), "the compact reference is there")
-    assert(compact.contains("whole documentation with `help(\"name\")`"), compact)
+    assert(compact.contains("print its whole documentation with\n`help(\"name\")`"), compact)
     assert(!compact.contains(ApiReference.full.stripTrailing), "not the whole source")
     val full = agentPrompt(Config(apiReference = "full"))
     assert(full.contains(s"```scala\n${ApiReference.full.stripTrailing}\n```"), "the whole source is there")
-    assert(!full.contains("print its\nwhole documentation"), full)
+    assert(!full.contains("print its whole documentation"), full)
 
   test("the system prompt says whether a classified model exists, never which one"):
     val without = agentPrompt()
