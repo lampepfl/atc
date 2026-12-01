@@ -40,70 +40,154 @@ object ProjectTrust:
 
     /** What the user is asked to trust, one row per kind, with every entry. */
     def describe: List[String] =
-      val defined = if classifiedAs.isEmpty then "" else s", which it defines as ${classifiedAs.mkString(" and ")}"
       List(
         Option.when(commands.nonEmpty)(s"pre-approves the commands ${commands.mkString(", ")}"),
         Option.when(hosts.nonEmpty)(s"allows the hosts ${hosts.mkString(", ")}"),
         Option.when(environment.nonEmpty)(
           s"pre-approves child environment overrides: ${atc.perms.EnvironmentRule.describe(environment)}"
         ),
-        classifiedModel.map(model => s"sends classified data to the model $model$defined"),
+        classifiedModel.map(model => s"sends classified data to the model ${classifiedDesc(model, classifiedAs)}"),
         Option.when(keys.nonEmpty)(s"binds the keys ${keys.mkString(", ")} in .atc/keys.properties"),
-        Option.when(webSearch)("turns on the provider's web search, which the allowed hosts do not limit"),
+        Option.when(webSearch)(WebSearchText),
       ).flatten
 
-  /** Grants of the project at `root` the user has not trusted, and whether an earlier
-    * version of them was trusted. */
-  final case class Pending(root: Path, grants: Grants, changed: Boolean, previous: Option[List[String]] = None):
-    def diff: List[List[DiffPart]] =
-      import DiffPart.*
-      val next = rows(grants)
-      val before = previous.getOrElse(Nil)
-      val nextSet = next.toSet
-      val beforeSet = before.toSet
-      val config = PlatformPath.display(Config.projectPath(root))
-      def grouped(label: String, prefix: String, current: List[String]): Option[List[DiffPart]] =
-        val removed = before.filter(row => row.startsWith(prefix) && !nextSet(row)).map(_.stripPrefix(prefix))
-        val (unchanged, added) = current.distinct.partition(value => beforeSet(prefix + value))
-        val entries = List(
-          Option.when(unchanged.nonEmpty)(Plain(unchanged.mkString(", "))),
-          Option.when(added.nonEmpty)(Added(s"${added.mkString(", ")} (added in $config)")),
-          Option.when(removed.nonEmpty)(Removed(s"${removed.mkString(", ")} (originally in $config)")),
-        ).flatten
-        Option.when(entries.nonEmpty)(Plain(label) :: entries.flatMap(entry => List(Plain(", "), entry)).drop(1))
+  /** Non-secret snapshot of previously trusted grants, persisted beside the fingerprint so
+    * later changes can be shown as a compact diff. Secret key values are never recorded. */
+  final case class Snapshot(
+    commands: List[String] = Nil,
+    hosts: List[String] = Nil,
+    environment: List[String] = Nil,
+    classifiedModel: Option[String] = None,
+    classifiedAs: List[String] = Nil,
+    keys: List[String] = Nil,
+    webSearch: Boolean = false,
+  )
 
-      def separate(row: String): Boolean = !row.startsWith(CommandPrefix) && !row.startsWith(HostPrefix)
-      def source(row: String): String =
-        if row.startsWith(KeyBindingPrefix) then PlatformPath.display(Config.keysPath(root)) else config
-      val removed = before.filter(row => separate(row) && !nextSet(row))
-        .map(row => List(Removed(s"$row (originally in ${source(row)})")))
-      val rest = next.filter(separate).map: row =>
-        List(if beforeSet(row) then Plain(row) else Added(s"$row (added in ${source(row)})"))
-      List(
-        grouped("pre-approves the commands ", CommandPrefix, grants.commands),
-        grouped("allows the hosts ", HostPrefix, grants.hosts),
-      ).flatten ++ removed ++ rest
+  private[config] object Snapshot:
+    def from(grants: Grants): Snapshot = Snapshot(
+      commands = grants.commands.distinct,
+      hosts = grants.hosts.distinct,
+      environment = grants.environment.map(r => r.copy(values = r.values.distinct.sorted).describe).distinct,
+      classifiedModel = grants.classifiedModel,
+      classifiedAs = grants.classifiedAs,
+      keys = grants.keys.distinct,
+      webSearch = grants.webSearch,
+    )
 
+    def toJson(s: Snapshot): ujson.Obj =
+      val obj = ujson.Obj()
+      if s.commands.nonEmpty then obj("commands") = ujson.Arr.from(s.commands)
+      if s.hosts.nonEmpty then obj("hosts") = ujson.Arr.from(s.hosts)
+      if s.environment.nonEmpty then obj("env") = ujson.Arr.from(s.environment)
+      s.classifiedModel.foreach(obj("classifiedModel") = _)
+      if s.classifiedAs.nonEmpty then obj("classifiedAs") = ujson.Arr.from(s.classifiedAs)
+      if s.keys.nonEmpty then obj("keys") = ujson.Arr.from(s.keys)
+      if s.webSearch then obj("webSearch") = ujson.True
+      obj
+
+    def fromJson(obj: collection.Map[String, ujson.Value]): Snapshot =
+      def strings(key: String) = obj.get(key).flatMap(_.arrOpt).fold(Nil)(_.toList.flatMap(_.strOpt))
+      Snapshot(
+        commands = strings("commands"),
+        hosts = strings("hosts"),
+        environment = strings("env"),
+        classifiedModel = obj.get("classifiedModel").flatMap(_.strOpt),
+        classifiedAs = strings("classifiedAs"),
+        keys = strings("keys"),
+        webSearch = obj.get("webSearch").contains(ujson.True),
+      )
+
+  /** One span of a trust diff line. */
   enum DiffPart(val text: String):
     case Plain(value: String) extends DiffPart(value)
     case Added(value: String) extends DiffPart("+ " + value)
     case Removed(value: String) extends DiffPart("- " + value)
 
-  private val CommandPrefix = "command: "
-  private val HostPrefix = "host: "
+  /** Grants of the project at `root` the user has not trusted, and whether an earlier
+    * version of them was trusted (with its non-secret grant snapshot when recorded). */
+  final case class Pending(
+    root: Path,
+    grants: Grants,
+    changed: Boolean,
+    previous: Option[Snapshot] = None,
+  ):
+    /** Structured rows for the trust prompt. First-time approvals and legacy entries without
+      * a recorded snapshot return plain [[Grants.describe]] rows; subsequent changes highlight
+      * additions and removals relative to [[previous]] with their source file. */
+    def diff: List[List[DiffPart]] = previous match
+      case None => grants.describe.map(row => List(DiffPart.Plain(row)))
+      case Some(before) => diffAgainst(before)
 
-  private val KeyBindingPrefix = "key binding: "
+    private def diffAgainst(before: Snapshot): List[List[DiffPart]] =
+      import DiffPart.*
+      val now = Snapshot.from(grants)
+      val config = PlatformPath.display(Config.projectPath(root))
+      val keysFile = PlatformPath.display(Config.keysPath(root))
 
-  private def rows(grants: Grants): List[String] =
-    val classified = grants.classifiedModel.map: model =>
-      val definition = if grants.classifiedAs.isEmpty then "" else s" → ${grants.classifiedAs.mkString(", ")}"
-      s"classified model: $model$definition"
-    grants.commands.distinct.map(CommandPrefix + _) ++
-      grants.hosts.distinct.map(HostPrefix + _) ++
-      grants.keys.map(KeyBindingPrefix + _) ++ classified.toList ++
-      Option.when(grants.webSearch)("provider web search (not limited by allowed hosts)")
+      def grouped(
+        label: String,
+        beforeItems: List[String],
+        currentItems: List[String],
+        unchangedSuffix: String,
+        changedSuffix: String,
+      ): Option[List[DiffPart]] =
+        val beforeSet = beforeItems.toSet
+        val currentSet = currentItems.toSet
+        val (unchanged, added) = currentItems.partition(beforeSet)
+        val removed = beforeItems.filterNot(currentSet)
+        val entries = List(
+          Option.when(unchanged.nonEmpty)(Plain(unchanged.mkString(", "))),
+          Option.when(added.nonEmpty)(Added(added.mkString(", "))),
+          Option.when(removed.nonEmpty)(Removed(removed.mkString(", "))),
+        ).flatten
+        val tail = if added.nonEmpty || removed.nonEmpty then changedSuffix else unchangedSuffix
+        Option.when(entries.nonEmpty):
+          (Plain(label) :: entries.flatMap(entry => List(Plain(", "), entry)).drop(1)) ++
+            Option.when(tail.nonEmpty)(Plain(tail))
 
-  private case class Recorded(fingerprint: String, rows: Option[List[String]])
+      val beforeClassified = before.classifiedModel.map(classifiedDesc(_, before.classifiedAs))
+      val nowClassified = now.classifiedModel.map(classifiedDesc(_, now.classifiedAs))
+      val classifiedRow = (beforeClassified, nowClassified) match
+        case (None, None) => None
+        case (Some(b), Some(n)) if b == n => Some(List(Plain(s"sends classified data to the model $n")))
+        case (Some(b), Some(n)) =>
+          Some(List(
+            Plain("sends classified data to the model "),
+            Added(n),
+            Plain(", "),
+            Removed(b),
+            Plain(s" (in $config)"),
+          ))
+        case (None, Some(n)) => Some(List(Added(s"sends classified data to the model $n"), Plain(s" (in $config)")))
+        case (Some(b), None) => Some(List(Removed(s"sends classified data to the model $b"), Plain(s" (in $config)")))
+
+      val webSearchRow = (before.webSearch, now.webSearch) match
+        case (false, false) => None
+        case (true, true) => Some(List(Plain(WebSearchText)))
+        case (false, true) => Some(List(Added(WebSearchText), Plain(s" (in $config)")))
+        case (true, false) => Some(List(Removed(WebSearchText), Plain(s" (in $config)")))
+
+      List(
+        grouped("pre-approves the commands ", before.commands, now.commands, "", s" (in $config)"),
+        grouped("allows the hosts ", before.hosts, now.hosts, "", s" (in $config)"),
+        grouped(
+          "pre-approves child environment overrides: ",
+          before.environment,
+          now.environment,
+          "",
+          s" (in $config)"
+        ),
+        classifiedRow,
+        grouped("binds the keys ", before.keys, now.keys, " in .atc/keys.properties", s" in $keysFile"),
+        webSearchRow,
+      ).flatten
+
+  private val WebSearchText = "turns on the provider's web search, which the allowed hosts do not limit"
+
+  private def classifiedDesc(model: String, as: List[String]): String =
+    if as.isEmpty then model else s"$model, which it defines as ${as.mkString(" and ")}"
+
+  private case class Recorded(fingerprint: String, grants: Option[Snapshot])
 
   /** The untrusted grants of the project `cwd` belongs to, with the store in `atcDir`; `None`
     * when it has none or they are trusted. */
@@ -124,7 +208,7 @@ object ProjectTrust:
       val grants = of(config, keys)
       val recorded = read(atcDir).get(key(root))
       Option.when(!grants.isEmpty && !recorded.exists(_.fingerprint == grants.fingerprint))(
-        Pending(root, grants, changed = recorded.isDefined, previous = recorded.flatMap(_.rows))
+        Pending(root, grants, changed = recorded.isDefined, previous = recorded.flatMap(_.grants))
       )
 
   /** Trust what the project `cwd` belongs to grants now. */
@@ -145,10 +229,10 @@ object ProjectTrust:
     created
 
   private def record(root: Path, grants: Grants, atcDir: Path): Unit =
-    val store = read(atcDir).updated(key(root), Recorded(grants.fingerprint, Some(rows(grants))))
+    val store = read(atcDir).updated(key(root), Recorded(grants.fingerprint, Some(Snapshot.from(grants))))
     val entries = store.toList.sortBy(_._1).map: (path, entry) =>
-      path -> entry.rows.fold[ujson.Value](ujson.Str(entry.fingerprint)): previous =>
-        ujson.Obj("fingerprint" -> entry.fingerprint, "rows" -> ujson.Arr.from(previous))
+      path -> entry.grants.fold[ujson.Value](ujson.Str(entry.fingerprint)): snap =>
+        ujson.Obj("fingerprint" -> entry.fingerprint, "grants" -> Snapshot.toJson(snap))
     val text = ujson.write(ujson.Obj.from(entries), indent = 2)
     OwnerOnlyFiles.replace(atcDir.resolve(StoreFile).nn, TextFiles.strictUtf8(text + "\n"), keepPermissions = false)
 
@@ -266,7 +350,7 @@ object ProjectTrust:
             for
               fields <- value.objOpt
               hash <- fields.get("fingerprint").flatMap(_.strOpt)
-            yield path -> Recorded(hash, fields.get("rows").flatMap(_.arrOpt).map(_.toList.flatMap(_.strOpt)))
+            yield path -> Recorded(hash, fields.get("grants").flatMap(_.objOpt).map(Snapshot.fromJson))
         .toMap
     catch
       case NonFatal(e) =>

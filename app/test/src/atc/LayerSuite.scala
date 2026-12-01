@@ -685,17 +685,37 @@ class LayerSuite extends munit.FunSuite:
     assertEquals(cfg.granting.environmentRules.map(_.name), List("GLOBAL_*", "EXTRA"))
     assertEquals(cfg.granting.settings.denyEnv, List("LD_*", "EXTRA_LOCKED"))
 
-  test("project grant diffs show additions and removals without exposing key values"):
-    val w = World(project = """{ "commands": ["old command", "keep command"], "hosts": ["old.example"] }""")
+  test("project grant diffs show plain rows on first trust and colored additions and removals on changes"):
+    val w = World(project =
+      """{ "commands": ["old command", "keep command"], "hosts": ["old.example"],
+        |  "env": { "APP_*": "debug" }, "classifiedModel": "vault-a", "webSearch": true }""".stripMargin
+    )
     val atcDir = w.globalPath.getParent.nn
     val keys = Config.keysPath(w.cwd)
-    Files.writeString(keys, "OLD_KEY=private-old\n")
-    ProjectTrust.trust(w.cwd, atcDir)
-    Files.writeString(Config.projectPath(w.cwd), """{ "commands": ["keep command", "new command"] }""")
-    Files.writeString(keys, "NEW_KEY=private-new\n")
-    val pending = ProjectTrust.pending(w.cwd, atcDir).get
+    Files.writeString(keys, "KEEP_KEY=keep-secret\nOLD_KEY=private-old\n")
+
     import ProjectTrust.DiffPart.*
+    val first = ProjectTrust.pending(w.cwd, atcDir).get
+    assert(!first.changed)
+    assertEquals(first.previous, None)
+    // First-time trust uses plain rows without diff markers.
+    assertEquals(first.diff, first.grants.describe.map(row => List(Plain(row))))
+
+    ProjectTrust.trust(w.cwd, atcDir)
+    val stored = Files.readString(atcDir.resolve(ProjectTrust.StoreFile)).nn
+    assert(!stored.contains("private-old") && !stored.contains("keep-secret"), stored)
+
+    Files.writeString(
+      Config.projectPath(w.cwd),
+      """{ "commands": ["keep command", "new command"],
+        |  "env": { "APP_*": "info" }, "classifiedModel": "vault-b", "webSearch": false }""".stripMargin,
+    )
+    Files.writeString(keys, "KEEP_KEY=keep-secret\nNEW_KEY=private-new\n")
+
+    val pending = ProjectTrust.pending(w.cwd, atcDir).get
+    assert(pending.changed)
     val config = PlatformPath.display(Config.projectPath(w.cwd))
+    val keysDisplay = PlatformPath.display(keys)
     assertEquals(
       pending.diff,
       List(
@@ -703,16 +723,65 @@ class LayerSuite extends munit.FunSuite:
           Plain("pre-approves the commands "),
           Plain("keep command"),
           Plain(", "),
-          Added(s"new command (added in $config)"),
+          Added("new command"),
           Plain(", "),
-          Removed(s"old command (originally in $config)")
+          Removed("old command"),
+          Plain(s" (in $config)"),
         ),
-        List(Plain("allows the hosts "), Removed(s"old.example (originally in $config)")),
-        List(Removed(s"key binding: OLD_KEY (originally in ${PlatformPath.display(keys)})")),
-        List(Added(s"key binding: NEW_KEY (added in ${PlatformPath.display(keys)})")),
-      )
+        List(Plain("allows the hosts "), Removed("old.example"), Plain(s" (in $config)")),
+        List(
+          Plain("pre-approves child environment overrides: "),
+          Added("""APP_* ("info")"""),
+          Plain(", "),
+          Removed("""APP_* ("debug")"""),
+          Plain(s" (in $config)"),
+        ),
+        List(
+          Plain("sends classified data to the model "),
+          Added("vault-b"),
+          Plain(", "),
+          Removed("vault-a"),
+          Plain(s" (in $config)"),
+        ),
+        List(
+          Plain("binds the keys "),
+          Plain("KEEP_KEY"),
+          Plain(", "),
+          Added("NEW_KEY"),
+          Plain(", "),
+          Removed("OLD_KEY"),
+          Plain(s" in $keysDisplay"),
+        ),
+        List(
+          Removed("turns on the provider's web search, which the allowed hosts do not limit"),
+          Plain(s" (in $config)"),
+        ),
+      ),
     )
-    assert(!Files.readString(atcDir.resolve(ProjectTrust.StoreFile)).nn.contains("private-old"))
+
+  test("project grant diffs handle legacy hash-only store entries and key-value-only changes"):
+    val w = World(project = """{ "commands": ["make test"] }""")
+    val atcDir = w.globalPath.getParent.nn
+    val keys = Config.keysPath(w.cwd)
+    Files.writeString(keys, "API_KEY=first-secret\n")
+    // Legacy store format: project root mapped directly to a fingerprint string.
+    val storePath = atcDir.resolve(ProjectTrust.StoreFile).nn
+    Files.createDirectories(atcDir)
+    val rootKey = PlatformPath.portable(PlatformPath.canonical(w.cwd))
+    Files.writeString(storePath, ujson.write(ujson.Obj(rootKey -> "stale-hash")))
+    val legacy = ProjectTrust.pending(w.cwd, atcDir).get
+    assert(legacy.changed)
+    assertEquals(legacy.previous, None)
+    assertEquals(legacy.diff, legacy.grants.describe.map(row => List(ProjectTrust.DiffPart.Plain(row))))
+
+    // Trusting upgrades the entry; changing only a key value keeps all diff spans Plain.
+    ProjectTrust.trust(legacy, atcDir)
+    assertEquals(ProjectTrust.pending(w.cwd, atcDir), None)
+    Files.writeString(keys, "API_KEY=second-secret\n")
+    val valueOnly = ProjectTrust.pending(w.cwd, atcDir).get
+    assert(valueOnly.changed)
+    assert(valueOnly.previous.isDefined)
+    assert(valueOnly.diff.forall(_.forall(_.isInstanceOf[ProjectTrust.DiffPart.Plain])), valueOnly.diff)
 
   test("writing the starter config trusts it, unless the project already waited for trust"):
     def withKeys(binding: String): World =

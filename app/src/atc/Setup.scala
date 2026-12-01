@@ -104,17 +104,32 @@ object Setup:
             else "project key file" -> Config.keysPath(pending.root)
           val config = PlatformPath.display(file)
           val state = if pending.changed then "has changed since you trusted it" else "is not one you have trusted"
-          if pending.changed && pending.previous.isEmpty then
-            tui.info("The previous approval has no grant details; showing all current grants.")
-          else if pending.changed then
-            tui.info("Key values and some model settings are not shown and may also have changed.")
+          val rows = pending.diff
+          val hasVisibleDiff = rows.exists(_.exists { case _: ProjectTrust.DiffPart.Plain => false; case _ => true })
+          def showRow(row: List[ProjectTrust.DiffPart]): Unit =
+            tui.diffLine(row.map:
+              case ProjectTrust.DiffPart.Plain(v) => Tui.DiffSpan.Plain(v)
+              case ProjectTrust.DiffPart.Added(v) => Tui.DiffSpan.Added(v)
+              case ProjectTrust.DiffPart.Removed(v) => Tui.DiffSpan.Removed(v))
+          def showNote(): Unit =
+            if pending.changed && pending.previous.isEmpty then
+              tui.info("The previous approval did not record individual grants; showing all current grants.")
+            else if pending.changed && !hasVisibleDiff then
+              tui.info("The listed grants are unchanged; a key value or classified-model provider setting changed.")
+            else if pending.changed &&
+              (pending.grants.keys.nonEmpty || pending.grants.classifiedModel.isDefined ||
+                pending.previous.exists(p => p.keys.nonEmpty || p.classifiedModel.isDefined))
+            then
+              tui.info("Key values and classified-model provider settings are not shown and may also have changed.")
           if !interactive then
             tui.warn(s"$config $state, so this run goes without what it adds (--approve-all takes it):")
-            pending.diff.foreach(tui.diffLine)
+            rows.foreach(showRow)
+            showNote()
             current
           else
             tui.warn(s"The $what $config $state. It:")
-            pending.diff.foreach(tui.diffLine)
+            rows.foreach(showRow)
+            showNote()
             val trustIt = "Trust it"
             val without = "Run without these grants"
             val answer =

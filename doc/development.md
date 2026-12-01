@@ -843,16 +843,19 @@ A project layer's `commands`, `hosts`, `env` and `classifiedModel`, a `webSearch
 level or on a model entry, and its `keys.properties` reach beyond its own files, and a cloned
 repository can ship them. Provider web search is an outbound channel that `hosts` and
 `denyHosts` do not govern. `ProjectTrust` records a SHA-256 fingerprint of exactly these per
-project root in `~/.atc/trusted-projects.json` (owner-only); web search enters it only when
-on, so fingerprints recorded without it still match. A `classifiedModel` enters with what the
-project's providers say about it, the entries of its alias and the providers turned off, so
-an edit that changes the provider, model id or settings it names is put to the user again.
-`Config.load` leaves these grants out while the fingerprint is not recorded, judging that on
-the same reading of the files that the layer and the keys come from, so every reload agrees
-with the decision. `Setup.load` shows every entry they grant, escaped like permission
-details, and offers Trust, Run without these grants, or Quit; it says whether the config is
-new or has changed since it was trusted. Trust records the fingerprint of what was shown, so
-a file that changed meanwhile stays untrusted. A `-p` run warns and goes without them unless
+project root in `~/.atc/trusted-projects.json` (owner-only), along with a non-secret snapshot of
+the trusted grants (never key values) so later changes can be shown as a compact colored diff;
+web search enters the fingerprint only when on, so fingerprints recorded without it still match.
+Older hash-only entries remain readable and fall back to showing all current grants on change. A
+`classifiedModel` enters with what the project's providers say about it, the entries of its alias
+and the providers turned off, so an edit that changes the provider, model id or settings it names
+is put to the user again. `Config.load` leaves these grants out while the fingerprint is not
+recorded, judging that on the same reading of the files that the layer and the keys come from, so
+every reload agrees with the decision. `Setup.load` shows every entry they grant—plain on first
+trust, or highlighting additions and removals with their source file when a trusted config
+changed—escaped like permission details, and offers Trust, Run without these grants, or Quit; it
+says whether the config is new or has changed since it was trusted. Trust records the fingerprint
+of what was shown, so a file that changed meanwhile stays untrusted. A `-p` run warns and goes without them unless
 `--approve-all` is given, which takes them unrecorded. Configs ATC writes itself (`--init`,
 the offered starter config) are trusted as they are written, unless the directory already
 waited for trust, such as for a `keys.properties` the repository shipped: the prompt then
