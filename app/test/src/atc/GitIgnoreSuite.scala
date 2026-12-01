@@ -223,5 +223,15 @@ class GitIgnoreSuite extends munit.FunSuite:
     assert(!upickle.default.read[atc.config.Config]("""{"respectGitignore": false}""").respectGitignore)
 
   test("trailing unescaped spaces are ignored while escaped trailing spaces are kept"):
-    val root = repo("foo.log   \nbar\\ \n", "foo.log" -> "", "bar " -> "", "bar" -> "")
-    assertEquals(ignoredIn(root, "foo.log", "bar ", "bar"), List(true, true, false))
+    val root = repo("foo.log   \nbar\\ \n", "foo.log" -> "", "bar" -> "")
+    assertEquals(ignoredIn(root, "foo.log", "bar"), List(true, false))
+    // Test escaped trailing spaces directly on `Rule`: Windows forbids filenames ending in a space.
+    val escapedSpace = GitIgnore.Rule.parse("bar\\   ").get
+    assert(escapedSpace.matches("bar ", isDir = false))
+    assert(!escapedSpace.matches("bar", isDir = false))
+    val escapedSlash = GitIgnore.Rule.parse("baz\\\\   ").get
+    assert(escapedSlash.matches("baz\\", isDir = false))
+    assert(!escapedSlash.matches("baz\\ ", isDir = false))
+    if !Platform.isWindows then
+      Files.writeString(root.resolve("bar "), "")
+      assertEquals(ignoredIn(root, "bar "), List(true))

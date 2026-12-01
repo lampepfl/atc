@@ -120,10 +120,10 @@ object GitIgnore:
         ignored
 
   /** One `.gitignore` line, compiled against paths relative to its own directory. */
-  private final class Rule(val negated: Boolean, dirOnly: Boolean, regex: Regex):
+  private[atc] final class Rule(val negated: Boolean, dirOnly: Boolean, regex: Regex):
     def matches(rel: String, isDir: Boolean): Boolean = (isDir || !dirOnly) && regex.matches(Interruptible(rel))
 
-  private object Rule:
+  private[atc] object Rule:
     /** `None` for blank lines and comments. */
     def parse(line: String): Option[Rule] =
       val text = trimTrailing(line)
