@@ -9,8 +9,12 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
-import java.util.HexFormat
+import java.time.{Duration, Instant, ZoneId}
+import java.time.format.DateTimeFormatter
+import java.util.{HexFormat, Locale}
+import scala.jdk.CollectionConverters.*
 import scala.util.Using
+import scala.util.control.NonFatal
 
 /** Portable conversation state. Runtime capabilities, permissions and native provider payloads are excluded. */
 private[atc] final case class SessionSnapshot(
@@ -20,6 +24,7 @@ private[atc] final case class SessionSnapshot(
   task: TaskNotes,
   todos: List[Todo],
   model: String,
+  cwd: Option[String] = None,
 ):
   def nonEmpty: Boolean =
     history.nonEmpty || pendingNotes.nonEmpty || userRequests.nonEmpty || task != TaskNotes() || todos.nonEmpty
@@ -30,6 +35,78 @@ private[atc] object SessionStore:
   private val MaxPendingNotes = 200
   private val MaxTodos = 500
   private val MaxTodoChars = 2000
+  private val DateFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.ROOT).nn
+  private val FileStampFmt = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss", Locale.ROOT).nn
+
+  /** Lightweight summary of a saved session file for `/resume` menus and previews. */
+  final case class Summary(
+    path: Path,
+    savedAt: Instant,
+    cwd: Option[String],
+    model: String,
+    messages: Int,
+    goal: String,
+    lastRequest: String,
+  ):
+    def preview: String =
+      val raw = if goal.nonEmpty then goal else lastRequest
+      raw.replaceAll("\\s+", " ").trim
+
+  /** Strip one layer of matching outer quotes from a `/save` or `/resume` path argument. */
+  def unquotePath(arg: String): String =
+    val s = arg.trim
+    if s.length >= 2 && ((s.head == '"' && s.last == '"') || (s.head == '\'' && s.last == '\'')) then
+      s.drop(1).dropRight(1)
+    else s
+
+  /** Human-readable file name for a bare `/save` (`session-20261201-230512.json`). */
+  def timestampedName(now: Instant = Instant.now().nn, zone: ZoneId = ZoneId.systemDefault().nn): String =
+    s"session-${FileStampFmt.format(now.atZone(zone))}.json"
+
+  /** Compact relative age for `/resume` menus (`just now`, `5m ago`, `2h ago`, `3d ago`, or `yyyy-MM-dd`). */
+  def formatRelativeAge(
+    savedAt: Instant,
+    now: Instant = Instant.now().nn,
+    zone: ZoneId = ZoneId.systemDefault().nn,
+  ): String =
+    val seconds = Duration.between(savedAt, now).nn.getSeconds.max(0L)
+    if seconds < 60 then "just now"
+    else if seconds < 3600 then s"${seconds / 60}m ago"
+    else if seconds < 86400 then s"${seconds / 3600}h ago"
+    else if seconds < 14 * 86400 then s"${seconds / 86400}d ago"
+    else DateFmt.format(savedAt.atZone(zone))
+
+  /** List up to `limit` readable saved sessions in `sessionsDir`, newest first. Corrupt or
+    * non-regular entries are skipped quietly so one bad file never breaks `/resume`. */
+  def listSaved(sessionsDir: Path, limit: Int = 20): List[Summary] =
+    if !Files.isDirectory(sessionsDir) then Nil
+    else
+      val files =
+        try
+          Using.resource(Files.list(sessionsDir).nn): stream =>
+            stream.iterator().nn.asScala
+              .filter(p => p.getFileName.toString.endsWith(".json") && Files.isRegularFile(p))
+              .toList
+        catch case NonFatal(_) => Nil
+      files
+        .flatMap: p =>
+          try
+            val mtime = Files.getLastModifiedTime(p).nn.toInstant.nn
+            val snap = read(p)
+            if !snap.nonEmpty then None
+            else
+              Some(Summary(
+                path = p,
+                savedAt = mtime,
+                cwd = snap.cwd,
+                model = snap.model,
+                messages = snap.history.size,
+                goal = snap.task.goal,
+                lastRequest = snap.userRequests.lastOption.getOrElse(""),
+              ))
+          catch case NonFatal(_) => None
+        .sortBy(_.savedAt)(using Ordering[Instant].reverse)
+        .take(limit)
 
   /** Keep automatic saves outside the project and separate them by canonical working directory. */
   def autoSavePath(home: Path, cwd: Path): Path =
@@ -80,24 +157,23 @@ private[atc] object SessionStore:
 
   private[atc] def encode(session: SessionSnapshot): String =
     def strings(values: List[String]): ujson.Arr = ujson.Arr.from(values)
-    ujson.write(
-      ujson.Obj(
-        "version" -> 1,
-        "model" -> session.model,
-        "history" -> ujson.Arr.from(session.history.map(messageJson)),
-        "pendingNotes" -> strings(session.pendingNotes),
-        "userRequests" -> strings(session.userRequests),
-        "task" -> ujson.Obj(
-          "goal" -> session.task.goal,
-          "constraints" -> strings(session.task.constraints),
-          "completed" -> strings(session.task.completed),
-          "remaining" -> strings(session.task.remaining)
-        ),
-        "todos" ->
-          ujson.Arr.from(session.todos.map(todo => ujson.Obj("text" -> todo.text, "status" -> todo.status.toString))),
+    val obj = ujson.Obj(
+      "version" -> 1,
+      "model" -> session.model,
+      "history" -> ujson.Arr.from(session.history.map(messageJson)),
+      "pendingNotes" -> strings(session.pendingNotes),
+      "userRequests" -> strings(session.userRequests),
+      "task" -> ujson.Obj(
+        "goal" -> session.task.goal,
+        "constraints" -> strings(session.task.constraints),
+        "completed" -> strings(session.task.completed),
+        "remaining" -> strings(session.task.remaining)
       ),
-      indent = 2
+      "todos" ->
+        ujson.Arr.from(session.todos.map(todo => ujson.Obj("text" -> todo.text, "status" -> todo.status.toString))),
     )
+    session.cwd.foreach(dir => obj("cwd") = dir)
+    ujson.write(obj, indent = 2)
 
   /** Every batch of tool calls has distinct IDs and is answered by the next message, one
     * result per call. */
@@ -173,11 +249,13 @@ private[atc] object SessionStore:
     val todos = data("todos").arr.toList.map(t => Todo(t("text").str, TodoStatus.valueOf(t("status").str)))
     if todos.size > MaxTodos || todos.exists(_.text.length > MaxTodoChars) then
       throw IllegalArgumentException(s"Saved TODOs exceed $MaxTodos items or $MaxTodoChars characters")
+    val cwd = data.obj.get("cwd").flatMap(_.strOpt).filter(_.nonEmpty)
     SessionSnapshot(
       history,
       pendingNotes,
       requests,
       notes,
       todos,
-      data("model").str
+      data("model").str,
+      cwd,
     )

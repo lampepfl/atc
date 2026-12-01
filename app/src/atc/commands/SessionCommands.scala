@@ -1,13 +1,16 @@
 package atc.commands
 
-import atc.{App, Debug}
+import atc.{App, Debug, TextFiles}
 import atc.agent.{Agent, AgentMessages, ScalaToolRunner, SessionSnapshot, SessionStore}
+import atc.config.Config
 import atc.llm.CancelledException
 import atc.perms.Mode
 import atc.platform.PlatformPath
 import atc.ui.Format
 
 import java.nio.file.{FileAlreadyExistsException, Files, Path}
+import java.time.Instant
+import scala.util.Try
 import scala.util.control.NonFatal
 
 /** The conversation and its REPL: starting over, compacting, saving and
@@ -140,24 +143,48 @@ final class SessionCommands(app: App):
     tui.suggest(None) // no ghost text while typing code
     tui.readBlock(app.prompt).getOrElse("")
 
+  private def currentSnapshot: SessionSnapshot =
+    agent.snapshot.copy(cwd = Some(PlatformPath.display(cwd)))
+
+  private def nextAutoSaveSibling(): Path =
+    val dir = autoSaveFile.getParent.nn
+    val base = SessionStore.timestampedName()
+    val stem = base.stripSuffix(".json")
+    val first = dir.resolve(base).nn
+    if !Files.exists(first) then first
+    else
+      Iterator.from(2).map(n => dir.resolve(s"$stem-$n.json").nn).find(!Files.exists(_)).get
+
   /** `/save`. A bare `/save` writes beside the automatic saves, outside the project, where a
     * transcript cannot be committed with the repository or follow a symlink the repository planted. */
   def save(arg: String): Unit =
-    val path =
-      if arg.isEmpty then autoSaveFile.resolveSibling(s"session-${System.currentTimeMillis()}.json").nn
-      else sessionPath(arg)
+    val cleaned = SessionStore.unquotePath(arg)
+    val path = if cleaned.isEmpty then nextAutoSaveSibling() else sessionPath(cleaned)
     try
-      SessionStore.write(path, agent.snapshot)
+      SessionStore.write(path, currentSnapshot)
       tui.success(s"Saved conversation to ${PlatformPath.display(path)}")
     catch
       case _: FileAlreadyExistsException =>
         tui.error(s"Save file already exists: ${PlatformPath.display(path)}. Choose another filename.")
 
-  /** `/resume`. */
+  /** `/resume`. With no argument in an interactive terminal, opens a picker over recent saved
+    * sessions in `~/.atc/sessions/` (with this directory's auto-save listed first). */
   def resume(arg: String): Unit =
-    val path = if arg.isEmpty then autoSaveFile else sessionPath(arg)
-    if arg.isEmpty && !Files.exists(path) then tui.info("No saved session for this directory.")
-    else restore(SessionStore.read(path))
+    val cleaned = SessionStore.unquotePath(arg)
+    if cleaned.nonEmpty then restore(SessionStore.read(sessionPath(cleaned)))
+    else if !tui.menusAvailable then
+      if !Files.exists(autoSaveFile) then tui.info("No saved session for this directory.")
+      else restore(SessionStore.read(autoSaveFile))
+    else
+      val sessions = SessionStore.listSaved(autoSaveFile.getParent.nn)
+      if sessions.isEmpty then tui.info("No saved sessions found.")
+      else
+        val (forHere, others) = sessions.partition(s => Config.samePath(s.path, autoSaveFile))
+        val ordered = forHere ++ others
+        val now = Instant.now().nn
+        val labels = ordered.map(s => SessionCommands.formatEntry(s, Config.samePath(s.path, autoSaveFile), now))
+        tui.choose("Resume a saved session", labels).flatMap(label => ordered.lift(labels.indexOf(label))).foreach:
+          selected => restore(SessionStore.read(selected.path))
 
   private def sessionPath(value: String): Path =
     val path = PlatformPath.parse(value)
@@ -169,7 +196,12 @@ final class SessionCommands(app: App):
       if Files.exists(autoSaveFile) then
         val saved = SessionStore.read(autoSaveFile)
         if saved.nonEmpty then
-          saved.userRequests.lastOption.foreach(text => tui.preview(s"Last request: $text"))
+          val age = SessionStore.formatRelativeAge(Files.getLastModifiedTime(autoSaveFile).nn.toInstant.nn)
+          val meta = s"Saved $age · ${Format.plural(saved.history.size, "message")} · ${saved.model}"
+          val snippet =
+            if saved.task.goal.nonEmpty then s"Goal: ${saved.task.goal}"
+            else saved.userRequests.lastOption.fold("")(text => s"Last request: $text")
+          tui.preview(if snippet.isEmpty then meta else s"$meta — $snippet")
           tui.choose(
             "Continue your last session in this directory?",
             List("Resume last session", "Start a new session")
@@ -184,7 +216,7 @@ final class SessionCommands(app: App):
   /** After a turn: keep the conversation for [[offerResume]]. An empty conversation
     * leaves the previous save in place. True when the conversation was written. */
   def checkpoint(): Boolean =
-    val saved = agent.snapshot
+    val saved = currentSnapshot
     if !saved.nonEmpty then false
     else
       try
@@ -206,7 +238,35 @@ final class SessionCommands(app: App):
       agent.restore(saved)
       app.updateStatus()
       if saved.model != agent.model.ref then
-        tui.info(s"Using ${agent.model.ref}; the saved session used ${saved.model}.")
+        val hint =
+          if Try(app.models.catalog.find(saved.model)).isSuccess then s" Run /model ${saved.model} to switch back."
+          else ""
+        tui.info(s"Using ${agent.model.ref}; the saved session used ${saved.model}.$hint")
       tui.success(
         s"Resumed ${Format.plural(saved.history.size, "message")} with fresh permissions and REPL state. No tool calls were replayed."
       )
+
+object SessionCommands:
+  private val PreviewMaxChars = 48
+
+  /** One picker row for `/resume`: location tag, relative age, message count, model, and snippet. */
+  private[commands] def formatEntry(
+    summary: SessionStore.Summary,
+    isCurrentDirectory: Boolean,
+    now: Instant = Instant.now().nn,
+  ): String =
+    val age = SessionStore.formatRelativeAge(summary.savedAt, now)
+    val where =
+      if isCurrentDirectory then "[this directory] "
+      else summary.cwd.map(shortDir).filter(_.nonEmpty).map(d => s"[$d] ").getOrElse("")
+    val raw = summary.preview
+    val preview =
+      if raw.isEmpty then "(no request)"
+      else if raw.length <= PreviewMaxChars then raw
+      else TextFiles.takeChars(raw, PreviewMaxChars) + "…"
+    s"$where$age · ${Format.plural(summary.messages, "msg")} · ${summary.model} · $preview"
+
+  private def shortDir(displayPath: String): String =
+    val trimmed = displayPath.stripSuffix("/").stripSuffix("\\")
+    val slash = math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'))
+    if slash >= 0 && slash + 1 < trimmed.length then trimmed.substring(slash + 1) else trimmed

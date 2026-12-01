@@ -19,8 +19,9 @@ object Main:
        |  -C, --cwd <dir>       working directory (default: current)
        |  -m, --model <ref>     model to use: an alias from the config, or provider/alias
        |  -p, --prompt <text>   run one turn non-interactively and exit
+       |      --output <fmt>    output format for -p: text (default) | json (JSONL events on stdout)
        |      --mode <mode>     sandbox mode: readonly | local | full (default: the config's "mode", else full)
-       |      --approve-all     auto-approve permission requests (use with -p in trusted setups only)
+       |      --approve-all     auto-approve permission requests (trusted setups only)
        |      --init            write a starter ./.atc/config.json (project layer) and exit
        |      --init-global     write a starter ~/.atc/config.json (global layer) and exit
        |  -h, --help            show this help
@@ -67,13 +68,20 @@ object Main:
 
   private def run(args: Cli.Args): Int =
     // Open Tui outside App construction so signal handlers and the footer clean up even if
-    // configuration or model initialization fails.
-    val tui = Tui(Config.globalDir.resolve("history").nn, nonInteractive = args.prompt.nonEmpty)
-    try App(args, tui).run()
+    // configuration or model initialization fails. In `--output json` mode, keep stdout strictly
+    // reserved for JSONL events by routing plain TUI messages to stderr.
+    val json = Option.when(args.outputJson)(JsonReporter(System.out.nn))
+    val tui =
+      if args.outputJson then
+        Tui.plainOn(System.err.nn, Config.globalDir.resolve("history").nn)
+      else Tui(Config.globalDir.resolve("history").nn, nonInteractive = args.prompt.nonEmpty)
+    try App(args, tui, json).run()
     catch
       case App.Exit(code) => code
       case e: Throwable =>
-        System.err.println(Ansi.sanitize(s"atc: ${Debug.message(e)}"))
+        val msg = Debug.message(e)
+        json.foreach(_.error(msg))
+        System.err.println(Ansi.sanitize(s"atc: $msg"))
         Debug.trace(e)
         1
     finally tui.close()

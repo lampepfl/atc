@@ -1,0 +1,77 @@
+package atc
+
+import atc.agent.{ContextManager, TurnOutcome}
+import atc.host.FileChange
+import atc.llm.TokenUsage
+import atc.sandbox.ExecutionResult
+
+import java.io.{ByteArrayOutputStream, PrintStream}
+import java.nio.charset.StandardCharsets.UTF_8
+
+class JsonReporterSuite extends munit.FunSuite:
+
+  test("emits well-formed JSONL events covering the full turn lifecycle"):
+    val buffer = ByteArrayOutputStream()
+    val reporter = JsonReporter(PrintStream(buffer, true, UTF_8))
+
+    reporter.start("0.1.0", "openai/gpt-5", "full", "/work")
+    reporter.status("waiting for model")
+    reporter.thinkingDelta("checking files")
+    reporter.toolStart("println(1)", List("notes" -> "hello"))
+    reporter.fileChanged(FileChange("README.md", "updated (+1 -0)", ""))
+    reporter.toolEnd(ExecutionResult(true, "1\n"), 42L)
+    reporter.assistantDelta("Done ")
+    reporter.assistantDelta("now.")
+    reporter.assistantNote("web search")
+    reporter.info("info note")
+    reporter.warn("warn note")
+    reporter.error("err note")
+    reporter.result(
+      TurnOutcome.Finished,
+      1.25,
+      1,
+      TokenUsage(input = 100, output = 25, cacheRead = 40),
+      ContextManager.ContextUsage(tokens = 3200, window = Some(128000)),
+    )
+
+    val events = buffer.toString(UTF_8).linesIterator.filter(_.nonEmpty).map(ujson.read(_)).toList
+    assertEquals(
+      events.map(_("type").str),
+      List(
+        "start",
+        "status",
+        "thinking",
+        "tool_start",
+        "file_changed",
+        "tool_end",
+        "delta",
+        "delta",
+        "note",
+        "info",
+        "warn",
+        "error",
+        "result",
+      ),
+    )
+
+    val start = events.head
+    assertEquals(start("version").str, "0.1.0")
+    assertEquals(start("model").str, "openai/gpt-5")
+    assertEquals(start("mode").str, "full")
+
+    val toolStart = events(3)
+    assertEquals(toolStart("code").str, "println(1)")
+    assertEquals(toolStart("texts").arr.map(_.str).toList, List("notes"))
+
+    val fileChanged = events(4)
+    assertEquals(fileChanged("path").str, "README.md")
+    assertEquals(fileChanged("summary").str, "updated (+1 -0)")
+
+    val result = events.last
+    assertEquals(result("outcome").str, "finished")
+    assertEquals(result("exitCode").num.toInt, 0)
+    assertEquals(result("text").str, "Done now.")
+    assertEquals(result("toolCalls").num.toInt, 1)
+    assertEquals(result("usage")("cacheRead").num.toLong, 40L)
+    assertEquals(result("context")("tokens").num.toLong, 3200L)
+    assertEquals(result("context")("window").num.toInt, 128000)

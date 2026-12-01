@@ -87,3 +87,23 @@ class SlashCommandSuite extends munit.FunSuite:
       StatusCommands.formatUsage(atc.llm.TokenUsage(input = 100, output = 50, cacheRead = 0)),
       "input 100, output 50",
     )
+
+  test("SessionCommands.formatEntry formats /resume picker rows"):
+    val now = java.time.Instant.parse("2026-12-01T12:00:00Z").nn
+    val summary = atc.agent.SessionStore.Summary(
+      path = java.nio.file.Path.of("a.json").nn,
+      savedAt = now.minusSeconds(120).nn,
+      cwd = Some("~/work/atc"),
+      model = "openai/gpt-5",
+      messages = 6,
+      goal = "Polish UX and add JSON output",
+      lastRequest = "",
+    )
+    assertEquals(
+      SessionCommands.formatEntry(summary, isCurrentDirectory = true, now = now),
+      "[this directory] 2m ago · 6 msgs · openai/gpt-5 · Polish UX and add JSON output",
+    )
+    assertEquals(
+      SessionCommands.formatEntry(summary, isCurrentDirectory = false, now = now),
+      "[atc] 2m ago · 6 msgs · openai/gpt-5 · Polish UX and add JSON output",
+    )

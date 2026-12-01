@@ -115,3 +115,23 @@ class MainSuite extends munit.FunSuite:
     val normal = App.permissionPrompter(Cli.Args(), interactive)
     assertEquals(normal.ask(request), Decision.AllowOnce)
     assertEquals(asked, 1)
+
+  test("supports --flag=value syntax and validates --output json"):
+    val parsed = parse("--model=gpt", "--mode=readonly", "--output=json", "--prompt=a=b")
+    assertEquals(parsed.model, Some("gpt"))
+    assertEquals(parsed.mode, Some(Mode.ReadOnly))
+    assertEquals(parsed.output, Cli.OutputFormat.Json)
+    assert(parsed.outputJson)
+    assertEquals(parsed.prompt, Some("a=b"))
+
+    val cwd = TestEnv.tempDir("atc-main-json")
+    Cli.validate(Cli.Args(cwd = cwd, prompt = Some("hi"), output = Cli.OutputFormat.Json))
+    val requiresPrompt = intercept[IllegalArgumentException](
+      Cli.validate(Cli.Args(cwd = cwd, output = Cli.OutputFormat.Json))
+    )
+    assert(requiresPrompt.getMessage.nn.contains("requires -p"), requiresPrompt.getMessage)
+    // --help skips the -p requirement even when --output json is present.
+    Cli.validate(Cli.Args(cwd = cwd, output = Cli.OutputFormat.Json, help = true))
+
+    val badFmt = intercept[IllegalArgumentException](parse("--output", "yaml"))
+    assert(badFmt.getMessage.nn.contains("Unknown output format"), badFmt.getMessage)
