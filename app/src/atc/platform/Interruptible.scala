@@ -1,10 +1,10 @@
 package atc.platform
 
-/** Text for a regular expression to match, which gives up once its thread is interrupted. A
-  * pattern from the agent, from a config or from a `.gitignore` can take longer on some text
-  * than any timeout, and matching is host code, which the sandbox's stop flag does not reach.
-  * The interrupt that comes with a stop does, through this: the JDK's matcher reads its input
-  * one character at a time. */
+/** `CharSequence` wrapper for regular-expression matching that throws `InterruptedException`
+  * once its thread is interrupted. A pattern from the agent, from a config, or from a
+  * `.gitignore` can take longer on adversarial input than any timeout, and matching runs in
+  * host code that the sandbox's stop flag does not reach. The thread interrupt accompanying a
+  * stop reaches it here because the JDK's matcher reads one character at a time. */
 private[atc] final class Interruptible(text: CharSequence) extends CharSequence:
   private var reads = 0
 

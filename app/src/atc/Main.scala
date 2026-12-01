@@ -55,8 +55,8 @@ object Main:
       else run(args)
     sys.exit(exitCode)
 
-  /** `--init` and `--init-global`: a failure, whose message may quote a path, is reported
-    * sanitized like any other, not as the JVM's raw stack trace. */
+  /** Run `--init` or `--init-global`, reporting failures sanitized to stderr rather than
+    * exposing raw JVM stack traces (which may contain untrusted paths). */
   private def initializing(body: => Int): Int =
     try body
     catch
@@ -66,8 +66,8 @@ object Main:
         1
 
   private def run(args: Cli.Args): Int =
-    // Opened here so it is closed even when App's constructor fails (a bad config, an
-    // unknown model): the terminal has a status footer and signal handlers by then.
+    // Open Tui outside App construction so signal handlers and the footer clean up even if
+    // configuration or model initialization fails.
     val tui = Tui(Config.globalDir.resolve("history").nn, nonInteractive = args.prompt.nonEmpty)
     try App(args, tui).run()
     catch
@@ -78,7 +78,7 @@ object Main:
         1
     finally tui.close()
 
-  /** `--init` / `--init-global`: say what was written, or refuse to overwrite. */
+  /** Report created starter files or fail if the target already exists. */
   private def report(target: Path, created: List[Path], todo: String): Int =
     if created.isEmpty then
       System.err.println(Ansi.sanitize(s"$target already exists"))

@@ -2,6 +2,7 @@ package atc.host
 
 import atc.platform.Platform
 
+import scala.annotation.tailrec
 import scala.collection.mutable
 
 /** The small command language accepted by `exec`.
@@ -85,11 +86,10 @@ private[atc] object CommandLine:
       s"exec runs no shell: '$what' in \"$line\" is not supported ($instead); quote it ('...') if it was meant literally"
     )
 
-  /** Tokenize like a simple shell: whitespace separates words, `'...'` is
-    * literal, `"..."` honours `\"` and `\\`, and a backslash escapes the next
+  /** Tokenize like a minimal POSIX shell: whitespace separates words, `'...'` is
+    * literal, `"..."` honors `\"` and `\\`, and a backslash escapes the next
     * character. Unquoted operators become tokens; unsupported shell syntax
-    * produces an actionable error.
-    */
+    * produces an actionable error. */
   private def tokenize(line: String): List[Token] =
     val tokens = List.newBuilder[Token]
     val current = StringBuilder()
@@ -161,7 +161,8 @@ private[atc] object CommandLine:
           operator(Token.In, 1)
         case '>' =>
           if inWord && !quoted && current.toString == "2" then
-            if line.startsWith(">&1", index) then
+            val endsMerge = index + 3 >= line.length || " \t\n\r|<>&;".contains(line.charAt(index + 3))
+            if line.startsWith(">&1", index) && endsMerge then
               current.clear()
               inWord = false
               tokens += Token.MergeErr
@@ -216,7 +217,7 @@ private[atc] object CommandLine:
       case Token.Word(file) :: more => (file, more)
       case _ => throw IllegalArgumentException(s"exec: '$operator' needs a file name in: $line")
 
-    def parse(rest: List[Token]): Unit = rest match
+    @tailrec def parse(rest: List[Token]): Unit = rest match
       case Nil => ()
       case Token.Word(word) :: more =>
         arguments += word

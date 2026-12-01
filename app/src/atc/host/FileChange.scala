@@ -3,6 +3,8 @@ package atc.host
 import atc.TextFiles
 import atc.platform.PlatformPath
 
+import java.nio.ByteBuffer
+import java.nio.charset.{CharacterCodingException, CodingErrorAction}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
 import scala.util.Using
@@ -23,11 +25,15 @@ private[atc] object FileChange:
       else if !Files.isRegularFile(path) || Files.size(path) > MaxBytes then Snapshot(true, None)
       else
         val bytes = Using.resource(Files.newInputStream(path).nn)(_.readNBytes(MaxBytes + 1).nn)
-        val text = String(bytes, UTF_8)
-        Snapshot(
-          true,
-          Option.when(bytes.length <= MaxBytes && !text.contains('\u0000') && !text.contains('\ufffd'))(text)
-        )
+        if bytes.length > MaxBytes then Snapshot(true, None)
+        else
+          val decoder = UTF_8.newDecoder().nn
+            .onMalformedInput(CodingErrorAction.REPORT).nn
+            .onUnmappableCharacter(CodingErrorAction.REPORT).nn
+          val text =
+            try Some(decoder.decode(ByteBuffer.wrap(bytes)).toString).filter(!_.contains('\u0000'))
+            catch case _: CharacterCodingException => None
+          Snapshot(true, text)
     catch case NonFatal(_) => Snapshot(true, None)
 
   def between(path: String, operation: String, before: Snapshot, after: Snapshot): Option[FileChange] =
@@ -37,13 +43,18 @@ private[atc] object FileChange:
         case (Some(old), Some(updated)) =>
           val a = TextFiles.splitLines(old).lines.toVector
           val b = TextFiles.splitLines(updated).lines.toVector
-          val prefix = a.zip(b).takeWhile((x, y) => x == y).size
-          val suffix = a.drop(prefix).reverse.zip(b.drop(prefix).reverse).takeWhile((x, y) => x == y).size
+          val minLen = math.min(a.size, b.size)
+          var prefix = 0
+          while prefix < minLen && a(prefix) == b(prefix) do prefix += 1
+          var suffix = 0
+          while suffix < minLen - prefix && a(a.size - 1 - suffix) == b(b.size - 1 - suffix) do suffix += 1
           val removed = a.slice(prefix, a.size - suffix)
           val added = b.slice(prefix, b.size - suffix)
           val lines = removed.map("- " + _) ++ added.map("+ " + _)
-          val body = if lines.isEmpty then "[line endings or final newline changed]"
-          else lines.take(40).map(_.take(240)).mkString("\n")
+          val body =
+            if lines.isEmpty then
+              if !before.exists || !after.exists then "[empty file]" else "[line endings or final newline changed]"
+            else lines.take(40).map(_.take(240)).mkString("\n")
           val note = if lines.size > 40 then "\n[diff preview truncated]" else ""
           val action = if !before.exists then "created" else if !after.exists then "deleted" else "updated"
           Some(FileChange(path, s"$action (+${added.size} -${removed.size})", s"@@ line ${prefix + 1} @@\n$body$note"))

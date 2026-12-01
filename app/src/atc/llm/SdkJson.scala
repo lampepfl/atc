@@ -1,14 +1,21 @@
 package atc.llm
 
 import scala.jdk.CollectionConverters.*
+import scala.util.control.NonFatal
 
-/** JSON exchanged with the provider SDKs: ujson ↔ plain Java values, for the SDKs'
-  * `JsonValue.from(...)` builders (tool schemas, tool-call inputs) and back (tool-use
-  * arguments), and the lenient reading of tool-call arguments. */
+/** JSON conversion between ujson and plain Java values for provider SDKs
+  * (`JsonValue.from(...)` builders for tool schemas and inputs, and back for
+  * tool-call arguments), plus safe field accessors for raw JSON responses. */
 object SdkJson:
+  /** Exact double boundary values for signed 64-bit integer range `[-2^63, 2^63)`. */
+  private val MinLongDouble = -9223372036854775808.0
+  private val MaxLongDoubleExclusive = 9223372036854775808.0
+
   def toJava(v: ujson.Value): AnyRef | Null = v match
     case ujson.Str(s) => s
-    case ujson.Num(n) => if n == n.toLong then java.lang.Long.valueOf(n.toLong) else java.lang.Double.valueOf(n)
+    case ujson.Num(n) =>
+      if n.isWhole && n >= MinLongDouble && n < MaxLongDoubleExclusive then java.lang.Long.valueOf(n.toLong)
+      else java.lang.Double.valueOf(n)
     case ujson.Bool(b) => java.lang.Boolean.valueOf(b)
     case ujson.Null => null
     case ujson.Arr(a) => a.map(toJava).asJava
@@ -30,10 +37,24 @@ object SdkJson:
       o
     case other => ujson.Str(other.toString)
 
-  /** Parse tool-call arguments leniently: empty or malformed → `{}`. */
+  /** Parse tool-call arguments leniently: empty or malformed input becomes `{}`. */
   def parseObject(arguments: String): ujson.Obj =
     try
       ujson.read(if arguments.trim.isEmpty then "{}" else arguments) match
         case o: ujson.Obj => o
         case _ => ujson.Obj()
-    catch case _: Exception => ujson.Obj()
+    catch case NonFatal(_) => ujson.Obj()
+
+  private[llm] def field(v: ujson.Value, key: String): Option[ujson.Value] = v.objOpt.flatMap(_.get(key))
+
+  private[llm] def strField(v: ujson.Value, key: String): Option[String] = field(v, key).flatMap(_.strOpt)
+
+  private[llm] def trimmedField(v: ujson.Value, key: String): Option[String] =
+    strField(v, key).map(_.trim).filter(_.nonEmpty)
+
+  private[llm] def arrField(v: ujson.Value, key: String): Option[List[ujson.Value]] =
+    field(v, key).flatMap(_.arrOpt).map(_.toList)
+
+  private[llm] def numField(v: ujson.Value, key: String): Option[Double] = field(v, key).flatMap(_.numOpt)
+
+  private[llm] def boolField(v: ujson.Value, key: String): Option[Boolean] = field(v, key).flatMap(_.boolOpt)

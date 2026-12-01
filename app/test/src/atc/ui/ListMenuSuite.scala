@@ -154,3 +154,11 @@ class ListMenuSuite extends munit.FunSuite:
     val text = out.toString(UTF_8)
     assert(text.forall(_ < 128), text.filter(_ >= 128))
     assert(Ansi.Sgr.replaceAllIn(text, "").contains("Allow? > Allow once"), text.replace("\u001b", "ESC"))
+
+  test("short single-choice menus accept 1..N hotkeys after the open delay, never early or inside a paste"):
+    assertEquals(choose("2"), None, "digit arriving immediately on open is ignored")
+    assertEquals(choose("\u001b[200~2\u001b[201~", delayMillis = 500), None, "digit inside paste is ignored")
+    assertEquals(choose("fix 2\r", delayMillis = 500), None, "digit right after ignored typing is ignored")
+    assertEquals(choose("2", delayMillis = 500), Some(List(1)))
+    assertEquals(choose("1", delayMillis = 500), Some(List(0)))
+    assertEquals(choose("9", delayMillis = 500), None, "out-of-range digit chooses nothing")

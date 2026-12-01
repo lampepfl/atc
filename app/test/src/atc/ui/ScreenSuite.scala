@@ -94,3 +94,16 @@ class ScreenSuite extends munit.FunSuite:
     assertEquals(Screen.displayWidth("abc"), 3)
     assertEquals(Screen.displayWidth("中文"), 4)
     assertEquals(Screen.displayWidth("\u001b[36m$ git status\u001b[0m"), 12) // styles take no cells
+
+  test("breakLines closes and reopens active SGR styles across wrapped lines"):
+    assertEquals(
+      Screen.breakLines("\u001b[36mabcdef\u001b[0m", 0, 4),
+      ("\u001b[36mabcd\u001b[0m\n\u001b[36mef\u001b[0m", 2),
+    )
+
+  test("Format handles rounding boundaries and irregular plurals"):
+    assertEquals(Format.count(999_950L), "1M")
+    assertEquals(Format.duration(9.96), "10 s")
+    assertEquals(Format.duration(59.6), "1 min 0 s")
+    assertEquals(Format.plural(1, "process", "processes"), "1 process")
+    assertEquals(Format.plural(2, "process", "processes"), "2 processes")

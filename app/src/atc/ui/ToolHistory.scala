@@ -11,6 +11,7 @@ private[ui] final class ToolHistory(maxChars: Int = 8 * 1024 * 1024, maxEntries:
   require(maxChars > 0 && maxEntries > 0, "Tool history limits must be positive")
 
   private var retained = Vector.empty[Entry]
+  private var totalChars = 0L
   private var nextId = 0
   private def cap(text: String, limit: Int): String =
     if text.length <= limit then text else text.take(limit) + "\n[retained output limit reached]"
@@ -40,7 +41,9 @@ private[ui] final class ToolHistory(maxChars: Int = 8 * 1024 * 1024, maxEntries:
       changes.take(50).map(c => c.copy(preview = cap(c.preview, 4000)))
     )
     retained :+= entry
-    while retained.size > maxEntries || retained.size > 1 && retained.map(_.size).sum > maxChars do
+    totalChars += entry.size
+    while retained.size > maxEntries || (retained.size > 1 && totalChars > maxChars) do
+      totalChars -= retained.head.size
       retained = retained.tail
     entry
 
@@ -48,7 +51,9 @@ private[ui] final class ToolHistory(maxChars: Int = 8 * 1024 * 1024, maxEntries:
   def entries: Vector[Entry] = retained
   def get(id: Int): Option[Entry] = retained.find(_.id == id)
   def latest: Option[Entry] = retained.lastOption
-  def clear(): Unit = retained = Vector.empty
+  def clear(): Unit =
+    retained = Vector.empty
+    totalChars = 0L
 
 private[ui] object ToolHistory:
   /** One finished call: `texts` are those it sent, `output` is what the REPL returned,
@@ -65,6 +70,6 @@ private[ui] object ToolHistory:
     millis: Long,
     changes: List[FileChange]
   ):
-    def size: Int = code.length + texts.map((name, text) => name.length + text.length).sum + output.length +
+    val size: Int = code.length + texts.map((name, text) => name.length + text.length).sum + output.length +
       live.length +
       changes.map(c => c.path.length + c.summary.length + c.preview.length).sum

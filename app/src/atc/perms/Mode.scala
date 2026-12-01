@@ -3,7 +3,7 @@ package atc.perms
 import java.util.Locale
 
 /** The sandbox mode: which capabilities the REPL preamble hands to the agent
-  * (type level, `ReplSession.preambleChunks`) and, as defence in depth, what the
+  * (type level, `ReplSession.preambleChunks`) and, as defense in depth, what the
   * policy lets through at run time. Ordered from least to most permissive. */
 enum Mode(val label: String, val description: String):
   /** `io` and `fs` are read-only views: the agent can only read files. */
@@ -16,6 +16,7 @@ enum Mode(val label: String, val description: String):
   def allowsWrite: Boolean = this != ReadOnly
   def allowsExec: Boolean = this != ReadOnly
   def allowsNetwork: Boolean = this == Full
+  def min(that: Mode): Mode = if ordinal <= that.ordinal then this else that
   /** One line naming the mode and what it allows, for the banner and `/mode`. */
   def describe: String = s"$label: $description"
   /** The next mode when cycling (Shift-Tab / `/mode` without an argument). */
@@ -26,4 +27,4 @@ object Mode:
     case "readonly" | "read-only" | "ro" | "read" => ReadOnly
     case "local" | "rw" => Local
     case "full" | "all" => Full
-    case other => throw IllegalArgumentException(s"Unknown mode '$other' (expected readonly|local|full)")
+    case _ => throw IllegalArgumentException(s"Unknown mode '$s' (expected readonly|local|full)")

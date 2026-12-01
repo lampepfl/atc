@@ -14,6 +14,7 @@ class ConfigCommandsSuite extends munit.FunSuite:
     assertEquals(WebSearch.parse(" TRUE "), Right(ujson.True))
     assertEquals(Notifications.parse("Bell"), Right(ujson.Str("bell")))
     assertEquals(AutoCompactThreshold.parse("0.5"), Right(ujson.Num(0.5)))
+    assertEquals(AutoCompactThreshold.parse("-0.0"), Right(ujson.Num(0.0)))
     assertEquals(CompactKeepRatio.parse("0"), Right(ujson.Num(0)))
     assertEquals(ApiReference.parse("FULL"), Right(ujson.Str("full")))
     assert(ApiReference.parse("short").left.exists(_.contains("compact | full")))

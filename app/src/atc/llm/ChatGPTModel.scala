@@ -1,11 +1,10 @@
 package atc.llm
 
-import atc.config.{ModelConfig, ModelSpec, Tokens}
+import atc.config.{ModelSpec, Tokens}
 
 import com.openai.models.responses.{Response, ResponseCreateParams}
 
 import java.io.IOException
-import java.util.Locale
 import scala.util.Using
 import scala.util.control.NonFatal
 
@@ -16,6 +15,7 @@ import scala.util.control.NonFatal
   * still reserves room for the answer). */
 final class ChatGPTModel(configured: ModelSpec, auth: ChatGPTAuth)
     extends OpenAIResponsesModel(configured.copy(baseUrl = configured.baseUrl.orElse(Some(ChatGPTModel.BackendUrl)))):
+  override val providerKey: String = "chatgpt"
   override protected def authorization: Option[okhttp3.Interceptor] = Some: chain =>
     // A request with a body carries the conversation; the model list may use any sign-in.
     val conversation = Option.when(chain.request().body != null)(Providers.conversation)
@@ -74,25 +74,25 @@ object ChatGPTModel:
 
   /** The models of a `GET /models` answer, as listed models of `spec`'s provider. */
   private[atc] def models(spec: ModelSpec, json: ujson.Value): List[ModelSpec] =
-    def str(o: ujson.Value, key: String) = o.obj.get(key).flatMap(_.strOpt).map(_.trim).filter(_.nonEmpty)
-    def effort(level: ujson.Value) =
-      try str(level, "effort")
-      catch case NonFatal(_) => None
-    json.obj.get("models").flatMap(_.arrOpt).toList.flatten
-      .filter(m => m.objOpt.isDefined && str(m, "visibility").forall(_ == "list"))
-      .sortBy(m => m.obj.get("priority").flatMap(_.numOpt).getOrElse(0.0))
+    SdkJson.arrField(json, "models").getOrElse(Nil)
+      .filter(m => m.objOpt.isDefined && SdkJson.trimmedField(m, "visibility").forall(_ == "list"))
+      .sortBy(m => SdkJson.numField(m, "priority").getOrElse(0.0))
       .flatMap: m =>
-        str(m, "slug").map: id =>
-          val efforts = m.obj.get("supported_reasoning_levels").flatMap(_.arrOpt).toList.flatten
-            .flatMap(effort).map(_.toLowerCase(Locale.ROOT)).filter(ModelConfig.ReasoningEfforts.contains)
-          val reasoning = str(m, "default_reasoning_level").map(_.toLowerCase(Locale.ROOT))
-            .filter(e => efforts.isEmpty || efforts.contains(e))
+        SdkJson.trimmedField(m, "slug").map: id =>
+          val rawEfforts = SdkJson.arrField(m, "supported_reasoning_levels").getOrElse(Nil)
+            .flatMap(SdkJson.trimmedField(_, "effort"))
+          val efforts = Providers.validEfforts(rawEfforts, OpenAIShapedModel.AllowedEfforts)
+          val reasoning = Providers.validDefaultEffort(
+            SdkJson.trimmedField(m, "default_reasoning_level"),
+            efforts,
+            OpenAIShapedModel.AllowedEfforts,
+          )
           spec.listed(
             id,
             spec.settings.copy(
-              contextWindow = m.obj.get("context_window").flatMap(_.numOpt).flatMap(n => Tokens.from(n.toLong)),
-              displayName = str(m, "display_name"),
-              efforts = Option.when(efforts.nonEmpty)(efforts),
+              contextWindow = SdkJson.numField(m, "context_window").flatMap(n => Tokens.from(n.toLong)),
+              displayName = SdkJson.strField(m, "display_name").flatMap(Providers.singleLine),
+              efforts = efforts,
               reasoning = reasoning,
             ),
           )

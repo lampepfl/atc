@@ -8,30 +8,32 @@ import atc.sandbox.{ReplSession, SandboxConfig}
 import atc.ui.Tui
 
 import java.util.concurrent.{ExecutionException, FutureTask}
+import scala.util.control.NonFatal
 
-/** The sandbox's REPL session. It starts on a background thread so that
-  * compiling its preamble (about two seconds) overlaps the user's typing and
-  * the model's answer instead of the first tool call, and is replaced when the
-  * mode changes or the conversation starts over. The policy and the host are
-  * passed by name: they are built after this, and the host's ports use it. */
+/** Manages the lifecycle of the sandboxed [[ReplSession]]. Pre-warms a session on a
+  * background daemon thread so preamble compilation (~2 s) overlaps user input and
+  * model generation rather than stalling the first tool call, and replaces the session
+  * on mode changes or resets. `policy` and `host` are by-name to break circular
+  * initialization with host ports. */
 final class SandboxRepl(config: Config, policy: => Policy, host: => Host, tui: Tui):
   @volatile private var live: Option[ReplSession] = None
 
-  /** A session starting in the background, adopted by [[ensure]] or dropped by
-    * [[discardWarming]]. Touched by the main thread only. */
+  /** Background pre-warming task adopted by [[ensure]] or discarded by [[discardWarming]];
+    * accessed on the main thread only. */
   private var warming: Option[FutureTask[ReplSession]] = None
 
-  /** The session in use, if one has started. */
+  /** Active REPL session, if initialized. */
   def session: Option[ReplSession] = live
 
-  /** Exclude user input and operations with their own timeout from the snippet clock. A
-    * monitor's run is not part of the snippet that runs meanwhile, so it pauses nothing. */
+  /** Pause the evaluation timeout clock around blocking user prompts and nested operations
+    * that manage their own timeouts. Monitor ticks run independently and do not pause it. */
   def withClockPaused[T](body: => T): T =
     if Host.inMonitor then body
     else
-      live.foreach(_.clock.pause())
+      val current = live
+      current.foreach(_.clock.pause())
       try body
-      finally live.foreach(_.clock.resume())
+      finally current.foreach(_.clock.resume())
 
   def interrupt(): Unit = live.foreach(_.interrupt())
 
@@ -51,7 +53,7 @@ final class SandboxRepl(config: Config, policy: => Policy, host: => Host, tui: T
       warming = None
       val discard = Threads.daemon("atc-sandbox-discard"): () =>
         try task.get().close()
-        catch case _: Exception => ()
+        catch case NonFatal(_) => ()
       discard.start()
 
   /** The live session: the one warming in the background once it is ready (the status
@@ -62,7 +64,7 @@ final class SandboxRepl(config: Config, policy: => Policy, host: => Host, tui: T
         warming = None
         if !task.isDone then tui.status(s"starting sandbox (${policy.mode.label} mode)")
         try task.get()
-        catch case e: ExecutionException => throw e.getCause.nn
+        catch case e: ExecutionException => throw Option(e.getCause).getOrElse(e)
       case None =>
         tui.status(s"starting sandbox (${policy.mode.label} mode)")
         start()
@@ -74,7 +76,7 @@ final class SandboxRepl(config: Config, policy: => Policy, host: => Host, tui: T
 
   /** Discard the REPL (live or still warming) with its processes and monitors, and start
     * warming the next one, so a mode switch or `/new` costs the first tool call nothing
-    * either. `false`, with `failure` reported, when that failed. */
+    * either. Returns `false`, with `failure` reported, when that fails. */
   def replace(failure: String): Boolean =
     try
       host.killProcesses()
@@ -83,7 +85,7 @@ final class SandboxRepl(config: Config, policy: => Policy, host: => Host, tui: T
       warm()
       true
     catch
-      case e: Exception =>
+      case NonFatal(e) =>
         tui.error(s"$failure: ${Debug.message(e)}")
         Debug.trace(e)
         false

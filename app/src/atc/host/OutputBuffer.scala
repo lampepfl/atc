@@ -69,10 +69,12 @@ private[atc] object OutputBuffer:
       all
 
     def consume(n: Int): String = synchronized:
-      val end = math.min(n, retained.length)
-      val taken = retained.substring(0, end)
-      retained.delete(0, end)
-      taken
+      if n <= 0 then ""
+      else
+        val end = math.min(n, retained.length)
+        val taken = retained.substring(0, end)
+        retained.delete(0, end)
+        taken
 
     def marker: String = synchronized(if truncated then s"\n...[truncated: output exceeded $cap characters]..." else "")
 
@@ -119,9 +121,14 @@ private[atc] object OutputBuffer:
       notifyAll()
 
     def peek: String = synchronized:
-      val out = java.lang.StringBuilder(length + headSkip)
-      chunks.forEach(chunk => out.append(chunk))
-      out.substring(headSkip)
+      val out = java.lang.StringBuilder(length)
+      var first = true
+      chunks.forEach: chunk =>
+        if first then
+          out.append(chunk, headSkip, chunk.length)
+          first = false
+        else out.append(chunk)
+      out.toString
 
     def take(): String = synchronized:
       val all = peek
@@ -131,23 +138,25 @@ private[atc] object OutputBuffer:
       all
 
     def consume(n: Int): String = synchronized:
-      val out = java.lang.StringBuilder(math.min(n, length))
-      var remaining = n
-      while remaining > 0 && !chunks.isEmpty do
-        val first = chunks.peekFirst().nn
-        val available = first.length - headSkip
-        if available <= remaining then
-          out.append(first, headSkip, first.length)
-          chunks.removeFirst()
-          headSkip = 0
-          length -= available
-          remaining -= available
-        else
-          out.append(first, headSkip, headSkip + remaining)
-          headSkip += remaining
-          length -= remaining
-          remaining = 0
-      out.toString
+      if n <= 0 then ""
+      else
+        val out = java.lang.StringBuilder(math.min(n, length))
+        var remaining = n
+        while remaining > 0 && !chunks.isEmpty do
+          val first = chunks.peekFirst().nn
+          val available = first.length - headSkip
+          if available <= remaining then
+            out.append(first, headSkip, first.length)
+            chunks.removeFirst()
+            headSkip = 0
+            length -= available
+            remaining -= available
+          else
+            out.append(first, headSkip, headSkip + remaining)
+            headSkip += remaining
+            length -= remaining
+            remaining = 0
+        out.toString
 
     def marker: String =
       synchronized(if truncated then s"\n...[older output dropped: exceeded $cap characters]...\n" else "")

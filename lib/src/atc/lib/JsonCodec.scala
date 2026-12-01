@@ -88,7 +88,10 @@ private[atc] object JsonCodec:
   /** Deeper input would overflow the stack, which agent code cannot catch (a fatal error). */
   private val MaxDepth = 512
 
-  private val HexDigits = "0123456789abcdefABCDEF"
+  private def isHexDigit(c: Char): Boolean =
+    (c >= '0' && c <= '9') ||
+      (c >= 'a' && c <= 'f') ||
+      (c >= 'A' && c <= 'F')
 
   private final class Parser(s: String):
     var i: Int = 0
@@ -179,7 +182,7 @@ private[atc] object JsonCodec:
             case 'u' =>
               if i + 4 > s.length then fail("bad \\u escape")
               val hex = s.slice(i, i + 4)
-              if !hex.forall(HexDigits.contains(_)) then fail(s"bad \\u escape '$hex'")
+              if !hex.forall(isHexDigit) then fail(s"bad \\u escape '$hex'")
               sb.append(Integer.parseInt(hex, 16).toChar)
               i += 4
             case other => fail(s"bad escape '\\$other'")
@@ -196,11 +199,11 @@ private[atc] object JsonCodec:
         i += 1
         Json.Arr(Nil)
       else
-        var items = List.empty[Json]
+        val items = List.newBuilder[Json]
         var more = true
         while more do
           skipWs()
-          items = value() :: items
+          items += value()
           skipWs()
           if i >= s.length then fail("unterminated array")
           s.charAt(i) match
@@ -214,7 +217,7 @@ private[atc] object JsonCodec:
               i += 1
               more = false
             case c => fail(s"expected ',' or ']' but found '$c'")
-        Json.Arr(items.reverse)
+        Json.Arr(items.result())
 
     private def obj(): Json =
       i += 1 // {
@@ -223,7 +226,7 @@ private[atc] object JsonCodec:
         i += 1
         Json.Obj(Nil)
       else
-        var fields = List.empty[(String, Json)]
+        val fields = List.newBuilder[(String, Json)]
         var more = true
         while more do
           skipWs()
@@ -234,7 +237,7 @@ private[atc] object JsonCodec:
           i += 1
           skipWs()
           val v = value()
-          fields = (k, v) :: fields
+          fields += (k -> v)
           skipWs()
           if i >= s.length then fail("unterminated object")
           s.charAt(i) match
@@ -248,4 +251,4 @@ private[atc] object JsonCodec:
               i += 1
               more = false
             case c => fail(s"expected ',' or '}' but found '$c'")
-        Json.Obj(fields.reverse)
+        Json.Obj(fields.result())

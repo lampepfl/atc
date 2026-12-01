@@ -43,7 +43,7 @@ object ObjectText:
       case Some(m) => text.substring(0, m.valueStart) + rendered + text.substring(m.valueEnd)
       case None =>
         val entry = s"${ujson.write(ujson.Str(key))}: $rendered"
-        after.flatMap(k => obj.members.find(_.key == k)).headOption match
+        after.flatMap(k => obj.members.findLast(_.key == k)).headOption match
           case Some(prev) =>
             text.substring(0, prev.valueEnd) + s",${obj.separator}$entry" + text.substring(prev.valueEnd)
           case None if obj.members.isEmpty =>
@@ -51,7 +51,8 @@ object ObjectText:
             val newline = TextFiles.lineEnding(separator)
             text.substring(0, obj.open + 1) + separator + entry + newline + text.substring(obj.close)
           case None =>
-            text.substring(0, obj.open + 1) + s"${obj.separator}$entry," + text.substring(obj.open + 1)
+            val afterComma = if obj.separator == " " && !text.startsWith(" ", obj.open + 1) then " " else ""
+            text.substring(0, obj.open + 1) + s"${obj.separator}$entry,$afterComma" + text.substring(obj.open + 1)
 
   /** `text` (a JSON object) with the member at `path` set to `value`, or removed
     * when `value` is `None`. A removal drops every duplicate of the member, since
@@ -59,6 +60,7 @@ object ObjectText:
     * created, and a new member goes last in its object, written on one line.
     * Everything else keeps its text, like [[withTopLevel]]. */
   def withMember(text: String, path: List[String], value: Option[ujson.Value], where: String = "config"): String =
+    require(path.nonEmpty, "config member path must not be empty")
     ConfigLayer.parse(text, where)
     member(text, path, value)
 

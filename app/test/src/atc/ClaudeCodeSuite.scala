@@ -495,3 +495,49 @@ class ClaudeCodeSuite extends munit.FunSuite:
       .foreach(part => assert(text.contains(part), text))
     assert(text.endsWith("[user, the latest message]\nread it"))
     assertEquals(ClaudeCodeModel.transcript(List(Msg.User("only"))), "only")
+
+  test("message_start and message_delta usage merge without double counting input tokens"):
+    val h = Harness(cli =>
+      cli.handshake()
+      cli.user()
+      cli.send(ujson.Obj(
+        "type" -> "stream_event",
+        "parent_tool_use_id" -> ujson.Null,
+        "event" -> ujson.Obj(
+          "type" -> "message_start",
+          "message" -> ujson.Obj(
+            "usage" -> ujson.Obj(
+              "input_tokens" -> 100,
+              "cache_read_input_tokens" -> 40,
+              "cache_creation_input_tokens" -> 20,
+              "output_tokens" -> 1,
+            )
+          ),
+        ),
+      ))
+      cli.send(ujson.Obj(
+        "type" -> "stream_event",
+        "parent_tool_use_id" -> ujson.Null,
+        "event" -> ujson.Obj(
+          "type" -> "content_block_delta",
+          "delta" -> ujson.Obj("type" -> "text_delta", "text" -> "ok"),
+        ),
+      ))
+      cli.send(ujson.Obj(
+        "type" -> "stream_event",
+        "parent_tool_use_id" -> ujson.Null,
+        "event" -> ujson.Obj(
+          "type" -> "message_delta",
+          "delta" -> ujson.Obj("stop_reason" -> "end_turn"),
+          "usage" -> ujson.Obj("output_tokens" -> 12),
+        ),
+      ))
+      cli.send(ujson.Obj(
+        "type" -> "stream_event",
+        "parent_tool_use_id" -> ujson.Null,
+        "event" -> ujson.Obj("type" -> "message_stop"),
+      ))
+      cli.send(ujson.Obj("type" -> "result", "subtype" -> "success", "is_error" -> false))
+    )
+    val c = completion(h, List(Msg.User("hi")))
+    assertEquals(c.usage, TokenUsage(input = 160, output = 12, cacheRead = 40))

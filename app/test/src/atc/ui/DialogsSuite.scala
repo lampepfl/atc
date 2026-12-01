@@ -96,3 +96,11 @@ class DialogsSuite extends munit.FunSuite:
       assertEquals(Menus.permissionReply(answer), Decision.Deny)
     for answer <- List("yes, except the fifth command", "skip deployment", "session only for tests", "只运行测试") do
       assertEquals(Menus.permissionReply(Some(answer)), Decision.Revise(answer))
+
+  test("permission dialogs support number shortcuts and highlight field labels and wildcard notes"):
+    val (d, out) = dialogsReading(paced(500L -> "3"), width = 80, plain = false)
+    assertEquals(d.permission(ExecRequest(List("npm *"), "install deps")), Decision.Deny)
+    val raw = out.toString(UTF_8)
+    assert(raw.contains(Ansi.styled("reason:    ", Ansi.Dim)), raw)
+    assert(raw.contains(Ansi.styled("npm *", Ansi.Yellow)), raw)
+    assert(raw.contains(Ansi.styled("note:      ", Ansi.Yellow, Ansi.Bold)), raw)

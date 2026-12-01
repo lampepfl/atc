@@ -1,9 +1,11 @@
 package atc.config
 
+import atc.Debug
 import atc.perms.{Access, Mode, PathPattern, PermissionRequest}
 
 import java.nio.file.Paths
 import java.util.Locale
+import scala.util.control.NonFatal
 
 /** Checks that reject a configuration before anything runs, so a typo is reported
   * against the config rather than as a failure much later. */
@@ -12,9 +14,11 @@ object ConfigValidation:
   private val NotificationChoices = Set("auto", "system", "terminal", "bell", "off")
   private val ApiReferenceChoices = Set("compact", "full")
   private val AnthropicWebSearchVersions = Set("20250305", "20260209")
+  /** `2^63` as an exact `Double`; `Long.MaxValue.toDouble` rounds up to this value. */
+  private val LongUpperBoundExclusive = 9223372036854775808.0
 
   /** Reject settings that would otherwise fail much later, in output slicing,
-    * timeout accounting or provider request construction. Returns `config`. */
+    * timeout accounting, or provider request construction. Returns `config`. */
   def validate(config: Config): Config =
     requirePositive("maxToolOutputChars", config.maxToolOutputChars)
     requireValid(config.maxToolCalls >= 0, s"maxToolCalls must be non-negative (was ${config.maxToolCalls})")
@@ -32,14 +36,26 @@ object ConfigValidation:
     config.effort.foreach(validateChoice("effort", _, ModelConfig.ReasoningEfforts :+ ModelConfig.DefaultEffort))
     validateMode(config.mode, "")
     config.providers.foreach(validateProvider)
+    // Check uniqueness across all configured providers and models (including disabled ones) so
+    // enabling an entry later via `/providers` cannot produce an invalid configuration.
+    val duplicateProviders =
+      config.providers.keys.toList.groupBy(_.toLowerCase(Locale.ROOT)).values.filter(_.size > 1).toList
+    requireValid(
+      duplicateProviders.isEmpty,
+      s"provider names must be unique ignoring case: ${duplicateProviders.flatten.sorted.mkString(", ")}"
+    )
     // `model` and `classifiedModel` are not checked here: a model a provider
     // lists may be named before the list is fetched, and the start warns
     // about a name that resolves to nothing instead of refusing to run.
-    val duplicateRefs =
-      ModelCatalog.from(config).configured.groupBy(_.ref.toLowerCase(Locale.ROOT)).values.filter(_.size > 1).toList
+    val allRefs =
+      for
+        (providerName, provider) <- config.providers.toList
+        alias <- provider.models.keys
+      yield s"$providerName/$alias"
+    val duplicateRefs = allRefs.groupBy(_.toLowerCase(Locale.ROOT)).values.filter(_.size > 1).toList
     requireValid(
       duplicateRefs.isEmpty,
-      s"model references must be unique ignoring case: ${duplicateRefs.flatten.map(_.ref).sorted.mkString(", ")}"
+      s"model references must be unique ignoring case: ${duplicateRefs.flatten.sorted.mkString(", ")}"
     )
     config
 
@@ -55,15 +71,16 @@ object ConfigValidation:
       try Mode.parse(m)
       catch case e: IllegalArgumentException => throw IllegalArgumentException(s"Invalid config$where: ${e.getMessage}")
 
-  /** Reject what the JSON reader takes without complaint: a key that is no setting, which it
-    * skips, and what it turns into a different value: `null` where the setting is not
-    * optional, which it reads as `null`, `0` or `false`, a number that an integer setting
-    * would truncate or clamp, and a value of another kind than its setting, since the reader
-    * takes `"true"` for `true`, `5` for `"5"` and `"7"` for `7`. [[ProjectTrust]] finds what
-    * needs trust by the kind written, so a setting must not be in force under another one.
-    * `value` is what `json` was read as, and `path` names it in the error. A `null` for an
-    * optional setting unsets it, and JSON fragments such as a `reasoningStyle.request` are
-    * taken as they are. */
+  /** Reject JSON shapes that upickle accepts silently:
+    *
+    *  - unknown keys (which upickle skips, risking silent typos in security settings);
+    *  - `null` for a non-optional field (coerced to `null`, `0`, or `false`);
+    *  - fractional or out-of-range numbers for integer settings;
+    *  - cross-type coercions (`"true"` as `Boolean`, `5` as `String`, `"7"` as `Int`).
+    *
+    * [[ProjectTrust]] inspects JSON types directly, so every active setting must match its
+    * declared type. `null` still unsets optional fields, and arbitrary `ujson.Value` fragments
+    * (such as `reasoningStyle.request`) pass through unchanged. */
   private[config] def requireExact(json: ujson.Value, value: Any, path: String = ""): Unit =
     def at(key: String) = if path.isEmpty then key else s"$path.$key"
     def wholeNumber(n: Double, read: Double) =
@@ -75,7 +92,10 @@ object ConfigValidation:
       case (_, option: Option[?]) => option.foreach(requireExact(json, _, path))
       case (ujson.Null, _) => throw IllegalArgumentException(s"$path must not be null")
       case (ujson.Num(n), i: Int) => wholeNumber(n, i.toDouble)
-      case (ujson.Num(n), l: Long) => wholeNumber(n, l.toDouble)
+      case (ujson.Num(n), l: Long) =>
+        if n < -LongUpperBoundExclusive || n >= LongUpperBoundExclusive then
+          throw IllegalArgumentException(s"$path must be a whole number in range (was ${ujson.write(json)})")
+        wholeNumber(n, l.toDouble)
       // A context window may be text such as "256k", which `Tokens` reads.
       case (ujson.Str(_), _: Int) if path.endsWith("contextWindow") => ()
       case (other, _: Int | _: Long | _: Double) if !other.isInstanceOf[ujson.Num] => mustBe("a number")
@@ -86,14 +106,14 @@ object ConfigValidation:
       case (ujson.Arr(items), seq: Seq[?]) =>
         for ((item, v), i) <- items.zip(seq).zipWithIndex do requireExact(item, v, s"$path[$i]")
       case (ujson.Obj(members), product: Product) =>
-        // The reader skips a key it does not know, so a misspelt `denyCommands` would load
-        // and deny nothing.
-        val known = product.productElementNames.toList
+        // uPickle skips unrecognized keys, so a misspelled `denyCommands` would load silently and deny nothing.
+        val known = product.productElementNames.toSet
         members.keysIterator.find(!known.contains(_)).foreach: key =>
           throw IllegalArgumentException(
-            s"${at(key)} is not a setting; the settings here are ${known.sorted.mkString(", ")}"
+            s"${at(key)} is not a setting; the settings here are ${known.toList.sorted.mkString(", ")}"
           )
-        for (k, v) <- known.zip(product.productIterator); item <- members.get(k) do requireExact(item, v, at(k))
+        for (k, v) <- product.productElementNames.zip(product.productIterator); item <- members.get(k) do
+          requireExact(item, v, at(k))
       case _ => ()
 
   /** A `files` entry of any layer (the project layer's included, which
@@ -104,15 +124,16 @@ object ConfigValidation:
     val path = r.rule.path
     def invalid(what: String) = IllegalArgumentException(s"Invalid config: files entry '$path': $what")
     if path.trim.isEmpty then throw invalid("the path must not be blank")
-    try PathPattern(path, r.base.getOrElse(Paths.get("").toAbsolutePath))
-    catch case e: Exception => throw invalid(s"not a valid pattern (${e.getMessage})")
+    try PathPattern(path, r.base.getOrElse(Paths.get("").nn.toAbsolutePath.nn))
+    catch case NonFatal(e) => throw invalid(s"not a valid pattern (${Debug.message(e)})")
     r.rule.access.foreach: a =>
       try Access.parse(a)
-      catch case e: IllegalArgumentException => throw invalid(e.getMessage.nn)
+      catch case e: IllegalArgumentException => throw invalid(Debug.message(e))
 
   private def validateProvider(name: String, provider: ProviderConfig): Unit =
     requireValid(name.trim.nonEmpty, "provider names must not be blank")
     requireValid(name == name.trim, s"provider name '$name' must not start or end with whitespace")
+    requireValid(!name.contains('/'), s"provider name '$name' must not contain '/'")
     requireValid(
       !name.exists(_.isControl),
       s"provider name '${PermissionRequest.visible(name)}' must not contain control characters"
@@ -174,7 +195,7 @@ object ConfigValidation:
   private def validateChoice(where: String, value: String, allowed: Iterable[String]): Unit =
     requireValid(value == value.trim, s"$where must not start or end with whitespace (was '$value')")
     requireValid(
-      allowed.exists(_ == value.trim.toLowerCase(Locale.ROOT)),
+      allowed.exists(_ == value.toLowerCase(Locale.ROOT)),
       s"$where must be one of ${allowed.toList.sorted.mkString("|")} (was '$value')"
     )
 

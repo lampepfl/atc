@@ -90,12 +90,29 @@ class TuiSuite extends munit.FunSuite:
       assert(shown(plan :+ Todo("ship")).exists(_.endsWith("read")), "a new list is shown whole")
     finally tui.close()
 
+  test("showHelp lists both slash commands and keyboard shortcuts"):
+    val out = ByteArrayOutputStream()
+    val tui = scripted(out, out)
+    try
+      tui.showHelp(List("/help" -> "Show this help"))
+      val text = out.toString(StandardCharsets.UTF_8)
+      assert(text.contains("Commands:") && text.contains("/help"), text)
+      assert(text.contains("Shortcuts:") && text.contains("Shift-Tab") && text.contains("Ctrl-O"), text)
+      assert(text.contains("Ctrl-U / Ctrl-W / Esc"), text)
+    finally tui.close()
+
   test("count: short forms, without a pointless .0"):
     assertEquals(Format.count(999), "999")
     assertEquals(Format.count(1234), "1.2k")
     assertEquals(Format.count(200_000), "200k")
     assertEquals(Format.count(1_000_000), "1M")
     assertEquals(Format.count(1_234_567), "1.2M")
+
+  test("grouped: locale-independent thousands separators"):
+    assertEquals(Format.grouped(0), "0")
+    assertEquals(Format.grouped(999), "999")
+    assertEquals(Format.grouped(12_345), "12,345")
+    assertEquals(Format.grouped(1_234_567), "1,234,567")
 
   test("contextUsage: against the window when known, an estimate otherwise"):
     assertEquals(Format.contextUsage(45_200, Some(200_000)), "context 45.2k/200k (23%)")

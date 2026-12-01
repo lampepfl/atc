@@ -95,20 +95,26 @@ class OpenAIResponsesModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
   /** Send a one-shot request. */
   protected def send(params: ResponseCreateParams): Response = client.responses().create(params)
 
+  private def messageText(r: Response): String =
+    r.output().asScala.filter(_.isMessage)
+      .flatMap(_.asMessage().content().asScala.flatMap(c =>
+        c.outputText().toScala.map(_.text()).orElse(c.refusal().toScala.map(_.refusal()))
+      ))
+      .mkString
+
+  private def incompleteReason(r: Response): Option[String] =
+    r.incompleteDetails().toScala.flatMap(_.reason().toScala).map(_.asString())
+
   private def extract(r: Response): Completion =
-    val text = StringBuilder()
     val calls = List.newBuilder[ToolCall]
     r.output().asScala.foreach: it =>
-      if it.isMessage then
-        it.asMessage().content().asScala.foreach(c => c.outputText().toScala.foreach(t => text.append(t.text())))
-      else if it.isFunctionCall then
+      if it.isFunctionCall then
         val fc = it.asFunctionCall()
         calls += ToolCall(fc.callId(), fc.name(), fc.arguments())
     // `status=incomplete` alone loses why generation stopped. Preserve the
     // reason so max-output truncation can resume while a content filter cannot.
-    val incompleteReason = r.incompleteDetails().toScala.flatMap(_.reason().toScala).map(_.asString())
     val stop =
-      incompleteReason.orElse(r.status().toScala.map(_.toString)).getOrElse("completed").toLowerCase(Locale.ROOT)
+      incompleteReason(r).orElse(r.status().toScala.map(_.toString)).getOrElse("completed").toLowerCase(Locale.ROOT)
     // A response whose last item is a server-side tool call (web search) was
     // cut off by the server; the model has not produced its answer yet.
     val toolCalls = calls.result()
@@ -120,7 +126,7 @@ class OpenAIResponsesModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
     val status = CompletionStop.fromReason(stop, paused) match
       case CompletionStop.Complete if incomplete => CompletionStop.Incomplete
       case other => other
-    Completion(text.toString, toolCalls, Some(NativeTurn(providerKey, ref, r.output())), usageOf(r), stop, status)
+    Completion(messageText(r), toolCalls, Some(NativeTurn(providerKey, ref, r.output())), usageOf(r), stop, status)
 
   def complete(
     system: SystemPrompt,
@@ -141,6 +147,7 @@ class OpenAIResponsesModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
             if item.isWebSearchCall then sink.note("web search")
             else if item.isMessage then sink.note("")
           ev.outputTextDelta().toScala.foreach(d => sink.text(d.delta()))
+          ev.refusalDelta().toScala.foreach(d => sink.text(d.delta()))
           ev.reasoningTextDelta().toScala.foreach(d => sink.thinking(d.delta()))
           ev.reasoningSummaryTextDelta().toScala.foreach(d => sink.thinking(d.delta()))
           ev.reasoningSummaryPartDone().toScala.foreach(_ => sink.thinking("\n\n"))
@@ -175,17 +182,16 @@ class OpenAIResponsesModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
       configure(b, thinking, reasoning)
       send(b.build())
     val r = withEffortFallback(thinking, reasoning(thinking))(request)
-    // A one-shot answer has no continuation: a failed or cut-short response is an error, not a reply.
+    // A one-shot answer has no continuation: a failed, cancelled, or cut-short response is an error.
     val status = r.status().toScala
     if status.contains(ResponseStatus.FAILED) then
       throw RuntimeException(s"OpenAI response failed: ${OpenAIResponsesModel.failure(r)}")
+    if status.contains(ResponseStatus.CANCELLED) then
+      throw RuntimeException("The OpenAI response was cancelled")
     if status.contains(ResponseStatus.INCOMPLETE) then
-      val reason = r.incompleteDetails().toScala.flatMap(_.reason().toScala).fold("unknown")(_.asString())
+      val reason = incompleteReason(r).getOrElse("unknown")
       throw RuntimeException(s"The OpenAI response is incomplete ($reason)")
-    val text = r.output().asScala.filter(_.isMessage)
-      .flatMap(_.asMessage().content().asScala.flatMap(_.outputText().toScala.map(_.text())))
-      .mkString
-    Reply(text, usageOf(r))
+    Reply(messageText(r), usageOf(r))
 
 object OpenAIResponsesModel:
   /** Throw the failure a stream event reports: an `error` event, or a `response.failed`. */

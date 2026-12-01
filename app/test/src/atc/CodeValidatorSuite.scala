@@ -644,3 +644,13 @@ class CodeValidatorSuite extends munit.FunSuite:
   test("same rule on several lines yields one violation per line"):
     val vs = CodeValidator.validate("import java.io.File\nval f = java.io.File(\"x\")")
     assertEquals(vs.filter(_.ruleId == "file-io-java").map(_.lineNumber), List(1, 2))
+
+  test("reject catch-all alternatives, parenthesized fatal aliases, export aliases, and internal packages"):
+    assertRejected("try f() catch case (_: Exception) | _ => ()", "catch-all")
+    assertRejected("try f() catch case _ | (_: Exception) => ()", "catch-all")
+    assertRejected("try f() catch case e @ (_: Exception | _) => ()", "catch-all")
+    assertRejected("type T = (Throwable)", "catch-fatal-alias")
+    assertRejected("type T =\n  Throwable", "catch-fatal-alias")
+    assertRejected("export java.lang.{Throwable as Fatal}", "import-fatal-alias")
+    assertRejected("import atc.commands.Commands", "atc-host")
+    assertRejected("import atc.platform.Platform", "atc-host")

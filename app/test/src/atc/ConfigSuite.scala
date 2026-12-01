@@ -982,3 +982,20 @@ class ConfigSuite extends munit.FunSuite:
     intercept[IllegalArgumentException](catalog.find("open/old"))
     assertEquals(store.load(open).map(_.map(_.modelId)), Some(List("new")), "the fetched list is stored")
     assertEquals(store.load(open.copy(baseUrl = Some("http://elsewhere"))), None, "only for the same endpoint")
+
+  test("provider names reject slashes and case-insensitive duplicates fail even when disabled"):
+    val slash = loadError("""{ "providers": { "a/b": { "api": "echo", "models": { "m": {} } } } }""")
+    assert(slash.contains("must not contain '/'"), slash)
+    val dupProvider = loadError(
+      """{ "providers": {
+        |  "P": { "api": "echo", "enabled": false, "models": {} },
+        |  "p": { "api": "echo", "models": {} }
+        |} }""".stripMargin
+    )
+    assert(dupProvider.contains("unique ignoring case"), dupProvider)
+    val dupModel = loadError(
+      """{ "providers": {
+        |  "p": { "api": "echo", "models": { "M": { "enabled": false }, "m": {} } }
+        |} }""".stripMargin
+    )
+    assert(dupModel.contains("unique ignoring case"), dupModel)

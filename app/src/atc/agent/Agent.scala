@@ -37,6 +37,8 @@ final class Agent(
   private val queuedInput = ConcurrentLinkedQueue[String]()
   /** Monitor messages for the model, in the form it reads them. */
   private val monitorMessages = ConcurrentLinkedQueue[String]()
+  private val monitorLock = new AnyRef
+  private val usageLock = new AnyRef
   private val sink: StreamSink = StreamSink(ui.assistantDelta, ui.assistantNote, ui.thinkingDelta)
 
   /** The schema of the tools offered to the model. The active runner replaces it
@@ -80,11 +82,11 @@ final class Agent(
   def clear(): Unit =
     conversation.clear()
     Providers.newConversation()
-    synchronized(usageBy.clear())
+    usageLock.synchronized(usageBy.clear())
     toolCallCount = 0
     context.reset()
     queuedInput.clear()
-    monitorMessages.clear()
+    monitorLock.synchronized(monitorMessages.clear())
     compactRetryAt = 0
 
   /** Queue input typed while a turn runs. A model request in progress is cancelled so
@@ -120,20 +122,22 @@ final class Agent(
     * the next request carries it, and between turns the application starts one for it. The
     * oldest messages go when too many wait. */
   def monitorMessage(id: Int, name: String, text: String): Unit =
-    while monitorMessages.size >= Agent.MaxMonitorMessages do monitorMessages.poll()
-    monitorMessages.add(AgentMessages.monitorMessage(id, name, text))
+    monitorLock.synchronized:
+      while monitorMessages.size >= Agent.MaxMonitorMessages do monitorMessages.poll()
+      monitorMessages.add(AgentMessages.monitorMessage(id, name, text))
+      ()
 
   def monitorMessageCount: Int = monitorMessages.size()
 
   /** Everything spent on the model(s) since the last `clear()`. */
-  def usage: TokenUsage = synchronized(usageBy.values.foldLeft(TokenUsage())(_ + _))
+  def usage: TokenUsage = usageLock.synchronized(usageBy.values.foldLeft(TokenUsage())(_ + _))
 
   /** The same, by purpose, in the order the purposes first occurred. */
-  def usageByPurpose: List[(String, TokenUsage)] = synchronized(usageBy.toList)
+  def usageByPurpose: List[(String, TokenUsage)] = usageLock.synchronized(usageBy.toList)
 
   /** Add what one model call cost. */
   def recordUsage(purpose: String, usage: TokenUsage): Unit =
-    synchronized(usageBy.update(purpose, usageBy.getOrElse(purpose, TokenUsage()) + usage))
+    usageLock.synchronized(usageBy.update(purpose, usageBy.getOrElse(purpose, TokenUsage()) + usage))
 
   /** Tool calls that ran since the last `clear()`. */
   def toolCalls: Int = toolCallCount
@@ -165,7 +169,7 @@ final class Agent(
       classifiedModel.isDefined,
       config.safeMode,
       config.respectGitignore,
-      compactReference = config.apiReference == "compact",
+      compactReference = config.apiReference.equalsIgnoreCase("compact"),
       extraInstructions,
     )
 
@@ -223,7 +227,7 @@ final class Agent(
       if needed > allowance then
         throw IllegalStateException(
           s"the transcript to summarize (about ${Format.count(needed)} tokens) exceeds the ${current.alias} " +
-            s"input allowance (${Format.count(allowance)}); run /compact with a model that has a larger context " +
+            s"input allowance (${Format.count(allowance.max(0L))}); run /compact with a model that has a larger context " +
             "window, or start over with /new"
         )
     val retained = retainedContext
@@ -355,6 +359,7 @@ final class Agent(
         // above that allowance would never be reached, and history would be cut, not summarized.
         val due = usage.window.exists: window =>
           val allowance = ContextManager.inputAllowance(window, model.maxOutputTokens)
+          allowance > 0 &&
           usage.tokens.toDouble >= (window.toDouble * config.autoCompactThreshold).min(allowance.toDouble)
         if due && usage.tokens >= compactRetryAt then
           def retryLater(): Unit = compactRetryAt = usage.tokens + usage.window.getOrElse(0) / 10
@@ -388,9 +393,9 @@ final class Agent(
         active.set(false)
         ui.assistantEnd()
 
-    /** Run the requested tools in order, honouring cancellation and the per-turn budget.
-      * When a call throws, the batch still gets one result per call before the exception
-      * propagates: the completed results, a failure for that call and "not run" for the rest. */
+    /** Execute the requested tools in order, honoring cancellation and the per-turn budget.
+      * When a call throws, record completed results, a failure entry for the throwing call,
+      * and "not run" entries for remaining calls before propagating so provider pairing stays valid. */
     private def runTools(calls: List[ToolCall]): Outcome =
       var overBudget = false
       var needsReplan = false
@@ -402,7 +407,7 @@ final class Agent(
           ToolResult(call.id, AgentMessages.skippedAfterFeedback, isError = true)
         else if used >= budget && !extendBudget() then
           overBudget = true
-          ToolResult(call.id, AgentMessages.toolBudgetExhausted(config.maxToolCalls), isError = true)
+          ToolResult(call.id, AgentMessages.toolBudgetExhausted(budget), isError = true)
         else
           used += 1
           toolCallCount += 1
@@ -411,6 +416,9 @@ final class Agent(
             needsReplan = result.needsReplan
             result
           catch
+            case e: CancelledException =>
+              failure = Some(e)
+              ToolResult(call.id, AgentMessages.cancelledBeforeExecution, isError = true)
             case NonFatal(e) =>
               failure = Some(e)
               ToolResult(call.id, AgentMessages.toolCallFailed(e), isError = true)

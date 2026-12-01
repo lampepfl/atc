@@ -1,11 +1,13 @@
 package atc.perms
 
+import atc.TextFiles
 import atc.platform.{Interruptible, Platform, PlatformPath}
 
 import java.io.IOException
 import java.nio.file.{Files, LinkOption, Path}
 import scala.collection.concurrent.TrieMap
 import scala.jdk.CollectionConverters.*
+import scala.util.control.NonFatal
 import scala.util.matching.Regex
 
 /** Whether a path is hidden from directory listings because git ignores it (config
@@ -28,15 +30,13 @@ object GitIgnore:
     * canonical, like the listed paths it is compared with. */
   def apply(cwd: Path, policy: Policy): GitIgnore = Rules(repoRoot(PlatformPath.canonical(cwd)), policy)
 
-  /** The nearest ancestor of `dir` holding a `.git` entry, `dir` itself if there is none. A
+  /** The nearest ancestor of `dir` holding a `.git` entry, or `dir` itself if there is none. A
     * `.gitignore` above the working directory still applies. */
   private def repoRoot(dir: Path): Path =
-    def up(p: Path | Null): Option[Path] = p match
-      case null => None
-      case d: Path => if Files.exists(d.resolve(".git")) then Some(d) else up(d.getParent)
-    up(dir.toAbsolutePath.nn.normalize).getOrElse(dir)
+    PlatformPath.ancestors(dir).find(d => Files.exists(d.resolve(".git"))).getOrElse(dir)
 
   private final class Rules(root: Path, policy: Policy) extends GitIgnore:
+    private val cacheLock = new AnyRef
     /** The rules of each directory whose `.gitignore` was read or is absent. */
     private val cache = TrieMap[Path, List[Rule]]()
     /** Directories whose `.gitignore` the policy refused. A refusal holds only while
@@ -59,7 +59,7 @@ object GitIgnore:
       * followed to a file that fails the check. */
     private def load(dir: Path): Option[List[Rule]] =
       val own = dir.resolve(".gitignore").nn
-      // One that cannot be resolved, a link loop, stays a link here and so holds no rules.
+      // A symlink that cannot be resolved (such as a link loop) remains a symlink here and yields no rules.
       val file =
         try PlatformPath.canonical(own)
         catch case _: IOException => own
@@ -69,12 +69,16 @@ object GitIgnore:
         if !permission.canRead || permission.classified then None
         else
           try
-            Some(Files.readAllLines(file).nn.asScala.toList.flatMap: line =>
+            val rawLines = Files.readAllLines(file).nn.asScala.toList
+            val lines = rawLines match
+              case first :: rest => TextFiles.stripBom(first) :: rest
+              case Nil => Nil
+            Some(lines.flatMap: line =>
               // A malformed pattern, such as an unbalanced character class,
               // disables its own line and not the file, as git does.
               try Rule.parse(line)
-              catch case _: Exception => None)
-          catch case _: Exception => Some(Nil) // unreadable or not text: no rules from it
+              catch case NonFatal(_) => None)
+          catch case NonFatal(_) => Some(Nil) // unreadable or not text: no rules from it
 
     /** Whether each directory seen as a parent is ignored; a listing asks for all its entries. */
     private val ignoredDirs = TrieMap[Path, Boolean]()
@@ -84,25 +88,27 @@ object GitIgnore:
       * not bring it back. For one component, the deepest `.gitignore` that
       * matches wins, and within a file the last matching rule wins. */
     def ignores(p: Path): Boolean =
-      // Rules already read stay cached. Refusals and the directory verdicts that
-      // relied on them are dropped when the session grants change.
       val current = policy.sessionFileGrants
       if current ne grants then
-        grants = current
-        refused.clear()
-        ignoredDirs.clear()
-      ignores(p, Files.isDirectory(p))
+        cacheLock.synchronized:
+          if current ne grants then
+            cache.clear()
+            refused.clear()
+            ignoredDirs.clear()
+            grants = current
+      ignores(p, Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS))
 
     private def ignores(p: Path, isDir: Boolean): Boolean =
-      if p == root || !p.startsWith(root) then false
+      if !PlatformPath.within(p, root) || p.getNameCount == root.getNameCount then false
       else
         val parent = p.getParent.nn
-        (parent != root && ignoredDirs.getOrElseUpdate(parent, ignores(parent, isDir = true))) ||
+        (parent.getNameCount > root.getNameCount &&
+          ignoredDirs.getOrElseUpdate(parent, ignores(parent, isDir = true))) ||
         lastNameIgnored(p, isDir)
 
     /** Whether the rules ignore the last component of `p`, its ancestors aside. */
     private def lastNameIgnored(p: Path, isDir: Boolean): Boolean =
-      val rel = root.relativize(p).nn
+      val rel = p.subpath(root.getNameCount, p.getNameCount).nn
       val n = rel.getNameCount
       if Platform.samePathName(rel.getName(n - 1).nn.toString, ".git") then true
       else
@@ -114,17 +120,17 @@ object GitIgnore:
         ignored
 
   /** One `.gitignore` line, compiled against paths relative to its own directory. */
-  private final class Rule(val negated: Boolean, dirOnly: Boolean, regex: Regex):
+  private[atc] final class Rule(val negated: Boolean, dirOnly: Boolean, regex: Regex):
     def matches(rel: String, isDir: Boolean): Boolean = (isDir || !dirOnly) && regex.matches(Interruptible(rel))
 
-  private object Rule:
+  private[atc] object Rule:
     /** `None` for blank lines and comments. */
     def parse(line: String): Option[Rule] =
       val text = trimTrailing(line)
       if text.isEmpty || text.startsWith("#") then None
       else
         val negated = text.startsWith("!")
-        val body = unescapeLead(if negated then text.drop(1) else text)
+        val body = if negated then text.drop(1) else text
         val dirOnly = body.endsWith("/")
         val pattern = body.stripSuffix("/")
         if pattern.isEmpty then None
@@ -134,18 +140,22 @@ object GitIgnore:
           val core = pattern.stripPrefix("/")
           val anchored = pattern.startsWith("/") || core.contains('/')
           val prefix = if anchored then "" else "(?:.*/)?"
-          val flags = if Platform.caseInsensitivePaths then "(?iu)" else ""
+          val flags = if Platform.caseInsensitivePaths then "(?ius)" else "(?s)"
           Some(Rule(negated, dirOnly, Regex(flags + prefix + toRegex(core))))
 
-    /** Trailing spaces are not part of the pattern unless backslash-escaped. */
+    /** Trailing spaces are not part of the pattern unless preceded by an odd number of backslashes. */
     private def trimTrailing(line: String): String =
       var end = line.length
-      while end > 0 && line.charAt(end - 1) == ' ' && !(end >= 2 && line.charAt(end - 2) == '\\') do end -= 1
+      while end > 0 && line.charAt(end - 1) == ' ' && !hasOddTrailingBackslashes(line, end - 1) do end -= 1
       line.substring(0, end).nn
 
-    /** `\#` / `\!` start a literal `#` / `!`. */
-    private def unescapeLead(p: String): String =
-      if p.startsWith("\\#") || p.startsWith("\\!") then p.drop(1) else p
+    private def hasOddTrailingBackslashes(s: String, before: Int): Boolean =
+      var count = 0
+      var i = before - 1
+      while i >= 0 && s.charAt(i) == '\\' do
+        count += 1
+        i -= 1
+      (count & 1) == 1
 
     /** Git glob to regex over a `/`-separated relative path: `*`, `?` and a `[…]` class stop at a
       * separator, `**` crosses them. Unlike [[atc.platform.PathGlob]] it follows git: a run of two
@@ -173,18 +183,52 @@ object GitIgnore:
             out ++= "[^/]"
             i += 1
           case '[' =>
-            val end = glob.indexOf(']', i + 1)
+            val end = findClassEnd(glob, i + 1)
             if end < 0 then
               out ++= "\\["
               i += 1
             else
-              val cls = glob.substring(i, end + 1).nn
-              out ++= "(?!/)" + (if cls.startsWith("[!") then "[^" + cls.substring(2) else cls)
+              out ++= "(?!/)"
+              appendCharClass(out, glob, i + 1, end)
               i = end + 1
           case '\\' if i + 1 < glob.length =>
-            out ++= Regex.quote(glob.charAt(i + 1).toString)
+            appendLiteral(out, glob.charAt(i + 1))
             i += 2
           case c =>
-            out ++= Regex.quote(c.toString)
+            appendLiteral(out, c)
             i += 1
       out.toString
+
+    private def findClassEnd(glob: String, from: Int): Int =
+      var j = from
+      while j < glob.length do
+        glob.charAt(j) match
+          case '\\' if j + 1 < glob.length => j += 2
+          case ']' => return j
+          case _ => j += 1
+      -1
+
+    private def appendCharClass(out: StringBuilder, glob: String, from: Int, end: Int): Unit =
+      out.append('[')
+      var j = from
+      if j < end && glob.charAt(j) == '!' then
+        out.append('^')
+        j += 1
+      while j < end do
+        glob.charAt(j) match
+          case '\\' if j + 1 < end =>
+            val next = glob.charAt(j + 1)
+            if next == '\\' || next == '[' || next == ']' || next == '^' || next == '-' then out.append('\\')
+            out.append(next)
+            j += 2
+          case '[' =>
+            out ++= "\\["
+            j += 1
+          case c =>
+            out.append(c)
+            j += 1
+      out.append(']')
+
+    private def appendLiteral(out: StringBuilder, c: Char): Unit =
+      if "\\.^$|()[]{}*+?".indexOf(c) >= 0 then out.append('\\')
+      out.append(c)

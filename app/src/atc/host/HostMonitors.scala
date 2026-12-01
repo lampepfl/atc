@@ -1,5 +1,6 @@
 package atc.host
 
+import atc.TextFiles
 import atc.lib.*
 
 import java.util.Locale
@@ -38,8 +39,11 @@ private[host] trait HostMonitors:
     val made = create()
     val added = monitorsById.synchronized:
       checkRoom() // a `parallel` task may have added one meanwhile
+      val currentRepl = repl
+      if !currentRepl.readyForMonitor() then
+        throw IllegalStateException("addMonitor: the sandbox session is closed")
       nextMonitorId += 1
-      val monitor = HostMonitors.Scheduled(nextMonitorId, name, schedule.maxRuns, made, repl)
+      val monitor = HostMonitors.Scheduled(nextMonitorId, name, schedule.maxRuns, made, currentRepl)
       monitorsById(monitor.id) = monitor
       monitor.executor.scheduleWithFixedDelay(
         () => run(monitor),
@@ -63,7 +67,12 @@ private[host] trait HostMonitors:
 
   /** Stop every monitor: the REPL that compiled them is going away, or ATC is. */
   private[atc] def stopMonitors(): Unit =
-    monitorsById.synchronized(monitorsById.values.toList).foreach(end)
+    val all = monitorsById.synchronized:
+      val snapshot = monitorsById.values.toList
+      monitorsById.clear()
+      snapshot
+    all.foreach(shutdownMonitor)
+    if all.nonEmpty then reportBackground()
 
   /** `/monitors`: one line per monitor. */
   private[atc] def monitorSummary: String = monitorsById.synchronized:
@@ -81,10 +90,15 @@ private[host] trait HostMonitors:
     ref.trim.toLowerCase(Locale.ROOT) match
       case "" => Left("/monitors stop m<number> stops one monitor; /monitors stop all stops every one")
       case "all" =>
-        val all = monitorsById.synchronized(monitorsById.values.toList)
-        all.foreach(end)
+        val all = monitorsById.synchronized:
+          val snapshot = monitorsById.values.toList
+          monitorsById.clear()
+          snapshot
+        all.foreach(shutdownMonitor)
         if all.isEmpty then Left("no monitor is running")
-        else Right(s"stopped ${all.map(m => s"m${m.id}").mkString(", ")}")
+        else
+          reportBackground()
+          Right(s"stopped ${all.map(m => s"m${m.id}").mkString(", ")}")
       case value =>
         value.stripPrefix("m").toIntOption.flatMap(id => monitorsById.synchronized(monitorsById.get(id))) match
           case Some(m) =>
@@ -92,11 +106,14 @@ private[host] trait HostMonitors:
             Right(s"stopped m${m.id} (${m.name})")
           case None => Left(s"no running monitor '$ref' (see /monitors)")
 
-  private def end(m: HostMonitors.Scheduled): Unit =
-    val removed = monitorsById.synchronized(monitorsById.remove(m.id)).isDefined
+  private def shutdownMonitor(m: HostMonitors.Scheduled): Unit =
     m.stopped = true
     // Interrupts a run in progress; a loop in agent code ends only with the REPL's stop flag.
     m.executor.shutdownNow()
+
+  private def end(m: HostMonitors.Scheduled): Unit =
+    val removed = monitorsById.synchronized(monitorsById.remove(m.id)).isDefined
+    shutdownMonitor(m)
     if removed then reportBackground()
 
   /** One run. Nothing may escape: the executor would cancel the schedule without a word. */
@@ -105,41 +122,49 @@ private[host] trait HostMonitors:
       if !m.repl.readyForMonitor() then end(m)
       else
         HostMonitors.current.set(m.id)
-        // `None` when a stop signal cut the run short (the REPL's stop or `stopMonitor`): no failure.
-        val outcome: Option[Option[Throwable]] =
+        val outcome =
           try
             m.monitor.run(text => if !m.stopped then output.monitorMessage(m.id, m.name, HostMonitors.capped(text)))
-            Some(None)
+            HostMonitors.RunOutcome.Succeeded
           catch
-            case _: ThreadDeath | _: InterruptedException => None
-            case other: Throwable => Some(Some(other))
+            case _: ThreadDeath | _: InterruptedException => HostMonitors.RunOutcome.Stopped
+            case other: Throwable =>
+              // Describe the error while `HostMonitors.current` is still set so a custom
+              // `getMessage` writing to `System.err` stays silenced.
+              HostMonitors.RunOutcome.Failed(HostMonitors.describe(other))
           finally
             HostMonitors.current.remove()
             Thread.interrupted()
-        outcome.foreach: failure =>
-          if !m.stopped then
-            try settle(m, failure)
+        outcome match
+          case HostMonitors.RunOutcome.Stopped => ()
+          case result if !m.stopped =>
+            try settle(m, result)
             catch case NonFatal(e) => atc.Debug.trace(e)
+          case _ => ()
 
-  private def settle(m: HostMonitors.Scheduled, failure: Option[Throwable]): Unit =
+  private def settle(m: HostMonitors.Scheduled, outcome: HostMonitors.RunOutcome): Unit =
     m.runs += 1
-    failure match
-      case None =>
+    outcome match
+      case HostMonitors.RunOutcome.Succeeded =>
         m.failures = 0
         m.lastError = None
-      case Some(e) =>
+      case HostMonitors.RunOutcome.Failed(error) =>
         m.failures += 1
-        val error = HostMonitors.describe(e)
         m.lastError = Some(error)
         if m.failures >= Host.MaxMonitorFailures then
           output.monitorMessage(m.id, m.name, s"[stopped after ${m.failures} failed runs in a row] $error")
           end(m)
         else if m.failures == 1 then output.monitorMessage(m.id, m.name, s"[run ${m.runs} failed] $error")
+      case HostMonitors.RunOutcome.Stopped => ()
     if !m.stopped && m.maxRuns > 0 && m.runs >= m.maxRuns then
       output.monitorEvent(m.id, s"finished after ${m.runs} run${if m.runs == 1 then "" else "s"}")
       end(m)
 
 private[atc] object HostMonitors:
+  private[host] enum RunOutcome:
+    case Stopped, Succeeded
+    case Failed(error: String)
+
   /** The monitor whose run the current thread serves, 0 for none. `parallel` hands it to its workers. */
   private[host] val current: ThreadLocal[Int] = ThreadLocal.withInitial(() => 0).nn
 
@@ -169,7 +194,9 @@ private[atc] object HostMonitors:
 
   private def capped(text: String): String =
     if text.length <= MaxMessageChars then text
-    else text.take(MaxMessageChars) + s" ... [${text.length - MaxMessageChars} more characters]"
+    else
+      val kept = TextFiles.takeChars(text, MaxMessageChars)
+      kept + s" ... [${text.length - kept.length} more characters]"
 
   /** What a failed run threw. Its message is agent code, which may itself fail. */
   private def describe(e: Throwable): String =
@@ -178,14 +205,15 @@ private[atc] object HostMonitors:
       catch
         case _: ThreadDeath | _: InterruptedException => None
         case _: Throwable => None
-    capped(e.getClass.getName + message.fold("")(": " + _))
+    capped(e.getClass.getName.nn + message.fold("")(": " + _))
 
 /** The output port of a monitor's run. What it changes is shown as its own event, not in
   * the agent's open tool block; its commands are not shown live and do not pause the clock
   * of an evaluation that runs meanwhile. Process events are shown as for the agent. */
-private[host] final class MonitorOutput(id: Int, ports: HostOutput) extends HostOutput:
+private[host] final class MonitorOutput(monitorId: Int, ports: HostOutput) extends HostOutput:
   def print(agentText: String, userText: String): Unit = () // needs `UserIO`, which a monitor lacks
-  override def fileChanged(change: FileChange): Unit = ports.monitorEvent(id, s"${change.path}: ${change.summary}")
+  override def fileChanged(change: FileChange): Unit =
+    ports.monitorEvent(monitorId, s"${change.path}: ${change.summary}")
   override def processStarted(id: Int, commandLine: String): Unit = ports.processStarted(id, commandLine)
   override def processInput(id: Int, text: String): Unit = ports.processInput(id, text)
   override def processExited(id: Int, exitCode: Int): Unit = ports.processExited(id, exitCode)

@@ -38,12 +38,12 @@ final class Host(
     case scoped: Scoped => scoped.scope
     case other => throw SecurityException(s"Unknown capability implementation: ${other.getClass.getName}")
 
-  /** Run with a temporary permission scope, then close it and its processes. */
+  /** Run with a temporary permission scope, then close it and terminate its processes. */
   private[host] def inScope[T](id: ScopeId)(operation: ScopeId => T): T =
     try operation(id)
     finally
-      killProcessesInScope(id)
-      policy.closeScope(id)
+      try policy.closeScope(id)
+      finally killProcessesInScope(id)
 
   /** The `texts` of the tool call being evaluated; empty between calls and for `/run`. */
   @volatile private var callTexts = Map.empty[String, String]
@@ -85,17 +85,18 @@ final class Host(
       tasks.toList.map(task => Try(task())).map(_.get)
     else
       val pool = Executors.newFixedThreadPool(math.min(tasks.size, Host.MaxParallel), Host.parallelThreads)
-      // A monitor's tasks report through the monitor's port, as its run does.
+      // Propagate monitor context and classified-execution state onto every worker thread.
       val monitor = HostMonitors.current.get()
+      val classified = ClassifiedImpl.running
       def inRun(task: () => A): A =
         HostMonitors.current.set(monitor)
-        try task()
+        try ClassifiedImpl.withRunning(classified)(task())
         finally HostMonitors.current.remove()
       try
         val futures = tasks.toList.map(task => pool.submit[A](() => inRun(task)))
         val outcomes = futures.map(future => Try(future.get()))
         val failures = outcomes.collect:
-          case Failure(wrapped: ExecutionException) => wrapped.getCause.nn
+          case Failure(wrapped: ExecutionException) => Option(wrapped.getCause).getOrElse(wrapped)
           case Failure(other) => other
         failures.find(!NonFatal(_)).orElse(failures.headOption).foreach(throw _)
         outcomes.collect { case Success(value) => value }

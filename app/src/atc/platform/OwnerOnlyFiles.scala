@@ -1,65 +1,86 @@
 package atc.platform
 
 import java.io.IOException
-import java.nio.channels.{Channels, FileChannel}
-import java.nio.file.{AtomicMoveNotSupportedException, FileSystems, Files, LinkOption, OpenOption, Path}
-import java.nio.file.StandardCopyOption
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.nio.file.{AtomicMoveNotSupportedException, FileSystems, Files, LinkOption, NoSuchFileException}
+import java.nio.file.{OpenOption, Path, StandardCopyOption}
 import java.nio.file.StandardOpenOption.{CREATE_NEW, WRITE}
 import java.nio.file.attribute.{PosixFilePermissions, UserPrincipal}
 import java.util.UUID
+import scala.jdk.CollectionConverters.*
 import scala.util.Using
+import scala.util.control.NonFatal
 
-/** Files that can hold secrets: API keys, tokens, prompts and saved sessions. A file these
-  * methods create is readable and writable by its owner only where the file system has POSIX
-  * permissions, and gets the file system's default access elsewhere. */
+/** Files that can hold secrets: API keys, tokens, prompts, and saved sessions. A file created
+  * by these methods is readable and writable by its owner only on POSIX filesystems, and uses
+  * the filesystem's default access elsewhere. */
 private[atc] object OwnerOnlyFiles:
   private val OwnerOnly = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))
 
-  /** The owner of `path` itself, a link not followed, when that is neither the user running
-    * ATC nor the system's administrator, who could do anything here already. `None` also
-    * where the owner cannot be told, so that a file system which records none does not make
-    * every file another user's. */
+  /** The owner of `path` itself (without following links), when it is neither the user running
+    * ATC nor a system administrator. Also returns `None` when the owner cannot be determined,
+    * so filesystems that record no owner do not treat every file as foreign. */
   def foreignOwner(path: Path): Option[String] =
     try
       val owner = Files.getOwner(path, LinkOption.NOFOLLOW_LINKS).nn
       val name = owner.getName.nn
-      Option.when(currentUser.exists(_ != owner) && !Administrators.contains(name))(name)
+      Option.when(currentUser.exists(_ != owner) && !isAdministrator(name))(name)
     catch case _: IOException | _: UnsupportedOperationException => None
 
   private lazy val currentUser: Option[UserPrincipal] =
     try
       val lookup = FileSystems.getDefault.nn.getUserPrincipalLookupService.nn
-      Option(lookup.lookupPrincipalByName(System.getProperty("user.name")))
-    catch case _: Exception => None
+      Option(System.getProperty("user.name")).filter(_.nonEmpty).flatMap(u => Option(lookup.lookupPrincipalByName(u)))
+    catch case NonFatal(_) => None
 
-  /** As the JDK names them; a Windows in another language names its groups otherwise.
-    * TrustedInstaller, the service that installs Windows, owns the system drive's root. */
-  private val Administrators =
-    Set("root", "BUILTIN\\Administrators", "NT AUTHORITY\\SYSTEM", "NT SERVICE\\TrustedInstaller")
+  /** Administrative principals as the JDK names them on English Windows; localized Windows
+    * installations may use different group names. TrustedInstaller owns the system drive root. */
+  private val WindowsAdministrators =
+    Set("BUILTIN\\Administrators", "NT AUTHORITY\\SYSTEM", "NT SERVICE\\TrustedInstaller")
 
-  /** Open `path` with `options`; a file the call creates is owner-only. */
+  private def isAdministrator(name: String): Boolean =
+    if Platform.isWindows then WindowsAdministrators.exists(_.equalsIgnoreCase(name))
+    else name == "root"
+
+  /** Open `path` with `options`; a newly created file is owner-only where POSIX permissions apply. */
   def open(path: Path, options: OpenOption*): FileChannel =
-    val set = java.util.Set.of(options*)
+    val set = options.toSet.asJava
     try FileChannel.open(path, set, OwnerOnly).nn
     catch case _: UnsupportedOperationException => FileChannel.open(path, set).nn
 
   /** Create `path` holding `content`; throws `FileAlreadyExistsException` when it exists. */
   def create(path: Path, content: Array[Byte]): Unit =
-    Using.resource(Channels.newOutputStream(open(path, CREATE_NEW, WRITE)).nn)(_.write(content))
+    Using.resource(open(path, CREATE_NEW, WRITE)): channel =>
+      val buffer = ByteBuffer.wrap(content).nn
+      while buffer.hasRemaining do channel.write(buffer)
 
   /** Replace `target` with `content` through a temporary file beside it, moved into place
-    * atomically where the file system allows. The new file is owner-only, or with
-    * `keepPermissions` has the POSIX permissions `target` had. A failure leaves `target` as
-    * it was and removes the temporary file. */
+    * atomically where the filesystem allows. The new file is owner-only, or with
+    * `keepPermissions` preserves `target`'s POSIX permissions. A failure leaves `target`
+    * untouched and removes the temporary file. */
   def replace(target: Path, content: Array[Byte], keepPermissions: Boolean): Unit =
-    val dir = target.toAbsolutePath.nn.getParent.nn
+    val normalized = target.toAbsolutePath.nn.normalize.nn
+    val dir = Option(normalized.getParent).getOrElse(
+      throw IOException(s"Cannot replace a path without a parent directory: $target")
+    )
+    val fileName = Option(normalized.getFileName).getOrElse(
+      throw IOException(s"Cannot replace a path without a file name: $target")
+    )
     Files.createDirectories(dir)
-    val temp = dir.resolve(s".${target.getFileName}.${UUID.randomUUID()}.tmp").nn
+    val temp = dir.resolve(s".$fileName.${UUID.randomUUID()}.tmp").nn
+    var moved = false
     try
       create(temp, content)
       if keepPermissions then
-        try Files.setPosixFilePermissions(temp, Files.getPosixFilePermissions(target))
-        catch case _: UnsupportedOperationException => ()
-      try Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-      catch case _: AtomicMoveNotSupportedException => Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING)
-    finally Files.deleteIfExists(temp)
+        try Files.setPosixFilePermissions(temp, Files.getPosixFilePermissions(normalized))
+        catch case _: UnsupportedOperationException | _: NoSuchFileException => ()
+      try Files.move(temp, normalized, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+      catch
+        case _: AtomicMoveNotSupportedException =>
+          Files.move(temp, normalized, StandardCopyOption.REPLACE_EXISTING)
+      moved = true
+    finally
+      if !moved then
+        try Files.deleteIfExists(temp)
+        catch case _: IOException => ()

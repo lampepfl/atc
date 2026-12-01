@@ -2,10 +2,11 @@ package atc.commands
 
 import atc.{App, Debug}
 import atc.config.{Config, Configuration, Origin, ProjectTrust}
-import atc.platform.PlatformPath
+import atc.platform.{OwnerOnlyFiles, PlatformPath}
 
 import java.nio.file.{Files, Path}
 import java.util.Locale
+import scala.annotation.tailrec
 import scala.util.control.NonFatal
 
 /** `/config`: show the configuration, and change the settings that leave the
@@ -18,9 +19,9 @@ final class ConfigCommands(app: App):
   /** No argument opens the settings menu (without menus, shows the configuration);
     * `show` shows it; `<setting> [value [session|project|global]]` changes one. */
   def run(arg: String): Unit =
-    arg.trim.split("\\s+").toList.filter(_.nonEmpty) match
+    SlashCommand.words(arg) match
       case Nil => if tui.menusAvailable then tui.menuLoop("Settings")(() => entries()) else show()
-      case "show" :: Nil => show()
+      case sub :: Nil if sub.equalsIgnoreCase("show") => show()
       case name :: rest =>
         Setting.named(name) match
           case None =>
@@ -63,18 +64,17 @@ final class ConfigCommands(app: App):
       s"${s.key.padTo(keyWidth, ' ')}  ${s.current(settings).padTo(valueWidth, ' ')}  ${s.help}" -> (() => edit(s))
 
   /** Pick a value, then where to keep it; Back from the second returns to the first. */
+  @tailrec
   private def edit(setting: Setting): Unit =
-    var open = true
-    while open do
-      val current = setting.current(models.configuration.settings)
-      val rows = setting.choices.map(c => if c == current then s"$c  (current)" else c)
-      val initial = setting.choices.indexOf(current).max(0) // the menu opens on the value in use
-      tui.chooseOrBack(s"${setting.key}: ${setting.help}", rows, initial).map(setting.choices) match
-        case None => open = false
-        case Some(text) =>
-          for value <- setting.parse(text); scope <- pickScope(setting, text) do
-            apply(setting, value, scope)
-            open = false
+    val current = setting.current(models.configuration.settings)
+    val rows = setting.choices.map(c => if c == current then s"$c  (current)" else c)
+    val initial = setting.choices.indexOf(current).max(0) // the menu opens on the value in use
+    tui.chooseOrBack(s"${setting.key}: ${setting.help}", rows, initial).map(setting.choices) match
+      case None => ()
+      case Some(text) =>
+        setting.parse(text).toOption.flatMap(value => pickScope(setting, text).map(value -> _)) match
+          case Some((value, scope)) => apply(setting, value, scope)
+          case None => edit(setting)
 
   private def pickScope(setting: Setting, text: String): Option[Scope] =
     val scopes = available
@@ -119,16 +119,20 @@ final class ConfigCommands(app: App):
     catch case NonFatal(e) => tui.error(s"Nothing changed: ${Debug.message(e)}")
 
 object ConfigCommands:
+  private def normalized(path: Path): Path = path.toAbsolutePath.nn.normalize.nn
+
   /** A path under `cwd` relative to it, others as [[PlatformPath.display]] shows them. */
   private[commands] def display(cwd: Path, path: Path): String =
-    val abs = path.toAbsolutePath.nn.normalize.nn
-    if abs.startsWith(cwd) then cwd.relativize(abs).toString else PlatformPath.display(abs)
+    val base = normalized(cwd)
+    val abs = normalized(path)
+    if PlatformPath.within(abs, base) then PlatformPath.portable(base.relativize(abs).nn)
+    else PlatformPath.display(abs)
 
   /** The note on a value of `key` saved to `path`, naming a config file that comes after it in
     * `configuration`, sets the key too and so wins over it at the next start. */
   private[commands] def saved(configuration: Configuration, cwd: Path, key: String, path: Path): String =
-    def same(p: Path) = p.toAbsolutePath.nn.normalize == path.toAbsolutePath.nn.normalize
-    val later = configuration.layers.dropWhile(!_.path.exists(same)).drop(1)
+    val target = normalized(path)
+    val later = configuration.layers.dropWhile(!_.path.exists(normalized(_) == target)).drop(1)
       .filter(l => l.origin != Origin.Session && l.defines(key)).flatMap(_.path).lastOption
     s" (saved to ${display(cwd, path)}" +
       later.fold("")(p => s"; ${display(cwd, p)} also sets $key and wins at the next start") + ")"
@@ -138,21 +142,26 @@ object ConfigCommands:
     * config of `atcDir` among them is created first when it is missing. A project the user
     * trusted stays trusted when its config is among them, and one that was not trusted is not:
     * the user's own edit must not make it ask again. It is trusted again once the files hold
-    * their final text, before `use` reads them. On failure the files get their text back, those
-    * created are deleted, trust is restored the same way, and the failure is thrown again. */
+    * their final text, before `use` reads them. On failure the files get their bytes back, those
+    * created are deleted, trust is restored when all files were restored cleanly, and the failure
+    * is thrown again. */
   private[commands] def editConfigs[A](cwd: Path, atcDir: Path, files: List[Path])(write: => Unit)(use: => A): A =
-    val global = atcDir.resolve("config.json").nn
+    val global = normalized(atcDir.resolve("config.json").nn)
+    val uniqueFiles = files.distinctBy(normalized)
     // A repository can ship `.atc`, or the config in it, as a link that points the write at
     // another file. The global config is the user's own and may be a link they made; it is
     // told apart by its name, since a link to it would resolve to the same file.
-    def named(p: Path) = p.toAbsolutePath.nn.normalize
-    files.filterNot(named(_) == named(global)).foreach: path =>
-      List(path, path.getParent.nn).find(Files.isSymbolicLink(_)).foreach: link =>
+    uniqueFiles.filterNot(normalized(_) == global).foreach: path =>
+      val abs = normalized(path)
+      val candidates = abs :: Option(abs.getParent).toList
+      candidates.find(PlatformPath.isLink).foreach: link =>
         throw IllegalArgumentException(s"$link is a symbolic link; atc does not write a project config through it")
-    val originals = files.distinct.filter(Files.exists(_)).map(p => p -> Files.readString(p).nn)
-    val created = if files.contains(global) && !Files.exists(global) then Config.ensureGlobal(global) else Nil
+    val originals = uniqueFiles.filter(Files.exists(_)).map(p => p -> Files.readAllBytes(p).nn)
+    val created =
+      if uniqueFiles.exists(normalized(_) == global) && !Files.exists(global) then Config.ensureGlobal(global) else Nil
     val project = Config.projectRoot(cwd).map(Config.projectPath)
-    val trusted = project.exists(p => files.exists(Config.samePath(_, p))) && ProjectTrust.pending(cwd, atcDir).isEmpty
+    val trusted = project.exists(p => uniqueFiles.exists(Config.samePath(_, p))) &&
+      ProjectTrust.pending(cwd, atcDir).isEmpty
     def retrust(): Unit = if trusted then ProjectTrust.trust(cwd, atcDir)
     try
       write
@@ -160,13 +169,17 @@ object ConfigCommands:
       use
     catch
       case NonFatal(e) =>
+        var restoredCleanly = true
         // Every step runs although one fails, and the failure that started it is what is thrown.
         def restoring(step: => Unit): Unit =
           try step
-          catch case NonFatal(failure) => e.addSuppressed(failure)
-        originals.foreach((p, text) => restoring(Files.writeString(p, text)))
+          catch
+            case NonFatal(failure) =>
+              restoredCleanly = false
+              e.addSuppressed(failure)
+        originals.foreach((p, bytes) => restoring(OwnerOnlyFiles.replace(p, bytes, keepPermissions = true)))
         created.foreach(p => restoring(Files.deleteIfExists(p)))
-        restoring(retrust())
+        if restoredCleanly then restoring(retrust())
         throw e
 
   /** The scopes `/config <setting> <value> <scope>` accepts. */
@@ -221,7 +234,7 @@ object ConfigCommands:
           if choices.contains(typed) then Right(ujson.Str(typed))
           else Left(s"$key is one of ${choices.mkString(" | ")}, not '${text.trim}'")
         case AutoCompactThreshold | CompactKeepRatio =>
-          typed.toDoubleOption.filter(d => d >= 0 && d <= 1).map(ujson.Num(_)).toRight:
+          typed.toDoubleOption.filter(d => d >= 0 && d <= 1).map(d => ujson.Num(if d == 0.0 then 0.0 else d)).toRight:
             s"$key is a number from 0 to 1, not '${text.trim}'"
 
   object Setting:

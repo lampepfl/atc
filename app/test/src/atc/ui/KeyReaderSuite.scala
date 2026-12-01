@@ -87,3 +87,32 @@ class KeyReaderSuite extends munit.FunSuite:
     )
     assertEquals(reads, 64)
     assertEquals(sequence.length, 64)
+
+  test("Ctrl-W deletes the last word, and Ctrl-U or lone Esc clears an unsent draft"):
+    val queue = LinkedBlockingQueue[Int]()
+    val terminal = TestTerminal(input = TestTerminal.oneByteAtATime(() => queue.take()))
+    def send(text: String): Unit = text.getBytes(UTF_8).foreach(b => queue.put(b & 0xff))
+    val drafts = ConcurrentLinkedQueue[String]()
+    val submitted = ConcurrentLinkedQueue[String]()
+    val alerts = Alerts(terminal, plain = false, _ => ())
+    val keys =
+      KeyReader(terminal, plain = false, alerts, () => (), s => { submitted.add(s); () }, s => { drafts.add(s); () })
+    def await(done: => Boolean): Unit =
+      val deadline = System.nanoTime() + 5_000_000_000L
+      while !done && System.nanoTime() < deadline do Thread.sleep(10)
+    keys.start()
+    try
+      send("skip slow tests   \u0017unit\r")
+      await(submitted.contains("skip slow unit"))
+      send("discard me\u0015fresh\r")
+      await(submitted.contains("fresh"))
+      send("cancel via esc")
+      await(drafts.contains("cancel via esc"))
+      send("\u001b")
+      Thread.sleep(80)
+      send("after esc\r")
+      await(submitted.contains("after esc"))
+    finally
+      keys.stop()
+      queue.put(-1)
+    assertEquals(submitted.asScala.toList, List("skip slow unit", "fresh", "after esc"))

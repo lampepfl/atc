@@ -41,3 +41,11 @@ class LlmJsonSuite extends munit.FunSuite:
     assertEquals(atc.llm.SdkJson.parseObject("{not json").value.size, 0)
     assertEquals(atc.llm.SdkJson.parseObject("[1,2]").value.size, 0)
     assertEquals(atc.llm.SdkJson.parseObject("""{"code":"1 + 1"}""").value("code").str, "1 + 1")
+
+  test("toJava keeps 2^63 as Double instead of clamping to Long.MaxValue"):
+    val big = 9223372036854775808.0 // 2^63, exact in IEEE 754 Double but above Long.MaxValue
+    assertEquals(atc.llm.SdkJson.toJava(ujson.Num(big)), java.lang.Double.valueOf(big))
+    assertEquals(
+      atc.llm.SdkJson.toJava(ujson.Num(Long.MinValue.toDouble)),
+      java.lang.Long.valueOf(Long.MinValue),
+    )

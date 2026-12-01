@@ -66,10 +66,10 @@ final class Commands(app: App):
       result.foreach(agent.noteProcessesKilled)
     // Model-written monitor names and errors: `println` strips terminal controls.
     case Cmd.Monitors =>
-      arg.split("\\s+", 2).toList match
-        case List("") => tui.println(host.monitorSummary)
-        case "stop" :: rest =>
-          val result = host.stopMonitorsByUser(rest.headOption.getOrElse(""))
+      SlashCommand.words(arg) match
+        case Nil => tui.println(host.monitorSummary)
+        case sub :: rest if sub.equalsIgnoreCase("stop") =>
+          val result = host.stopMonitorsByUser(rest.mkString(" "))
           tui.println(result.merge)
           result.foreach(agent.noteMonitorsStopped)
         case _ => tui.println("/monitors lists the monitors; /monitors stop m<number>|all stops them")

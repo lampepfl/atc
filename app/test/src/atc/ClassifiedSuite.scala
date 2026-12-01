@@ -393,3 +393,8 @@ class ClassifiedSuite extends munit.FunSuite:
     assertEquals(wrapped.toString, "Classified(***)")
     assert(ClassifiedImpl.unwrap(wrapped).isFailure)
     assert(!env.agentOut.toString.contains("WRAPPED-SECRET"), env.agentOut.toString)
+
+  test("parallel tasks launched inside Classified.map inherit classified execution status"):
+    val flags = classify("secret").map(_ => parallel(List(() => ClassifiedImpl.running, () => ClassifiedImpl.running)))
+    assertEquals(TestEnv.reveal(flags), List(true, true))
+    assert(!ClassifiedImpl.running)

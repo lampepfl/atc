@@ -11,15 +11,19 @@ import scala.collection.mutable
 private[ui] final class PastedText:
   /** Placeholder to pasted text, in the order pasted. */
   private val held = mutable.LinkedHashMap[String, String]()
+  private var cachedPattern: Option[Pattern] = None
 
   /** Forget the pastes: a new read begins. */
-  def clear(): Unit = held.clear()
+  def clear(): Unit =
+    held.clear()
+    cachedPattern = None
 
   /** The placeholder to show instead of the pasted `text`, when it is long
     * ([[PastedText.isLong]]); a short paste is shown as it is. */
   def collapse(text: String): Option[String] = Option.when(PastedText.isLong(text)):
     val placeholder = PastedText.placeholder(held.size + 1, text)
     held(placeholder) = text
+    cachedPattern = None
     placeholder
 
   /** `line` with every placeholder replaced by its text. One pass, so pasted text that
@@ -33,7 +37,11 @@ private[ui] final class PastedText:
 
   /** What matches the placeholders, to expand and to highlight them; `None` without any. */
   def pattern: Option[Pattern] =
-    Option.when(held.nonEmpty)(Pattern.compile(held.keysIterator.map(Pattern.quote).mkString("|")).nn)
+    if held.isEmpty then None
+    else
+      if cachedPattern.isEmpty then
+        cachedPattern = Some(Pattern.compile(held.keysIterator.map(Pattern.quote).mkString("|")).nn)
+      cachedPattern
 
 private[ui] object PastedText:
   /** A paste with more characters or more lines than these gets a placeholder. */
@@ -46,7 +54,8 @@ private[ui] object PastedText:
 
   /** The placeholder of the `number`th paste of a read: its lines, or its characters when it is one line. */
   def placeholder(number: Int, text: String): String =
+    val lineCount = lines(text)
     val size =
-      if lines(text) > 1 then Format.plural(lines(text), "line")
+      if lineCount > 1 then Format.plural(lineCount, "line")
       else Format.plural(text.codePointCount(0, text.length), "char")
     s"[Pasted text #$number: $size]"

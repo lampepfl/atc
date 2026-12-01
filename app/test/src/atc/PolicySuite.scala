@@ -486,3 +486,14 @@ class PolicySuite extends munit.FunSuite:
     assert(!rows.exists(_.exists(c => c == '\n' || c == '\r')), rows.toString)
     assert(rows(2).contains("ls\\n    command 3: git status"), rows(2))
     assertEquals(PermissionRequest.visible("a​b‮c\td"), "a\\u200bb\\u202ec\\td")
+
+  test("host normalization canonicalizes octal and hex IPv4 literals and strips IPv6 zone IDs"):
+    assertEquals(GlobMatcher.normalizeHost("0177.0.0.1"), "127.0.0.1")
+    assertEquals(GlobMatcher.normalizeHost("0x7f.0.0.1"), "127.0.0.1")
+    assertEquals(GlobMatcher.normalizeHost("0x7f000001"), "127.0.0.1")
+    assertEquals(GlobMatcher.normalizeHost("[fe80::1%eth0]"), "fe80:0:0:0:0:0:0:1")
+    assertEquals(GlobMatcher.normalizeHost("fe80::1%25en0"), "fe80:0:0:0:0:0:0:1")
+
+  test("tilde expansion keeps leading slashes inside the home directory"):
+    val home = Path.of(System.getProperty("user.home").nn).toAbsolutePath.nn.normalize.nn
+    assertEquals(PlatformPath.parse("~//etc/passwd"), home.resolve("etc/passwd"))

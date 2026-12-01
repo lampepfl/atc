@@ -439,6 +439,19 @@ class ChatGPTSuite extends munit.FunSuite:
     assertEquals(b.reasoning, Some("high"))
     assertEquals(models.head.settings.efforts, None)
 
+  test("pasting a bare query string completes sign-in and creates missing auth directories"):
+    val access = jwt(ujson.Obj("exp" -> expiry))
+    withServer(_ => (200, "application/json", tokenAnswer(access, "refresh-bare"))): (url, _) =>
+      val file = TestEnv.tempDir("atc-chatgpt-nested").resolve("nested/dir/chatgpt-auth.json").nn
+      val auth = ChatGPTAuth(file, url, List(0))
+      try
+        scala.util.Using.resource(auth.begin()): login =>
+          val state = query(login.url)("state")
+          val account = login.paste(s"code=bare-code&state=$state")
+          assertEquals(account.map(_.accountId), Right(Some("account-1")))
+          assert(Files.exists(file))
+      finally auth.close()
+
   extension [A](xs: List[A])
     private def single: A =
       assertEquals(xs.size, 1, xs.toString)

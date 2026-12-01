@@ -2,7 +2,6 @@ package atc.sandbox
 
 import CodeValidator.{isIdentChar, isIdentStart, keywordAt}
 
-import scala.annotation.tailrec
 import scala.collection.mutable
 
 /** The analysis behind [[CodeValidator]]'s catch rules: the arms of every `catch`, and the
@@ -10,11 +9,12 @@ import scala.collection.mutable
   * and comments are already blanked. */
 private[sandbox] object CatchArms:
   private inline def isSpace(c: Char): Boolean = c == ' ' || c == '\t' || c == '\n' || c == '\r'
+  private val OperatorChars = "!#%&*+-/:<=>?@\\^|~"
 
   /** What [[scan]] found: the character offsets of the offending `case` keywords
-    * (`catchAlls` and `extractors`), every typed arm as its offset and the text of its
+    * (`catchAlls` and `extractors`), every typed arm as its offset and the text of each
     * ascription (`typedArms`), and the offsets of `catch` handlers that are not `case`
-    * arms at all (`handlers`: a PartialFunction value hides its arms from every rule). */
+    * arms at all (`handlers`: a `PartialFunction` value hides its arms from every rule). */
   final case class Scan(
     catchAlls: List[Int],
     extractors: List[Int],
@@ -24,117 +24,128 @@ private[sandbox] object CatchArms:
 
   /** The arms of every `catch` in `code`, in one linear pass. Only `case`s belonging to a
     * `catch` are considered, so `match` arms and `.recover { case _ => }` are untouched.
-    * An arm is a bare catch-all when its head is `_` or a lower-case binder followed by
-    * `=>` or `if`, which also catches the ThreadDeath stop signal and fatal errors.
-    * `case _: T` is typed instead. Any other arm is an extractor or identifier pattern
-    * (`case NonFatal(e)`, `case a op b`, `case Stop`), whose `unapply` or `equals` is code
-    * that can match any throwable. Braceless regions end at `finally`, a depth-0 `}`, or a
-    * line indented no deeper than the `catch` that does not start with `case`. A braceless
-    * nested `match` with a `case _` inside such an arm is an accepted false positive;
-    * braced nested matches are never flagged. */
+    * An arm is a bare catch-all when any alternative is `_` or a lowercase binder without a
+    * type ascription, which also catches the `ThreadDeath` stop signal and fatal errors.
+    * `case _: T` is typed instead (and every alternative of a `|` pattern must be typed).
+    * Any other arm is an extractor or identifier pattern (`case NonFatal(e)`, `case a op b`,
+    * `case Stop`), whose `unapply` or `equals` is code that can match any throwable.
+    * Braceless regions end at `finally`, a depth-0 `}`, or a depth-0 line indented no deeper
+    * than the `catch` that does not start with `case`. A braceless nested `match` with a
+    * `case _` inside such an arm is an accepted false positive; braced nested matches are
+    * never flagged. */
   def scan(code: String): Scan =
     if !code.contains("catch") then return Scan(Nil, Nil, Nil, Nil) // no catch, no scan
     val len = code.length
-    val hits = mutable.ListBuffer[Int]()
-    val extractors = mutable.ListBuffer[Int]()
-    val typedArms = mutable.ListBuffer[(Int, String)]()
-    val handlers = mutable.ListBuffer[Int]()
+    val hits = List.newBuilder[Int]
+    val extractors = List.newBuilder[Int]
+    val typedArms = List.newBuilder[(Int, String)]
+    val handlers = List.newBuilder[Int]
+
     def skipWs(from: Int): Int =
       var k = from
       while k < len && isSpace(code.charAt(k)) do k += 1
       k
+
     def identEnd(from: Int): Int =
       var k = from
       while k < len && isIdentChar(code.charAt(k)) do k += 1
       k
+
+    def opEnd(from: Int): Int =
+      var k = from
+      while k < len && OperatorChars.contains(code.charAt(k)) do k += 1
+      k
+
     /** Whether the arm's pattern ends at `k`, at its `=>` or an `if` guard. */
     def armEnds(k: Int): Boolean =
       (code.charAt(k) == '=' && k + 1 < len && code.charAt(k + 1) == '>') || keywordAt(code, k, "if")
-    /** The ascription starting after the `:` at `colon`, up to the arm's `=>` or guard.
-      * An unmatched `)`/`]` ends it too: the arm's typed part may sit inside an
-      * enclosing pattern (`case Wrapped(e: Exception) =>`, `case e @ (_: Exception) =>`),
-      * and without that stop the scan would run past the arm into unrelated code. */
-    def ascription(colon: Int): String =
-      var k = colon + 1
-      var depth = 0
-      var done = false
-      while k < len && !done do
-        val c = code.charAt(k)
-        if depth == 0 && armEnds(k) then done = true
-        else if depth == 0 && (c == ')' || c == ']') then done = true
-        else
-          if c == '(' || c == '[' then depth += 1
-          else if c == ')' || c == ']' then depth -= 1
-          k += 1
-      code.substring(colon + 1, k).nn
-    /** One arm at `caseOffset`, its pattern starting at `i0`: either a bare catch-all,
-      * or a typed arm, whose ascription is recorded for the rules that need to read it. */
+
+    /** Classify a `catch` arm at `caseOffset`, its pattern starting at `i0`.
+      * Parses `|`-separated pattern alternatives (including parenthesized groups and `@`
+      * binders) up to the arm's `=>` or `if` guard, collecting every type ascription and
+      * flagging any untyped catch-all alternative or extractor/identifier pattern. */
     def checkArm(caseOffset: Int, i0: Int): Unit =
-      if isBareCatchAll(i0) then hits += caseOffset
-      else if !isTypedPattern(i0) then extractors += caseOffset
-      else
-        val colon = code.indexOf(':', i0)
-        if colon >= 0 && colon < code.indexOf("=>", i0).max(colon + 1) then
-          typedArms += ((caseOffset, ascription(colon)))
-    /** Whether the arm whose pattern starts at `i0` begins with a bare catch-all:
-      * `_`, a lower-case binder, an `@`-binder over one, or any of those in
-      * parentheses (`case (e) =>`, `case e @ _ =>`), with no type ascription
-      * (a `:` is left to `catch-fatal`), extractor (upper-case name) or literal. */
-    def isBareCatchAll(i0: Int): Boolean =
-      @tailrec def from(k: Int, sawBinder: Boolean): Boolean =
-        if k >= len then false
+      val ascriptions = List.newBuilder[String]
+      var hasCatchAll = false
+      var hasExtractor = false
+      var k = i0
+
+      def readTypeAscription(): String =
+        val start = k
+        var depth = 0
+        var done = false
+        while k < len && !done do
+          val c = code.charAt(k)
+          if depth == 0 && (armEnds(k) || c == ')' || c == ']' || c == ',') then done = true
+          else if depth == 0 && c == '|' && opEnd(k) == k + 1 then done = true
+          else
+            if c == '(' || c == '[' then depth += 1
+            else if c == ')' || c == ']' then depth -= 1
+            k += 1
+        code.substring(start, k).nn
+
+      def parseAlternative(inParen: Boolean): Unit =
+        k = skipWs(k)
+        // Consume any chain of `binder @` prefixes.
+        var parsingPrefix = true
+        while parsingPrefix && k < len do
+          val c = code.charAt(k)
+          if c == '_' || (isIdentStart(c) && c.isLower) then
+            val end = identEnd(k)
+            val next = skipWs(end)
+            if next < len && code.charAt(next) == '@' && opEnd(next) == next + 1 then
+              k = skipWs(next + 1)
+            else parsingPrefix = false
+          else parsingPrefix = false
+
+        if k >= len then hasExtractor = true
         else
           val c = code.charAt(k)
-          if armEnds(k) then sawBinder
-          else if c == ':' then false // a type ascription: left to `catch-fatal`
-          else if c == '(' || c == ')' || c == '@' || c == '|' || isSpace(c) then from(k + 1, sawBinder)
-          else if c == '_' then from(k + 1, true)
-          else if isIdentStart(c) && c.isLower then from(identEnd(k), true)
-          else false // upper-case extractor, a `.`-path, or a literal: not a bare catch-all
-      from(skipWs(i0), false)
-    /** Whether the arm whose pattern starts at `i0` holds only binders (`_`, a lower-case
-      * name, `@`), alternatives, parentheses and type ascriptions. A `|` or `,` at the
-      * level of an ascription ends it, since `case _: A | B() =>` is two alternatives. An
-      * identifier followed by `(` is an extractor even inside an ascription. */
-    def isTypedPattern(i0: Int): Boolean =
-      val operatorChars = "!#%&*+-/:<=>?@\\^|~"
-      var k = i0
-      var depth = 0
-      var typeDepth = -1 // the depth of the ascription being read, or -1 outside one
-      var typed = true
-      var done = false
-      while k < len && typed && !done do
-        val c = code.charAt(k)
-        if depth == 0 && armEnds(k) then done = true
-        else if c == '(' || c == '[' then
-          depth += 1
-          k += 1
-        else if c == ')' || c == ']' then
-          depth -= 1
-          if typeDepth > depth then typeDepth = -1
-          k += 1
-        else if isIdentStart(c) then
-          val end = identEnd(k)
-          val next = skipWs(end)
-          val following = if next < len then code.charAt(next) else ' '
-          if following == '(' then typed = false
-          else if typeDepth < 0 && (!(c.isLower || c == '_') || following == '.') then typed = false
-          k = end
-        else if operatorChars.contains(c) then
-          var end = k
-          while end < len && operatorChars.contains(code.charAt(end)) do end += 1
-          code.substring(k, end) match
-            case ":" => typeDepth = depth
-            case "|" => if typeDepth == depth then typeDepth = -1
-            case "@" => () // a binder, or an annotation inside an ascription
-            case _ => if typeDepth < 0 then typed = false // an infix extractor
-          k = end
-        else if c == ',' then
-          if typeDepth == depth then typeDepth = -1
-          k += 1
-        else if isSpace(c) || typeDepth >= 0 then k += 1
-        else typed = false // a literal or a `.`-path
-      typed
+          if c == '(' then
+            k += 1
+            parseGroup(inParen = true)
+            k = skipWs(k)
+            if k < len && code.charAt(k) == ')' then k += 1
+            else hasExtractor = true
+          else if c == '_' || (isIdentStart(c) && c.isLower) then
+            val end = identEnd(k)
+            val next = skipWs(end)
+            if next >= len || armEnds(next) || (inParen && code.charAt(next) == ')') ||
+              (code.charAt(next) == '|' && opEnd(next) == next + 1)
+            then
+              hasCatchAll = true
+              k = next
+            else if code.charAt(next) == ':' && opEnd(next) == next + 1 then
+              k = next + 1
+              val typed = readTypeAscription()
+              if typed.trim.isEmpty then hasExtractor = true
+              else ascriptions += typed
+            else
+              // Followed by `(`, `.`, or an infix operator: extractor or path pattern.
+              hasExtractor = true
+              k = end
+          else
+            hasExtractor = true
+
+      def parseGroup(inParen: Boolean): Unit =
+        var more = true
+        while more && k < len && !hasExtractor do
+          parseAlternative(inParen)
+          k = skipWs(k)
+          if k < len && code.charAt(k) == '|' && opEnd(k) == k + 1 then k += 1
+          else more = false
+
+      parseGroup(inParen = false)
+      k = skipWs(k)
+      if !hasExtractor && (k >= len || !armEnds(k)) then hasExtractor = true
+
+      if hasExtractor then extractors += caseOffset
+      else if hasCatchAll then hits += caseOffset
+      else
+        val found = ascriptions.result()
+        if found.isEmpty then extractors += caseOffset
+        else found.foreach(typed => typedArms += ((caseOffset, typed)))
+
     /** Braced form: arms are the depth-1 `case`s inside `catch { ... }`. */
     def scanBraced(open: Int): Unit =
       var k = open + 1
@@ -152,6 +163,7 @@ private[sandbox] object CatchArms:
           if keywordAt(code, k, "case") then checkArm(k, end)
           k = end
         else k += 1
+
     /** Braceless form: arms at depth 0 until the region ends (see above). */
     def scanBraceless(from: Int, catchIndent: Int): Unit =
       var k = from
@@ -159,14 +171,17 @@ private[sandbox] object CatchArms:
       var stop = false
       while k < len && !stop do
         val c = code.charAt(k)
-        if c == '{' then
+        if c == '{' || c == '(' then
           depth += 1
           k += 1
         else if c == '}' then
           if depth == 0 then stop = true else depth -= 1
           k += 1
-        else if c == '\n' then
-          // The next line: a `case` is a further arm; a blank line is skipped.
+        else if c == ')' then
+          if depth > 0 then depth -= 1
+          k += 1
+        else if c == '\n' && depth == 0 then
+          // The next line: a `case` is a further arm; blank lines and CR are skipped.
           var tok = k + 1
           var ind = 0
           var scanning = true
@@ -174,6 +189,7 @@ private[sandbox] object CatchArms:
             code.charAt(tok) match
               case ' ' => ind += 1; tok += 1
               case '\t' => ind += 8; tok += 1
+              case '\r' => tok += 1
               case '\n' => ind = 0; tok += 1
               case _ => scanning = false
           if tok >= len then stop = true
@@ -186,6 +202,7 @@ private[sandbox] object CatchArms:
           if keywordAt(code, k, "case") then checkArm(k, end)
           k = end
         else k += 1
+
     var i = 0
     while i < len do
       if isIdentStart(code.charAt(i)) then
@@ -207,7 +224,7 @@ private[sandbox] object CatchArms:
             scanBraceless(j, ind)
         i = end
       else i += 1
-    Scan(hits.toList, extractors.toList, typedArms.toList, handlers.toList)
+    Scan(hits.result(), extractors.result(), typedArms.result(), handlers.result())
 
   // Catching a name that stands for an unknown type at run time erases to a catch of
   // its bound (Object for the default/`Any`/`AnyRef` bound), so `case _: T` inside
@@ -216,14 +233,12 @@ private[sandbox] object CatchArms:
   // StackOverflowError in the sandbox. A regex cannot tell such a name from a concrete
   // class, so correlate: collect the names declared as type parameters or as abstract
   // type members, then reject a catch arm whose ascription names one of them.
-  private val typeParamDecl = raw"\b(?:def|class|trait|enum|given|extension|type)\b[^\[\n=]*?\[([^\]\n]*)\]".r
-  /** A type-member declaration; group 2 is `=` exactly when it is a concrete alias. */
-  private val typeMemberDecl = raw"\btype\s+([A-Za-z_]\w*)\s*(?:\[[^\]\n]*\])?\s*(=?)".r
+  private val TypeParamKeywords = Set("def", "class", "trait", "enum", "given", "extension", "type")
 
   /** Split a type-parameter list on its top-level commas (a comma inside a nested
     * `[...]`/`(...)`, as in `[T <: Map[K, V]]`, does not separate parameters). */
   private def splitTopLevel(inner: String): List[String] =
-    val segs = mutable.ListBuffer[String]()
+    val segs = List.newBuilder[String]
     var depth = 0
     var start = 0
     var i = 0
@@ -235,25 +250,98 @@ private[sandbox] object CatchArms:
         case _ => ()
       i += 1
     segs += inner.substring(start)
-    segs.toList
+    segs.result()
 
-  /** The names declared anywhere in `code` as a type parameter (variance and bounds
-    * stripped: `+A`, `T <: X` and `F[_]` all yield their leading identifier) or as an
-    * abstract type member (`type X`, `type X <: Foo`). A concrete alias (`type X = Foo`)
-    * is not one of them: `case _: X` then tests Foo, and `catch-fatal-alias` covers an
-    * alias of a fatal type. */
-  def abstractTypeNames(code: String): Set[String] =
-    val parameters = typeParamDecl
-      .findAllMatchIn(code)
-      .flatMap(m => splitTopLevel(m.group(1).nn))
+  /** Find the matching `]` for the `[` at `open`, tracking nested brackets across lines;
+    * returns `-1` if unbalanced. */
+  private[sandbox] def matchingBracket(code: String, open: Int): Int =
+    var depth = 1
+    var i = open + 1
+    while i < code.length && depth > 0 do
+      code.charAt(i) match
+        case '[' => depth += 1
+        case ']' => depth -= 1
+        case _ => ()
+      i += 1
+    if depth == 0 then i - 1 else -1
+
+  private def skipWsIn(code: String, from: Int): Int =
+    var i = from
+    while i < code.length && isSpace(code.charAt(i)) do i += 1
+    i
+
+  private def extractParamNames(inner: String): List[String] =
+    splitTopLevel(inner)
       .map(seg => seg.trim.stripPrefix("+").stripPrefix("-").trim.takeWhile(isIdentChar))
       .filter(_.nonEmpty)
-    val members = typeMemberDecl.findAllMatchIn(code).filter(_.group(2) != "=").map(_.group(1).nn)
-    (parameters ++ members).toSet
 
-  /** The undotted type names at the top level of a type ascription, which is what a
-    * `case _: T` arm tests at run time. Names inside type arguments are skipped:
-    * `case _: List[T]` erases to a test of List, not of T. */
+  /** The names declared anywhere in `code` as a type parameter (including multiline,
+    * nested-bound, and Scala 3 polymorphic lambda `[T] =>` parameters, with variance and
+    * bounds stripped) or as an abstract type member (`type X`, `type X <: Foo`). A concrete
+    * alias (`type X = Foo`) is not one of them: `case _: X` then tests `Foo`, and
+    * `catch-fatal-alias` covers an alias of a fatal type. */
+  def abstractTypeNames(code: String): Set[String] =
+    val names = mutable.Set[String]()
+    val len = code.length
+    var i = 0
+    while i < len do
+      val c = code.charAt(i)
+      if c == '[' then
+        val close = matchingBracket(code, i)
+        if close > i then
+          val after = skipWsIn(code, close + 1)
+          // Polymorphic function `[T] => ...` or type lambda `[T] =>> ...`.
+          if after + 1 < len && code.charAt(after) == '=' && code.charAt(after + 1) == '>' then
+            names ++= extractParamNames(code.substring(i + 1, close))
+        i += 1
+      else if isIdentStart(c) then
+        val start = i
+        while i < len && isIdentChar(code.charAt(i)) do i += 1
+        val word = code.substring(start, i)
+        if TypeParamKeywords.contains(word) then
+          var k = skipWsIn(code, i)
+          if word == "type" && k < len && isIdentStart(code.charAt(k)) then
+            val nameStart = k
+            while k < len && isIdentChar(code.charAt(k)) do k += 1
+            val typeName = code.substring(nameStart, k)
+            k = skipWsIn(code, k)
+            if k < len && code.charAt(k) == '[' then
+              val close = matchingBracket(code, k)
+              if close > k then
+                names ++= extractParamNames(code.substring(k + 1, close))
+                k = skipWsIn(code, close + 1)
+            // Concrete alias if followed by `=` (and not `=>`).
+            val isAlias = k < len && code.charAt(k) == '=' && (k + 1 >= len || code.charAt(k + 1) != '>')
+            if !isAlias then names += typeName
+          else
+            // Scan ahead on the declaration header up to `=`, `{`, `:`, `extends`, or `(`
+            // to find any type-parameter bracket list (e.g. `def f[A <: List[Int], T](...)`).
+            var scan = k
+            var scanning = true
+            while scan < len && scanning do
+              val ch = code.charAt(scan)
+              if ch == '[' then
+                val close = matchingBracket(code, scan)
+                if close > scan then
+                  names ++= extractParamNames(code.substring(scan + 1, close))
+                  scan = close + 1
+                else scanning = false
+              else if ch == '(' || ch == '{' || ch == '=' || ch == ':' || ch == ';' then scanning = false
+              else if ch == '\n' then
+                // A type parameter list for a declaration may start on the next line only if
+                // indented directly with `[`; otherwise stop at the line break.
+                val next = skipWsIn(code, scan + 1)
+                if next < len && code.charAt(next) == '[' then scan = next
+                else scanning = false
+              else if isIdentStart(ch) && keywordAt(code, scan, "extends") then scanning = false
+              else scan += 1
+      else i += 1
+    names.toSet
+
+  /** The top-level type names of a type ascription (excluding type arguments inside `[...]`
+    * and qualifier prefixes before `.`), which is what a `case _: T` arm tests at run time.
+    * Final segments of dotted paths (`a.X`, `java.lang.Throwable`) are kept so both qualified
+    * fatal types and path-dependent abstract types are detected. */
   def topLevelTypeNames(ascription: String): Set[String] =
     val names = mutable.Set[String]()
     var depth = 0
@@ -269,8 +357,8 @@ private[sandbox] object CatchArms:
       else if isIdentStart(c) then
         val start = i
         while i < ascription.length && isIdentChar(ascription.charAt(i)) do i += 1
-        val qualified = (start > 0 && ascription.charAt(start - 1) == '.') ||
-          (i < ascription.length && ascription.charAt(i) == '.')
-        if depth == 0 && !qualified then names += ascription.substring(start, i).nn
+        val after = skipWsIn(ascription, i)
+        val isQualifier = after < ascription.length && ascription.charAt(after) == '.'
+        if depth == 0 && !isQualifier then names += ascription.substring(start, i).nn
       else i += 1
     names.toSet

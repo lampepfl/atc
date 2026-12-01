@@ -51,15 +51,17 @@ final class ContextManager:
     // warning below, which names both settings.
     val allowance = model.contextWindow.map: window =>
       Allowance(window, outputReserve(window, model.maxOutputTokens), inputAllowance(window, model.maxOutputTokens))
+    val sizes = history.map(estimateFor(_, model))
+    val historyTokens = sizes.sum
     val (fitted, dropped) = allowance match
       case Some(a) =>
         val budget = (a.input / tokenCalibration).toLong - fixedTokens
-        if history.map(estimateFor(_, model)).sum <= budget then (history, 0)
+        if historyTokens <= budget then (history, 0)
         else
           // A cut rewrites the first message and so every cached prefix after it. Cutting to
           // part of the budget leaves room for the next rounds before another cut.
           val target = ((budget - estimateTokens(retained)) * CutTarget).toLong
-          fitToContext(history, target, estimateFor(_, model))
+          fitWithSizes(history, sizes, historyTokens, target)
       case None => (history, 0)
     contextDropped += dropped
     val preparedHistory = fitted match
@@ -71,7 +73,14 @@ final class ContextManager:
       case other => other
 
     // The estimate of what will actually be sent, for the overflow check and calibration.
-    val estimatedInput = fixedTokens + preparedHistory.map(estimateFor(_, model)).sum
+    val preparedHistoryTokens =
+      if dropped == 0 then historyTokens
+      else
+        val kept = sizes.drop(dropped)
+        preparedHistory match
+          case head :: _ if kept.nonEmpty => kept.tail.sum + estimateFor(head, model)
+          case _ => preparedHistory.map(estimateFor(_, model)).sum
+    val estimatedInput = fixedTokens + preparedHistoryTokens
     val calibratedInput = (estimatedInput * tokenCalibration).round
 
     val droppedWarning =
@@ -95,11 +104,14 @@ final class ContextManager:
     Preparation(preparedHistory, estimatedInput, droppedWarning.toList ++ overflowWarning)
 
 object ContextManager:
+  /** Minimum fraction (`1 / OutputReserveDivisor`) of the window reserved for the answer. */
+  val OutputReserveDivisor = 8L
+
   /** Leave room for the configured answer and at least one eighth of the window. */
   def outputReserve(
     window: Int,
     maxOutputTokens: Option[Int]
-  ): Long = (window.toLong / 8).max(maxOutputTokens.fold(0L)(_.toLong))
+  ): Long = (window.toLong / OutputReserveDivisor).max(maxOutputTokens.fold(0L)(_.toLong))
 
   /** What a request may use of the window: everything but the [[outputReserve]]. Every
     * request, compaction included, is measured against it. */
@@ -187,7 +199,9 @@ object ContextManager:
     estimate: Msg => Long = ContextManager.estimateTokens,
   ): (List[Msg], Int) =
     val sizes = history.map(estimate)
-    val total = sizes.sum
+    fitWithSizes(history, sizes, sizes.sum, budget)
+
+  private def fitWithSizes(history: List[Msg], sizes: List[Long], total: Long, budget: Long): (List[Msg], Int) =
     val users = history.zipWithIndex.collect { case (Msg.User(_), i) => i }
     if total <= budget || users.lastOption.forall(_ == 0) then (history, 0)
     else

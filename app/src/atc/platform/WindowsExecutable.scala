@@ -3,7 +3,7 @@ package atc.platform
 import atc.ProcessEnvironment
 
 import java.io.IOException
-import java.nio.file.{Files, Path, Paths}
+import java.nio.file.{Files, Path}
 import java.util.Locale
 import scala.util.Try
 
@@ -11,7 +11,7 @@ import scala.util.Try
   *
   * Windows `CreateProcess` searches the current directory before `PATH`. That
   * would let a repository-local executable shadow a command the user permitted.
-  * This resolver implements the safe lookup explicitly and honours `PATHEXT`.
+  * This resolver implements the safe lookup explicitly and honors `PATHEXT`.
   */
 private[atc] object WindowsExecutable:
   private val DefaultExtensions = ".COM;.EXE;.BAT;.CMD"
@@ -20,7 +20,7 @@ private[atc] object WindowsExecutable:
   def configureProcessRuntime(): Unit =
     if Platform.isWindows then System.setProperty("jdk.lang.Process.allowAmbiguousCommands", "false")
 
-  /** Resolve `argv.head` safely on Windows; other platforms pass argv through. */
+  /** Resolve `argv.head` safely on Windows; other platforms pass `argv` through. */
   def resolve(
     argv: List[String],
     workingDir: Path,
@@ -30,10 +30,14 @@ private[atc] object WindowsExecutable:
     else
       configureProcessRuntime()
       val command = argv.head
+      if command.isBlank || command == "." || command == ".." then
+        throw IOException(s"Invalid executable name '$command'")
+      PlatformPath.driveRelativeValidationError(command).foreach: reason =>
+        throw IllegalArgumentException(s"Invalid executable path '$command': $reason")
       val extensions = environmentValue(environment, "PATHEXT").getOrElse(DefaultExtensions)
         .split(";", -1).iterator.map(_.trim).filter(_.nonEmpty)
         .map(extension => if extension.startsWith(".") then extension else s".$extension").toList
-      val raw = Paths.get(command).nn
+      val raw = workingDir.getFileSystem.nn.getPath(command).nn
       val explicit = raw.isAbsolute || command.exists(char => char == '/' || char == '\\')
       val bases =
         if explicit then List(if raw.isAbsolute then raw else workingDir.resolve(raw).nn)
@@ -62,17 +66,19 @@ private[atc] object WindowsExecutable:
         // Empty and relative PATH entries mean "the current directory" on
         // Windows. Ignore them so they cannot restore cwd shadowing.
         val unquoted = value.stripPrefix("\"").stripSuffix("\"")
-        Try(workingDir.getFileSystem.getPath(unquoted).nn).toOption.filter(_.isAbsolute).map(_.resolve(command).nn)
+        Try(workingDir.getFileSystem.nn.getPath(unquoted).nn).toOption.filter(_.isAbsolute).map(_.resolve(command).nn)
 
   private def candidates(base: Path, extensions: List[String]): List[Path] =
     val name = Option(base.getFileName).fold("")(_.toString)
     val exact = List(base)
-    if name.lastIndexOf('.') > 0 then exact
+    val lower = name.toLowerCase(Locale.ROOT)
+    val hasKnownExtension = extensions.exists(ext => lower.endsWith(ext.toLowerCase(Locale.ROOT)))
+    if hasKnownExtension then exact
     else extensions.map(extension => base.resolveSibling(name + extension).nn) ++ exact
 
   private def validate(path: Path, argv: List[String], command: String): List[String] =
     val resolved = path.toString :: argv.tail
-    val lower = path.getFileName.toString.toLowerCase(Locale.ROOT)
+    val lower = Option(path.getFileName).fold("")(_.toString).toLowerCase(Locale.ROOT)
     if lower.endsWith(".cmd") || lower.endsWith(".bat") then
       if resolved.exists(_.exists(char => char == '%' || char == '!' || char == '\r' || char == '\n' || char == 0)) then
         throw IllegalArgumentException(

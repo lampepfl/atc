@@ -28,8 +28,14 @@ private[agent] final class Conversation:
 
   def beginTurn(input: String): Unit =
     remember(input)
-    messages :+= Msg.User(AgentMessages.userMessage(pendingNotes, input))
+    val message = AgentMessages.userMessage(pendingNotes, input)
     pendingNotes = Nil
+    if message.nonEmpty then
+      messages.lastOption match
+        case Some(_: Msg.ToolResults | _: Msg.Continuation) =>
+          append(Msg.Assistant(AgentMessages.pausedForUpdate, Nil, None))
+          append(Msg.User(message))
+        case _ => append(Msg.User(message))
 
   def append(message: Msg): Unit = messages :+= message
 
@@ -83,7 +89,7 @@ private[agent] final class Conversation:
     * already ends with an assistant message, and a second one would break the role
     * alternation that neutral replays require. */
   def interrupt(): Unit =
-    if !messages.lastOption.exists(_.isInstanceOf[Msg.Assistant]) then
+    if messages.nonEmpty && !messages.lastOption.exists(_.isInstanceOf[Msg.Assistant]) then
       append(Msg.Assistant(AgentMessages.interrupted, Nil, None))
 
 private[agent] object Conversation:

@@ -10,7 +10,7 @@ import java.nio.file.Path
 final case class AgentEnvironment(
   workingDirectory: String,
   operatingSystem: String,
-  /** Whether someone is at the terminal to answer `ask` and permission prompts (false for a `-p` run). */
+  /** Whether an interactive user can respond to `ask` and permission prompts (`false` in `-p` mode). */
   userPresent: Boolean = true,
 )
 

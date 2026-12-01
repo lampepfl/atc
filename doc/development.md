@@ -25,72 +25,74 @@ bash tests/atc_test.sh
 ```
 
 On Windows, replace `./mill` with `.\mill.bat`. Tests run serially there because Mill's
-parallel queue can duplicate compiler-intensive suites. If the Mill server cannot start,
-use `./mill --no-server ...`. The permission suite starts a local HTTP server and needs
-permission to bind a loopback socket.
+parallel queue can duplicate compiler-intensive suites. Mill waits a fixed 10 seconds for
+its daemon to start, which a cold Windows runner sometimes misses, so CI runs Mill there
+with `--no-daemon`. Pass that flag first whenever the daemon cannot start. The permission
+suite starts a local HTTP server and needs permission to bind a loopback socket.
 
 `dist` writes `atc.jar` and `atc-lib.jar` to `out/dist.dest/`, the files a release carries.
 The Unix `atc` wrapper and the Windows `atc.ps1` wrapper download them and start Java
 themselves. The version comes from `atc/version.txt` in the application JAR.
 
-`./start.sh` and `.\start.ps1` rebuild a stale distribution, then load `.env` and launch ATC
-through the wrapper: `start.sh` runs `atc run` with `ATC_CACHE_DIR` set to the distribution,
-and `start.ps1` loads `atc.ps1`'s functions and calls `Start-Atc` on it.
-Before the build they read only `ATC_SKIP_BUILD` from the environment file, so a Mill server
-the build starts does not keep API keys in its environment. The distribution is stale when a
-file in `build.mill`, `app/src`, `app/resources` or `lib/src` is newer than
-`out/dist.dest/build.stamp`, which the scripts write after each successful build; the stamp
-is the reference because Mill does not rewrite a jar whose inputs have the same content.
-Environment files hold literal `KEY=value` entries without shell expansion, and a non-empty
-exported value wins over the file. Application arguments pass through. The build runs in the
-checkout; ATC keeps the launch directory unless `-C` overrides it.
+`./start.sh` and `.\start.ps1` rebuild stale distributions, load `.env`, and launch ATC
+through the wrapper: `start.sh` invokes `atc run` with `ATC_CACHE_DIR` pointing at the
+distribution, while `start.ps1` sources `atc.ps1` and calls `Start-Atc`. Before building,
+both scripts read only `ATC_SKIP_BUILD` from the environment file so a Mill daemon started
+during the build never inherits API keys. A distribution is considered stale when any file
+under `build.mill`, `app/src`, `app/resources`, or `lib/src` is newer than
+`out/dist.dest/build.stamp`, written after each successful build (the stamp is used because
+Mill skips rewriting JARs whose inputs are unchanged). Environment files contain literal
+`KEY=value` pairs without shell expansion, and non-empty exported variables take
+precedence. Application arguments pass through verbatim. Builds run inside the checkout,
+while ATC retains the caller's launch directory unless `-C` overrides it.
 
 | Variable | Purpose |
 |---|---|
-| `ATC_MODEL`, `ATC_CONFIG`, `ATC_CWD` | Start-script defaults for `-m`, `-c`, `-C` |
+| `ATC_MODEL`, `ATC_CONFIG`, `ATC_CWD` | Start-script defaults for `-m`, `-c`, and `-C` |
 | `ATC_ENV_FILE` | Alternative environment file |
 | `ATC_SKIP_BUILD=1` | Skip the start script's rebuild check |
-| `ATC_JAVA_OPTS` | Additional JVM flags for every launcher, applied after the defaults and before the command line's `-Xmx`/`-Xms` |
-| `-Xmx<size>`, `-Xms<size>` (launcher arguments) | JVM heap flags that `atc` and `atc.ps1` (and so `start.sh` and `start.ps1`) remove from the arguments (never the value of an option such as `-p`) and pass to `java` last, so they win |
-| `ATC_STARTUP_CACHE=0` | Run without the JVM startup cache (`atc`, `start.sh`) |
-| `ATC_DEBUG` | Enable stack traces and stream/terminal diagnostics when set; logged text has terminal controls removed |
-| `ATC_ASCII` | Select ASCII terminal glyphs when set |
+| `ATC_JAVA_OPTS` | Additional JVM flags for every launcher, applied after defaults and before CLI `-Xmx`/`-Xms` |
+| `-Xmx<size>`, `-Xms<size>` (launcher arguments) | JVM heap flags stripped from application arguments by `atc` and `atc.ps1` (never from option values such as `-p`) and passed last to `java` so they take precedence |
+| `ATC_STARTUP_CACHE=0` | Disable the JVM startup cache (`atc`, `start.sh`) |
+| `ATC_DEBUG` | Enable stack traces and stream/terminal diagnostics (terminal control sequences are stripped from logged text) |
+| `ATC_ASCII` | Select ASCII terminal glyphs |
 
 ### JVM settings
 
 Every launcher starts the JVM with `-Xms256m -Xmx2g -Xss4m -XX:-UsePerfData`
-(`DEFAULT_JVM_OPTS` in `atc`, which `start.sh` runs; the same list in `Get-JvmOptions` of
-`atc.ps1`, which `start.ps1` runs). `VERSIONED_JVM_OPTS` adds
-`--sun-misc-unsafe-memory-access=allow` on Java 23+, because Scala's `LazyVals` use
-`sun.misc.Unsafe` and JEP 471 otherwise prints four warning lines on every run, and
-`--enable-native-access=ALL-UNNAMED` on Java 24+, because JLine loads a native terminal
-library (JEP 472). With the dist jar and the echo model on JDK 25, a
-100-turn session of reads, writes and commands keeps 130 to 230 MB live and runs down to
-`-Xmx192m`, so 2 GB is headroom. The cap also bounds a runaway sandbox computation: one line
-building a large vector reaches 5 GB under the JVM's quarter-of-RAM default, and under 2 GB
-it fails in five seconds with an out-of-memory error the session survives. `-Xss4m` lets the
-compiler's recursion guard report a 3000-term expression that overflows the 1 MB Linux
-default stack; stacks are only reserved, so it costs nothing.
+(`DEFAULT_JVM_OPTS` in `atc`, invoked by `start.sh`; matching `Get-JvmOptions` in
+`atc.ps1`, invoked by `start.ps1`). `VERSIONED_JVM_OPTS` adds
+`--sun-misc-unsafe-memory-access=allow` on Java 23+ (because Scala's `LazyVals` use
+`sun.misc.Unsafe`, which otherwise emits four JEP 471 warning lines on every launch) and
+`--enable-native-access=ALL-UNNAMED` on Java 24+ (because JLine loads a native terminal
+library under JEP 472). With the distribution JAR and the echo model on JDK 25, a 100-turn
+session of file reads, writes, and commands keeps 130 to 230 MB live and runs down to
+`-Xmx192m`, leaving substantial headroom at 2 GB. The 2 GB cap also bounds runaway sandbox
+allocations: a single snippet allocating a large vector reaches 5 GB under the JVM's
+default quarter-of-RAM limit, whereas under 2 GB it throws `OutOfMemoryError` within five
+seconds and the session recovers. `-Xss4m` gives the compiler's recursion guard room to
+report a 3000-term expression that overflows Linux's 1 MB default stack; stacks are only
+reserved in virtual address space.
 
-The **startup cache** halves the cold start (2.6 s to 1.3 s, and 30% less CPU over a session,
-since the JDK 25 cache carries method profiles): an AOT cache on Java 25+
-(`-XX:AOTCacheOutput=` to build, `-XX:AOTCache=` to use), a dynamic CDS archive on Java 19 to
-24 (`-XX:ArchiveClassesAtExit=` / `-XX:SharedArchiveFile=`). Both are bound to the exact jars,
-JDK and JVM options, and a stale one makes the JVM print errors (a CDS archive is not
-regenerated), so the launchers use one only when it is known to be current.
-`~/.atc/jars/startup/key.txt` (`out/dist.dest/startup/` for `start.sh`) records the JDK's
-`-version` output, the release marker, the default and version-gated JVM options,
-`ATC_JAVA_OPTS` and the command line's `-Xmx`/`-Xms`, and the cache is current when the key
-matches and no jar is newer than it. Otherwise one echo-model `-p 'run: 1 + 1'` run, whose
-output is discarded,
-builds the cache with the same options. A build that leaves no file writes the key anyway, so
-it is not retried until the JDK, release or options change. The cache is an optimization: an
-unwritable directory or key runs without it, and an interrupted training run removes its
-temporary directory. The Java version comes from the ` version "` line of `java -version`,
-because `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS` and `JDK_JAVA_OPTIONS` print a `Picked up` line
-before it. `atc self uninstall` removes the cache with the jars. `-XX:TieredStopAtLevel=1`
-(60% less CPU, 50% slower steady-state compiles) and `-XX:+UseSerialGC` (200 MB less
-resident memory, five times the GC time) were measured and left to `ATC_JAVA_OPTS`.
+The **startup cache** cuts cold startup roughly in half (from 2.6 s to 1.3 s, with 30%
+less CPU over a session because the JDK 25 cache carries method profiles). It uses an AOT
+cache on Java 25+ (`-XX:AOTCacheOutput=` to build, `-XX:AOTCache=` to load) and a dynamic
+CDS archive on Java 19 to 24 (`-XX:ArchiveClassesAtExit=` / `-XX:SharedArchiveFile=`).
+Because both formats bind strictly to the exact JARs, JDK, and JVM options (and stale CDS
+archives produce JVM errors rather than regenerating), launchers load a cache only when it
+is verified current. `~/.atc/jars/startup/key.txt` (`out/dist.dest/startup/` for
+`start.sh`) records `java -version`, the release marker, default and version-gated JVM
+options, `ATC_JAVA_OPTS`, and CLI `-Xmx`/`-Xms` flags; the cache is current when the key
+matches and no JAR is newer. Otherwise a single echo-model training run (`-p 'run: 1 + 1'`
+with output discarded) populates the cache under those exact options. If training produces
+no archive, the key is still recorded to avoid retrying until the JDK, release, or options
+change. The cache is purely an optimization: an unwritable cache directory falls back to
+normal startup, and an interrupted training run removes its temporary directory. Java
+version detection parses the ` version "` line of `java -version` because
+`JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, and `JDK_JAVA_OPTIONS` emit a preceding `Picked up`
+line. `atc self uninstall` removes the cache along with the JARs. `-XX:TieredStopAtLevel=1`
+(60% less CPU, 50% slower steady-state compilation) and `-XX:+UseSerialGC` (200 MB lower
+RSS, 5x GC pause time) were benchmarked and left configurable via `ATC_JAVA_OPTS`.
 
 For development without packaging, use `./mill -i app.run`. For manual REPL checks,
 `./mill app.test.runMain atc.Scratch file.scala` evaluates snippets separated by `// ---`.
@@ -128,30 +130,29 @@ App → Agent → ChatModel.complete → CompletionPolicy
 `run_scala`, invokes the REPL, records execution time and renders results through
 `ToolOutput`. `AgentMessages` holds the notices exchanged with the model and the UI.
 
-Besides `code`, a call may send `texts`, an object of named strings that the code reads with
-`texts("name")`. File contents, code in other languages and the strings of an edit then reach
-the code exactly as sent: only JSON escaping applies, which every tool-calling model handles,
-instead of Scala's rules for `"""`, `\` and `$`, and no string constant limits their size.
-`Host` holds them for the evaluation (`withTexts`), so they follow any call that reaches the
-host, and a later call or `/run` sees none. Another shape is refused before the REPL starts,
-with an example of the expected one.
+Besides `code`, a tool call may include `texts`, a JSON object mapping names to strings
+accessible via `texts("name")`. File contents, foreign-language snippets, and replacement
+strings therefore reach the REPL verbatim using standard JSON escaping rather than Scala
+literal escaping (`"""`, `\`, and `$`), avoiding JVM string-constant length limits. `Host`
+binds the map for the duration of the evaluation (`withTexts`), so subsequent calls and
+`/run` see an empty map. Malformed payloads are rejected before invoking the REPL, with an
+example of the expected schema.
 
-`ToolOutput.renderForModel` appends at most one hint keyed on a failed run's output (a
-safe-mode rejection, a missing capability, a command that could not start) and, after the
-length cut, one keyed on the snippet itself (`codeHint`): a `\"` inside a plain
-triple-quoted literal stays a backslash and a quote, so a Python docstring written as
-`\"\"\"` reaches the file with backslashes. The hint and the system prompt's editing rule
-send such text through `texts`.
-Its Environment block says whether a user is present (`AgentEnvironment.userPresent`, false
-for a `-p` run, where `ask` returns `None`), so the model does not wait for an answer nobody
-gives. The REPL echo of a `ProcessResult` shows the exit code and the length of each stream
-only (its `toString`), so a snippet that prints the streams and ends with the value does not
-send them twice.
+`ToolOutput.renderForModel` appends at most one failure-derived hint (for a safe-mode
+rejection, missing capability, or failed command launch) and, after length truncation, one
+snippet-derived hint (`codeHint`): inside a plain triple-quoted Scala literal, `\"` remains
+a literal backslash followed by a quote, so a Python docstring written as `\"\"\"` writes
+backslashes to disk. Both the hint and the system prompt steer such payloads into `texts`.
+The Environment section indicates whether an interactive user is present
+(`AgentEnvironment.userPresent`, false in `-p` mode where `ask` returns `None`), preventing
+the model from waiting on unanswered questions. `ProcessResult.toString` displays only the
+exit code and stream lengths so snippets that print stdout/stderr and end with the result
+value do not duplicate output in the REPL echo.
 
-`Host` implements `Interface` directly through file, process, network and interaction
-traits; `HostPaths` holds the path resolution and permission checks they share. `App` or a
-test supplies the `HostOutput`, `HostLlm` and `HostUi` ports. The REPL shares library
-classes with the application, so calls need no serialization layer.
+`Host` implements `Interface` by composing file, process, network, and interaction traits,
+with `HostPaths` centralizing path resolution and permission checks. `App` or a test suite
+supplies the `HostOutput`, `HostLlm`, and `HostUi` ports. Because the REPL shares library
+classes with the application, host calls require no serialization layer.
 
 ## Type-system background
 
@@ -326,33 +327,33 @@ a lazy val with the whole line wrapper that holds it, a reference no capture set
 callback bounded by `{io}` could then use none of them. A strict val is the path
 `wrapper.fs`, charged as `fs` and covered by `io` through its type.
 
-Two behaviours of the pinned compiler need workarounds in `lib`, and `CapabilitySuite` holds
-the cases they close. A stateful class without an `update` method has every use charged as
-read-only, even passed to a full `T^` parameter, so `println(s)(using user)` and
-`write(p, s)(using fs)` would fit a pure `Classified.map`; `Cap` therefore declares a private
-`update` member, which makes such uses count in full. And an update through a handle that a
-non-update method returned, `fs.access(p).write(s)`, is charged only as the read that made
-the handle; the `update` methods of `FileEntry` therefore also take a full `FileSystem^`,
-whose use is charged in full. Remove both once the compiler charges these uses itself.
+Two behaviors of the pinned compiler require workarounds in `lib`, covered by regression
+tests in `CapabilitySuite`. First, a stateful class without an `update` method has every
+use charged as read-only even when passed to a full `T^` parameter, which would allow
+`println(s)(using user)` and `write(p, s)(using fs)` inside a pure `Classified.map`; `Cap`
+therefore declares a private `update` member (`chargedInFull`) so full uses are charged
+properly. Second, calling an `update` method on a handle returned by a non-update method
+(`fs.access(p).write(s)`) is charged only as the read that produced the handle; `FileEntry`'s
+`update` methods therefore also require a full `FileSystem^`. Remove both workarounds once
+the compiler charges these uses directly.
 
 ### Classified data
 
-`ClassifiedImpl` stores a `Try`: every failure of a computation remains confidential.
-HTTP calls with classified headers or bodies return classified responses, preventing a
-server from reflecting a secret into ordinary output. Validate public parameters and
-permissions before inspecting classified values, and keep subsequent failures inside the
-classified result or user-only output. Public state must not depend on the value either:
-`writeClassified` creates its target before inspecting the content, so `exists` gives the
-same answer when the computation failed or its text cannot be encoded.
+`ClassifiedImpl` stores a `Try` so every computation failure remains confidential. HTTP
+requests carrying classified headers or bodies return `Classified` responses, preventing a
+peer from reflecting secrets into plain output. Validate public parameters and permissions
+before inspecting classified values, and keep subsequent failures inside the classified
+result or user-only output. Public filesystem state must not depend on the secret either:
+`writeClassified` creates its target file before inspecting content, ensuring `exists`
+produces the same result whether the computation succeeded, failed, or yielded unencodable
+text.
 
-The data-flow argument relies on both parts of the API. `map` does not expose a plain
-result, and its callback cannot capture a full output capability. Deriving a Boolean from a
-secret therefore keeps the Boolean classified too. Allowing `println`, a mutable file
-handle, or an untrusted model callback inside `map` would expose information even if the
-callback returned a harmless value.
+Confidentiality rests on both halves of the API. `map` never reveals a plain value, and its
+callback cannot capture a full output capability, so a `Boolean` derived from a secret
+remains `Classified[Boolean]`. Permitting `println`, a mutable file handle, or an untrusted
+model call inside `map` would leak information regardless of the callback's return value.
 
-A read uses only the read-only view of `fs`, so the callback can compute a classified result
-from files in every mode:
+Because reads need only the read-only view of `fs`, callbacks can read files in every mode:
 
 ```scala
 classify("notes.txt").map(path => read(path))
@@ -364,153 +365,147 @@ The `printer` callback defined above is rejected in the same position:
 classify("private").map(printer) // requires UserIO^, which map cannot capture
 ```
 
-Exception handling is part of this boundary. A callback may throw an exception containing
-a secret, or a fatal error or control throwable whose occurrence depends on one: a stack
-overflow, a non-local `return`, a `NonLocalReturnControl` thrown directly. `map` and
-`flatMap` keep everything a callback throws inside the classified value except the stop
-signals, `ThreadDeath` and `InterruptedException`, which propagate so that an interrupt or
-a timeout still ends the evaluation. Nothing else a classified callback throws can leave
-the classified value, so no catch or `finally` in agent code can observe a secret-dependent
-failure. Authorized output methods apply the same rule to user-defined rendering, including
-`toString` and `getMessage`: a failure there becomes user-only text and never reaches the
-model. An evaluation captures `System.out` and `System.err` for the model, and
-`Throwable.printStackTrace` writes there without any capability, so the capture drops what a
-thread writes while it runs classified code (`ClassifiedImpl.running`).
+Exception containment is integral to this boundary. A callback can throw an exception
+carrying a secret, or trigger a fatal error or control throwable conditionally on one (such
+as `StackOverflowError`, a non-local `return`, or a direct `NonLocalReturnControl`). `map`
+and `flatMap` trap every throwable inside the classified value except the stop signals
+`ThreadDeath` and `InterruptedException`, which propagate so interrupts and timeouts still
+terminate evaluation. Nothing else thrown by a classified callback escapes, preventing
+agent `catch` or `finally` blocks from observing secret-dependent failures. Authorized
+output sinks apply the same containment to user-defined rendering (`toString` and
+`getMessage`), routing failures to user-only text. Because REPL evaluation captures
+`System.out` and `System.err` for the model and `Throwable.printStackTrace` writes there
+without a capability, capture suppresses output from any thread executing classified code
+(`ClassifiedImpl.running`, propagated to worker threads spawned via `parallel`).
 
-`classifiedChat(String)` is treated as pure. This assumes the configured endpoint is
-isolated and has no observable effects beyond its result; ATC cannot establish that about
-an arbitrary endpoint. Timing, termination and resource-consumption side channels are
-outside the classified-data guarantees.
+`classifiedChat(String)` is treated as pure under the assumption that the configured
+classified endpoint is isolated and side-effect-free; ATC cannot verify that property for
+an arbitrary remote endpoint. Timing, termination, and resource-consumption side channels
+are outside the confidentiality guarantees.
 
-The purity of a callback rests on the compiler tracking every piece of mutable state the
-callback could write. With the pinned compiler, safe mode admits some untracked: a callback
-can write its argument into such an object made outside it, and plain code reads it back.
-The compiler rejects `scala.collection.mutable` and the `StringBuilder` class and companion,
-but admits `new StringBuilder` through the alias in package `scala`; the validator refuses
-that name in safe mode (`mutable-builder`). Still admitted, and each one a way to read a
-classified value, are a builder from `List.newBuilder` and its kind, an iterator, a
-`LazyList`, a Java stream, a `Matcher`, and a `Throwable` through `addSuppressed` or
-`initCause`. Closing these belongs to safe mode, which must track or reject them; a list
-of names in the validator cannot be complete.
+Callback purity depends on the compiler tracking every mutable object a callback could
+mutate. Under the pinned compiler, safe mode still admits a few untracked mutable types
+that could be allocated outside `map` and written inside it. Safe mode rejects
+`scala.collection.mutable` and the `StringBuilder` class and companion, yet still admits
+`new StringBuilder` via the `scala` package alias; the code validator blocks that alias in
+safe mode (`mutable-builder`). Other untracked mutable types (collection builders from
+`List.newBuilder`, iterators, `LazyList`, Java streams, regex `Matcher`, and `Throwable`
+mutation via `addSuppressed` or `initCause`) remain open; closing them belongs in safe
+mode rather than an inexhaustive lexical blocklist.
 
 **Use overloads instead of default arguments on capability-taking API methods.** Default
-arguments have allowed method wrappers to lose required captures when passed to
-`Classified.map`. `CapabilitySuite` covers this regression. Changes to callback signatures,
-capability requirements or preamble structure must retain those tests.
+argument synthetic wrappers have allowed effectful closures to evade capture checking when
+passed to `Classified.map`. `CapabilitySuite` covers this regression; retain those tests
+across changes to callback signatures, capability requirements, or preamble structure.
 
 ### References
 
 The pinned compiler implements experimental
 [capture checking](https://nightly.scala-lang.org/docs/reference/experimental/capture-checking/index.html),
-[safe mode](https://nightly.scala-lang.org/docs/reference/experimental/capture-checking/safe.html)
+[safe mode](https://nightly.scala-lang.org/docs/reference/experimental/capture-checking/safe.html),
 and [mutable capabilities](https://nightly.scala-lang.org/docs/reference/experimental/capture-checking/mutability.html).
 ATC's design is derived from [TACIT](https://github.com/lampepfl/tacit).
 
-## Defence in depth
+## Defense in depth
 
 Safe mode and capture checking enforce the static capability boundary. `CodeValidator`
-provides early diagnostics for common restricted APIs and unsupported catches. It is a
-lexical check, with possible false positives and false negatives. It takes the positions of
-string literals, character literals and comments from the compiler's scanner, so it reads
-as code exactly what the compiler reads as code: a scan of its own would differ somewhere
-(the `$"` escape, a `\${...}` after `raw`, a quote inside backticks), and code in the
-difference would pass the catch rules unchecked. Keep it small; accepting code here does not
-establish that the code is safe. Disabling safe mode removes the compiler's API restrictions.
-Two rules stand in for restrictions the pinned compiler's safe
-mode lacks: it admits `scala.util.Properties`, which reads any environment variable or
-system property, and `scala.runtime`, where `LazyVals` reaches `sun.misc.Unsafe` and
-`coverage.Invoker` writes a file into a directory of the caller's choice. The validator
-refuses both (`sys-properties`, `scala-runtime`) until safe mode does.
+adds early diagnostics for common restricted APIs and unsafe `catch` clauses. It is a
+lexical check with inherent false-positive and false-negative limits, using the compiler's
+own scanner to locate string literals, character literals, and comments so it parses code
+identically to the compiler (avoiding scanner discrepancies around `$"`, `\${...}` after
+`raw`, or quotes inside backtick identifiers). Keep the validator compact; passing it does
+not prove code safe, and disabling safe mode removes the compiler's static API
+restrictions. Two validator rules compensate for gaps in the pinned compiler's safe mode:
+`scala.util.Properties` (which reads environment variables and system properties) and
+`scala.runtime` (where `LazyVals` reaches `sun.misc.Unsafe` and `coverage.Invoker` writes
+arbitrary files). The validator rejects both (`sys-properties`, `scala-runtime`) until
+safe mode covers them.
 
-Every catch arm must be a typed pattern (`case e: IllegalStateException =>`) of a type that
-is not fatal. A bare catch-all, a catch of `Throwable` or `Error`, and an extractor or
-identifier arm (`case NonFatal(e) =>`, whose `unapply` agent code can define) could catch
-the `ThreadDeath` stop signal, so a loop could outlast an interrupt or a timeout. The
-library catch helpers `scala.util.control.Exception`, `Breaks` and `NonLocalReturns` catch
-inside trusted code, where these rules cannot see the catch. Safe mode rejects them, and the
-validator rejects them too for sessions without safe mode.
+Every `catch` arm must be a typed pattern (`case e: IllegalStateException =>`) matching a
+non-fatal type. Bare catch-alls, catches of `Throwable`, `Error`, or their supertypes,
+and extractor or stable-identifier patterns (`case NonFatal(e) =>`, whose `unapply` agent
+code can shadow) could swallow the `ThreadDeath` stop signal and outlast an interrupt or
+timeout. Catch-helper utilities (`scala.util.control.Exception`, `Breaks`, and
+`NonLocalReturns`) catch inside trusted library code where lexical catch rules cannot
+inspect them; both safe mode and the validator reject them.
 
-`SandboxLoader` shares `scala.*` and `atc.lib.*` with the application, excluding compiler
-implementation packages. Other classes resolve through the JDK platform loader. Class
-resources are hidden so REPL instrumentation does not redefine the shared API classes.
+`SandboxLoader` shares `scala.*` and `atc.lib.*` with the application while excluding
+compiler internals. All other classes resolve through the JDK platform class loader. Class
+resources are hidden so REPL instrumentation cannot redefine shared API classes.
 
-The host checks permissions at each operation. Scope checks apply even when a locked rule
-already determines access. Command and host deny rules remain effective inside temporary
-scopes and after session grants. External commands run with the user's OS privileges;
-ATC's file and HTTP permissions do not constrain the internals of those commands.
+The host enforces runtime permissions on every operation. Scope validity is checked even
+when a locked rule determines access. Command and host deny rules remain active inside
+temporary scopes and after session grants. External commands execute with the user's OS
+privileges; ATC's file and HTTP policies do not constrain their internal behavior.
 
 ## The sandbox
 
-`SandboxRepl.warm` starts the REPL on a daemon thread as soon as ATC is ready for input
-(after the resume offer; before the turn of a `-p` run), so the two seconds the preamble takes
-to compile overlap the user's typing and the model's answer. `SandboxRepl.ensure` adopts that
-session on the first Scala tool call or `/run`, showing a "starting sandbox" status only when
-it has to wait, and starts a session itself when none is warming. `Agent.turn` and
-`ScalaToolRunner` take the session by name, so text-only turns never wait for a compiler, and
-`ensure` checks cancellation after initialization, before any code runs.
-`SandboxRepl.replace` (`/reset`, `/mode`, `/new`) kills the session's processes, drops the
-live session and a warming one alike, and starts warming the next. A daemon thread closes a
-dropped warming session once its initialization ends, so the switch does not wait for it.
+`SandboxRepl.warm` initializes the REPL on a daemon thread as soon as ATC is ready for
+input (after the resume prompt in interactive mode, or before the turn in `-p` mode) so
+the ~2-second preamble compilation overlaps user input and model generation.
+`SandboxRepl.ensure` adopts the warming session on the first Scala tool call or `/run`,
+displaying a "starting sandbox" status only when waiting, or initializes a session
+directly if none is warming. `Agent.turn` and `ScalaToolRunner` accept the session
+by-name so text-only turns never pay compiler startup cost, and `ensure` checks
+cancellation after initialization before evaluating code. `SandboxRepl.replace` (`/reset`,
+`/mode`, `/new`) terminates active processes, discards both live and warming sessions, and
+begins warming a replacement; a daemon thread closes any discarded warming session once
+its initialization completes so mode switches do not block.
 
-`ReplSession` persists definitions until a reset, new session or mode change. Safe mode is
-imported after the trusted preamble. The compiler's warning for a non-local `return` (a
-`return` inside a lambda) is an error in the REPL, and the validator rejects `@nowarn`,
-which would silence it. Compiler diagnostics and runtime results are returned
-as `ExecutionResult`; an exception recorded by `CappedRendering` marks evaluation failure.
-A string containing the word `error` in ordinary output does not determine run success.
+`ReplSession` retains definitions until reset, session change, or mode switch. Safe mode
+is imported after the trusted preamble. Non-local `return` warnings are escalated to
+errors in the REPL, and the validator rejects `@nowarn` so agent code cannot suppress
+them. Diagnostics and runtime output return as `ExecutionResult`, with uncaught exceptions
+recorded by `CappedRendering` marking evaluation failure (plain output containing the word
+`error` does not mark a run failed).
 
-Evaluation runs on a daemon worker, with or without an execution timeout. `ExecutionClock`
-excludes nested waits for user input, external commands and model calls that have their own
-timeouts. Interrupts set the compiler's REPL stop flag and interrupt blocking operations.
-A stop that arrives while the code is validated or parsed still keeps it from running, and so
-does one that arrived just before the run, which the turn's cancellation passed to `run`
-shows. An interrupt returns after the same two-second grace a timeout gives, even when the
-evaluation is in host code that ignores it; that evaluation keeps running, like one a timeout
-cannot stop.
-Pattern matching is host code of that kind, and a glob or regular expression from the agent,
-a config or a `.gitignore` can run for longer than any timeout on the right text (`*a*a*…*b`
-against a long name of `a`s). It reads its input through `Interruptible`, which gives up once
-the thread is interrupted, so such a match ends with the stop. A loop inside library code that
-agent code calls, such as `LazyList.from(0).iterator.size`, is still not stopped.
-`skipInvalidWrapper` advances past a potentially incomplete wrapper class, also when an
-exception escapes the driver, as one from a value's `toString` does while the REPL shows the
-value: the wrapper is loaded then, but the driver returned no state for it. The message of
-such an exception is agent code and is read on the evaluation thread. Completed file,
-process or network effects are not rolled back after interruption or timeout. A timed-out
-result still carries what the snippet printed before the limit (the worker's output if it
-stopped within the two-second grace, else a snapshot of the capture buffer it is still
-writing to), minus the stop signal's trace, so the model sees the progress made; an
-interrupted result stays empty, since the turn ends anyway.
+Evaluations execute on a daemon worker with an optional timeout. `ExecutionClock` pauses
+during nested waits for user input, external processes, and model requests that manage
+their own timeouts. Interrupts raise the REPL stop flag and interrupt blocking calls. A
+stop signal arriving before or during validation or parsing still prevents execution,
+checked via the turn's cancellation predicate passed to `run`. Interruption waits up to a
+two-second grace period (matching timeout recovery) even if host code ignores interrupts;
+uncooperative evaluations remain detached on their background thread. Pattern matching in
+host code (such as pathological globs or regexes from agent code, config, or `.gitignore`,
+like `*a*a*...*b`) wraps input in `Interruptible`, which aborts matching upon thread
+interruption. Tight loops inside standard library code (`LazyList.from(0).iterator.size`)
+remain uninterruptible. `skipInvalidWrapper` advances past potentially incomplete wrapper
+classes, including when an exception escapes the REPL driver (for example, from a value's
+`toString` during result printing); such exception messages are evaluated on the worker
+thread. Completed file, process, or network side effects are not rolled back after
+interruption or timeout. Timed-out results retain printed output captured before the
+deadline (excluding the stop-signal trace) so the model observes partial progress, whereas
+interrupted results stay empty because the turn ends immediately.
 
-Evaluation temporarily replaces `System.out` and `System.err`, so a process-wide lock
-serializes capture. The same lock protects selection of the session's host in `Runtime`,
-including lazy preamble initialization. Lock acquisition has a timeout: an evaluation that
-cannot stop must not block every subsequent request indefinitely. Such a stuck evaluation
+Because evaluation temporarily redirects `System.out` and `System.err`, a process-wide
+lock serializes output capture and `Runtime` host installation, including lazy preamble
+initialization. Lock acquisition is bounded by a timeout so a wedged evaluation cannot
+block subsequent requests indefinitely; recovering from a permanently stuck evaluation
 requires restarting ATC.
 
-After interruption or timeout, the stopped wrapper is excluded from future imports while
-earlier definitions remain available. The driver may already have advanced `objectIndex`;
-advancing it again would create a valid index with no registered wrapper and make later
-definitions fail with `key not found`. The recovery path compares the pre-evaluation and
-returned indexes and invalidates only the stopped wrapper. Run `ReplInterruptionSuite`
-separately as well as in the full suite: unrelated compiler sessions can populate Scala's
-shared wrapper-name table and hide this failure.
+After an interruption or timeout, the stopped wrapper is excluded from future imports
+while preserving earlier definitions. Because the REPL driver may already have incremented
+`objectIndex`, incrementing it blindly would skip a registered index and break later
+definitions with `key not found`. Recovery compares pre-evaluation and returned indexes
+and invalidates only the stopped wrapper. Run `ReplInterruptionSuite` in isolation as well
+as inside the full suite, because unrelated compiler sessions can populate Scala's shared
+wrapper-name table and mask regressions.
 
-REPL output capture retains at most 4 MiB and reports truncation. Top-level value echoes
-have a separate limit of 2000 characters. User-visible prints also enter the REPL capture;
-the TUI records a bounded prefix to subtract already-displayed output from result panels.
-Preserve leading whitespace in capture because subtraction uses exact text. For the same
-reason only the trace the REPL renders for an uncaught exception loses its host and runtime
-frames (`CappedRendering.renderError`); printed text, which can hold a command's own traces,
-reaches the model unchanged.
+REPL output capture is capped at 4 MiB with explicit truncation reporting; top-level value
+echoes have a separate 2000-character cap. User-visible prints enter capture as well, and
+the TUI retains a bounded prefix to subtract already-displayed output from result panels.
+Leading whitespace must be preserved in capture because subtraction matches exact text.
+For the same reason, host and runtime stack frames are stripped only from uncaught REPL
+exception traces (`CappedRendering.renderError`); printed text (which may contain command
+stack traces) reaches the model verbatim.
 
-`/reset` and `/mode` reset the REPL and its spawned processes, `/mode` with the newly
-selected capabilities. `/new` resets that and the conversation, queued notes, usage
-accounting, task notes, TODOs, retained output and session grants, and clears the window
-and its scrollback. REPL restarts queue a notice for the model's next turn. `/run` queues
-the user's code and its result because definitions are shared with the agent. Closed
-sessions reject further runs. Input predictions are invalidated after state changes and
-before shutdown.
+`/reset` and `/mode` reset the REPL and kill its spawned processes, with `/mode` binding
+the newly selected capabilities. `/new` additionally clears conversation history, queued
+notes, usage counters, task notes, TODOs, retained tool output, session grants, and
+terminal scrollback. REPL restarts queue a notice for the next turn. `/run` queues both
+user code and its output because definitions share state with the agent. Closed sessions
+reject further evaluations. Input predictions are invalidated on state changes and before
+shutdown.
 
 ## The permission model
 
@@ -584,46 +579,50 @@ JSON-quoted instructions after the bounded execution output. A revision is disti
 `Deny`: the model should change its plan and may submit a narrower permission request.
 Neither decision adds a permanent deny rule; configured deny rules remain unchanged.
 
-File patterns match a path or an ancestor. Component globs match at any depth; relative
-patterns with separators use the layer's base; absolute patterns and `~` use an absolute
-path. `PathGlob` handles slash-based globs on all platforms. Canonicalization resolves
-symlinks, including dangling write targets, and no name of its result is a link, so the path
-that is judged is the path that is opened. Where the OS gives up on a lookup for the number of
-links in it, `PlatformPath.canonical` resolves the path name by name under a real parent; a
-loop, or a chain of more than 40 links beyond those the OS follows, is refused with a
-`FileSystemException`. A link that cannot be resolved is left out of listings and cannot be
-deleted or moved through the file API. A `FileEntry` resolves its path again at every
-operation and checks and acts on that result, so a link planted after `access` is judged by
-its own target. A path whose last name is a link, and a link in a listing, keep the link's own
-path, judged by what it reaches; `delete` and the source side of `move` remove the link itself,
-checked as a write where the link sits and at what it reaches (a rule names the target), so
-deleting a tree leaves what its links reach and a link cannot be replaced past a read-only
-rule. A denied link names its directory in the suggested request, since a request for the
-link would be resolved to its target. Directory traversal does not follow symlinked
-directories or Windows junctions. Filesystem checks and subsequent operations are not an
-OS-level transactional sandbox. On Windows and macOS (`Platform.caseInsensitivePaths`) every
-pattern, exact paths and the root of an anchored glob included, compares names
-case-insensitively, because canonicalization corrects the case of existing names only: a new
-`.ATC` or `SECRETS` is the same directory as `.atc` or `secrets` there and must fall under its
-rule. The choice is per platform, not per volume: on a case-sensitive APFS volume a rule also
-covers names that differ from it only in case, which widens grants as well as protections. An
-agent path on a UNC share other than the working directory's is refused before
-canonicalization, which would otherwise contact the server even from a read-only file system.
+File patterns match a path or any ancestor. Bare component globs match at any depth;
+relative patterns containing `/` resolve against the layer's base directory; absolute
+patterns and `~` resolve to absolute paths. `PathGlob` evaluates slash-based globs
+identically across platforms. Canonicalization resolves symlinks, including dangling write
+targets, ensuring no path component of the evaluated result is a symlink so the checked
+path matches the opened path. When the OS rejects a lookup due to symlink depth,
+`PlatformPath.canonical` resolves components step by step under a real parent; symlink
+loops or chains exceeding 40 additional links throw `FileSystemException`. Unresolvable
+symlinks are omitted from listings and cannot be deleted or moved through the file API.
+Each `FileEntry` operation re-resolves its path and re-checks policy on that target, so a
+symlink planted after `access` is evaluated against its current target. A path whose final
+component is a symlink (and symlinks in listings) keeps the link's path while being
+authorized against its target; `delete` and the source side of `move` remove the link
+itself after verifying write access at both the link location and its target (so deleting
+a tree leaves symlink targets intact and a symlink cannot be replaced beneath a read-only
+rule). When access to a symlink is denied, the suggested request names the link's parent
+directory because requesting the link directly would resolve to its target. Directory
+traversal never follows symlinked directories or Windows junctions. Filesystem checks and
+subsequent I/O are not an OS-level transactional sandbox. On Windows and macOS
+(`Platform.caseInsensitivePaths`), patterns, exact paths, and anchored glob roots compare
+names case-insensitively because canonicalization normalizes case only for existing
+entries (a new `.ATC` or `SECRETS` directory aliases `.atc` or `secrets` on
+case-insensitive filesystems and must match the same rules). Because this behavior is
+selected per platform rather than per volume, a case-sensitive APFS volume also matches
+rules case-insensitively, widening grants as well as restrictions. Agent paths targeting a
+UNC share other than the working directory's are rejected before canonicalization to
+prevent outbound SMB contact even under a read-only file system.
 
-`GitIgnore` controls visibility in listings and recursive searches, independently of
-permissions. It reads repository and nested `.gitignore` files, caches them for the session
-and always hides `.git`. An ignored path can still be accessed explicitly if permitted.
-Since its rules decide which names a listing shows, a `.gitignore` is read only when the
-base scope may read its canonical target and the target is not classified. The base scope
-holds the configured rules and the session grants; request scopes do not count. A symlinked
-`.gitignore` is judged by its target. A refusal lasts only until the session grants change,
-so a `.gitignore` applies from the first listing after the user grants access for the session.
+`GitIgnore` controls visibility in listings and recursive searches independently of
+permissions. It parses repository and nested `.gitignore` files, caches rules per session,
+and always hides `.git`. Ignored paths remain accessible by explicit name when policy
+permits. Because `.gitignore` rules affect visible public listings, a `.gitignore` file is
+read only when the base scope can read its canonical target and the target is not
+classified. The base scope covers configured rules and session grants (not temporary
+request scopes); a symlinked `.gitignore` is authorized by its target. Denial is cached
+only until session grants change, so a `.gitignore` takes effect on the first listing
+after a session grant.
 
-Host patterns are case-insensitive and normalize numeric IP literals. Names are never
-resolved, so a `denyHosts` entry for an address does not cover a name that resolves to it.
-Deny rules are checked at use, even when a requested pattern was previously approved. Each
-permission decision is included in the tool result so the model knows whether approval was
-temporary, session-wide or denied.
+Host patterns are case-insensitive and normalize numeric IP literals (including octal and
+hexadecimal IPv4 forms and IPv6 zone identifiers). DNS resolution is never performed, so a
+`denyHosts` entry for an IP address does not cover hostnames resolving to that address.
+Deny rules are enforced at every use, even if a matching pattern was previously granted.
+Each permission decision is included in tool output so the model knows whether access was
+granted once, granted for the session, or denied.
 
 ### Request blocks from the agent's side
 
@@ -737,73 +736,77 @@ covers both cases.
 ### Monitors
 
 `addMonitor(name, schedule)(using user: UserIO^, io: IOCap)(create: () ->{io} Monitor^{fresh})`
-calls `create` once, in the snippet, and runs the `Monitor` it returns in the background: each
-run calls `run(send)`. The bound `{io}` admits `io` and the preamble's `fs`, `ex` and `net`,
-whose types capture it, and nothing else: not `user`, so neither `create` nor a run can print,
-ask or open a `request*` block; not the capability a request block lends, whose capture set is
-its own; not a `var` from outside. `fresh` admits in the monitor what `create` makes for it,
-the state it keeps across runs: a `var`, an array, a spawned process. A bare `^` would not do:
-in a function type's result the pinned compiler reads it as the `any` of the scope around the
-call, which that state is not visible from. `Monitor` has a single abstract method, so
-`create` can return a lambda `send => ...`.
+invokes `create` synchronously inside the snippet and schedules the resulting `Monitor` in
+the background, calling `run(send)` on each tick. The capture bound `{io}` admits `io` and
+the preamble capabilities derived from it (`fs`, `ex`, `net`), while excluding `user` (so
+monitors cannot print, ask questions, or open `request*` scopes), temporary request
+capabilities, and mutable state from outer scopes. The `fresh` cap admits mutable state
+allocated inside `create` (such as a `var`, array, or spawned process) to survive across
+ticks; a bare `^` would fail because the pinned compiler interprets it as the enclosing
+call's `any`, which cannot observe state created inside the closure. Because `Monitor` is
+a SAM trait, `create` can return a lambda `send => ...`.
 
-`send` is a parameter of type `String => Unit`, which a pure `Classified.map` cannot capture
-and a `var` of the state cannot hold, so a secret cannot reach the agent through it, and
-`addMonitor` itself takes the full `user`, so it cannot run inside `map` either. `io` is taken
-as a read-only view so that one signature serves every mode: in read-only mode `fs` is
-`FileSystem^{io.rd}` and a monitor can only read. The bound works because the preamble's
-capabilities are strict vals ([the capability design](#the-capability-design)). The state is
-made on the evaluation thread and then used on the monitor's thread only; the executor orders
-the two.
+The `send: String => Unit` callback is an impure function that cannot be captured by a
+pure `Classified.map` or stored in monitor state, preventing secrets from leaking to the
+agent; `addMonitor` itself requires a full `UserIO^` so it cannot be called inside `map`
+either. Accepting `io` as a read-only view keeps one signature across all modes (in
+read-only mode, `fs` has type `FileSystem^{io.rd}` so monitors can only read). This bound
+relies on preamble capabilities being strict `val`s
+([the capability design](#the-capability-design)). Monitor state is constructed on the
+evaluation thread and accessed exclusively on the monitor's single-thread executor, which
+establishes happens-before visibility.
 
-A run acts with the base scope: the configured rules and the session grants. A request
-allowed once has ended with its block, so a monitor that needs more is added after the user
-allows it for the session; a request scope's capability, could a run hold one, would be
-refused by its closed scope as well. `CapabilitySuite`, `ModeSuite` and `MonitorSuite` cover
-the typing and these permissions.
+Monitors execute under the base scope (configured rules plus session grants). Because
+one-time grants expire when their `request*` block exits, any additional permission a
+monitor requires must be granted for the session; even if a monitor retained a scoped
+capability, the closed scope would reject it. `CapabilitySuite`, `ModeSuite`, and
+`MonitorSuite` test both static typing and runtime enforcement.
 
-Each monitor has a single-thread scheduled executor, with a fixed delay between runs, so a run
-that never returns holds up no other monitor. Stopping one shuts its executor down, which
-interrupts a run in progress; a loop in agent code ignores the interrupt and ends with the
-REPL's stop flag, which a closed REPL keeps raised. That flag belongs to the REPL's class loader
-and stops every thread running its code, and Ctrl-C raises it even between evaluations, where
-it stays until the next one lowers it. Before each run `ReplSession.readyForMonitor` therefore
-tries the evaluation lock: holding it shows that no evaluation runs, so a raised flag is stale
-and is lowered. While an evaluation runs the flag is that evaluation's, and a run it stops ends
-with it without counting as a failure. A run that throws is reported to the agent, the first
-of a series only, and three failed runs in a row stop the monitor. A message longer than 4000
-characters is cut.
+Each monitor owns a single-threaded scheduled executor with fixed-delay scheduling so a
+stalled tick never blocks other monitors. Stopping a monitor shuts down its executor and
+interrupts any running tick; CPU-bound agent code ignores thread interruption and terminates
+via the REPL's class-loader stop flag, which stays raised after the REPL closes. Because
+Ctrl-C raises that flag even between evaluations, `ReplSession.readyForMonitor` performs a
+non-blocking `tryLock` on the evaluation lock before each tick: acquiring it confirms no
+evaluation is active, so a stale stop flag can be safely cleared. If an evaluation is
+running, the flag belongs to that evaluation and a tick interrupted by it exits without
+counting as a failure. Unhandled tick exceptions are reported to the agent (only the first
+in a consecutive failing streak), and three consecutive failures automatically stop the
+monitor. Monitor messages are capped at 4000 characters.
 
-`Host.output` gives a monitor's run, and the `parallel` tasks it starts, a `MonitorOutput`.
-Host ports otherwise assume that the agent's evaluation is the caller: a file the run changes
-is reported as the monitor's event instead of a preview in the agent's open tool block, its
-commands are not shown live, and they do not pause the clock of an evaluation that runs
-meanwhile (`whileCommandRuns`; `SandboxRepl.withClockPaused` checks `Host.inMonitor` for
-`classifiedChat`). Process events are shown as for the agent.
+`Host.output` routes a monitor tick (and any `parallel` tasks it spawns) to a
+`MonitorOutput`. Other host ports assume the agent evaluation is the caller: files edited
+by a monitor report as monitor events rather than previews inside the agent's open tool
+block, monitor commands do not stream live output, and they do not pause an active
+evaluation's `ExecutionClock` (`whileCommandRuns`; `SandboxRepl.withClockPaused` checks
+`Host.inMonitor` for `classifiedChat`). Process lifecycle events still render as usual.
 
-`HostOutput.monitorMessage` queues the message on the `Agent` (at most 50, the oldest
-dropped). The queue is drained where queued corrections are, before each model request, and
-`Conversation.deliver` adds it as a correction is added, except that it is not recorded as a
-request of the user's and the marker that closes an interrupted exchange names a monitor.
-Unlike a correction it does not cancel a model request, skip the rest of a batch of tool calls,
-or continue a turn whose answer is final. Between turns `App` starts a turn for it: `Tui.wake`
-interrupts the thread in the main prompt's read, JLine ends the read with the partial line,
-and that line becomes the next prompt's draft. It does not while the user has text at the
-prompt, which may be the `/monitors stop` that a chatty monitor calls for; the messages then
-go with what the user sends. After a turn that did not finish (interrupted, limited, blocked
-or failed), and after Ctrl-C at the prompt, the messages wait for the user's next message, so
-Ctrl-C stops a monitor that keeps the agent busy, and a failing model is not retried for every
-message. The wake is verified on macOS terminals; where interrupting the read does not end it,
-the messages wait for the next input. A `-p` run ends with its turn.
+`HostOutput.monitorMessage` enqueues messages on `Agent` (bounded to 50 entries, evicting
+the oldest). The queue drains alongside user steering messages before each model request;
+`Conversation.deliver` appends them without recording them as user requests and uses a
+monitor-specific bridge marker when closing an interrupted exchange. Unlike user steering,
+monitor messages never cancel an in-flight model request, skip remaining tool calls in a
+batch, or extend a turn that produced a final answer. Between turns, `App` initiates a new
+turn for pending monitor messages: `Tui.wake` interrupts the prompt reader thread so JLine
+exits cleanly and preserves any partial input as the next prompt's draft. Waking is
+suppressed while the user has non-empty prompt text (such as typing `/monitors stop` to
+silence a noisy monitor), delivering queued monitor messages alongside the user's submission
+instead. After an unfinished turn (interrupted, budget-limited, blocked, or failed) or
+Ctrl-C at the prompt, monitor messages wait for the next user message so Ctrl-C silences
+noisy monitors and failing models are not retried automatically. Waking is verified on
+macOS terminals; on terminals where thread interruption does not unblock reads, messages
+wait for the next input. Non-interactive `-p` runs exit immediately after their single turn.
 
-A monitor's run is the first agent code that runs while no evaluation captures `System.err`,
-which is then the terminal, and `printStackTrace` writes there without a capability. A
-session therefore wraps the process's `System.err` once, under the evaluation lock, in a
-stream that drops what a monitor's thread writes, and the evaluation capture drops it too.
+Because monitor ticks execute agent code outside an active REPL evaluation (when
+`System.err` points directly to the terminal) and `Throwable.printStackTrace` writes to
+`System.err` without a capability, each session wraps `System.err` once under the
+evaluation lock in a filtering stream that discards output from monitor threads; active
+evaluation capture filters it as well.
 
-`SandboxRepl.replace` (`/reset`, `/mode`, `/new`) and shutdown stop every monitor, and the
-restart notice tells the agent. `/monitors` lists them and `/monitors stop` stops them, which
-the agent hears about. At most eight run at once, at most once a second each.
+`SandboxRepl.replace` (`/reset`, `/mode`, `/new`) and shutdown stop all monitors, and the
+restart notice informs the agent. `/monitors` lists active monitors and `/monitors stop`
+terminates them and notifies the agent. At most eight monitors may run concurrently, with
+a minimum interval of one second each.
 
 HTTP operations validate the scheme, host and headers (secret header names too; only their
 values stay inside the classified boundary), do not follow redirects, and cap response
@@ -862,20 +865,19 @@ global config is the user's own and is written through a link they made. Other e
 as a new `model`, do not change the fingerprint.
 
 Only explicitly defined project settings narrow a value. `executionTimeoutMs` defaults to
-300000; a JSON `null` clears it and means no limit. Reading a layer
-(`ConfigValidation.requireExact`) refuses a key that is not a setting, which the JSON reader
-would skip, so that a misspelt `denyCommands` cannot load and deny nothing. It refuses a
-`null` for a setting that is not optional, which the JSON reader would take as `null`, `0`
-or `false`, a number that an integer setting would truncate or clamp, such as `1.5` or
-`1e10`, and a value of another kind than its setting, which the reader would convert:
-`"true"` for a boolean, `5` for a string, `"7"` for a number. Project trust finds the
-settings that need it by the kind written, so a `"webSearch": "true"` must not be in force
-unasked. A `contextWindow` alone may be a number or text such as `"256k"`.
-`Configuration.rules` is the complete rule list; do not build policy from `settings.files`,
-which contains only granting-layer entries.
-Configuration validation checks modes, limits, file rules, provider and model settings and
-the uniqueness of model references before execution; `model` and `classifiedModel` are
-resolved at the start (see [Models and providers](#models-and-providers)).
+300000; JSON `null` clears it to indicate no timeout. Layer parsing
+(`ConfigValidation.requireExact`) rejects unrecognized keys (which uPickle would silently
+skip, allowing a misspelled `denyCommands` to load without blocking anything), `null` for
+non-optional fields (which would otherwise coerce to `null`, `0`, or `false`), fractional
+or out-of-range numbers for integer settings (`1.5`, `1e10`), and cross-type coercions
+(`"true"` as a boolean, `5` as a string, `"7"` as a number). Project trust inspects raw
+JSON types as well, ensuring `"webSearch": "true"` cannot take effect untrusted. Only
+`contextWindow` accepts either a number or a suffixed string such as `"256k"`.
+`Configuration.rules` holds the full rule list; do not construct policy from
+`settings.files`, which contains only granting-layer entries. Configuration validation
+verifies modes, limits, file rules, provider and model settings, and case-insensitive
+uniqueness of provider names and model aliases before startup; `model` and
+`classifiedModel` are resolved at startup (see [Models and providers](#models-and-providers)).
 
 `/config` (`ConfigCommands`) changes only `predictInput`, `notifications`, `webSearch`,
 `autoCompactThreshold`, `compactKeepRatio` and `apiReference`. They are outside `PolicyKeys`, so
@@ -1127,24 +1129,24 @@ sometimes BOM-marked UTF-16 on Windows).
 
 ## Models and providers
 
-`ModelCatalog` resolves `provider/alias` or an unambiguous bare alias, ignoring case;
-`displayName` affects presentation only. A provider without configured models is listed
-through `ChatModel.listModels`, at most once per catalog, in parallel across providers and on
-daemon threads of their own (`ModelCatalog.Listing`), since a listing blocks on HTTP or on
-the Claude Code CLI. HTTP listings use `Providers.ListTimeout` (20 seconds); Claude Code's
-list takes several CLI control requests, each with the CLI's 60-second timeout. `App` starts
-`refresh()` after the banner, and `models` (`/models`) waits for it at most 30 seconds
-(`ModelCatalog.ListWait`); a provider whose fetch has not finished keeps its stored list
-until it does. A failed fetch is only logged with `ATC_DEBUG` and leaves the stored list in
-use. Lookups and Tab completion (`labels`) never wait: they use this session's list when it
-has arrived, else the one `ModelListStore` kept (`~/.atc/model-lists.json`, reused only for
-the same provider name, api and url), and a lookup else takes `provider/model-id` as given.
-Such a model keeps its unknown context window until a later session finds it in the stored
-list. A bare id that no list has named yet is unknown. A reference that starts with the name
-of a configured provider, turned off or not, and `/` names a model of that provider only,
-never a listed id of another provider such as OpenRouter's `anthropic/...`. Listed models are
-always labelled by their full reference, so fetching a list never changes the labels of
-configured models.
+`ModelCatalog` resolves `provider/alias` or an unambiguous bare alias case-insensitively;
+`displayName` affects presentation only. A provider with no configured `models` discovers
+its models via `ChatModel.listModels` at most once per catalog, running concurrently
+across providers on dedicated daemon threads (`ModelCatalog.Listing`) because discovery
+blocks on HTTP or the Claude Code CLI. HTTP discovery uses `Providers.ListTimeout` (20
+seconds); Claude Code discovery sends several CLI control requests, each with a 60-second
+timeout. `App` triggers `refresh()` after the banner, and `models` (`/models`) waits up to
+30 seconds (`ModelCatalog.ListWait`); providers whose fetch has not finished continue
+using their cached list. Failed fetches are logged only under `ATC_DEBUG` and preserve the
+cached list. Lookups and Tab completion (`labels`) never block: they consult this
+session's discovered list if available, then `ModelListStore` (`~/.atc/model-lists.json`,
+reused only when provider name, `api`, and `url` match), falling back to treating an
+explicit `provider/model-id` as given (with an unknown context window until a later fetch
+records it). Bare IDs absent from every list are rejected as unknown. A reference starting
+with a configured provider's name (enabled or disabled) followed by `/` resolves strictly
+within that provider, never against another provider's listed IDs such as OpenRouter's
+`anthropic/...`. Discovered models are always labeled with their full `provider/id`
+reference so background discovery never alters configured model labels.
 
 Configuration validation does not check `model` or `classifiedModel`. At the start,
 `Models.configured` resolves them, and one that names no model is ignored with a warning that
@@ -1230,34 +1232,34 @@ preset's `reasoningStyle`, arrive in the answer text between `<thought>` tags;
 `OpenAIChatModel.TagSplitter` splits them off as the stream arrives, holding back a tail that
 could begin a tag, and the stored answer and the replayed turn keep only the answer text.
 
-The `chatgpt` api reaches the models of a ChatGPT plan through the backend the Codex CLI
-uses (the provider's `url`, by default `https://chatgpt.com/backend-api/codex`), signed in
-the way Codex signs in. `ChatGPTAuth.begin` starts an OAuth authorization-code grant with
-PKCE and Codex's client id at `auth.openai.com`, with a callback server on the loopback
-interface at port 1455 or 1457, the two callbacks registered for that client.
-`FirstRun.signIn` opens the browser (`Platform.openBrowser`) and prints the address. When
-the browser cannot reach the callback (atc runs over SSH), the user pastes the address the
-browser ended on instead, and `Login.paste` reads the code from it. The state must match
-either way. The tokens go to `~/.atc/chatgpt-auth.json`, replaced atomically and readable
-only by its owner; the default policy's locked `.atc` rule keeps the agent out of it. The
-ChatGPT account id comes from the ID token's `https://api.openai.com/auth` claim, and the
-expiry from the access token's `exp`. `ChatGPTModel` is the Responses adapter with an OkHttp
-interceptor that reads the file for every request, so every atc process sees the newest
-tokens. A conversation stays in the account (workspace) it was first sent to:
-`ChatGPTAuth.keepAccount` refuses a request that carries it under another account, as after
-a sign-in to another workspace in another atc, until `/new` starts a conversation. The model
-list follows the newest sign-in. The interceptor refreshes tokens five minutes before they
-expire, and once more after a 401. A refresh token can be used once, so a refresh holds a
-lock on `chatgpt-auth.json.lock` (created readable only by its owner) and reads the saved
-tokens again once it has the lock: another process may have refreshed while it waited. A
-browser sign-in exchanges its code first and saves under the same lock, so that a refresh in
-progress does not overwrite it. When the token endpoint refuses a refresh token (400 or
-401), the saved tokens win if their refresh token differs; otherwise `SignInNeeded` tells
-the user to sign in again from `/providers`. Another failure (a server error, no connection)
-is not a refusal: the current access token serves until it expires, and then the request
-fails without asking for a new sign-in. A failure of the sign-in step that is not an
-`IOException`, such as a malformed token answer, fails the request as an `IOException` that
-names only the exception's class, since its message may quote a token.
+The `chatgpt` API targets ChatGPT-plan models through the Codex backend (`url`, defaulting
+to `https://chatgpt.com/backend-api/codex`), using the same OAuth flow as Codex.
+`ChatGPTAuth.begin` initiates an OAuth 2.0 authorization-code grant with PKCE against
+`auth.openai.com` using Codex's client ID and a loopback callback server on port 1455 or
+1457 (the two registered redirect ports). `FirstRun.signIn` opens the system browser
+(`Platform.openBrowser`) and prints the authorization URL. When the browser cannot reach
+the loopback listener (such as over SSH), the user pastes the redirect URL or query string
+and `Login.paste` extracts the code; both paths verify the OAuth `state` parameter. Tokens
+are stored atomically in `~/.atc/chatgpt-auth.json` with owner-only permissions, protected
+from agent code by the default locked `.atc` rule. The account ID is extracted from the ID
+token's `https://api.openai.com/auth` claim, and token expiration from the access token's
+`exp` claim. `ChatGPTModel` extends the Responses adapter with an OkHttp interceptor that
+reloads the auth file per request so concurrent ATC processes observe fresh tokens. Each
+conversation remains pinned to its initial account (workspace): `ChatGPTAuth.keepAccount`
+rejects sending an existing conversation under a different account (such as after
+re-authenticating to another workspace in another process) until `/new` starts a fresh
+conversation. Model discovery always uses the latest sign-in. The interceptor proactively
+refreshes tokens five minutes before expiry and retries once after HTTP 401. Because
+refresh tokens are single-use, refresh acquires both a per-path JVM lock and an OS file
+lock on `chatgpt-auth.json.lock` (created owner-only) and re-reads saved tokens in case
+another thread or process already refreshed them. Interactive sign-in exchanges its code
+before saving under the same lock so an in-flight refresh cannot overwrite new credentials.
+If the token endpoint rejects a refresh token (HTTP 400 or 401), newer on-disk tokens win
+when their refresh token differs; otherwise `SignInNeeded` prompts re-authentication via
+`/providers`. Transient transport or server failures leave the current access token usable
+until expiry and fail without discarding sign-in state. Non-`IOException` failures during
+token parsing are wrapped in an `IOException` naming only the exception class so error
+messages never leak raw tokens.
 
 The backend streams only, requires instructions, takes the input only as a list and rejects
 `max_output_tokens` and `temperature`. Its closing `response.completed` carries an empty
@@ -1536,43 +1538,44 @@ took its model itself, because neither `-m` nor a config named one, says which.
 `Continuation` handles open brackets, strings and comments for `/run`. Shift-Enter and
 backslash followed by Enter insert a newline. An empty line submits a code block; Ctrl-C
 cancels block input. During a turn, a separate reader collects corrections and unsent
-draft text and handles escape sequences, stopping on timeout or EOF. Menu reads pause that
-reader.
+draft text (supporting Backspace, Ctrl-W to delete the last word, and Ctrl-U or lone Esc
+to discard the draft) and handles escape sequences, stopping on timeout or EOF. Menu reads
+pause that reader.
 
-Slash-command menus share one pattern, through `Tui`. A one-shot picker (`/model`,
-`/effort`, `/perms revoke`) acts on the choice and closes. A menu the user comes back to
-after each change (`/providers`, `/config`) is a `menuLoop`: its rows are rebuilt every
-time, so they show the change, and its last row is Done. A menu opened from another is
-`chooseOrBack`, whose last row is Back; a confirmation inside a command is such a sub-menu,
-with one action row. Carrying out an action returns to the looping menu; Back, or an action
-that did not go through (a refused change, a cancelled checkbox), returns to the menu one
-level up. Esc goes back one level everywhere, and the footer says so (`Esc back`); the
-agent's questions say `Esc cancel`, and permission requests, which Esc denies, say
-`Esc deny`.
+Slash-command menus follow a consistent navigation model through `Tui`. Single-selection
+pickers (`/model`, `/effort`, `/perms revoke`) apply the chosen option and close.
+Repeating menus (`/providers`, `/config`) use `menuLoop`, rebuilding rows after each edit
+to reflect updated state and ending with a `Done` entry. Nested submenus use
+`chooseOrBack`, ending with a `Back` entry; destructive confirmations inside commands use
+the same submenu pattern with one action entry. Completing an action returns to the
+enclosing looping menu, while choosing `Back` or canceling a nested step navigates up one
+level. `Esc` always navigates up one level with matching footer hints (`Esc back`,
+`Esc cancel` for agent questions, and `Esc deny` for permission prompts).
 
-Every menu is a `ListMenu`, drawn in a live region and read in raw mode; `MenuState` holds
-what it shows apart from the terminal, and `MenuKey` decodes keys with `KeyReader`'s escape
-parsing. A pop-up's menu (a permission request, a question, a confirmation) has no title
-row: its question stands above it, and its rows and the answer it leaves (`› Yes`) are
-indented to the question's text. A slash command's menu shows its title and at most twelve
-rows, fewer on a short screen, so the whole menu stays shorter than the screen; the window
-scrolls with the cursor and counts the rows out of view. A longer list is filtered by
-typing, every word matching. Ticks belong to items, so they survive a change of filter, and
-the ticked items open first. A menu opens on the value in use or, in a `menuLoop`, on the
-row last chosen; when it ends, one line says what was chosen. Menus read focus reports, and
-a resize redraws them at the new size. A menu turns bracketed paste on while it reads and
-takes nothing inside a paste as a key, and Enter counts only 300 ms after it opens
-(`ListMenu.EnterDelayNanos`), so a newline typed or pasted just before a permission request
-cannot choose its first row, Allow once. An Enter that comes earlier starts the wait over,
-so a held key or a second impatient press does not choose either. Text typed into a menu
-that takes none restarts that delay, so a correction the user was typing as the menu opened
-cannot end on a choice either. The trust prompt for a project config opens on running without
-its grants, and shows a classified model with what the project's own providers define the
-name as (`provider/alias` and the model id), since the name is the repository's to choose. A
-permission request with more rows than the window has scrolled its first ones out of sight,
-and its patterns are sorted, so filler could choose which: the dialog then says so and opens
-on the denial. The turn's key reader leaves paste mode after a pop-up, which may have read the
-paste's end.
+All menus are rendered by `ListMenu` inside a `LiveRegion` with raw-mode input;
+`MenuState` encapsulates pure selection, filtering, and viewport state, while `MenuKey`
+shares escape-sequence decoding with `KeyReader`. Dialog menus (permission requests,
+questions, and confirmations) omit a title row because their prompt text stands directly
+above, indenting rows and the final selection summary (`› Yes`) beneath the prompt.
+Slash-command menus display a title and at most twelve visible rows (fewer on short
+terminals) so the menu never overflows viewport height, scrolling around the cursor with
+off-screen counts. Longer lists filter incrementally by whitespace-separated substrings.
+Checkmarks are indexed by item identity so selections survive filter changes, and initially
+checked items appear first. Menus open on the active value (or the last chosen item in
+`menuLoop`) and print a one-line summary upon exit. Short non-filterable single-choice
+menus (2 to 9 options) number their rows and accept `1` through `N` as direct selection
+shortcuts. Menus handle focus reports and redraw on terminal resize. Bracketed paste is
+enabled while reading so pasted newlines or digits cannot act as confirmations, and both
+Enter and number shortcuts are ignored for 300 ms after opening (`ListMenu.EnterDelayNanos`,
+restarted by premature confirmations or unsolicited typing in non-filterable menus) so
+stray input typed as a permission dialog opens cannot accidentally approve an option.
+Permission detail rows dim field labels, keep `reason:` values unstyled, tint target paths
+or commands yellow, and bold-highlight `note:` warnings. Project
+trust dialogs default to running without untrusted grants and display each classified
+model's resolved `provider/alias` and model ID. If a permission request has more detail
+rows than fit on screen (which would scroll initial patterns out of view), the dialog
+warns explicitly and opens with `Deny` preselected. After any dialog closes, the turn key
+reader exits paste mode in case the dialog consumed the closing paste sequence.
 
 While the main prompt holds a single word starting with `/`, `PromptReader` lists the
 matching `SlashCommand.table` rows in JLine's `post` area under the buffer, with an exact
@@ -1590,49 +1593,52 @@ no alias may be a prefix of another command's name. A line is a command when its
 starts with `/` and holds no other `/`: a mistyped name is reported as an unknown command,
 and a line that starts with an absolute path goes to the agent.
 
-A bracketed paste of more than three lines or 800 characters (`PastedText.isLong`) would fill
-the prompt and scroll the conversation away, so the main prompt and answer fields show a
-placeholder for it, `[Pasted text #1: 120 lines]`, numbered within the read. `PromptReader`
-replaces the text JLine wrote into the buffer, and `finish` puts it back: the read returns
-the pasted text and the history keeps it, since only the read that took a paste can resolve
-its placeholder, while the line left on screen keeps the placeholder. A placeholder is buffer
-text in another colour: it can be moved, killed and yanked whole, Backspace after it removes
-all of it, and one that was edited stands for nothing and is sent as it reads. `/run` decides
-whether its code is complete from the pasted text, not the placeholder. Code blocks show a
-paste in full, since they are there to be read and edited, and so do secrets, which are
-masked. `PastedTextSuite` checks the placeholders and `PromptReaderSuite` the prompt with
-them.
+A bracketed paste exceeding three lines or 800 characters (`PastedText.isLong`) would
+crowd the prompt and scroll the conversation out of view, so main prompts and answer
+fields display a numbered placeholder such as `[Pasted text #1: 120 lines]`.
+`PromptReader` substitutes the placeholder in the JLine buffer and expands it back on
+submission: the returned text and prompt history store the full content (since only the
+active read tracks placeholder mappings), while the rendered line on screen retains the
+placeholder. Placeholders use a distinct style and behave as ordinary buffer text for
+movement, kill, and yank; Backspace immediately after a placeholder removes it as a unit,
+whereas an edited placeholder is sent literally. `/run` evaluates continuation rules
+against the expanded text rather than the placeholder. Code blocks and masked secret
+prompts display pasted text directly. `PastedTextSuite` tests placeholder handling and
+`PromptReaderSuite` tests prompt integration.
 
-During a turn, Enter submits a correction and unsent text is shown in the status line.
-Bracketed pastes keep their newlines and are collected without submitting individual lines,
-and the footer shows the pasted text when the paste ends or pauses, not with every byte. The
-footer uses JLine `Status`, updates on phase and input changes, and reserves a terminal row
-for the active
-operation, elapsed time and mode, model and directory. Spinner writes and status updates
-share the TUI lock. The footer is reserved before the first content line, so adding it does
-not scroll the banner away. Its activity indicator replaces a separate spinner when the
-terminal supports a status line: JLine draws one only with the scroll-region and cursor
-capabilities `StatusLine.FooterCapabilities` lists, and does not say when it cannot. Idle
-state shows a short mode, model and directory label; menus and answer fields replace it with
-the applicable keyboard controls. After that label the footer counts the live spawned
-processes and monitors, when there are any (`· 2 processes · 1 monitor`), during a turn too.
+During a turn, Enter submits a steering message while unsent text previews in the status
+line. Bracketed pastes preserve newlines without submitting individual lines, and the
+footer refreshes when the paste finishes or pauses rather than on every byte. The footer
+uses JLine `Status` to reserve a terminal row for the active operation, elapsed time,
+mode, model, and directory; spinner output and footer updates share the TUI lock. The
+footer row is reserved before the first content line so adding it never scrolls the banner
+away. Its activity indicator replaces a standalone spinner whenever the terminal exposes
+the scroll-region and cursor capabilities listed in `StatusLine.FooterCapabilities` (JLine
+silently skips status rendering otherwise). When idle, the footer shows the mode, model, directory, and current context usage (tinted
+yellow from 70% and bold red from 90% when a context window is known); menus and answer
+prompts replace it with active key hints, and unsent mid-turn drafts show `Enter send ·
+Esc clear`. Live spawned process and monitor counts (`· 2 processes · 1 monitor`) and a dim
+`expanded` badge when Ctrl-O is active append to the label, including during active turns.
+`StatusLine.draw` parses ANSI SGR attributes via `AttributedString.fromAnsi` after
+sanitizing all untrusted text segments individually.
 
-The host reports those counts through `HostOutput.backgroundChanged` whenever a process
-starts, exits or is killed and whenever a monitor is added or ends, and the footer draws the
-numbers it was given. It never asks the host: `spawn` reports its start to the TUI while it
-holds the process registry's lock, and a footer that read the registry under the screen's
-lock could deadlock with it; the host reports the counts holding none of its locks. A process
-can exit and a monitor end while the prompt reads, and JLine's line reader redraws the footer
-itself then, so `Tui.backgroundChanged` redraws it under the reader's lock
-(`PromptReader.whileReading`, a widget run through `callWidget`, as the ghost text is), taking
-that lock before the screen's as a key widget does.
+The host pushes count updates through `HostOutput.backgroundChanged` whenever a process
+starts, exits, or is killed and whenever a monitor starts or ends, rather than letting the
+footer query host state directly. Because `spawn` reports startup while holding the
+process-registry lock, querying the registry under the screen lock would risk lock-order
+deadlock; the host therefore dispatches count updates after releasing its locks. When a
+process or monitor terminates while the prompt is active, JLine owns footer redrawing, so
+`Tui.backgroundChanged` updates the footer inside a reader widget (`PromptReader.whileReading`,
+invoked via `callWidget`), acquiring the reader lock before the screen lock just like key
+widgets do.
 
-Every footer update goes through `StatusLine.draw`, which flushes the terminal writer after
-JLine's `Status.update`: JLine leaves the closing synchronized-output sequence
-(`ESC[?2026l`) buffered, and a terminal that honours mode 2026 freezes rendering until it
-arrives (`StatusLineSuite` checks the closer is written). Before a clear (`/new`, Ctrl-L),
-`Screen.beforeClear` lifts the footer's scroll region and erases its row, because VS Code
-moves a cleared window into the scrollback and only the rows inside the scroll region.
+Every footer update flows through `StatusLine.draw`, which flushes the terminal writer
+after JLine's `Status.update`: JLine leaves the closing synchronized-output sequence
+(`ESC[?2026l`) buffered, and terminals honoring DEC mode 2026 freeze rendering until it is
+flushed (`StatusLineSuite` verifies the closer is emitted). Before clearing the screen
+(`/new`, Ctrl-L), `Screen.beforeClear` resets the footer's scroll region and clears its
+row so terminals such as VS Code move the entire viewport into scrollback rather than only
+rows inside the scroll region.
 
 Resize signals update the footer even while a menu has paused the turn's key reader.
 `Screen` measures the terminal once per resize, since the views ask for the width for every
@@ -1678,8 +1684,9 @@ the bell if the command cannot start. Alert text is sanitized, put on one line a
 
 `StatusLine.refreshTitle` sets the window title (OSC 0) from `busy` and the pop-up depth
 whenever the status refreshes, on one line, writing only changes. The previous title is
-pushed on xterm's title stack (`CSI 22;0t`) at start and popped (`CSI 23;0t`) by `close`;
-terminals without the stack keep ATC's title until the shell sets its own. The title is
+pushed onto xterm's title stack (`CSI 22;0t`) before the first title change and popped
+(`CSI 23;0t`) by `close` only when it was pushed; terminals without the stack keep ATC's
+title until the shell sets its own. The title is
 `atc · <directory>`, or the name that `/title <name>` or the agent's `setTitle` gave the tab
 for the session, whichever came last (an empty name gives the directory's back).
 `setTitle` needs the full `UserIO^`, so no classified data reaches the title, which a
@@ -1712,8 +1719,10 @@ gutter. Help and banner fields retain aligned continuation lines; when their val
 would be too narrow, values move below labels. Tool code, diagnostics, permission details
 and TODOs use the same wrapping rules.
 
-`MarkdownStream` incrementally renders supported Markdown and buffers tables until column
-widths are known. It wraps paragraph, heading, list and quote text at word boundaries to the
+`MarkdownStream` incrementally renders supported Markdown (tiered `#`/`##`/`###` headings,
+lists, quotes, rules, fenced code blocks with dim language labels on tagged fences, tables,
+and inline `**bold**`, `*italic*`, `~~strikethrough~~`, `` `code` ``, and `[label](url)`
+links) and buffers tables until column widths are known. It wraps paragraph, heading, list and quote text at word boundaries to the
 width, a list item or quote continuing under its text, since the terminal's own wrapping
 would continue a long line at column 0, outside the prose gutter, and break inside words.
 The word being written, and the spaces before it, are held until the word ends, since only
@@ -1725,47 +1734,46 @@ minimum column widths cannot fit use the same fallback, so long identifiers and 
 do not become narrow strips.
 
 `Highlight` uses the compiler's Scala scanner. A fenced Scala line is highlighted with
-earlier lines as context: the last eight, or, while `Continuation.unclosed` finds a comment
-or triple-quoted string open, up to 200 lines back, because the compiler's colours cannot
-tell what is open (they reset after the last coloured character).
+preceding lines as context: the last eight lines, or up to 200 lines back while
+`Continuation.unclosed` reports an open block comment or triple-quoted string, because the
+compiler's syntax colors reset after the last highlighted character and do not indicate
+unclosed delimiters.
 
-In the compact view (the default on a terminal), a running tool block is one `LiveRegion`:
-the title, up to eight rows of code and the last ten lines of output, both cut further so
-the region stays shorter than the screen and can always be redrawn. When the call ends the
-region becomes its summary: the title with the code's first line, the files changed and the
-verdict, which names how much output it held or, for a failure, the first line of the
-error (`ToolBlock.firstProblem`; a compiler heading gives its code or its message, and a
-`java.lang` exception its simple name). The same change made to a file several times in a
-row (one-line edits, one after another) is one row with a count. A pop-up, or any line
-written outside the block, freezes what the region shows and the block continues below.
-Output that `parallel` tasks write while a pop-up is open is held, up to its last million
-characters, and written when the pop-up closes. Ctrl-O takes the region down and writes the
-block out in full. At a prompt the key switches the view for what comes next: `PromptReader`
-binds it, because JLine's own binding accepts the line being typed. Its Shift-Tab binding acts
-at the main prompt only, since answer and secret fields share the key map and would take the
-`/mode` line it submits as their text. The expanded view and a plain terminal write every
-block in full, with the result panel; the expanded view breaks output lines at the row's end
-(`Screen.breakLines`, which keeps the column across chunks), so a long line stays inside the
-block's gutter. Result lines wrap inside the gutter too, except that a compiler heading's rule
-of dashes is cut to the row.
+In compact view (the terminal default), an active tool block renders in a single
+`LiveRegion`: the header, up to eight lines of code, and the last ten lines of output,
+trimmed further so the region always fits on screen and redraws cleanly in place. When the
+call finishes, the region collapses into a summary showing the title, first line of code,
+changed files (with bounded colored inline diff previews for text edits up to
+`ToolBlock.CompactDiffRows`, and consecutive preview-less identical changes coalesced into
+one counted row), and verdict (either output size or the first failure line from
+`ToolBlock.firstProblem`, simplifying compiler headers and `java.lang` exception names).
+Opening
+a dialog or writing external output freezes the region and continues the block below.
+Output produced by `parallel` tasks while a dialog is open buffers up to one million
+characters and flushes when the dialog closes. Ctrl-O clears the live region and prints
+the active block in full; at a prompt, `PromptReader` binds Ctrl-O (overriding JLine's
+accept-and-hold default) to toggle the view mode for subsequent blocks. Shift-Tab binds
+mode cycling only at the main prompt so answer and secret fields never receive `/mode` as
+input. Expanded view and plain terminals render every block completely, including the
+result panel and full colored file diffs; expanded view wraps long output lines inside the
+gutter via `Screen.breakLines`, maintaining column state and active SGR styles across chunks. Result
+lines wrap inside the gutter as well, truncating compiler header divider rules to fit.
 
-The TODO panel is drawn once per tool call. A new list is drawn whole; when only statuses
-changed, the header gives the progress (`· 3 of 7 done`) and only the items that changed are
-drawn, so marking one item per call does not repeat the whole list each time. `/todos`
-always draws the whole list.
+The TODO panel updates once per tool call. A new list renders in full; when only item
+statuses change, the header shows progress (`· 3 of 7 done`) and only modified items are
+printed so incremental status updates stay compact. `/todos` always prints the full list.
 
-`ToolHistory` retains up to 200 results, the default `maxToolCalls` of one turn, within an
-eight-million-character budget, which is what bounds its memory. Each result retains at most
-two million output characters plus bounded code, texts and file previews; live command
-output is capped separately at one million characters. A live view keeps its text in a
-`TailBuffer`, which grows to half again its cap before cutting back, so small appends do not
-move the whole text. `/output` lists the retained results in columns, and `/output <n|last> [line]` writes one
-as the expanded view writes a block, without evaluating code again: the code, its texts, the
-output or error, the command output and each file's preview (coloured as a diff) under their
-headings, then the verdict. Those lines are numbered as one run and shown 200 at a time; a page
-that stops early ends with the command for the next. Classified terminal-only output is never
-added to the history, and `/new` and `/resume` clear it. These records are for inspection and
-are not part of saved conversations.
+`ToolHistory` retains up to 200 results (matching the default per-turn `maxToolCalls`)
+within an 8-million-character memory budget. Each entry caps output at two million
+characters alongside bounded code, texts, and file previews; live command output has a
+separate one-million-character cap. Live views accumulate text in `TailBuffer`, which
+grows to 1.5x its cap before compacting so small appends stay amortized O(1). `/output`
+lists retained runs in columns, and `/output <n|last> [line]` replays an entry in expanded
+layout without re-executing code: code, texts, output or error, command output, diff-colored
+file previews, and verdict. Lines are numbered continuously and paginated 200 lines at a
+time, with truncated pages printing the command for the next page. Terminal-only
+classified output never enters history, and `/new` and `/resume` clear it. Retained
+records are for interactive inspection only and are omitted from saved sessions.
 
 `PromptReader.readAnswer` consumes JLine's preserved input-cancellation interrupt so the
 next menu can read normally. A plain yes/no confirmation (`Tui.confirm`) takes only `y` or
@@ -1785,8 +1793,9 @@ Tests use munit under `app/test/src/atc`. Extend the suite responsible for the b
   compiler boundaries, capability requirements, the class loader, REPL state and
   interruption, and the code validator.
 - `ReplInterruptionSuite`: recovery after an interrupted evaluation.
-- `PolicySuite`, `PermissionSuite`, `HostSuite`, `ClassifiedSuite`, `GitIgnoreSuite`: permission
-  rules and host effects, including classified values, local HTTP requests and ignored paths.
+- `PolicySuite`, `PermissionSuite`, `HostSuite`, `ClassifiedSuite`, `GitIgnoreSuite`, `MonitorSuite`:
+  permission rules and host effects, including classified values, local HTTP requests, ignored paths
+  and background monitors.
 - `HostEditingSuite`: literal replacements, bounded reads and searches, file previews and
   classified exclusions.
 - `ProcessesSuite`, `PlatformProcessSuite`, `TextFilesSuite`, `OwnerOnlyFilesSuite`: process
@@ -1804,10 +1813,10 @@ Tests use munit under `app/test/src/atc`. Extend the suite responsible for the b
 - The suites in `ui` test the terminal, each the class it is named after: `TuiSuite`,
   `ScreenSuite`, `StatusLineSuite`, `TmuxWindowSuite`, `PromptReaderSuite`, `KeyReaderSuite`,
   `DialogsSuite`, `ListMenuSuite`, `ToolBlockSuite`, `ToolHistorySuite`, `RenderSuite`,
-  `TextLayoutSuite`, `AlertsSuite` and `NotifierSuite`.
-- `MainSuite`, `FirstRunSuite`, `commands.SlashCommandSuite`, `JsonSuite`, `DebugSuite`:
-  command-line parsing, first-run setup, slash commands, the agent-facing JSON type and error
-  reporting.
+  `TextLayoutSuite`, `PastedTextSuite`, `AlertsSuite` and `NotifierSuite`.
+- `MainSuite`, `FirstRunSuite`, `commands.SlashCommandSuite`, `ApiReferenceSuite`, `JsonSuite`,
+  `DebugSuite`: command-line parsing, first-run setup, slash commands, the bundled API reference,
+  the agent-facing JSON type and error reporting.
 
 `TestEnv` supplies a temporary root with a scripted permission prompter (`ScriptedPrompter`),
 recording host ports and the host's capabilities as givens; `TestEnv.tempDir` creates the

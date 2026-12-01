@@ -18,7 +18,7 @@ private[atc] final class ModelRequest:
     val scope: ModelRequest.Scope,
     val done: CompletableFuture[Any],
   )
-  private var pending: Pending | Null = null
+  private var pending: Option[Pending] = None
 
   /** `cancelled` is evaluated before the worker starts, once it is registered (so a
     * `recheck()` that raced the start is not lost), on every `recheck()` and after the
@@ -27,6 +27,7 @@ private[atc] final class ModelRequest:
     if cancelled() then throw CancelledException()
     val scope = ModelRequest.Scope()
     val done = CompletableFuture[Any]()
+    val activeRef = AtomicReference[Pending]()
     val work: Runnable = () =>
       ModelRequest.current.set(scope)
       try done.complete(operation)
@@ -37,17 +38,21 @@ private[atc] final class ModelRequest:
         case e => // a fatal error still reaches the caller, then ends the worker as it would have
           done.completeExceptionally(e)
           throw e
-      finally ModelRequest.current.remove()
+      finally
+        ModelRequest.current.remove()
+        Option(activeRef.get()).foreach(release)
     val thread = Threads.daemon("atc-model-request")(work)
     val active = Pending(cancelled, thread, scope, done)
     synchronized:
-      if pending != null && pending.nn.thread.isAlive then
+      if pending.exists(_.thread.isAlive) then
         throw IllegalStateException("The previous model request is still stopping; try again shortly.")
-      pending = active
+      activeRef.set(active)
+      pending = Some(active)
       thread.start()
     def stopped(e: CancelledException): Nothing =
       stop(active)
-      thread.join(250)
+      try thread.join(250)
+      catch case _: InterruptedException => Thread.currentThread().interrupt()
       throw e
     try
       if cancelled() then throw CancelledException()
@@ -58,7 +63,7 @@ private[atc] final class ModelRequest:
       result.asInstanceOf[A]
     catch
       case e: ExecutionException =>
-        e.getCause.nn match
+        Option(e.getCause).getOrElse(e) match
           case c: CancelledException => stopped(c)
           case c =>
             release(active)
@@ -74,10 +79,10 @@ private[atc] final class ModelRequest:
     * the worker. Called from the threads that record an interrupt or queue input. */
   def recheck(): Unit =
     val active = synchronized(pending)
-    if active != null && active.cancelled() then stop(active)
+    active.foreach(p => if p.cancelled() then stop(p))
 
   private def release(active: Pending): Unit = synchronized:
-    if pending eq active then pending = null
+    if pending.exists(_ eq active) then pending = None
 
   private def stop(active: Pending): Unit =
     active.done.completeExceptionally(CancelledException())
@@ -96,7 +101,7 @@ private[atc] object ModelRequest:
       try
         completion.get()
         ()
-      catch case error: ExecutionException => throw error.getCause.nn
+      catch case error: ExecutionException => throw Option(error.getCause).getOrElse(error)
 
   private final class Scope:
     private val stopped = AtomicBoolean(false)
@@ -108,6 +113,10 @@ private[atc] object ModelRequest:
     def attachTransport(value: AutoCloseable): Unit =
       transport.set(value)
       if stopped.get() then cancel()
+
+    def detachTransport(value: AutoCloseable): Unit =
+      transport.compareAndSet(value, null)
+      ()
 
     def attach(value: AutoCloseable): Unit =
       resource.set(value)
@@ -133,9 +142,20 @@ private[atc] object ModelRequest:
     base.newBuilder().eventListenerFactory { _ =>
       scope.foreach(_.checkActive())
       new okhttp3.EventListener:
+        private var handle: Option[AutoCloseable] = None
+
         override def callStart(call: okhttp3.Call): Unit =
-          scope.foreach(_.attachTransport(new AutoCloseable:
-            def close(): Unit = call.cancel()))
+          val cancelable: AutoCloseable = () => call.cancel()
+          handle = Some(cancelable)
+          scope.foreach(_.attachTransport(cancelable))
+
+        override def callEnd(call: okhttp3.Call): Unit = release()
+
+        override def callFailed(call: okhttp3.Call, ioe: java.io.IOException): Unit = release()
+
+        private def release(): Unit =
+          handle.foreach(h => scope.foreach(_.detachTransport(h)))
+          handle = None
     }.build()
 
   /** Bind cancellation to the Anthropic SDK's calls, including retries and calls still waiting for
@@ -151,10 +171,9 @@ private[atc] object ModelRequest:
       def executeAsync(request: com.anthropic.core.http.HttpRequest, options: com.anthropic.core.RequestOptions) =
         scope.foreach(_.checkActive())
         val call = base.executeAsync(request, options)
-        scope.foreach(_.attachTransport(new AutoCloseable:
-          def close(): Unit =
-            call.cancel(true)
-            ()))
+        val handle: AutoCloseable = () => { call.cancel(true); () }
+        scope.foreach(_.attachTransport(handle))
+        call.whenComplete((_, _) => scope.foreach(_.detachTransport(handle)))
         call
       def close(): Unit = ()
 

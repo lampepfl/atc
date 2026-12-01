@@ -279,3 +279,45 @@ class ToolBlockSuite extends munit.FunSuite:
     val (screen, tool, out) = block(expanded = true)
     screen.frame(tool.start("1", "run_scala", List("a\nb\tc" -> "x")))
     assertEquals(rows(out).slice(2, 4), List("  ├ texts(\"a b c\")", "  │ x"))
+
+  test("compact summaries show a bounded colored diff preview and keep non-diff placeholders concise"):
+    val (screen, tool, out) = block(expanded = false)
+    screen.frame(tool.start("edit()", "run_scala", Nil))
+    val bigPreview = ("@@ line 1 @@" +: (1 to 10).map(i => s"+ line $i")).mkString("\n")
+    tool.fileChanged(FileChange("big.scala", "updated (+10 -0)", bigPreview))
+    tool.fileChanged(FileChange(
+      "dir",
+      "directory created",
+      "[text preview unavailable: binary, directory or large file]"
+    ))
+    screen.frame(tool.end(ExecutionResult(success = true, output = ""), 9))
+    val shown = rows(out)
+    assertEquals(shown(1), "  ├ big.scala: updated (+10 -0)")
+    assertEquals(shown(2), "  │ @@ line 1 @@")
+    assertEquals(shown(9), "  │ + line 7")
+    assertEquals(shown(10), "  │ … 3 more diff lines")
+    assertEquals(shown(11), "  dir: directory created")
+    assertEquals(shown.last, "  └ ok 9 ms · /output 1")
+    val raw = out.toString(UTF_8)
+    assert(raw.contains(Ansi.styled("+ line 1", Ansi.Green)), raw)
+
+  test("expanded view renders full colored inline diff previews for file changes"):
+    val (screen, tool, out) = block(expanded = true)
+    screen.frame(tool.start("replace(\"a.scala\", ...)", "run_scala", Nil))
+    tool.fileChanged(FileChange("a.scala", "updated (+1 -1)", "@@ line 4 @@\n- old\n+ fresh"))
+    screen.frame(tool.end(ExecutionResult(success = true, output = ""), 6))
+    assertEquals(
+      rows(out),
+      List(
+        "● run_scala",
+        "  │ replace(\"a.scala\", ...)",
+        "  ├ a.scala: updated (+1 -1)",
+        "  │ @@ line 4 @@",
+        "  │ - old",
+        "  │ + fresh",
+        "  └ ok 6 ms · /output 1",
+      ),
+    )
+    val raw = out.toString(UTF_8)
+    assert(raw.contains(Ansi.styled("- old", Ansi.Red)), raw)
+    assert(raw.contains(Ansi.styled("+ fresh", Ansi.Green)), raw)

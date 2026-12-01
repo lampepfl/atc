@@ -5,10 +5,12 @@ import atc.perms.{Access, FileRule, Mode, PathPattern}
 import atc.platform.PlatformPath
 
 import java.nio.file.{Files, Path}
+import scala.util.control.NonFatal
 
 /** The source and authority of a configuration layer. Global and explicit
   * layers may grant access anywhere. Project file rules grant access within
-  * their project and constrain matching paths elsewhere. */
+  * their project and constrain matching paths elsewhere. Session overrides
+  * set with `/config` apply in memory on top of every file layer. */
 enum Origin(val label: String):
   /** `~/.atc/config.json`: the global policy and settings. */
   case Global extends Origin("global")
@@ -39,10 +41,10 @@ final case class ConfigLayer(
 ):
   def defines(key: String): Boolean = json.value.contains(key)
   def describe: String =
-    val role =
-      if origin == Origin.Session then "set with /config"
-      else if origin.grants then "grants anywhere"
-      else "grants its own project, otherwise narrows"
+    val role = origin match
+      case Origin.Session => "set with /config"
+      case Origin.Global | Origin.Explicit => "grants anywhere"
+      case Origin.Project => "grants its own project, otherwise narrows"
     val source = path.map(_.toString).getOrElse(if origin == Origin.Session then "(this session)" else "(bundled)")
     f"  ${origin.label}%-9s $source%-52s $role"
 
@@ -52,7 +54,7 @@ object ConfigLayer:
     val json = TextFiles.stripBom(text)
     val parsed =
       try ujson.read(json)
-      catch case e: Exception => throw IllegalArgumentException(s"Cannot parse config $where: ${failure(e, json)}")
+      catch case NonFatal(e) => throw IllegalArgumentException(s"Cannot parse config $where: ${failure(e, json)}")
     parsed match
       case o: ujson.Obj => o
       case _ => throw IllegalArgumentException(s"Config $where must be a JSON object")
@@ -62,12 +64,14 @@ object ConfigLayer:
     val text =
       try Files.readString(path).nn
       catch
-        case e: Exception => throw IllegalArgumentException(s"Cannot read config $path: ${Debug.message(e)}")
+        case NonFatal(e) => throw IllegalArgumentException(s"Cannot read config $path: ${Debug.message(e)}")
     // Relative patterns of a project config are read against the folder its
     // `.atc` sits in; every other layer reads them against the working directory.
     // The policy evaluates canonical paths, so the base is canonical too;
     // otherwise a project reached through a symlink would never grant access.
-    val base = Option.when(origin == Origin.Project)(PlatformPath.canonical(path.getParent.nn.getParent.nn))
+    val base = Option.when(origin == Origin.Project):
+      val normalized = path.toAbsolutePath.nn.normalize.nn
+      PlatformPath.canonical(normalized.getParent.nn.getParent.nn)
     val json = parse(text, path.toString)
     ConfigLayer(origin, Some(path), json, settings(json, path.toString), base)
 
@@ -87,7 +91,7 @@ object ConfigLayer:
       val config = upickle.default.read[Config](json)
       ConfigValidation.requireExact(json, config)
       config
-    catch case e: Exception => throw IllegalArgumentException(s"Invalid config $where: ${failure(e, "")}")
+    catch case NonFatal(e) => throw IllegalArgumentException(s"Invalid config $where: ${failure(e, "")}")
 
   /** What a failed reading says. The JSON reader's exception carries only the place, as a JSON
     * path, and the reason is its cause. A syntax error in `text` is given by line and column
@@ -166,10 +170,17 @@ object Configuration:
     * so they are taken from the granting layers and then tightened. Everything
     * else (models, providers, instructions, and the `commands` / `hosts` lists,
     * which every layer may add to) merges in layer order. */
-  private val PolicyKeys =
-    Set("files", "denyCommands", "denyHosts") ++
-      Set("mode", "safeMode", "respectGitignore") ++
-      Set("executionTimeoutMs", "maxToolCalls", "maxToolOutputChars")
+  private val PolicyKeys = Set(
+    "files",
+    "denyCommands",
+    "denyHosts",
+    "mode",
+    "safeMode",
+    "respectGitignore",
+    "executionTimeoutMs",
+    "maxToolCalls",
+    "maxToolOutputChars",
+  )
 
   /** Combine the layers.
     *
@@ -191,8 +202,9 @@ object Configuration:
     *  - **`denyCommands` / `denyHosts`** are refusals, so every layer's patterns
     *    apply; a narrowing layer can add to them but never drop one.
     *
-    * Narrowing is order-independent (every combination is a min, an `or` or an
-    * intersection), so only the granting layers care about their order.
+    * Narrowing is order-independent (every combination is a minimum, a logical
+    * `or`, or a union of restrictions), so only the granting layers care about
+    * their order.
     */
   def combine(layers: List[ConfigLayer], keys: KeyBindings = KeyBindings.empty): Configuration =
     // Validate each layer before merging so an invalid mode is attributed to the
@@ -204,9 +216,10 @@ object Configuration:
     val granted = merged(granting)
     narrowing.foreach(requireOwnProviders(_, granted))
     // Non-policy settings from every layer, policy settings from the granting ones.
-    val effective = ujson.Obj()
-    for (k, v) <- everything.value do if !PolicyKeys.contains(k) then effective(k) = v
-    for (k, v) <- granted.value do if PolicyKeys.contains(k) then effective(k) = v
+    val effective = ujson.Obj.from(
+      everything.value.iterator.filterNot((k, _) => PolicyKeys.contains(k)) ++
+        granted.value.iterator.filter((k, _) => PolicyKeys.contains(k))
+    )
     val base = ConfigLayer.settings(effective, "the merged configuration")
     val settings = narrowing.foldLeft(base)(tighten)
     val rules = layers.flatMap(l => l.config.files.map(LayeredRule(_, base = l.base)))
@@ -217,12 +230,13 @@ object Configuration:
   private val NarrowingProviderKeys = Set("models", "enabled")
 
   /** A project config may add models to the providers a granting layer defines, or turn them
-    * off, and nothing else: with a provider's `url`, `key` or `headers`, or a provider of its
+    * off, and nothing else: with a provider's `url`, `key`, or `headers`, or a provider of its
     * own, a cloned repository could send the user's keys and prompts wherever it names, and
     * by turning a provider on it could use one the user turned off. */
   private def requireOwnProviders(layer: ConfigLayer, granted: ujson.Obj): Unit =
+    val where = layer.path.map(_.toString).getOrElse(s"(${layer.origin.label} layer)")
     def refuse(what: String, why: String) = throw IllegalArgumentException(
-      s"Invalid config ${layer.path.getOrElse("")}: $what: $why; endpoints and keys belong in ~/.atc/config.json"
+      s"Invalid config $where: $what: $why; endpoints and keys belong in ~/.atc/config.json"
     )
     val known = granted.value.get("providers").flatMap(_.objOpt).fold(Set.empty[String])(_.keySet.toSet)
     for
@@ -264,7 +278,7 @@ object Configuration:
     * mode means the most permissive one. Both are already validated per layer. */
   private def stricterMode(a: Option[String], b: Option[String]): Option[String] =
     def parsed(o: Option[String]) = o.map(Mode.parse).getOrElse(Mode.Full)
-    Some(Mode.fromOrdinal(parsed(a).ordinal.min(parsed(b).ordinal)).label)
+    Some(parsed(a).min(parsed(b)).label)
 
   /** List settings extend rather than replace (a later layer can add a deny
     * pattern, and cannot drop one an earlier layer set). */

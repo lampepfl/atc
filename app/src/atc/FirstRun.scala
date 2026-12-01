@@ -12,24 +12,23 @@ import scala.annotation.tailrec
 import scala.util.Using
 import scala.util.control.NonFatal
 
-/** The first interactive start without a global config: choose one provider,
-  * give its key (or sign in, for ChatGPT), and choose a model from the list
-  * the provider returns. The key is checked by fetching that list. This object
-  * only asks; `Setup.load` writes what the user chose. */
+/** Interactive first-run onboarding when no global config exists: selects a provider,
+  * collects credentials (or initiates browser OAuth for ChatGPT), validates them by
+  * fetching the provider's model list, and chooses an initial model. Pure UI orchestration;
+  * [[Setup.load]] persists the selected configuration. */
 object FirstRun:
-  /** What the first run needs from the terminal. */
+  /** Terminal UI contract required by the first-run wizard. */
   trait Ui:
-    /** A menu; `None` when cancelled. */
+    /** Display a selection menu; returns `None` if cancelled. */
     def choose(title: String, options: List[String]): Option[String]
-    /** A secret typed without echo; `None` when empty or cancelled. */
+    /** Read a masked secret without echo; returns `None` if empty or cancelled. */
     def askSecret(question: String): Option[String]
-    /** A line of text, such as an address; `None` when empty or cancelled. */
+    /** Read a plain text line (such as a base URL); returns `None` if empty or cancelled. */
     def askText(question: String): Option[String]
     def info(text: String): Unit
     def error(text: String): Unit
 
-  /** A provider at an address the user gives, by the protocol it speaks: its menu label,
-    * its `api`, and where its address leads, with an example. */
+  /** Wire protocol descriptor for user-supplied custom endpoints. */
   final case class CustomServer(label: String, api: String, address: String)
 
   val CustomServers: List[CustomServer] = List(
@@ -81,7 +80,7 @@ object FirstRun:
       case Some(label) =>
         val ready = CustomServers.find(_.label == label) match
           case Some(server) => custom(ui, server, presets.map(_.name).toSet, keys, list)
-          case None => provider(ui, presets.find(_.label == label).get, keys, list, signIn)
+          case None => presets.find(_.label == label).flatMap(provider(ui, _, keys, list, signIn))
         ready match
           case Some(ready) => ready
           case None => run(ui, presets, keys, list, signIn)
@@ -179,7 +178,7 @@ object FirstRun:
             case Right(Nil) =>
               ui.error(s"${preset.label} lists no models.")
               None
-            case Right(models) => chooseModel(ui, models).map(new Outcome.Ready(preset, typed, spec, models, _))
+            case Right(models) => chooseModel(ui, models).map(Outcome.Ready(preset, typed, spec, models, _))
             case Left(why) =>
               ui.error(s"Could not list the models of ${preset.label}: $why")
               // A saved ChatGPT sign-in the backend no longer accepts is replaced by signing in again.
@@ -244,10 +243,10 @@ object FirstRun:
     ui.choose("Choose a model", labels :+ Menus.BackLabel).flatMap: label =>
       models.zip(labels).collectFirst { case (m, l) if l == label => m }
 
-  /** The messages of `e` and its causes: an SDK's "Request failed" alone does not say why. */
-  /** The messages of `e` and its causes; for a sign-in the backend refused, only why, since
-    * the way to sign in again is offered here. */
+  /** The messages of `e` and its causes (an SDK's "Request failed" alone does not explain why).
+    * For a sign-in rejected by the backend, returns only the reason, since re-signing in is
+    * offered directly here. */
   private def reasons(e: Throwable): String =
-    Debug.causes(e).collectFirst { case s: ChatGPTAuth.SignInNeeded => s.reason }.getOrElse(
-      Debug.causes(e).flatMap(t => Option(t.getMessage)).filter(_.nonEmpty).distinct.mkString(": ")
-    )
+    Debug.causes(e).collectFirst { case s: ChatGPTAuth.SignInNeeded => s.reason }.getOrElse:
+      val messages = Debug.causes(e).flatMap(t => Option(t.getMessage)).filter(_.nonEmpty).distinct.mkString(": ")
+      if messages.nonEmpty then messages else Debug.message(e)

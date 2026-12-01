@@ -6,7 +6,13 @@ class RenderSuite extends munit.FunSuite:
   val R = s"$E[0m"
   val B = s"$E[1m"
   val D = s"$E[2m"
+  val I = s"$E[3m"
+  val U = s"$E[4m"
+  val S = s"$E[9m"
   val C = s"$E[36m"
+  val H1 = s"$E[1;36;4m"
+  val H2 = s"$E[1;36m"
+  val L = s"$E[4;36m"
   private val glyphs = MarkdownStream.Glyphs("•", "▎", "─", "G ", "│", "┼")
   private def md() = MarkdownStream(glyphs, code => ("H:" + code.substring(code.lastIndexOf('\n') + 1), false))
   private def render(chunks: String*): String =
@@ -30,7 +36,9 @@ class RenderSuite extends munit.FunSuite:
     assertEquals(render("**oops\nnext\n"), s"${R}${B}oops${R}\nnext\n")
 
   test("headings, bullets, ordered lists, quotes, rules"):
-    assertEquals(render("## Title\n"), s"${B}Title${R}\n")
+    assertEquals(render("# Main\n"), s"${H1}Main${R}\n")
+    assertEquals(render("## Title\n"), s"${H2}Title${R}\n")
+    assertEquals(render("### Sub\n"), s"${B}Sub${R}\n")
     assertEquals(render("- item\n  * nested\n1. one\n"), "• item\n  • nested\n1. one\n")
     assertEquals(render("> quoted\n"), s"${D}▎ quoted${R}\n")
     assertEquals(render("---\n"), s"${D}${"─" * 40}${R}\n")
@@ -50,21 +58,24 @@ class RenderSuite extends munit.FunSuite:
   test("the start of a line waits until it cannot be a marker any more"):
     val m = md()
     assertEquals(m.push("#"), "")
-    assertEquals(m.push("# H\n"), s"${B}H${R}\n")
+    assertEquals(m.push("# H\n"), s"${H2}H${R}\n")
     assertEquals(m.push("- "), "")
     assertEquals(m.push("x\n"), "• x\n")
     assertEquals(m.push("1"), "")
     assertEquals(m.push("0 apples\n"), "10 apples\n")
     assertEquals(m.push("Hi"), "Hi") // cannot be a marker: rendered at once
 
-  test("fenced code: coloured only when tagged scala; other or untagged blocks are verbatim"):
-    assertEquals(render("```scala\nval x = 1\nval y = 2\n```\nafter\n"), "G H:val x = 1\nG H:val y = 2\nafter\n")
-    assertEquals(render("```sh\nls -la\n```\n"), "G ls -la\n")
+  test("fenced code: coloured only when tagged scala, with a dim language label for tagged blocks"):
+    assertEquals(
+      render("```scala\nval x = 1\nval y = 2\n```\nafter\n"),
+      s"G ${D}scala${R}\nG H:val x = 1\nG H:val y = 2\nafter\n",
+    )
+    assertEquals(render("```sh\nls -la\n```\n"), s"G ${D}sh${R}\nG ls -la\n")
     assertEquals(
       render("```scala\na\n\nb\n```\n"),
-      "G H:a\nG H:\nG H:b\n"
+      s"G ${D}scala${R}\nG H:a\nG H:\nG H:b\n"
     ) // blank lines inside stay blank (not repeats)
-    assertEquals(render("```json\n{\"a\": 1}\n```\n"), "G {\"a\": 1}\n")
+    assertEquals(render("```json\n{\"a\": 1}\n```\n"), s"G ${D}json${R}\nG {\"a\": 1}\n")
     assertEquals(render("```\nplain\n"), "G plain\n") // untagged: verbatim; unterminated fence flushed by finish
     // a fence line arriving in pieces
     val m = md()
@@ -88,17 +99,20 @@ class RenderSuite extends munit.FunSuite:
     assertEquals(seen.toList, List(1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 10, 11, 12, 13, 9))
 
   test("a ```markdown wrapper is transparent and a fence line is waited for in full"):
-    assertEquals(render("```markdown\n# T\n- a\n```\n"), s"${B}T${R}\n• a\n")
+    assertEquals(render("```markdown\n# T\n- a\n```\n"), s"${H1}T${R}\n• a\n")
     val m = md()
     assertEquals(m.push("```mark"), "")
     assertEquals(m.push("down\nx\n"), "x\n")
     assertEquals(m.push("```sca"), "")
-    assertEquals(m.push("la\nval a = 1\n```\n"), "G H:val a = 1\n")
+    assertEquals(m.push("la\nval a = 1\n```\n"), s"G ${D}scala${R}\nG H:val a = 1\n")
 
   test("the closing fence of a ```markdown wrapper does not open a code block"):
-    assertEquals(render("```markdown\n# T\n```\nplain text after\n"), s"${B}T${R}\nplain text after\n")
+    assertEquals(render("```markdown\n# T\n```\nplain text after\n"), s"${H1}T${R}\nplain text after\n")
     // A real fence inside the wrapper still opens and closes on its own.
-    assertEquals(render("```md\nx\n```scala\nval a = 1\n```\ny\n```\nz\n"), "x\nG H:val a = 1\ny\nz\n")
+    assertEquals(
+      render("```md\nx\n```scala\nval a = 1\n```\ny\n```\nz\n"),
+      s"x\nG ${D}scala${R}\nG H:val a = 1\ny\nz\n"
+    )
 
   test("pipe tables are laid out in columns once complete, with the delimiter's alignment"):
     val src = "| Name | N | Where |\n|:--|--:|:-:|\n| Alice | 30 | Paris |\n| **Bob** | 7 | `Rome` |\n"
@@ -179,9 +193,40 @@ class RenderSuite extends munit.FunSuite:
     val m = MarkdownStream(glyphs, Highlight.scalaTail)
     val comment = (1 to 12).map(i => s"val x$i = $i").mkString("/*\n", "\n", "\n*/")
     val lines = (m.push(s"```scala\n$comment\nval y = 1\n```\n") + m.finish()).split("\n").toList
-    for line <- lines.slice(1, 13) do
+    for line <- lines.slice(2, 14) do
       assert(line.contains(s"$E[2m") && !line.contains(s"$E[33m"), line) // dim like a comment, no keyword colour
-    assert(lines(14).contains(s"$E[33mval"), lines(14))
+    assert(lines(15).contains(s"$E[33mval"), lines(15))
     assert(Highlight.scalaTail("/* open\nstill")._2)
     assert(Highlight.scalaTail("val s = \"\"\"a\nb")._2)
     assert(!Highlight.scalaTail("/* closed */ val x = \"\"\"a\"\"\"")._2)
+
+  test("closing fence at EOF without newline is consumed and odd star runs hold back safely"):
+    assertEquals(render("```sh\necho hi\n```"), s"G ${D}sh${R}\nG echo hi\n")
+    val m = md()
+    assertEquals(m.push("a ***"), s"a ${R}${B}")
+    assertEquals(m.push("*b\n"), s"${R}b\n")
+    assertEquals(Continuation.unclosed("val s = \"abc\\\n"), Nil)
+
+  test("italic, strikethrough, and links stream cleanly across chunk boundaries"):
+    assertEquals(render("Hello *world*!\n"), s"Hello ${R}${I}world${R}!\n")
+    assertEquals(render("2 * 3 and 2*3\n"), "2 * 3 and 2*3\n")
+    assertEquals(render("Use ~~old~~ new\n"), s"Use ${R}${S}old${R} new\n")
+    assertEquals(
+      render("See [docs](https://example.com) now\n"),
+      s"See ${R}${L}docs${R}${D} (https://example.com)${R} now\n",
+    )
+    assertEquals(
+      render("Visit [https://example.com](https://example.com)\n"),
+      s"Visit ${R}${L}https://example.com${R}\n",
+    )
+    // Balanced parentheses in URLs and non-link brackets stay clean.
+    assertEquals(
+      plain(render("See [Scala](https://en.wikipedia.org/wiki/Scala_(programming_language)) and [info] ok\n")),
+      "See Scala (https://en.wikipedia.org/wiki/Scala_(programming_language)) and [info] ok\n",
+    )
+    // Arbitrary chunk splits (single characters) match whole-line rendering.
+    val sample = "Try *italic*, ~~strike~~, and [guide](https://a.b/c) plus [plain] text\n"
+    assertEquals(render(sample.map(_.toString)*), render(sample))
+    // Table columns align styled links and italics cleanly.
+    val table = "| Item | Link |\n|---|---|\n| *a* | [docs](https://a.b) |\n"
+    assertEquals(plain(render(table)), "Item │ Link\n─────┼───────────────────\na    │ docs (https://a.b)\n")

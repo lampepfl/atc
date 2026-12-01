@@ -4,8 +4,7 @@ import atc.perms.Decision
 
 import java.util.Locale
 
-/** The rows of the pop-ups' and slash commands' menus, and the typed reply to a permission
-  * request on a plain terminal. */
+/** Shared labels for dialog and slash-command menus, plus plain-terminal permission reply parsing. */
 private[atc] object Menus:
   val AllowOnce = "Allow once"
   val AllowSession = "Allow for this session"
@@ -15,12 +14,13 @@ private[atc] object Menus:
   val AddAnswerLabel = "Add an answer or instructions"
   val YesLabel = "Yes"
   val NoLabel = "No"
-  /** The last row of a menu the user comes back to. */
+  /** Closing entry for repeating menus (`menuLoop`). */
   val DoneLabel = "Done"
-  /** The last row of a sub-menu: back to the menu that opened it. */
+  /** Closing entry for nested submenus (`chooseOrBack`). */
   val BackLabel = "Back"
 
-  /** Plain permission prompts accept exact approvals; every other answer is feedback. */
+  /** Parse a plain-terminal permission reply: exact approvals grant access; any other
+    * non-empty input returns revision feedback rather than implicit approval. */
   private[ui] def permissionReply(answer: Option[String]): Decision =
     answer.map(_.trim).filter(_.nonEmpty) match
       case None => Decision.Deny

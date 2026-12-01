@@ -63,8 +63,9 @@ private[ui] final class ThinkingView(screen: Screen, expanded: () => Boolean, be
 
   /** Header + the last few lines of the reasoning so far. */
   private def window(): List[String] =
+    val maxLines = (screen.height - 4).min(ThinkingView.Lines).max(1)
     styled(s"${g.bullet} thinking${g.ellipsis} (Ctrl-O to expand)", Dim) ::
-      buf.tail(ThinkingView.Lines).map(l => Indent + styled(screen.fit(l, Indent.length), Dim))
+      buf.tail(maxLines).map(l => Indent + styled(screen.fit(l, Indent.length), Dim))
 
 private[ui] object ThinkingView:
   /** Lines of reasoning shown live in the thinking window. */

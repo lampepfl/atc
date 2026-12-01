@@ -5,13 +5,14 @@ import atc.commands.{Commands, SlashCommand}
 import atc.config.{Config, Configuration}
 import atc.host.{FileChange, Host, HostLlm, HostOutput, HostUi}
 import atc.lib.Todo
-import atc.llm.ChatModel
+import atc.llm.{CancelledException, ChatGPTAuth, ChatModel}
 import atc.perms.*
 import atc.platform.PlatformPath
 import atc.ui.{Notifier, Tui}
 
 import java.nio.file.Path
 import java.util.Locale
+import scala.util.control.NonFatal
 
 /** The running application: wires configuration, models, permission policy,
   * host, sandbox, agent loop and terminal UI together, then runs either one
@@ -144,28 +145,34 @@ final class App(args: Cli.Args, val tui: Tui):
     predictor.enabled = settings.predictInput && canPredict
     if !predictor.enabled then predictor.invalidate()
 
-  /** Show the mode, the model with its effort and the directory in the status line. */
+  /** Show the mode, the model with its effort, the directory, and current context usage in the status line. */
   def updateStatus(): Unit =
     val directory = Option(cwd.getFileName).fold(PlatformPath.display(cwd))(_.toString)
     val effort = agent.model.effort.fold("")(e => s" ($e)")
-    tui.setContext(policy.mode.label, models.catalog.label(models.catalog.find(agent.model.ref)) + effort, directory)
-  updateStatus()
+    tui.setContext(policy.mode.label, models.label(agent.model) + effort, directory)
+    val ctx = agent.contextUsage
+    tui.setContextUsage(ctx.tokens, ctx.window)
 
   // ── commands ──────────────────────────────────────────────────────
 
   private val commands = Commands(this)
-  tui.completions = commands.complete
-  tui.commandList = SlashCommand.table
 
   // ── running ───────────────────────────────────────────────────────
 
+  private def cleanup(action: => Unit): Unit =
+    try action
+    catch case NonFatal(e) => Debug.trace(e)
+
   def run(): Int =
+    updateStatus()
+    tui.completions = commands.complete
+    tui.commandList = SlashCommand.table
     try
       // A directory no config covers is unreachable; say so rather than leave the
       // agent to find out through repeated denials.
       if !policy.effective(ScopeId.Base, PlatformPath.canonical(cwd)).canRead then
         tui.info(
-          s"No configuration grants access to $cwd, so the agent has to ask for every file. " +
+          s"No configuration grants access to ${PlatformPath.display(cwd)}, so the agent has to ask for every file. " +
             "Run `atc --init` to give this project a config, or add a rule to ~/.atc/config.json."
         )
       args.prompt match
@@ -187,11 +194,12 @@ final class App(args: Cli.Args, val tui: Tui):
           finally if tui.menusAvailable then commands.sessionCommands.saveOnExit()
           0
     finally
-      predictor.invalidate()
-      host.killProcesses()
-      host.stopMonitors()
-      sandbox.close()
-      models.close()
+      cleanup(predictor.invalidate())
+      cleanup(host.killProcesses())
+      cleanup(host.stopMonitors())
+      cleanup(sandbox.close())
+      cleanup(models.close())
+      cleanup(ChatGPTAuth.closeDefault())
 
   private def banner(): Unit =
     tui.banner(
@@ -217,7 +225,10 @@ final class App(args: Cli.Args, val tui: Tui):
       outcome = agent.turn(sandbox.ensure(), input, () => tui.isInterrupted)
       outcome
     catch
-      case e: Exception =>
+      case _: CancelledException =>
+        outcome = TurnOutcome.Interrupted
+        outcome
+      case NonFatal(e) =>
         tui.error(Debug.describe(e))
         Debug.trace(e)
         TurnOutcome.Failed

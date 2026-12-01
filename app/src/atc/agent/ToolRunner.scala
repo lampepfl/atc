@@ -38,8 +38,10 @@ private[atc] final class ScalaToolRunner(
       ScalaToolRunner.texts(arguments) match
         case Left(problem) => ToolResult(call.id, AgentMessages.badTextsArgument(problem), isError = true)
         case Right(texts) =>
+          // Start the sandbox before opening the tool block so a launch failure or cancellation
+          // never leaves an unclosed block in the terminal.
+          val current = repl
           ui.toolStart(code, texts)
-          val current = repl // may start the sandbox first: not part of the snippet's time
           val (result, decisions) = ScalaToolRunner.evaluate(current, policy, ui, code, texts.toMap, cancelled)
           val rendered = ToolOutput.renderForModel(result, maxOutputChars, decisions, code)
           val needsReplan = decisions.exists {
@@ -82,6 +84,6 @@ private[atc] object ScalaToolRunner:
     ui.status(AgentMessages.runningScalaStatus)
     val start = System.nanoTime()
     val result = session.run(code, texts, cancelled)
-    val millis = (System.nanoTime() - start - session.clock.paused) / 1_000_000L
+    val millis = ((System.nanoTime() - start - session.clock.paused) / 1_000_000L).max(0L)
     ui.toolEnd(result, millis)
     (result, policy.decisionsSince(decisionsBefore))

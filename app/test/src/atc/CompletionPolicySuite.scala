@@ -91,3 +91,13 @@ class CompletionPolicySuite extends munit.FunSuite:
     assertEquals(decision.message.native, None)
     assertEquals(decision.next, CompletionPolicy.Next.Finish)
     assertEquals(decision.warnings, List("The model returned no response."))
+
+  test("an empty truncated response without tool calls still records a non-empty assistant marker"):
+    val decision = CompletionPolicy(completion(
+      text = "   ",
+      native = Some(NativeTurn("provider", "model", "payload")),
+      reason = "max_tokens",
+      stop = CompletionStop.Truncated,
+    ))
+    assertEquals(decision.message, Msg.Assistant(AgentMessages.emptyResponse("max_tokens"), Nil, None))
+    assertEquals(decision.next, CompletionPolicy.Next.Resume(Some(AgentMessages.truncationContinuation)))

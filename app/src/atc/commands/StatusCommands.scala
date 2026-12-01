@@ -22,17 +22,18 @@ final class StatusCommands(app: App):
       policy.revoke(grant)
       agent.notePermissionRevoked(grant.describe)
       tui.success(s"Revoked ${grant.describe} for future operations.")
-    arg.trim.split("\\s+", 2).toList match
-      case "" :: Nil =>
+    SlashCommand.words(arg) match
+      case Nil =>
         tui.println(policy.summary)
         list()
         if grants.nonEmpty then tui.info("Use /perms revoke to remove a session grant; /kill stops existing processes.")
-      case "revoke" :: "all" :: Nil => if grants.isEmpty then list() else grants.foreach(revoke)
-      case "revoke" :: number :: Nil =>
+      case sub :: target :: Nil if sub.equalsIgnoreCase("revoke") && target.equalsIgnoreCase("all") =>
+        if grants.isEmpty then list() else grants.foreach(revoke)
+      case sub :: number :: Nil if sub.equalsIgnoreCase("revoke") =>
         number.toIntOption.flatMap(n => grants.lift(n - 1)) match
           case Some(grant) => revoke(grant)
           case None => tui.error("Unknown grant number. Run /perms to list current grants.")
-      case "revoke" :: Nil =>
+      case sub :: Nil if sub.equalsIgnoreCase("revoke") =>
         if !tui.menusAvailable || grants.isEmpty then list()
         else
           val rows = grants.zipWithIndex.map((grant, index) => s"${index + 1}. ${grant.describe}")
@@ -41,10 +42,20 @@ final class StatusCommands(app: App):
 
   /** `/cost`: token usage in total and, when there is more than one purpose, by purpose. */
   def showCost(): Unit =
-    def show(u: TokenUsage) = s"input=${u.input} (cached ${u.cacheRead}) output=${u.output}"
-    tui.println(s"tokens: ${show(agent.usage)}; tool calls: ${agent.toolCalls}")
+    def show(u: TokenUsage): String =
+      val cache = if u.cacheRead > 0 then s" (cached ${Format.grouped(u.cacheRead)})" else ""
+      s"input ${Format.grouped(u.input)}$cache, output ${Format.grouped(u.output)}"
     val by = agent.usageByPurpose
-    if by.size > 1 then by.foreach((purpose, u) => tui.println(f"  $purpose%-22s ${show(u)}"))
+    val total = by.foldLeft(TokenUsage())((acc, entry) => acc + entry._2)
+    val totalSum = total.input + total.output
+    val summary =
+      if totalSum >= 1000 then s"${Format.count(totalSum)} total (${show(total)})"
+      else show(total)
+    tui.println(s"Tokens: $summary; tool calls: ${Format.grouped(agent.toolCalls)}")
+    if by.size > 1 then
+      val pad = by.map(_._1.length).max.max(12)
+      by.foreach: (purpose, u) =>
+        tui.println(s"  ${purpose.padTo(pad, ' ')}  ${show(u)}")
     val context = agent.contextUsage
     val window = context.window.fold(" (no contextWindow configured for this model)")(_ => "")
     tui.println(s"${Format.contextUsage(context.tokens, context.window)} estimated for the next request$window")
@@ -52,10 +63,12 @@ final class StatusCommands(app: App):
   /** `/output [id|last] [line]`: list the retained tool results, or show one from a line on. */
   def output(arg: String): Unit =
     val history = tui.outputHistory
-    arg.trim.split("\\s+").toList.filter(_.nonEmpty) match
+    SlashCommand.words(arg) match
       case Nil => if history.latest.isEmpty then tui.info("No retained tool output.") else tui.listOutput()
-      case id :: line if line.size <= 1 && line.forall(_.toIntOption.exists(_ >= 1)) =>
-        val entry = if id == "last" then history.latest else id.toIntOption.flatMap(history.get)
+      case id :: line
+          if (id.equalsIgnoreCase("last") || id.toIntOption.exists(_ >= 1)) &&
+            line.size <= 1 && line.forall(_.toIntOption.exists(_ >= 1)) =>
+        val entry = if id.equalsIgnoreCase("last") then history.latest else id.toIntOption.flatMap(history.get)
         entry match
           case Some(e) => tui.showOutput(e, line.headOption.fold(1)(_.toInt))
           case None => tui.error("Output is unavailable. Use /output to list retained results.")

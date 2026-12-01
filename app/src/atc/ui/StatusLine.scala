@@ -1,5 +1,6 @@
 package atc.ui
 
+import atc.TextFiles
 import atc.agent.TurnOutcome
 
 import org.jline.terminal.{Size, Terminal}
@@ -9,10 +10,10 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.util.Base64
 import scala.jdk.CollectionConverters.*
 
-/** The footer (JLine `Status`), the window title and the program status. The footer shows
+/** The footer (JLine `Status`), the window title, and the program status. The footer shows
   * what the turn is doing, an unsent correction, or the keys a pop-up takes; between turns
-  * it shows the mode, model and directory, and after them how many spawned processes and
-  * monitors are live. The title is `atc · <directory>`, or the name `/title` gave the tab,
+  * it shows the mode, model, directory, context usage, live processes and monitors, and an
+  * expanded-view indicator. The title is `atc · <directory>`, or the name `/title` gave the tab,
   * marked while a turn runs (`●`) or a pop-up waits during one (`?`), so a tab that needs
   * the user stands out. The terminal's own title is saved first (xterm's title stack) and
   * restored by `close`. Inside tmux the title also names the `window`, which is what tmux
@@ -40,6 +41,7 @@ private[ui] final class StatusLine(
   private var context = ""
   /** The tab's name; `None` leaves the title alone (config `terminalTitle`, and before it is read). */
   private var titleBase: Option[String] = None
+  private var titlePushed = false
   private var lastTitle = ""
   /** The program status between turns: `idle` until a turn ends. */
   private var resting: StatusLine.Program = ("idle", "", "")
@@ -54,6 +56,10 @@ private[ui] final class StatusLine(
   @volatile private var hint = ""
   /** How many spawned processes and monitors are live. */
   @volatile var background: (processes: Int, monitors: Int) = (0, 0)
+  /** Current conversation context usage, shown in the idle footer once non-zero. */
+  @volatile var contextUsage: Option[(tokens: Long, window: Option[Int])] = None
+  /** Whether expanded view (`Ctrl-O`) is active. */
+  @volatile var expandedView: Boolean = false
   /** What the open pop-up waits for, as the program status `kind` and message. */
   @volatile var waitingFor: (kind: String, message: String) = ("question", "")
 
@@ -61,7 +67,6 @@ private[ui] final class StatusLine(
     status.setBorder(false)
     // Reserve the footer before writing content; growing it later scrolls the first lines away.
     StatusLine.draw(terminal, status, "")
-  if !plain then screen.frame(screen.writeStyle(s"${Ansi.Esc}[22;0t"))
 
   /** Whether there is a footer to show progress in (otherwise a spinner line shows it). */
   def shown: Boolean = footer.isDefined
@@ -113,6 +118,9 @@ private[ui] final class StatusLine(
       else resting
     if title.isDefined || status != lastStatus then
       title.foreach: name =>
+        if !titlePushed then
+          screen.writeStyle(s"${Ansi.Esc}[22;0t")
+          titlePushed = true
         screen.writeStyle(s"${Ansi.Esc}]0;$name${Ansi.Bel}")
         window.foreach(_.rename(name))
         lastTitle = name
@@ -141,7 +149,7 @@ private[ui] final class StatusLine(
         if resized then
           status.resize(Size.of(width, screen.height))
           footerSize = dimensions
-        val text = screen.fit(Ansi.sanitize(label).replace('\t', ' '), 0)
+        val text = screen.fit(renderedLabel, 0)
         if resized || text != lastFooter then
           screen.flush()
           StatusLine.draw(terminal, status, text)
@@ -154,30 +162,66 @@ private[ui] final class StatusLine(
     lastFooter = ""
     refresh()
 
-  private[ui] def label: String =
+  private def clean(text: String): String = Ansi.sanitize(text).replace('\t', ' ')
+
+  private def contextBadge(useStyle: Boolean): String =
+    contextUsage match
+      case Some((tokens, Some(w))) if tokens > 0 && w > 0 =>
+        val pct = ((tokens * 100L + w / 2) / w).max(0L)
+        val text = s"$pct% ctx"
+        val badge =
+          if !useStyle then text
+          else if pct >= 90 then screen.styled(text, Ansi.Red, Ansi.Bold)
+          else if pct >= 70 then screen.styled(text, Ansi.Yellow)
+          else text
+        s" ${g.dot} $badge"
+      case Some((tokens, None)) if tokens > 0 =>
+        s" ${g.dot} ~${Format.count(tokens)} ctx"
+      case _ => ""
+
+  private def expandedBadge(useStyle: Boolean): String =
+    if !expandedView then ""
+    else
+      val text = if useStyle then screen.styled("expanded", Ansi.Dim) else "expanded"
+      s" ${g.dot} $text"
+
+  private[ui] def label: String = formatLabel(useStyle = false)
+
+  private[ui] def renderedLabel: String = formatLabel(useStyle = true)
+
+  private def formatLabel(useStyle: Boolean): String =
     val elapsed = if busy() then s" ${Format.duration((System.nanoTime() - turnStarted) / 1e9)}" else ""
     val queued = queuedInputs()
     val waiting = if queued > 0 then s" ${g.dot} ${Format.plural(queued, "message")} queued" else ""
     val (processes, monitors) = background
     val live = List(
-      Option.when(processes > 0)(if processes == 1 then "1 process" else s"$processes processes"),
+      Option.when(processes > 0)(Format.plural(processes, "process", "processes")),
       Option.when(monitors > 0)(Format.plural(monitors, "monitor")),
     ).flatten.map(count => s" ${g.dot} $count").mkString
-    if hint.nonEmpty then hint
-    else if draft.nonEmpty then s"Update: ${draft.takeRight((width - 30).max(10))} ${g.dot} Enter to send$waiting"
+    val ctx = contextBadge(useStyle)
+    val exp = expandedBadge(useStyle)
+    if hint.nonEmpty then clean(hint)
+    else if draft.nonEmpty then
+      s"Update: ${TextFiles.takeRightChars(clean(draft), (width - 38).max(10))} ${g.dot} Enter send ${g.dot} Esc clear$waiting"
     else if busy() then
-      val frame = g.spinner(((System.nanoTime() - turnStarted) / 100_000_000L % g.spinner.length).toInt)
-      s"$frame ${operation.take((width / 2).max(20))}$elapsed$waiting ${g.dot} $context$live"
-    else context + live
+      val step = Math.floorMod((System.nanoTime() - turnStarted) / 100_000_000L, g.spinner.length.toLong).toInt
+      val frame = g.spinner(step)
+      s"$frame ${TextFiles.takeChars(clean(operation), (width / 2).max(20))}$elapsed$waiting ${g.dot} ${clean(context)}$live$exp"
+    else s"${clean(context)}$ctx$live$exp"
 
   /** Restore the terminal's title and the tmux window's name, clear the program status and
     * take the footer down; later updates draw nothing. */
   def close(): Unit =
     closed = true
-    window.foreach(_.restore())
-    if !plain then screen.synchronized(screen.writeStyle(s"${Ansi.Esc}[23;0t${Ansi.Esc}]7501;state=clear${Ansi.Bel}"))
-    screen.synchronized(screen.flush())
-    footer.foreach(_.close())
+    window.foreach(_.close())
+    screen.synchronized:
+      if !plain then
+        if titlePushed then
+          screen.writeStyle(s"${Ansi.Esc}[23;0t")
+          titlePushed = false
+        screen.writeStyle(s"${Ansi.Esc}]7501;state=clear${Ansi.Bel}")
+      screen.flush()
+      footer.foreach(_.close())
 
 private[ui] object StatusLine:
   /** What JLine's `Status` needs to draw (its constructor's `supported` check). */
@@ -201,9 +245,9 @@ private[ui] object StatusLine:
 
   /** Draw the one-line footer and flush it. JLine's `Status.update` flushes the text itself
     * but leaves the closing synchronized-update sequence (`ESC[?2026l`) in the buffered
-    * writer, and a terminal honouring mode 2026 (xterm.js/VS Code, iTerm2, kitty, Ghostty,
+    * writer, and a terminal honoring DEC mode 2026 (xterm.js/VS Code, iTerm2, kitty, Ghostty,
     * WezTerm) keeps rendering frozen until something else flushes: each footer repainted
     * from the input-poll clock would stall the whole window for up to a poll interval. */
   private[ui] def draw(terminal: Terminal, status: Status, text: String): Unit =
-    status.update(List(AttributedString(text)).asJava)
+    status.update(List(AttributedString.fromAnsi(text).nn).asJava)
     terminal.writer().flush()

@@ -15,22 +15,32 @@ private[atc] object PathGlob:
         throw IllegalArgumentException(s"bad glob '$glob': ${e.getDescription}")
 
   private def source(glob: String): String =
-    val result = StringBuilder("^")
+    val result = StringBuilder("\\A")
     var index = 0
     var inClass = false
     var braces = 0
     while index < glob.length do
       val char = glob.charAt(index)
       if inClass then
-        if char == ']' then inClass = false
-        result.append(char)
+        char match
+          case ']' =>
+            inClass = false
+            result.append(']')
+          case '[' | '\\' =>
+            result.append('\\').append(char)
+          case _ =>
+            result.append(char)
         index += 1
-      else if glob.startsWith("**/", index) then
-        result.append("(?:.*/)?")
-        index += 3
       else if glob.startsWith("**", index) then
-        result.append(".*")
-        index += 2
+        val atSegmentStart = index == 0 || {
+          val prev = glob.charAt(index - 1)
+          prev == '/' || prev == '{' || prev == ','
+        }
+        while index < glob.length && glob.charAt(index) == '*' do index += 1
+        if atSegmentStart && index < glob.length && glob.charAt(index) == '/' then
+          result.append("(?:.*/)?")
+          index += 1
+        else result.append(".*")
       else
         char match
           case '*' => result.append("[^/]*")
@@ -48,8 +58,12 @@ private[atc] object PathGlob:
             braces -= 1
             result.append(')')
           case ',' if braces > 0 => result.append('|')
-          case other => result.append(Pattern.quote(other.toString))
+          case other => appendLiteral(result, other)
         index += 1
     if inClass || braces > 0 then
       throw IllegalArgumentException(s"bad glob '$glob': unclosed ${if inClass then "[" else "{"}")
-    result.append('$').toString
+    result.append("\\z").toString
+
+  private def appendLiteral(sb: StringBuilder, c: Char): Unit =
+    if "\\.^$|()[]{}*+?".indexOf(c) >= 0 then sb.append('\\')
+    sb.append(c)
