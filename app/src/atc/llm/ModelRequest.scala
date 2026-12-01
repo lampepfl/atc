@@ -71,8 +71,19 @@ private[atc] final class ModelRequest:
       case e: CancelledException => stopped(e)
       case _: InterruptedException =>
         stop(active)
+        try thread.join(250)
+        catch case _: InterruptedException => ()
         Thread.currentThread().interrupt()
         throw CancelledException()
+
+  /** Wait up to `millis` for a previously cancelled worker to finish tearing down before
+    * starting the next round (e.g., mid-turn steering). */
+  def awaitIdle(millis: Long): Unit =
+    val cancelled = synchronized(pending.filter(_.done.isDone).map(_.thread))
+    cancelled.foreach: t =>
+      if t.isAlive then
+        try t.join(millis)
+        catch case _: InterruptedException => Thread.currentThread().interrupt()
 
   /** Something the pending request's `cancelled` predicate observes has changed: evaluate
     * it now, and if it holds wake the caller (which throws `CancelledException`) and stop

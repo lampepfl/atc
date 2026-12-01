@@ -128,6 +128,37 @@ class ChatGPTSuite extends munit.FunSuite:
       assert(requests().isEmpty, "no code, no exchange")
       assertEquals(auth.load(), None)
 
+  test("Login.completion fires on callback and FirstRun.signIn retries after a mistyped pasted URL"):
+    val access = jwt(ujson.Obj("exp" -> expiry))
+    withServer(_ => (200, "application/json", tokenAnswer(access, "refresh-retry"))): (url, _) =>
+      val auth = ChatGPTAuth(tempFile(), url, List(0))
+      var opened = ""
+      val choices = scala.collection.mutable.Queue[Option[String]](Some("Keep waiting"))
+      var attempt = 0
+      val ui = new FirstRun.Ui:
+        def choose(title: String, options: List[String]): Option[String] = choices.dequeue()
+        def askSecret(question: String): Option[String] = None
+        override def askSecretOrWait(
+          question: String,
+          done: java.util.concurrent.CompletableFuture[?],
+        ): Option[String] =
+          attempt += 1
+          if attempt == 1 then Some("http://localhost:1/auth/callback?code=x&state=wrong")
+          else
+            val asked = query(opened)
+            val callback = asked("redirect_uri").replace("localhost", "127.0.0.1")
+            assertEquals(visit(s"$callback?code=good&state=${asked("state")}"), 200)
+            done.get(10, java.util.concurrent.TimeUnit.SECONDS)
+            assert(done.isDone)
+            None
+        def askText(question: String): Option[String] = None
+        def info(text: String): Unit = ()
+        def error(text: String): Unit = ()
+      assert(FirstRun.signIn(ui, auth, u => { opened = u; true }, again = false))
+      assertEquals(attempt, 2)
+      assert(choices.isEmpty)
+      assertEquals(auth.load().map(_.refresh), Some("refresh-retry"))
+
   // ── refreshing ──────────────────────────────────────────────────
 
   private def saved(file: Path, access: String, refresh: String, expiresIn: Long): Unit =
@@ -450,6 +481,32 @@ class ChatGPTSuite extends munit.FunSuite:
           val account = login.paste(s"code=bare-code&state=$state")
           assertEquals(account.map(_.accountId), Right(Some("account-1")))
           assert(Files.exists(file))
+      finally auth.close()
+
+  test("callback server rejects non-GET, foreign Host, and invalid state even after completion"):
+    val access = jwt(ujson.Obj("exp" -> expiry))
+    withServer(_ => (200, "application/json", tokenAnswer(access, "refresh-hardened"))): (url, _) =>
+      val auth = ChatGPTAuth(tempFile(), url, List(0))
+      val client = okhttp3.OkHttpClient()
+      try
+        scala.util.Using.resource(auth.begin()): login =>
+          val asked = query(login.url)
+          val callback = asked("redirect_uri").replace("localhost", "127.0.0.1")
+          val postReq = okhttp3.Request.Builder()
+            .url(s"$callback?code=c&state=${asked("state")}")
+            .post(okhttp3.RequestBody.create("", null))
+            .build()
+          scala.util.Using.resource(client.newCall(postReq).execute())(r => assertEquals(r.code, 405))
+          val badHost = okhttp3.Request.Builder()
+            .url(s"$callback?code=c&state=${asked("state")}")
+            .header("Host", "evil.example")
+            .build()
+          scala.util.Using.resource(client.newCall(badHost).execute())(r => assertEquals(r.code, 403))
+          val okReq = okhttp3.Request.Builder().url(s"$callback?code=c&state=${asked("state")}").build()
+          scala.util.Using.resource(client.newCall(okReq).execute()): r =>
+            assertEquals(r.code, 200)
+            assertEquals(r.header("Cache-Control"), "no-store")
+          assertEquals(visit(s"$callback?code=c&state=wrong"), 400)
       finally auth.close()
 
   extension [A](xs: List[A])

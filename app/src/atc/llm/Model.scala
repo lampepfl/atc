@@ -95,7 +95,11 @@ final case class Completion(
   usage: TokenUsage,
   stopReason: String,
   stop: CompletionStop,
-)
+  /** Single-request context input tokens for calibration when `usage.input` aggregates multiple
+    * internal rounds (such as multi-search or multi-tool CLI turns). `None` uses `usage.input`. */
+  contextInput: Option[Long] = None,
+):
+  def calibrationInput: Long = contextInput.getOrElse(usage.input)
 
 type SystemPrompt = String
 

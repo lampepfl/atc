@@ -47,6 +47,7 @@ final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => ClaudeCli.P
     case Results(results: List[ToolResult])
 
   private var session: Option[Session] = None
+  private var closed = false
 
   /** The window the CLI reported. A new session asks for it until the CLI has answered once. */
   @volatile private var reported: Option[Int] = None
@@ -55,7 +56,13 @@ final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => ClaudeCli.P
     * session has started; a listed model has it from the listing). */
   override def contextWindow: Option[Int] = super.contextWindow.orElse(reported)
 
-  override def close(): Unit = end(synchronized(session))
+  override def close(): Unit =
+    val current = synchronized:
+      closed = true
+      val existing = session
+      session = None
+      existing
+    current.foreach(_.cli.close())
 
   private def end(ending: Option[Session]): Unit =
     val toClose = synchronized:
@@ -71,7 +78,9 @@ final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => ClaudeCli.P
     cancelled: () => Boolean
   ): Completion =
     val setup = Setup(system, tools, effort, webSearch)
-    val continued = synchronized(session.filter(_.setup == setup).flatMap(s => continuation(s, history).map(s -> _)))
+    val continued = synchronized:
+      if closed then throw IllegalStateException("ClaudeCodeModel has been closed")
+      session.filter(_.setup == setup).flatMap(s => continuation(s, history).map(s -> _))
     val (active, input, fresh) = continued match
       case Some((s, in)) => (s, in, false)
       case None =>
@@ -79,7 +88,12 @@ final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => ClaudeCli.P
         end(synchronized(session))
         val started = Session(start(system, tools, thinking = true), setup)
         // Published first, so that `close` or the next session ends it if interrupted below.
-        synchronized { session = Some(started) }
+        val reject = synchronized:
+          if closed then true
+          else { session = Some(started); false }
+        if reject then
+          started.cli.close()
+          throw IllegalStateException("ClaudeCodeModel has been closed")
         (started, Input.Prompt(transcript(history)), true)
     val guard = Providers.CancelGuard(() => end(Some(active)))
     var completed = false
@@ -106,7 +120,7 @@ final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => ClaudeCli.P
     * the results of the calls it waits on, or the next user message after a finished answer. */
   private def continuation(s: Session, history: List[Msg]): Option[Input] =
     val seen = s.seen.length
-    if seen == 0 || history.length <= seen + 1 || !history.startsWith(s.seen) then None
+    if !s.cli.isHealthy || seen == 0 || history.length <= seen + 1 || !history.startsWith(s.seen) then None
     else
       history(seen) match
         case Msg.Assistant(_, _, native) if s.reply.exists(r => replay[Turn](native).contains(r)) =>
@@ -127,17 +141,27 @@ final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => ClaudeCli.P
     var calls = List.newBuilder[ToolCall]
     var totalUsage = TokenUsage()
     var messageUsage = TokenUsage()
+    var lastMessageInput = 0L
     var stop = "end_turn"
     var thought = 0
 
     def commitMessageUsage(): Unit =
+      if messageUsage.input > 0 then lastMessageInput = messageUsage.input
       totalUsage = totalUsage + messageUsage
       messageUsage = TokenUsage()
 
     def done(toolCalls: List[ToolCall], reason: String): Completion =
       commitMessageUsage()
       Debug.log(s"$ref: stop=$reason calls=${toolCalls.size} thinking chars=$thought")
-      Completion(text.toString, toolCalls, native, totalUsage, reason, CompletionStop.fromReason(reason))
+      Completion(
+        text.toString,
+        toolCalls,
+        native,
+        totalUsage,
+        reason,
+        CompletionStop.fromReason(reason),
+        contextInput = Option.when(lastMessageInput > 0)(lastMessageInput),
+      )
 
     @tailrec
     def loop(): Completion =
@@ -151,6 +175,7 @@ final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => ClaudeCli.P
             SdkJson.strField(event, "type") match
               case Some("message_start") =>
                 commitMessageUsage()
+                stop = "end_turn"
                 calls = List.newBuilder[ToolCall]
                 SdkJson.field(event, "message").flatMap(SdkJson.field(_, "usage")).foreach: u =>
                   messageUsage = usageOf(u)
@@ -168,9 +193,9 @@ final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => ClaudeCli.P
               case Some("content_block_delta") =>
                 SdkJson.field(event, "delta").foreach: delta =>
                   SdkJson.strField(delta, "type") match
-                    case Some("text_delta") => SdkJson.strField(delta, "text").foreach(sink.text)
+                    case Some("text_delta") => SdkJson.strField(delta, "text").filter(_.nonEmpty).foreach(sink.text)
                     case Some("thinking_delta") =>
-                      SdkJson.strField(delta, "thinking").foreach: t =>
+                      SdkJson.strField(delta, "thinking").filter(_.nonEmpty).foreach: t =>
                         thought += t.length
                         sink.thinking(t)
                     case _ => ()

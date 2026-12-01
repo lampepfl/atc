@@ -8,7 +8,13 @@ import java.net.{InetAddress, InetSocketAddress}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.{MessageDigest, SecureRandom}
 import java.util.Base64
-import java.util.concurrent.{CompletableFuture, ExecutorService, Executors}
+import java.util.concurrent.{
+  CompletableFuture,
+  ExecutorService,
+  LinkedBlockingQueue,
+  ThreadPoolExecutor,
+  TimeUnit
+}
 import java.util.concurrent.atomic.AtomicLong
 import scala.util.control.NonFatal
 
@@ -34,8 +40,9 @@ private[llm] object AntigravityMcp:
   private val Random = SecureRandom()
   private val CallSeq = AtomicLong()
 
-  /** Connection details of the in-process loopback MCP server. */
-  final case class Endpoint(url: String, token: String)
+  /** Connection details of the in-process loopback MCP server (token redacted in `toString`). */
+  final case class Endpoint(url: String, token: String):
+    override def toString: String = s"Endpoint($url, <redacted>)"
 
   def create(tools: List[ToolSpec], onCall: ToolCall => CompletableFuture[ToolResult]): AntigravityMcp =
     val bytes = new Array[Byte](32)
@@ -45,25 +52,41 @@ private[llm] object AntigravityMcp:
     val toolNames = tools.map(_.name).toSet
     val ipv4Loopback = InetAddress.getByAddress(Array[Byte](127, 0, 0, 1)).nn
     val server = HttpServer.create(InetSocketAddress(ipv4Loopback, 0), 0).nn
-    val executor = Executors.newCachedThreadPool(Threads.daemon("atc-antigravity-mcp")(_)).nn
+    val executor = ThreadPoolExecutor(
+      1,
+      16,
+      60L,
+      TimeUnit.SECONDS,
+      LinkedBlockingQueue[Runnable](64),
+      Threads.daemon("atc-antigravity-mcp")(_),
+    )
+    executor.allowCoreThreadTimeOut(true)
     server.setExecutor(executor)
+    val port = server.getAddress.nn.getPort
+    val expectedHost = s"127.0.0.1:$port"
     server.createContext(
       "/mcp",
-      (exchange: HttpExchange) => handle(exchange, expectedAuth, tools, toolNames, onCall),
+      (exchange: HttpExchange) => handle(exchange, expectedHost, expectedAuth, tools, toolNames, onCall),
     )
-    val port = server.getAddress.nn.getPort
-    new AntigravityMcp(server, executor, Endpoint(s"http://127.0.0.1:$port/mcp", token))
+    new AntigravityMcp(server, executor, Endpoint(s"http://$expectedHost/mcp", token))
 
   private def handle(
     exchange: HttpExchange,
+    expectedHost: String,
     expectedAuth: Array[Byte],
     tools: List[ToolSpec],
     toolNames: Set[String],
     onCall: ToolCall => CompletableFuture[ToolResult],
   ): Unit =
     try
-      val auth = Option(exchange.getRequestHeaders.nn.getFirst("Authorization")).getOrElse("")
-      if !MessageDigest.isEqual(auth.getBytes(UTF_8), expectedAuth) then
+      val headers = exchange.getRequestHeaders.nn
+      val path = Option(exchange.getRequestURI).flatMap(u => Option(u.getPath)).getOrElse("")
+      val host = Option(headers.getFirst("Host")).map(_.trim).getOrElse("")
+      val hasOrigin = Option(headers.getFirst("Origin")).exists(_.nonEmpty)
+      val auth = Option(headers.getFirst("Authorization")).getOrElse("")
+      if path != "/mcp" then respond(exchange, 404, Array.emptyByteArray)
+      else if hasOrigin || host != expectedHost then respond(exchange, 403, Array.emptyByteArray)
+      else if !MessageDigest.isEqual(auth.getBytes(UTF_8), expectedAuth) then
         respond(exchange, 401, Array.emptyByteArray)
       else
         exchange.getRequestMethod.nn match

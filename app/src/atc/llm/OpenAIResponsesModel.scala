@@ -137,6 +137,8 @@ class OpenAIResponsesModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
   ): Completion =
     withWebSearchFallback(tools, sink): sink =>
       val acc = OpenAIResponsesModel.Accumulator()
+      val streamed = StringBuilder()
+      var summaryStreamed = false
       val stream = streamingClient.async().responses().createStreaming(params(system, history, tools))
       ModelRequest.awaitStream(() => stream.close()) {
         stream.subscribe { ev =>
@@ -146,26 +148,45 @@ class OpenAIResponsesModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
             val item = added.item()
             if item.isWebSearchCall then sink.note("web search")
             else if item.isMessage then sink.note("")
-          ev.outputTextDelta().toScala.foreach(d => sink.text(d.delta()))
-          ev.refusalDelta().toScala.foreach(d => sink.text(d.delta()))
-          ev.reasoningTextDelta().toScala.foreach(d => sink.thinking(d.delta()))
-          ev.reasoningSummaryTextDelta().toScala.foreach(d => sink.thinking(d.delta()))
-          ev.reasoningSummaryPartDone().toScala.foreach(_ => sink.thinking("\n\n"))
+          ev.outputTextDelta().toScala.map(_.delta()).filter(_.nonEmpty).foreach: chunk =>
+            streamed.append(chunk)
+            sink.text(chunk)
+          ev.refusalDelta().toScala.map(_.delta()).filter(_.nonEmpty).foreach: chunk =>
+            streamed.append(chunk)
+            sink.text(chunk)
+          ev.reasoningTextDelta().toScala.map(_.delta()).filter(_.nonEmpty).foreach(sink.thinking)
+          ev.reasoningSummaryTextDelta().toScala.map(_.delta()).filter(_.nonEmpty).foreach: chunk =>
+            summaryStreamed = true
+            sink.thinking(chunk)
+          ev.reasoningSummaryPartDone().toScala.foreach: _ =>
+            if summaryStreamed then
+              sink.thinking("\n\n")
+              summaryStreamed = false
           OpenAIResponsesModel.failOn(ev)
         }.onCompleteFuture()
       }
-      val r = acc.response()
-      Debug.log {
-        val kinds = r.output().asScala.map: i =>
-          if i.isMessage then "message"
-          else if i.isFunctionCall then "function_call"
-          else if i.isWebSearchCall then "web_search"
-          else if i.isReasoning then "reasoning"
-          else "other"
-        val incomplete = r.incompleteDetails().toScala.map(_.toString)
-        s"responses status=${r.status().toScala} incomplete=$incomplete items=${kinds.mkString(",")}"
-      }
-      extract(r)
+      val response =
+        try Some(acc.response())
+        catch case _: IllegalStateException => None
+      response match
+        case None =>
+          Completion(streamed.toString, Nil, None, TokenUsage(), "stream_incomplete", CompletionStop.Incomplete)
+        case Some(r) =>
+          Debug.log {
+            val kinds = r.output().asScala.map: i =>
+              if i.isMessage then "message"
+              else if i.isFunctionCall then "function_call"
+              else if i.isWebSearchCall then "web_search"
+              else if i.isReasoning then "reasoning"
+              else "other"
+            val incomplete = r.incompleteDetails().toScala.map(_.toString)
+            s"responses status=${r.status().toScala} incomplete=$incomplete items=${kinds.mkString(",")}"
+          }
+          val extracted = extract(r)
+          if extracted.text.isEmpty && streamed.nonEmpty &&
+            (extracted.stop == CompletionStop.Incomplete || extracted.stop == CompletionStop.Truncated)
+          then extracted.copy(text = streamed.toString)
+          else extracted
 
   private def usageOf(r: Response): TokenUsage =
     r.usage().toScala.fold(TokenUsage()): u =>

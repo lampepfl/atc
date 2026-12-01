@@ -1,22 +1,18 @@
 package atc.llm
 
 import atc.{Debug, Main, Threads}
-import atc.platform.WindowsExecutable
 
 import java.io.{BufferedReader, IOException, InputStream, InputStreamReader, OutputStream}
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{Files, Path}
 import java.util.UUID
 import java.util.concurrent.{
   CompletableFuture,
-  ConcurrentHashMap,
   ExecutionException,
   LinkedBlockingQueue,
   TimeUnit,
   TimeoutException,
 }
 import scala.collection.mutable
-import scala.jdk.CollectionConverters.*
 import scala.util.Using
 import scala.util.control.NonFatal
 
@@ -88,11 +84,25 @@ private[atc] final class ClaudeCli private (process: ClaudeCli.Process, tools: L
   private def exited(): IOException =
     IOException(s"Claude Code exited${process.diagnostics().trim.linesIterator.toList.lastOption.fold("")(": " + _)}")
 
+  def isHealthy: Boolean = synchronized(!ended && !gone)
+
   def close(): Unit =
     ended = true
+    finish()
     process.stop()
     try process.input.close()
     catch case NonFatal(_) => ()
+
+  private def finish(): Unit =
+    val waiting = synchronized:
+      if gone then Nil
+      else
+        gone = true
+        replies.values.toList
+    events.put(Event.Closed)
+    if waiting.nonEmpty then
+      val err = exited()
+      waiting.foreach(_.completeExceptionally(err))
 
   private def request(body: ujson.Obj): ujson.Value =
     val id = UUID.randomUUID().toString
@@ -124,12 +134,7 @@ private[atc] final class ClaudeCli private (process: ClaudeCli.Process, tools: L
           try receive(ujson.read(text))
           catch case NonFatal(e) => Debug.log(s"claude-code: unreadable message ${text.take(200)}: ${Debug.message(e)}")
     catch case NonFatal(e) => if !ended then Debug.log(s"claude-code: reading failed: ${Debug.message(e)}")
-    finally
-      val waiting = synchronized:
-        gone = true
-        replies.values.toList
-      events.put(Event.Closed)
-      waiting.foreach(_.completeExceptionally(exited()))
+    finally finish()
 
   private def receive(message: ujson.Value): Unit =
     SdkJson.strField(message, "type") match
@@ -218,10 +223,6 @@ private[atc] object ClaudeCli:
   val ToolPrefix = s"mcp__${Server}__"
   private val McpVersion = "2025-06-18"
   private val RequestTimeoutSeconds = 60L
-  private val liveDirs = ConcurrentHashMap.newKeySet[Path]().nn
-  private lazy val cleanupHookInstalled: Boolean =
-    Runtime.getRuntime.nn.addShutdownHook(Thread(() => liveDirs.asScala.toList.foreach(cleanupDir)))
-    true
 
   /** A started CLI: its stdin and stdout, how to stop it, and what it wrote to stderr. */
   final class Process(
@@ -242,8 +243,16 @@ private[atc] object ClaudeCli:
   private val Removed = List(
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_MODEL",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
     "CLAUDE_CODE_EFFORT_LEVEL",
     "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_DISABLE_THINKING",
+    "MAX_THINKING_TOKENS",
     "CLAUDECODE",
     "NODE_OPTIONS",
   )
@@ -267,68 +276,16 @@ private[atc] object ClaudeCli:
   /** Start `claude` with `args` in an empty temporary directory, so no project file of the
     * working directory can configure it. */
   def launch(args: List[String]): Process =
-    val _ = cleanupHookInstalled
-    val dir = Files.createTempDirectory("atc-claude-code").nn
-    liveDirs.add(dir)
-    val builder = ProcessBuilder().directory(dir.toFile)
-    val env = builder.environment().nn
-    Removed.foreach(env.remove)
-    Settings.foreach((k, v) => env.put(k, v))
-    val process =
-      // Windows would otherwise search ATC's working directory, the project, before the PATH.
-      try builder.command(WindowsExecutable.resolve("claude" :: args, dir).asJava).nn.start().nn
-      catch
-        case e: IOException =>
-          cleanupDir(dir)
-          throw IOException(
-            "Claude Code (`claude`) is not on the PATH; install it from https://claude.com/claude-code and sign in",
-            e,
-          )
-    process.onExit().nn.thenRun(() => cleanupDir(dir))
-    val errors = StringBuilder()
-    val drain = Threads.daemon("atc-claude-code-stderr"): () =>
-      try
-        Using.resource(BufferedReader(InputStreamReader(process.getErrorStream.nn, UTF_8))): in =>
-          Iterator.continually(in.readLine()).takeWhile(_ != null).foreach: line =>
-            errors.synchronized:
-              errors.append(line.nn).append('\n')
-              if errors.length > 8000 then errors.delete(0, errors.length - 8000)
-      catch case NonFatal(_) => ()
-    drain.start()
-    def stopProcess(): Unit =
-      try process.getOutputStream.nn.close()
-      catch case NonFatal(_) => ()
-      try process.descendants().forEach(h => { h.destroy(); () })
-      catch case NonFatal(_) => ()
-      process.destroy()
-      try
-        if !process.waitFor(200, TimeUnit.MILLISECONDS) then
-          try process.descendants().forEach(h => { h.destroyForcibly(); () })
-          catch case NonFatal(_) => ()
-          process.destroyForcibly()
-      catch case _: InterruptedException => Thread.currentThread().interrupt()
-      ()
-    def readDiagnostics(): String =
-      if !process.isAlive then
-        try drain.join(200)
-        catch case _: InterruptedException => Thread.currentThread().interrupt()
-      errors.synchronized(errors.toString)
-    Process(
-      process.getOutputStream.nn,
-      process.getInputStream.nn,
-      stopProcess,
-      readDiagnostics,
+    val handle = CliProcess.launch(
+      dirPrefix = "atc-claude-code",
+      command = "claude" :: args,
+      removedEnv = Removed,
+      extraEnv = Settings,
+      notFoundMessage =
+        "Claude Code (`claude`) is not on the PATH; install it from https://claude.com/claude-code and sign in",
+      stderrThreadName = "atc-claude-code-stderr",
     )
-
-  private def cleanupDir(dir: Path): Unit =
-    liveDirs.remove(dir)
-    try
-      if Files.exists(dir) then
-        Using.resource(Files.walk(dir)): stream =>
-          stream.iterator().asScala.toList.reverse.foreach: p =>
-            try Files.deleteIfExists(p)
-            catch case NonFatal(_) => ()
-    catch case NonFatal(_) => ()
+    Process(handle.input, handle.output, handle.stop, handle.diagnostics)
 
   private def toolResult(result: ToolResult): ujson.Value =
     ujson.Obj(

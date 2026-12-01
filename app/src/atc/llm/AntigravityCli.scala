@@ -1,15 +1,13 @@
 package atc.llm
 
 import atc.{Debug, Main, Threads}
-import atc.platform.WindowsExecutable
 
 import java.io.{BufferedReader, IOException, InputStream, InputStreamReader, OutputStream}
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{Files, Path}
-import java.util.{Comparator, Locale}
+import java.nio.file.Files
+import java.util.Locale
 import java.util.concurrent.{
   CompletableFuture,
-  ConcurrentHashMap,
   ExecutionException,
   LinkedBlockingQueue,
   TimeUnit,
@@ -17,7 +15,6 @@ import java.util.concurrent.{
 }
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import scala.collection.mutable
-import scala.jdk.CollectionConverters.*
 import scala.util.Using
 import scala.util.control.NonFatal
 
@@ -275,7 +272,8 @@ private[atc] final class AntigravityCli private (
     case "session/request_permission" =>
       val toolName = SdkJson.field(params, "toolCall").flatMap(SdkJson.strField(_, "name")).getOrElse("")
       val options = SdkJson.arrField(params, "options").getOrElse(Nil)
-      val permitted = allowedTools.contains(toolName) || (allowWebSearch && toolName == WebSearchTool)
+      val inTurn = synchronized(promptRequest.isDefined)
+      val permitted = inTurn && (allowedTools.contains(toolName) || (allowWebSearch && toolName == WebSearchTool))
       val chosen =
         if permitted then findOption(options, "allow_once", None)
         else findOption(options, "reject_once", Some("reject"))
@@ -392,69 +390,28 @@ private[atc] object AntigravityCli:
   /** Start `agy` in an isolated temporary directory containing only our custom agent definition,
     * so no files of the user's project can configure or be read by it. */
   def launch(spec: LaunchSpec): Process =
-    val dir = Files.createTempDirectory("atc-antigravity").nn
-    registerDeleteOnExit(dir)
-    val process =
-      try
+    val handle = CliProcess.launch(
+      dirPrefix = "atc-antigravity",
+      command = "agy" :: spec.args,
+      removedEnv = Removed,
+      extraEnv = Map.empty,
+      notFoundMessage =
+        "Antigravity CLI (`agy`) is not on the PATH; install it from https://antigravity.google and sign in",
+      stderrThreadName = "atc-antigravity-stderr",
+      prepareDir = dir =>
         val agentDir = dir.resolve(".agents").nn.resolve("agents").nn.resolve(AgentName).nn
         Files.createDirectories(agentDir)
         Files.writeString(agentDir.resolve("agent.md").nn, agentDefinition(spec.system, spec.webSearch), UTF_8)
-        val builder = ProcessBuilder().directory(dir.toFile)
-        val env = builder.environment().nn
-        Removed.foreach(env.remove)
-        // Windows would otherwise search ATC's working directory, the project, before the PATH.
-        try builder.command(WindowsExecutable.resolve("agy" :: spec.args, dir).asJava).nn.start().nn
-        catch
-          case e: IOException =>
-            throw IOException(
-              "Antigravity CLI (`agy`) is not on the PATH; install it from https://antigravity.google and sign in",
-              e,
-            )
-      catch
-        case NonFatal(e) =>
-          deleteTreeQuietly(dir)
-          throw e
-    process.onExit().nn.thenRun(() => deleteTreeQuietly(dir))
-    val errors = StringBuilder()
-    val drain = Threads.daemon("atc-antigravity-stderr"): () =>
-      try
-        Using.resource(BufferedReader(InputStreamReader(process.getErrorStream.nn, UTF_8))): in =>
-          Iterator.continually(in.readLine()).takeWhile(_ != null).foreach: line =>
-            errors.synchronized:
-              errors.append(line.nn).append('\n')
-              if errors.length > 8000 then errors.delete(0, errors.length - 8000)
-      catch case NonFatal(_) => ()
-    drain.start()
-    def readDiagnostics(): String =
-      if !process.isAlive then
-        try drain.join(200)
-        catch case _: InterruptedException => Thread.currentThread().interrupt()
-      errors.synchronized(errors.toString)
-    Process(
-      process.getOutputStream.nn,
-      process.getInputStream.nn,
-      dir.toAbsolutePath.nn.toString,
-      () => stopProcess(process),
-      readDiagnostics,
+        ()
+      ,
     )
-
-  private def stopProcess(process: java.lang.Process): Unit =
-    try process.getOutputStream.nn.close()
-    catch case NonFatal(_) => ()
-    val children =
-      try Using.resource(process.descendants().nn)(_.iterator().nn.asScala.toList)
-      catch case NonFatal(_) => Nil
-    children.reverse.foreach(_.destroy())
-    process.destroy()
-    if process.isAlive || children.exists(_.isAlive) then
-      Threads.daemon("atc-antigravity-reap"): () =>
-        try
-          val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1000)
-          while (process.isAlive || children.exists(_.isAlive)) && System.nanoTime() < deadline do Thread.sleep(20)
-          children.reverse.filter(_.isAlive).foreach(_.destroyForcibly())
-          if process.isAlive then process.destroyForcibly()
-        catch case NonFatal(_) => ()
-      .start()
+    Process(
+      handle.input,
+      handle.output,
+      handle.directory.toAbsolutePath.nn.toString,
+      handle.stop,
+      handle.diagnostics,
+    )
 
   private[atc] def isAuthError(code: Int, reason: String): Boolean =
     code == -32000 || reason.toLowerCase(Locale.ROOT).contains("authentication required")
@@ -467,23 +424,3 @@ private[atc] object AntigravityCli:
     val cacheRead = count("cachedReadTokens")
     val cacheWrite = count("cachedWriteTokens")
     TokenUsage(count("inputTokens") + cacheRead + cacheWrite, count("outputTokens"), cacheRead)
-
-  private val tempDirs = ConcurrentHashMap.newKeySet[Path]().nn
-  private lazy val cleanupHook: Unit =
-    try Runtime.getRuntime.nn.addShutdownHook(Thread(() => tempDirs.asScala.foreach(deleteTreeQuietly)))
-    catch case _: IllegalStateException => ()
-
-  private def registerDeleteOnExit(dir: Path): Unit =
-    cleanupHook
-    tempDirs.add(dir)
-    ()
-
-  private def deleteTreeQuietly(dir: Path): Unit =
-    tempDirs.remove(dir)
-    try
-      if Files.exists(dir) then
-        Using.resource(Files.walk(dir).nn): walk =>
-          walk.sorted(Comparator.reverseOrder()).nn.forEach: p =>
-            try Files.deleteIfExists(p)
-            catch case NonFatal(_) => ()
-    catch case NonFatal(_) => ()
