@@ -28,9 +28,18 @@ final class CappedRendering(parent: Option[ClassLoader], maxChars: Int) extends 
     Diagnostic(NoExplanation(atc.sandbox.ExecutionResult.trimStackFrames(diag.message)), diag.pos, diag.level)
 
   override def replStringOf(value: Object, prefixLength: Int)(using Context): fansi.Str =
-    val full = super.replStringOf(value, prefixLength)
-    if full.length <= maxChars then full
-    else
-      val text = full.plainText // same length as `full`
-      val kept = atc.TextFiles.takeChars(text, maxChars)
-      fansi.Str(kept + s"… [${text.length - kept.length} more characters not shown; println the value to see all]")
+    // Avoid materializing a huge `fansi.Str` (which allocates a parallel Long array) for large Strings.
+    value match
+      case s: String if s.length > maxChars =>
+        val slice = atc.TextFiles.takeChars(s, (maxChars + 2).min(s.length))
+        val rendered = super.replStringOf(slice, prefixLength).plainText
+        val kept = atc.TextFiles.takeChars(rendered, maxChars)
+        val omitted = (rendered.length - kept.length) + (s.length - slice.length)
+        fansi.Str(kept + s"… [$omitted more characters not shown; println the value to see all]")
+      case _ =>
+        val full = super.replStringOf(value, prefixLength)
+        if full.length <= maxChars then full
+        else
+          val text = full.plainText // same length as `full`
+          val kept = atc.TextFiles.takeChars(text, maxChars)
+          fansi.Str(kept + s"… [${text.length - kept.length} more characters not shown; println the value to see all]")

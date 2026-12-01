@@ -10,6 +10,21 @@ import scala.collection.mutable
 private[sandbox] object CatchArms:
   private inline def isSpace(c: Char): Boolean = c == ' ' || c == '\t' || c == '\n' || c == '\r'
   private val OperatorChars = "!#%&*+-/:<=>?@\\^|~"
+  private[sandbox] inline def isOpChar(c: Char): Boolean = OperatorChars.indexOf(c) >= 0
+  private val TypeSyntaxOps = Set("|", "&", "=>", "=>>", "<:", ">:", "=", "?")
+
+  /** End offset of an identifier or operator type name starting at `from`, or `from` if none. */
+  private[sandbox] def readTypeIdentEnd(code: String, from: Int): Int =
+    if from >= code.length then from
+    else if isIdentStart(code.charAt(from)) then
+      var k = from + 1
+      while k < code.length && isIdentChar(code.charAt(k)) do k += 1
+      k
+    else if isOpChar(code.charAt(from)) then
+      var k = from + 1
+      while k < code.length && isOpChar(code.charAt(k)) do k += 1
+      k
+    else from
 
   /** What [[scan]] found: the character offsets of the offending `case` keywords
     * (`catchAlls` and `extractors`), every typed arm as its offset and the text of each
@@ -271,15 +286,32 @@ private[sandbox] object CatchArms:
     i
 
   private def extractParamNames(inner: String): List[String] =
-    splitTopLevel(inner)
-      .map(seg => seg.trim.stripPrefix("+").stripPrefix("-").trim.takeWhile(isIdentChar))
-      .filter(_.nonEmpty)
+    splitTopLevel(inner).flatMap: seg =>
+      val trimmed = seg.trim
+      val body =
+        if (trimmed.startsWith("+") || trimmed.startsWith("-")) &&
+          trimmed.length > 1 && !isOpChar(trimmed.charAt(1))
+        then trimmed.substring(1).trim
+        else trimmed
+      val end = readTypeIdentEnd(body, 0)
+      Option.when(end > 0)(body.substring(0, end))
+
+  private def matchingParen(code: String, open: Int): Int =
+    var depth = 1
+    var i = open + 1
+    while i < code.length && depth > 0 do
+      code.charAt(i) match
+        case '(' => depth += 1
+        case ')' => depth -= 1
+        case _ => ()
+      i += 1
+    if depth == 0 then i - 1 else -1
 
   /** The names declared anywhere in `code` as a type parameter (including multiline,
-    * nested-bound, and Scala 3 polymorphic lambda `[T] =>` parameters, with variance and
-    * bounds stripped) or as an abstract type member (`type X`, `type X <: Foo`). A concrete
-    * alias (`type X = Foo`) is not one of them: `case _: X` then tests `Foo`, and
-    * `catch-fatal-alias` covers an alias of a fatal type. */
+    * nested-bound, operator-named, clause-interleaved, and Scala 3 polymorphic lambda `[T] =>`
+    * parameters, with variance and bounds stripped) or as an abstract type member (`type X`,
+    * `type X <: Foo`). A concrete alias (`type X = Foo`) is not one of them: `case _: X` then
+    * tests `Foo`, and `catch-fatal-alias` covers an alias of a fatal type. */
   def abstractTypeNames(code: String): Set[String] =
     val names = mutable.Set[String]()
     val len = code.length
@@ -300,23 +332,26 @@ private[sandbox] object CatchArms:
         val word = code.substring(start, i)
         if TypeParamKeywords.contains(word) then
           var k = skipWsIn(code, i)
-          if word == "type" && k < len && isIdentStart(code.charAt(k)) then
-            val nameStart = k
-            while k < len && isIdentChar(code.charAt(k)) do k += 1
-            val typeName = code.substring(nameStart, k)
-            k = skipWsIn(code, k)
-            if k < len && code.charAt(k) == '[' then
-              val close = matchingBracket(code, k)
-              if close > k then
-                names ++= extractParamNames(code.substring(k + 1, close))
-                k = skipWsIn(code, close + 1)
-            // Concrete alias if followed by `=` (and not `=>`).
-            val isAlias = k < len && code.charAt(k) == '=' && (k + 1 >= len || code.charAt(k + 1) != '>')
-            if !isAlias then names += typeName
+          if word == "type" && k < len then
+            val nameEnd = readTypeIdentEnd(code, k)
+            if nameEnd > k then
+              val typeName = code.substring(k, nameEnd)
+              k = skipWsIn(code, nameEnd)
+              if k < len && code.charAt(k) == '[' then
+                val close = matchingBracket(code, k)
+                if close > k then
+                  names ++= extractParamNames(code.substring(k + 1, close))
+                  k = skipWsIn(code, close + 1)
+              // Concrete alias if followed by `=` (and not `=>`).
+              val isAlias = k < len && code.charAt(k) == '=' && (k + 1 >= len || code.charAt(k + 1) != '>')
+              if !isAlias then names += typeName
           else
-            // Scan ahead on the declaration header up to `=`, `{`, `:`, `extends`, or `(`
-            // to find any type-parameter bracket list (e.g. `def f[A <: List[Int], T](...)`).
-            var scan = k
+            // Skip an operator declaration name right after `def` (e.g. `def +:[T]`, `def ==[T]`).
+            var scan =
+              if word == "def" && k < len && isOpChar(code.charAt(k)) then readTypeIdentEnd(code, k)
+              else k
+            // Scan ahead on the declaration header up to `=`, `{`, `:`, `extends`, or `;`,
+            // skipping balanced `(...)` clauses so interleaved `[T]` clauses are captured too.
             var scanning = true
             while scan < len && scanning do
               val ch = code.charAt(scan)
@@ -326,12 +361,14 @@ private[sandbox] object CatchArms:
                   names ++= extractParamNames(code.substring(scan + 1, close))
                   scan = close + 1
                 else scanning = false
-              else if ch == '(' || ch == '{' || ch == '=' || ch == ':' || ch == ';' then scanning = false
+              else if ch == '(' then
+                val close = matchingParen(code, scan)
+                if close > scan then scan = close + 1 else scanning = false
+              else if ch == '{' || ch == '=' || ch == ':' || ch == ';' then scanning = false
               else if ch == '\n' then
-                // A type parameter list for a declaration may start on the next line only if
-                // indented directly with `[`; otherwise stop at the line break.
+                // A type/value parameter clause may continue on the next line if indented with `[` or `(`.
                 val next = skipWsIn(code, scan + 1)
-                if next < len && code.charAt(next) == '[' then scan = next
+                if next < len && (code.charAt(next) == '[' || code.charAt(next) == '(') then scan = next
                 else scanning = false
               else if isIdentStart(ch) && keywordAt(code, scan, "extends") then scanning = false
               else scan += 1
@@ -340,8 +377,9 @@ private[sandbox] object CatchArms:
 
   /** The top-level type names of a type ascription (excluding type arguments inside `[...]`
     * and qualifier prefixes before `.`), which is what a `case _: T` arm tests at run time.
-    * Final segments of dotted paths (`a.X`, `java.lang.Throwable`) are kept so both qualified
-    * fatal types and path-dependent abstract types are detected. */
+    * Final segments of dotted paths (`a.X`, `java.lang.Throwable`) and operator type names
+    * (`!!`) are kept so qualified fatal types, operator aliases, and path-dependent abstract
+    * types are detected. */
   def topLevelTypeNames(ascription: String): Set[String] =
     val names = mutable.Set[String]()
     var depth = 0
@@ -360,5 +398,12 @@ private[sandbox] object CatchArms:
         val after = skipWsIn(ascription, i)
         val isQualifier = after < ascription.length && ascription.charAt(after) == '.'
         if depth == 0 && !isQualifier then names += ascription.substring(start, i).nn
+      else if isOpChar(c) then
+        val start = i
+        while i < ascription.length && isOpChar(ascription.charAt(i)) do i += 1
+        val op = ascription.substring(start, i).nn
+        val after = skipWsIn(ascription, i)
+        val isQualifier = after < ascription.length && ascription.charAt(after) == '.'
+        if depth == 0 && !isQualifier && !TypeSyntaxOps.contains(op) then names += op
       else i += 1
     names.toSet

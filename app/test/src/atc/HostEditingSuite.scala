@@ -165,3 +165,21 @@ class HostEditingSuite extends munit.FunSuite:
     intercept[SecurityException](env.host.replaceExact("secrets/key.txt", "PRIVATE_VALUE", "changed"))
     env.host.writeClassified("secrets/key.txt", env.host.classify("OTHER_PRIVATE_VALUE"))
     assertEquals(env.fileChanges.size, 1)
+
+  test("read-modify-write edits refuse read-only files up front before pattern or range checks"):
+    val env = TestEnv(mkRules =
+      root =>
+        List(FileRule(PathPattern(".", root), Some(Access.Read), None))
+    )
+    env.file("ro.txt", "alpha\nbeta\n")
+    import env.given
+    val edits = List[() => Any](
+      () => env.host.sed("ro.txt", "no-such-match", "x"),
+      () => env.host.replaceExact("ro.txt", "no-such-text", "x"),
+      () => env.host.replaceLines("ro.txt", 99, 100, "x"),
+      () => env.host.insertLines("ro.txt", 99, "x"),
+    )
+    for edit <- edits do
+      val err = intercept[SecurityException](edit())
+      assert(err.getMessage.nn.contains("Access denied"), err.getMessage)
+      assert(err.getMessage.nn.contains("Access.Write"), err.getMessage)

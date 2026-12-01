@@ -108,8 +108,8 @@ final class Host(
 object Host:
   /** How many tasks `parallel` runs at once. */
   val MaxParallel: Int = 8
-  /** How long an interrupted `parallel` waits for its tasks to end. */
-  val ParallelStopGraceMs: Long = 2000L
+  /** How long an interrupted `parallel` waits for its tasks to end (kept under ReplSession's stop grace). */
+  val ParallelStopGraceMs: Long = 1000L
   /** `cat(path)` shows at most this many lines, then says how to see the rest. */
   val CatMaxLines: Int = 400
   /** `cat` cuts a line beyond this many characters (minified files) with a marker. */

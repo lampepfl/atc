@@ -175,6 +175,7 @@ private[host] trait HostFiles:
     * is refused: `read` shows its other bytes as U+FFFD, and writing that text back would
     * replace them on lines the edit never touched. */
   private def editable(entry: FileEntry, operation: String): (String, String) =
+    impl(entry).requireWritable(operation)
     val decoder = StandardCharsets.UTF_8.newDecoder().nn
       .onMalformedInput(CodingErrorAction.REPORT).nn.onUnmappableCharacter(CodingErrorAction.REPORT).nn
     val text =

@@ -319,3 +319,17 @@ class SandboxSuite extends munit.FunSuite, ReplAssertions:
     for attack <- attacks do
       val r = assertFails(run(attack), "catch-type-param")
       assert(!r.output.contains("SWALLOWED"), r.output)
+
+  test("scala.runtime.coverage is hidden from the sandbox classloader"):
+    assert(!Sandbox.isShared("scala.runtime.coverage.Invoker"))
+    intercept[ClassNotFoundException](Sandbox.newLoader().loadClass("scala.runtime.coverage.Invoker"))
+
+  test("an abstract type defined in an earlier REPL snippet cannot be caught in a later one"):
+    val session = env.newSession()
+    try
+      assertOk(session.run("trait Holder { type E }"))
+      assertFails(
+        session.run("val h: Holder = new Holder { type E = RuntimeException }\ntry println(1) catch case _: h.E => ()"),
+        "catch-type-param",
+      )
+    finally session.close()

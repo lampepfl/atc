@@ -36,7 +36,7 @@ object Sandbox:
   private val sharedPrefixes = List("scala.", "atc.lib.")
 
   /** Compiler-internal packages that live under `scala.` in the app loader. */
-  private val hiddenPrefixes = List("scala.quoted.runtime.impl.", "scala.tools.")
+  private val hiddenPrefixes = List("scala.quoted.runtime.impl.", "scala.tools.", "scala.runtime.coverage.")
 
   def isShared(name: String): Boolean =
     sharedPrefixes.exists(name.startsWith) && !hiddenPrefixes.exists(name.startsWith)

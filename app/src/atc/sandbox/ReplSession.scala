@@ -313,6 +313,10 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
   def run(code: String, texts: Map[String, String], cancelled: () => Boolean): ExecutionResult =
     host.withTexts(texts)(run(code, cancelled))
 
+  /** Abstract type member names declared in prior rounds of this session, so a later
+    * snippet cannot catch a path-dependent abstract type (`case _: h.X =>`). */
+  @volatile private var sessionAbstractTypes: Set[String] = Set.empty
+
   /** [[run]] for a caller with a stop flag of its own, `cancelled`: raised before this call,
     * when an `interrupt()` it caused may already have been cleared, it keeps the code from
     * running. */
@@ -323,14 +327,18 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
       // Cleared before validation, so that a stop arriving while the code is checked or parsed
       // still prevents it from running; one that arrived earlier shows in `cancelled`.
       stopRequested = false
-      if cancelled() then stopRequested = true
+      if cancelled() || closed then stopRequested = true
       // The validator's scan and the parser run here, on the caller's thread, and both recurse
       // with the nesting of the code. Code nested thousands deep must fail like any other
       // code the compiler cannot take, not end the program with a stack overflow.
       val parsed =
         try
-          CodeValidator.validate(code, config.safeMode) match
-            case Nil => Right(ParseResult(code.stripTrailing() + "\n")(using state))
+          CodeValidator.validate(code, config.safeMode, sessionAbstractTypes) match
+            case Nil =>
+              val stripped = CodeValidator.stripLiteralsAndComments(code).replace('`', ' ')
+              val declared = CatchArms.abstractTypeNames(stripped)
+              if declared.nonEmpty then sessionAbstractTypes ++= declared
+              Right(ParseResult(code.stripTrailing() + "\n")(using state))
             case violations => Left(ExecutionResult.failed(CodeValidator.formatErrors(violations)))
         catch case _: StackOverflowError => Left(ExecutionResult.failed(TooDeeplyNestedMessage))
       parsed.fold(identity, runParsed)
@@ -353,6 +361,7 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
   /** `started` is released once the output stream is ours (or we gave up waiting for it). */
   private def evaluate(res: ParseResult, started: CountDownLatch): Evaluated =
     var newState = state
+    var threw = false
     val (output, thrown) = withOutputCapture(onEnter = started.countDown()) {
       // An interrupt may have landed while we waited for the output lock. `run`
       // cleared `stopRequested` at the top, so it is true only if `interrupt()`
@@ -361,7 +370,7 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
       // a previous evaluation may have left is cleared before the check, so that
       // an interrupt between the two still finds its flag raised.
       driver.setStopFlag(false)
-      if stopRequested then driver.setStopFlag(true)
+      if stopRequested || closed then driver.setStopFlag(true)
       else
         // The preamble's `object api` can be initialized lazily on the first agent
         // line, long after `init`. Re-select the owning host inside the global
@@ -370,6 +379,7 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
         host.repl = this // a monitor this code adds runs code of this REPL
         driver.resetEvaluationThrew()
         newState = driver.runParseResult(res)(using state)
+        threw = driver.evaluationThrew
     }
     // What escapes the driver may be the agent's own exception, thrown by a `toString` the
     // REPL called to show a value. Its message is agent code and is read here, on the
@@ -377,7 +387,7 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
     val problem = thrown.map: e =>
       try Option(e.getMessage).filter(_.nonEmpty).getOrElse(e.toString)
       catch case NonFatal(_) => e.getClass.getName.nn
-    Evaluated(newState, output, problem, driver.evaluationThrew)
+    Evaluated(newState, output, problem, threw)
 
   /** Take over the new state and turn the evaluation into the agent-visible result. */
   private def adopt(res: ParseResult, evaluated: Evaluated): ExecutionResult =

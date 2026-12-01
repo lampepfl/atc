@@ -654,3 +654,16 @@ class CodeValidatorSuite extends munit.FunSuite:
     assertRejected("export java.lang.{Throwable as Fatal}", "import-fatal-alias")
     assertRejected("import atc.commands.Commands", "atc-host")
     assertRejected("import atc.platform.Platform", "atc-host")
+
+  test(
+    "reject bare runtime imports, multiline import blocks, operator fatal aliases, structural catches, and SIP-47 type params"
+  ):
+    assertRejected("import runtime.*", "scala-runtime")
+    assertRejected("import runtime.{coverage}", "scala-runtime")
+    assertRejected("import runtime as rt", "scala-runtime")
+    assertRejected("import scala.{\n  runtime as rt\n}", "scala-runtime")
+    assertRejected("import scala.util.control.{\n  Exception\n}", "catch-helper")
+    assertRejected("type !! = Throwable\ntry f() catch case _: !! => ()", "catch-fatal-alias")
+    assertRejected("type F[A] = A match\n  case _ => Throwable", "catch-fatal-alias")
+    assertRejected("try f() catch case _: {} => ()", "catch-fatal")
+    assertRejected("def g()[T](b: => Unit) = try b catch case _: T => ()", "catch-type-param")

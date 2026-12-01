@@ -59,6 +59,10 @@ private[host] trait HostMonitors:
 
   private[host] def monitorCount: Int = monitorsById.synchronized(monitorsById.size)
 
+  /** Live monitor IDs (`m1`, `m2`, ...), for `/monitors stop` Tab completion. */
+  private[atc] def runningMonitorIds: List[String] = monitorsById.synchronized:
+    monitorsById.keys.map(id => s"m$id").toList
+
   def stopMonitor(id: Int)(using UserIO): Unit =
     val (monitor, added) = monitorsById.synchronized((monitorsById.get(id), id >= 1 && id <= nextMonitorId))
     monitor match
