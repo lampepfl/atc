@@ -377,25 +377,25 @@ trait Interface:
 
   // ── This reference ──────────────────────────────────────────────
 
-  /** Print the whole documentation of `name` in this reference: a method with
+  /** Return the whole documentation of `name` in this reference: a method with
    *  all its overloads, a type with its members, or one type's member
    *  (`help("Process.read")`). An unknown name lists similar ones. */
-  def help(name: String)(using UserIO^): Unit
+  def help(name: String): String
 
   // ── Skills ──────────────────────────────────────────────────────
 
   /** Load the full Markdown instructions of an available skill by name (as listed
    *  in `Available skills` in the system prompt). Throws `IllegalArgumentException`
    *  when no model-visible skill has that name. */
-  def readSkill(name: String)(using UserIO): String
+  def readSkill(name: String): String
 
   /** List companion resource files (relative paths) bundled inside a folder-based
    *  skill directory (empty for flat single-file skills). */
-  def skillFiles(name: String)(using UserIO): List[String]
+  def skillFiles(name: String): List[String]
 
   /** Read a companion resource file (such as `references/guide.md`) bundled inside
    *  an available skill directory, without needing file-system access to `.atc`. */
-  def readSkillFile(name: String, path: String)(using UserIO): String
+  def readSkillFile(name: String, path: String): String
 
   // ── Texts of this call ──────────────────────────────────────────
 

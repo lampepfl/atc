@@ -99,8 +99,8 @@ object Prompts:
     val referenceNote =
       if compactReference then
         "Most doc comments below are truncated to their first sentence (`…` marks a cut). Before first using a\n" +
-          "truncated helper whose grammar, limits, or failure modes matter, print its whole documentation with\n" +
-          "`help(\"name\")` rather than guessing; one snippet can inspect several names."
+          "truncated helper whose grammar, limits, or failure modes matter, read its whole documentation with\n" +
+          "`help(\"name\")` (e.g. `println(help(\"name\"))`) rather than guessing; one snippet can inspect several names."
       else
         "Every helper is documented below with its grammar and failure modes: read its doc comment before the\n" +
           "first use rather than guessing."

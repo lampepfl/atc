@@ -169,8 +169,7 @@ class SkillsSuite extends munit.FunSuite:
     )
     assert(!prompt.contains("\"deploy\""), prompt)
 
-    // Host readSkill / skillFiles / readSkillFile work for model-invocable skills and hide opt-out skills.
-    import env.given
+    // Host readSkill / skillFiles / readSkillFile are capability-free and hide opt-out skills.
     assertEquals(env.host.readSkill("review"), "Check capture safety and explicit nulls.")
     assertEquals(env.host.readSkill("/REVIEW"), "Check capture safety and explicit nulls.")
     assertEquals(env.host.skillFiles("review"), List("references/checklist.md"))
@@ -182,7 +181,7 @@ class SkillsSuite extends munit.FunSuite:
     assert(hiddenErr.getMessage.nn.contains("Available skills: review"), hiddenErr.getMessage)
     assert(!hiddenErr.getMessage.nn.contains("Available skills: deploy"), hiddenErr.getMessage)
 
-  test("sandboxed ReadOnly REPL can call readSkill, skillFiles, and readSkillFile without .atc filesystem access"):
+  test("sandboxed ReadOnly REPL can call readSkill, skillFiles, and readSkillFile without capabilities or .atc access"):
     val globalDir = TestEnv.tempDir("atc-skill-repl-g")
     val projectRoot = TestEnv.tempDir("atc-skill-repl-p")
     val skillDir = Files.createDirectories(projectRoot.resolve(".atc/skills/style")).nn
@@ -198,10 +197,12 @@ class SkillsSuite extends munit.FunSuite:
     val session = env.newSession(mode = atc.perms.Mode.ReadOnly)
     try
       val ok = session.run("""
-        val body = readSkill("style")
-        val files = skillFiles("style")
-        val ref = readSkillFile("style", files.head)
-        println(s"$body | $ref")
+        def loadGuide(): String =
+          val body = readSkill("style")
+          val files = skillFiles("style")
+          val ref = readSkillFile("style", files.head)
+          s"$body | $ref"
+        println(loadGuide())
       """)
       assert(ok.success, ok.render)
       assert(ok.output.contains("Use 120 columns. | Rule A: explicit nulls"), ok.output)

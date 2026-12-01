@@ -1,6 +1,5 @@
 package atc.host
 
-import atc.lib.UserIO
 import atc.skills.Skill
 
 import java.util.Locale
@@ -20,11 +19,11 @@ private[host] trait HostSkills:
           s"Unknown skill '$name'. Available skills: ${available.map(_.name).mkString(", ")}."
         )
 
-  def readSkill(name: String)(using UserIO): String =
+  def readSkill(name: String): String =
     resolveSkill(name).template
 
-  def skillFiles(name: String)(using UserIO): List[String] =
+  def skillFiles(name: String): List[String] =
     resolveSkill(name).resourceFiles
 
-  def readSkillFile(name: String, path: String)(using UserIO): String =
+  def readSkillFile(name: String, path: String): String =
     resolveSkill(name).readResource(path)

@@ -302,7 +302,7 @@ its first sentence, marking a cut with `…`, and drops code examples, method bo
 annotations and imports; `full` sends the source whole. A doc comment with a `@keepWhole`
 line stays whole in the compact form, for the few APIs where a guess causes a security slip or
 broken code (`Classified`, `exec`, `parallel`, `addMonitor`); neither form shows the marker. `help(name)`
-prints the whole documentation of a method with its overloads, of a type with its members, or
+returns the whole documentation of a method with its overloads, of a type with its members, or
 of `Type.member`, and suggests names for an unknown one. On the current source the compact
 form is about two thirds of the full one.
 
