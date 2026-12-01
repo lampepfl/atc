@@ -11,12 +11,13 @@ import scala.collection.mutable
 import scala.util.control.NonFatal
 
 /** Whether the user trusts what a project's configuration adds beyond its own files: the
-  * commands and hosts its `.atc/config.json` pre-approves, the classified model it names, the
-  * provider web search it turns on and the bindings of its `.atc/keys.properties`. A cloned
-  * repository can ship both files, so [[Config.load]] leaves these out until the user has
-  * trusted them. Trust is a fingerprint of exactly these grants, kept per project in
-  * `trusted-projects.json` beside the global config, so a change to them (a `git pull`, say) is
-  * put to the user again and other edits are not. */
+  * commands, hosts, and child environment override pre-approvals its `.atc/config.json`
+  * defines, the classified model it names, the provider web search it turns on and the
+  * bindings of its `.atc/keys.properties`. A cloned repository can ship both files, so
+  * [[Config.load]] leaves these out until the user has trusted them. Trust is a fingerprint
+  * of exactly these grants, kept per project in `trusted-projects.json` beside the global
+  * config, so a change to them (a `git pull`, say) is put to the user again and other edits
+  * are not. */
 object ProjectTrust:
   val StoreFile = "trusted-projects.json"
 
@@ -32,9 +33,10 @@ object ProjectTrust:
       * `provider/alias (model id)`: the name is the repository's to choose, and "local-vault"
       * may be a remote model. Empty when the name is one of the user's own models. */
     classifiedAs: List[String] = Nil,
+    environment: List[atc.perms.EnvironmentRule] = Nil,
   ):
     def isEmpty: Boolean =
-      commands.isEmpty && hosts.isEmpty && classifiedModel.isEmpty && keys.isEmpty && !webSearch
+      commands.isEmpty && hosts.isEmpty && classifiedModel.isEmpty && keys.isEmpty && !webSearch && environment.isEmpty
 
     /** What the user is asked to trust, one row per kind, with every entry. */
     def describe: List[String] =
@@ -42,6 +44,9 @@ object ProjectTrust:
       List(
         Option.when(commands.nonEmpty)(s"pre-approves the commands ${commands.mkString(", ")}"),
         Option.when(hosts.nonEmpty)(s"allows the hosts ${hosts.mkString(", ")}"),
+        Option.when(environment.nonEmpty)(
+          s"pre-approves child environment overrides: ${atc.perms.EnvironmentRule.describe(environment)}"
+        ),
         classifiedModel.map(model => s"sends classified data to the model $model$defined"),
         Option.when(keys.nonEmpty)(s"binds the keys ${keys.mkString(", ")} in .atc/keys.properties"),
         Option.when(webSearch)("turns on the provider's web search, which the allowed hosts do not limit"),
@@ -105,7 +110,7 @@ object ProjectTrust:
     for entry <- webSearchEntries(json) do entry.remove("webSearch")
     layer.copy(json = json, config = ConfigLayer.settings(json, layer.path.fold("")(_.toString)))
 
-  private val Removed = Set("commands", "hosts", "classifiedModel")
+  private val Removed = Set("commands", "hosts", "classifiedModel", "env")
 
   /** The top-level object and the model entries of `json` that turn web search on. */
   private def webSearchEntries(json: ujson.Obj): List[mutable.Map[String, ujson.Value]] =
@@ -176,6 +181,14 @@ object ProjectTrust:
     // The entries of the alias, without the providers' on and off switches.
     val classifiedAs = definedParts.toList.flatMap(_._2.sortBy(_._1)).map: (name, entry) =>
       entry.objOpt.flatMap(_.get("name")).flatMap(_.strOpt).fold(name)(id => s"$name (model id $id)")
+    val environment =
+      json.value.get("env").flatMap(_.objOpt).toList.flatMap(_.toList.sortBy(_._1)).flatMap: (name, value) =>
+        try Some(atc.perms.EnvironmentRule.parse(name, value))
+        catch
+          case _: IllegalArgumentException => None
+    // Include env pre-approvals only when present so fingerprints recorded without them remain stable.
+    if environment.nonEmpty then
+      granted("env") = ujson.Obj.from(environment.map(rule => rule.name -> ujson.Arr.from(rule.values.distinct.sorted)))
     val digest = MessageDigest.getInstance("SHA-256").nn.digest(ujson.write(granted).getBytes(UTF_8))
     Grants(
       commands,
@@ -185,6 +198,7 @@ object ProjectTrust:
       webSearch,
       HexFormat.of().nn.formatHex(digest),
       classifiedAs,
+      environment,
     )
 
   private def key(root: Path): String = PlatformPath.portable(PlatformPath.canonical(root))

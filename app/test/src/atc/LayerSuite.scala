@@ -634,6 +634,57 @@ class LayerSuite extends munit.FunSuite:
     assertEquals(ProjectTrust.pending(w.cwd, atcDir), None)
     assertEquals(Config.load(w.cwd, None, w.globalPath).settings.commands, List("make test"))
 
+  test("project env pre-approvals require trust while denyEnv applies immediately without prompting"):
+    val w = World(project = """{"env":{"APP_*":"debug"},"denyEnv":["LOCKED"]}""")
+    val store = w.globalPath.getParent.nn
+    val path = Config.projectPath(w.cwd)
+    val pending = ProjectTrust.pending(w.cwd, store).get
+    assertEquals(pending.grants.describe, List("""pre-approves child environment overrides: APP_* ("debug")"""))
+    assert(!pending.grants.isEmpty)
+    val untrusted = Config.load(w.cwd, None, w.globalPath)
+    assertEquals(untrusted.environmentRules, Nil)
+    assertEquals(untrusted.settings.denyEnv, List("LOCKED"))
+    ProjectTrust.trust(pending, store)
+    val trusted = Config.load(w.cwd, None, w.globalPath)
+    assertEquals(trusted.environmentRules.map(_.name), List("APP_*"))
+    assertEquals(trusted.settings.denyEnv, List("LOCKED"))
+    val summary = Policy(
+      Nil,
+      Nil,
+      Nil,
+      _ => Decision.Deny,
+      environmentRules = trusted.environmentRules,
+      denyEnv = trusted.settings.denyEnv,
+    ).configSummary
+    assert(summary.contains("""Env:      APP_* ("debug")"""), summary)
+    assert(summary.contains("  always refused: LOCKED"), summary)
+    // Equivalent single-element array spelling keeps the same fingerprint.
+    Files.writeString(path, """{"env":{"APP_*":["debug"]},"denyEnv":["LOCKED"]}""")
+    assertEquals(ProjectTrust.pending(w.cwd, store), None)
+    // Changing a pre-approved value prompts again.
+    Files.writeString(path, """{"env":{"APP_*":"info"},"denyEnv":["LOCKED"]}""")
+    assert(ProjectTrust.pending(w.cwd, store).exists(_.changed))
+    // A project config with only denyEnv grants nothing and requires no trust.
+    Files.writeString(path, """{"denyEnv":["LOCKED"]}""")
+    assertEquals(ProjectTrust.pending(w.cwd, store), None)
+    assertEquals(Config.load(w.cwd, None, w.globalPath).settings.denyEnv, List("LOCKED"))
+    // Raw malformed env JSON does not crash ProjectTrust.pending.
+    Files.writeString(path, """{"env":"bad"}""")
+    assertEquals(ProjectTrust.pending(w.cwd, store), None)
+
+  test("env pre-approvals and denyEnv accumulate across global, project, and explicit layers"):
+    val w = World(
+      global = """{"env":{"GLOBAL_*":"./*"},"denyEnv":["LD_*"]}""",
+      project = """{"env":{"PROJ_*":"1"},"denyEnv":["SECRET_*"]}""",
+      explicit = """{"env":{"EXTRA":"ok"},"denyEnv":["EXTRA_LOCKED"]}""",
+    )
+    val cfg = w.configuration
+    assertEquals(cfg.environmentRules.map(_.name), List("GLOBAL_*", "PROJ_*", "EXTRA"))
+    assertEquals(cfg.settings.denyEnv, List("LD_*", "EXTRA_LOCKED", "SECRET_*"))
+    // `granting` excludes the project layer's env grants and denials.
+    assertEquals(cfg.granting.environmentRules.map(_.name), List("GLOBAL_*", "EXTRA"))
+    assertEquals(cfg.granting.settings.denyEnv, List("LD_*", "EXTRA_LOCKED"))
+
   test("writing the starter config trusts it, unless the project already waited for trust"):
     def withKeys(binding: String): World =
       val w = World(global = "")
@@ -643,6 +694,12 @@ class LayerSuite extends munit.FunSuite:
     val fresh = World(global = "")
     assertEquals(ProjectTrust.initProject(fresh.cwd, fresh.globalPath.getParent.nn).size, 2)
     assertEquals(ProjectTrust.pending(fresh.cwd, fresh.globalPath.getParent.nn), None)
+    val bundled = Config.load(fresh.cwd, None, fresh.globalPath.resolveSibling("missing.json").nn, bundledGlobal = true)
+    for name <- List("LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "PATH", "GIT_CONFIG_COUNT") do
+      assert(
+        bundled.settings.denyEnv.exists(atc.perms.EnvironmentRule.matchesName(name, _)),
+        s"bundled global config must deny $name overrides",
+      )
     // a repository that ships only key bindings is a project whose bindings the user has not seen
     val shipped = withKeys("ATC_TEST_BINDING=from-the-repo")
     val shippedStore = shipped.globalPath.getParent.nn

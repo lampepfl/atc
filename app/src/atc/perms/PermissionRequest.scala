@@ -79,13 +79,21 @@ final case class FileRequest(path: Path, access: Access, current: Perm, reason: 
   protected def fields: List[(String, String)] =
     List("path" -> PlatformPath.portable(path), "current" -> current.describe)
 
-final case class ExecRequest(commands: List[String], reason: String) extends PermissionRequest:
+final case class ExecRequest(
+  commands: List[String],
+  reason: String,
+  environment: List[String] = Nil,
+  stages: List[String] = Nil
+) extends PermissionRequest:
   def title: String = "Run commands"
   protected def fields: List[(String, String)] =
-    commands.zipWithIndex.map((command, index) => s"command ${index + 1}" -> command) ++
+    (if stages.isEmpty then commands else stages).zipWithIndex.map((command, index) =>
+      s"command ${index + 1}" -> command
+    ) ++
+      (environment ++ commands.flatMap(GlobMatcher.leadingAssignment)).distinct.map("env override" -> _) ++
       Option.when(commands.exists(_.contains('*')))("note" ->
         "* matches any arguments; for an interpreter, any code") ++
-      Option.when(commands.exists(GlobMatcher.startsWithAssignment))(
+      Option.when(environment.nonEmpty || commands.exists(GlobMatcher.startsWithAssignment))(
         "note" ->
           "NAME=value sets a variable for the command; PATH, LD_PRELOAD or GIT_CONFIG_* can make it run other code"
       )

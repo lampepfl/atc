@@ -207,6 +207,14 @@ final case class Config(
   denyCommands: List[String] = Nil,
   /** Host patterns that are always refused, like `denyCommands` for `hosts`. */
   denyHosts: List[String] = Nil,
+  /** Child-process environment override patterns pre-approved across commands,
+    * keyed by variable-name glob (`*` wildcard). Each value is a single value-glob
+    * string or a non-empty array of value-glob strings. Matching overrides still
+    * require permission for the command itself, and `denyEnv` always wins. */
+  env: Map[String, ujson.Value] = Map.empty,
+  /** Environment variable name patterns (`*` wildcard) whose overrides are always
+    * refused, regardless of `env`, `commands`, or interactive prompts. */
+  denyEnv: List[String] = Nil,
   /** Hide paths ignored by `.gitignore` (and `.git` itself) from directory
     * listings and searches; default true. Reading such a path by name still
     * works. This only keeps build output and dependencies out of the way. */

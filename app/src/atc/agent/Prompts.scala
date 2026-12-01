@@ -143,6 +143,8 @@ object Prompts:
        |   and REPLs) when permitted. Print `exitCode` and both `stdout` and `stderr` (build tools often write to
        |   stderr, and `ProcessResult.toString` displays lengths only). Commands run with the user's OS privileges
        |   and network; `commands` patterns govern command execution while `hosts` governs only `http*` calls.
+       |   Pass child environment overrides via `ExecOptions(env = ...)`, not `NAME=value command`, and pass the
+       |   same map to `requestExec(commands, reason, env = ...)`.
        |5. Report output explicitly with `println`. Because the REPL also echoes top-level `val`s and the trailing
        |   expression, end snippets with `println` or `()` rather than a large value already printed.
        |6. Request missing permissions narrowly. When an operation throws `SecurityException: Access denied ...`,
@@ -151,9 +153,9 @@ object Prompts:
        |   later calls need their own `request*` block), whereas *Allow for this session* persists. Never repeat a
        |   denied request unchanged or in a loop; if the user supplies revision feedback, issue a narrower request
        |   excluding what they rejected, or ask a focused question if the intended scope is unclear.
-       |7. Respect final configuration denials. Refusals from `denyCommands`, `denyHosts`, classification rules, or
-       |   `locked` file rules cannot be widened by `request*`. Do not look for alternate paths or APIs to achieve
-       |   the same effect; state what blocks the operation and stop.
+       |7. Respect final configuration denials. Refusals from `denyCommands`, `denyHosts`, `denyEnv`, classification
+       |   rules, or `locked` file rules cannot be widened by `request*`. Do not look for alternate paths or APIs to
+       |   achieve the same effect; state what blocks the operation and stop.
        |8. Diagnose compiler errors before retrying. Missing capabilities excluded by the active mode require the user
        |   to switch modes; do not work around them. Fixable errors (wrong arguments, missing imports, ambiguous
        |   givens, capture annotations) can be corrected and retried. Never repeat an unchanged failing snippet.

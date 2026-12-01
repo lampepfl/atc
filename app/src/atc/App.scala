@@ -44,7 +44,9 @@ final class App(args: Cli.Args, val tui: Tui):
       config.hosts,
       App.permissionPrompter(args, request => withClockPaused(tui.askPermission(request))),
       config.denyCommands,
-      config.denyHosts
+      config.denyHosts,
+      configuration.environmentRules,
+      config.denyEnv,
     )
   policy.mode = args.mode.orElse(config.mode.map(Mode.parse)).getOrElse(Mode.Full)
   models.useMode(policy.mode)

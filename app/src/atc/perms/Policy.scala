@@ -95,6 +95,8 @@ final class Policy(
   prompter: PermissionPrompter,
   denyCommands: List[String] = Nil,
   denyHosts: List[String] = Nil,
+  private[atc] val environmentRules: List[EnvironmentRule] = Nil,
+  denyEnv: List[String] = Nil,
 ):
   private val base = Scope(ScopeId.Base, None)
   private val scopes = TrieMap[ScopeId, Scope](ScopeId.Base -> base)
@@ -225,22 +227,68 @@ final class Policy(
       (!assigning || GlobMatcher.startsWithAssignment(p)) && GlobMatcher.permitsCommand(commandLine, p)
     )
 
-  def requestExec(parentId: ScopeId, requested: List[String], reason: String): ScopeId =
+  /** The `denyEnv` pattern refusing overrides of `variable`, if any. */
+  def envDenied(variable: String): Option[String] =
+    denyEnv.find(EnvironmentRule.matchesName(variable, _))
+
+  /** Whether `variable=value` is pre-approved by configured `env` rules (and not refused by `denyEnv`). */
+  def envPreapproved(variable: String, value: String): Boolean =
+    envDenied(variable).isEmpty && environmentRules.exists(rule => rule.matches(variable) && rule.allows(value))
+
+  /** Refuse any pattern in `requested` that collides with `denyCommands` (in either direction). */
+  private[atc] def refuseDeniedCommands(requested: List[String]): Unit =
+    refuseDenied("command", normalized(requested), denyCommands, GlobMatcher.matchesCommand)
+
+  def requestExec(
+    parentId: ScopeId,
+    requested: List[String],
+    reason: String,
+    environment: List[String] = Nil,
+    stages: List[String] = Nil
+  ): ScopeId =
     val commands = normalized(requested)
     val parent = scope(parentId)
     if !mode.allowsExec then
       throw SecurityException(s"Access denied: the sandbox is in ${mode.label} mode; commands cannot be run")
+    refuseDeniedEnv(commands)
     refuseDenied("command", commands, denyCommands, GlobMatcher.matchesCommand)
     // A pattern counts as held when its own spelling is permitted, which does not make
     // it a subset: `./run.sh` is held under `*.sh` yet would also permit `./run.sh -x`.
     // The scope therefore holds only the patterns the user approved.
     val missing = commands.filterNot(permits(commandPatterns(parent), _))
     if missing.nonEmpty then
-      decide(ExecRequest(missing, reason), s"commands ${missing.mkString(", ")}") {
+      val shownEnv =
+        if environment.isEmpty then Nil
+        else
+          val missingAssignments = missing.flatMap(GlobMatcher.leadingAssignment).toSet
+          environment.filter(missingAssignments.contains)
+      val shownStages =
+        if stages.isEmpty then Nil
+        else
+          val missingSet = missing.toSet
+          stages.filter: stage =>
+            missingSet.contains(stage) || shownEnv.exists(assignment => missingSet.contains(s"$assignment $stage"))
+      decide(ExecRequest(missing, reason, shownEnv, shownStages), s"commands ${missing.mkString(", ")}") {
         base.synchronized:
           base.commands = (base.commands ++ missing).distinct
       }
     openScope(parent, commands = missing)
+
+  /** Refuse a `requestExec` whose leading `NAME=` pattern collides with `denyEnv`. */
+  private def refuseDeniedEnv(requested: List[String]): Unit =
+    val hits =
+      for
+        pattern <- requested
+        name <- GlobMatcher.leadingAssignmentName(pattern).toList
+        denied <- denyEnv
+        if EnvironmentRule.matchesName(name, denied) || EnvironmentRule.matchesName(denied, name)
+      yield s"'$pattern' (denyEnv pattern '$denied')"
+    if hits.nonEmpty then
+      throw SecurityException(
+        s"Access denied by the configuration: the command ${if hits.size == 1 then "pattern" else "patterns"} " +
+          s"${hits.distinct.mkString(", ")} may not be granted, so the user is not asked. " +
+          "Do not retry: report this to the user instead."
+      )
 
   // ── network ───────────────────────────────────────────────────────
 
@@ -411,6 +459,12 @@ final class Policy(
     if denyCommands.nonEmpty then lines += s"  always refused: ${denyCommands.mkString(", ")}"
     lines += s"Hosts:    ${listOf(baseHosts)}${session(base.hosts)}"
     if denyHosts.nonEmpty then lines += s"  always refused: ${denyHosts.mkString(", ")}"
+    if environmentRules.nonEmpty || denyEnv.nonEmpty then
+      val envText =
+        if environmentRules.isEmpty then "(none)"
+        else PermissionRequest.visible(EnvironmentRule.describe(environmentRules))
+      lines += s"Env:      $envText"
+      if denyEnv.nonEmpty then lines += s"  always refused: ${denyEnv.map(PermissionRequest.visible).mkString(", ")}"
     lines.result().mkString("\n")
 
 object Policy:

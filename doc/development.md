@@ -833,13 +833,13 @@ wherever they match.
 |---|---|
 | Providers | Merge by provider name; model entries merge by alias, replacing a repeated alias. A project layer may set only `models` of a provider a granting layer defines, and turn it off with `enabled: false` |
 | Model selection, instructions, other ordinary settings | Later layer wins |
-| Commands, hosts | Concatenate across layers |
+| Commands, hosts, env | Additive across active layers |
 | File rules | Retain each rule and its layer base |
-| Deny commands, deny hosts | Accumulate across layers |
+| Deny commands, deny hosts, deny env | Accumulate across layers |
 | Mode and numeric limits | Granting layers set values; project layers may only tighten them |
 | Safe mode, gitignore visibility | Project layers may enable, but cannot disable, an enabled restriction |
 
-A project layer's `commands`, `hosts` and `classifiedModel`, a `webSearch: true` at its top
+A project layer's `commands`, `hosts`, `env` and `classifiedModel`, a `webSearch: true` at its top
 level or on a model entry, and its `keys.properties` reach beyond its own files, and a cloned
 repository can ship them. Provider web search is an outbound channel that `hosts` and
 `denyHosts` do not govern. `ProjectTrust` records a SHA-256 fingerprint of exactly these per
@@ -1064,9 +1064,14 @@ but not `git statusx`). Its working directory and redirected files still need fi
 ([Host operations](#host-operations)), but a pre-approved command runs with the user's
 privileges and its own file access is *not* subject to the file rules.
 
-A command run inside `withEnv` is checked by itself and then once per variable, as
-`NAME=value command` with the value rendered like an argument; allow and deny rules apply to
-every one of these lines. One variable at a time keeps a `*` from reaching over a second
+A command run with `ExecOptions(env = ...)` or inside `withEnv` is checked by itself and then once
+per variable, as `NAME=value command` with the value rendered like an argument; `denyEnv` refuses
+matching variable names unconditionally (the global template ships a default list including `LD_*`,
+`DYLD_*`, `PATH`, `BASH_ENV`, `GIT_CONFIG*`, `JAVA_TOOL_OPTIONS`, `NODE_OPTIONS`, and `PYTHONPATH`),
+and `denyCommands` applies to every `NAME=value command` line including ones pre-approved by `env`.
+Variables matching an `env` pre-approval rule need no extra `NAME=value command` grant; unmatched
+ones require permission for `NAME=value command` (either via `requestExec(commands, reason, env = ...)`
+or `commands`). One variable at a time keeps a `*` from reaching over a second
 assignment (`GIT_TRACE=* git *` must not cover `LD_PRELOAD=…`), and requiring the bare command
 keeps a grant of `NAME=value` alone, a word prefix of every such line, from permitting any
 command. An allow pattern that begins with `NAME=` matches in two parts, the assignment and
@@ -1075,13 +1080,14 @@ not permit `PATH="x npm y" make`. A deny pattern matches the whole line, so `FOO
 refuses `FOO=1 curl x`. Only an allow pattern that itself begins with `NAME=` permits such a
 line, so `*` or `*.sh` permits commands but no variable; deny patterns match either way. So
 `"RUST_LOG=*"` permits any value of that variable on commands permitted anyway, and
-`"denyCommands": ["LD_PRELOAD=*"]` refuses that variable everywhere. A program word of
-the form `NAME=…` is refused, which keeps these lines distinct from command lines. On Windows
-the name in such a line ignores case and the command after it is normalized like a bare one.
+`"denyCommands": ["LD_PRELOAD=*"]` or `"denyEnv": ["LD_PRELOAD"]` refuses that variable everywhere.
+A program word of the form `NAME=…` is refused, which keeps these lines distinct from command lines.
+On Windows the name in such a line (and in `env` / `denyEnv` rules) ignores case and the command
+after it is normalized like a bare one.
 
 `hosts` are glob patterns on host names; only `http`/`https` URLs are accepted and redirects
-are not followed. `denyCommands` and `denyHosts` use the same syntax: a deny rule overrides
-every allow rule, including a session grant, an open `request*` scope, and `--approve-all`.
+are not followed. `denyCommands`, `denyHosts`, and `denyEnv` override every allow rule,
+including a session grant, an open `request*` scope, and `--approve-all`.
 The template's shell denials are bare names: `"bash"` blocks both `bash` and `bash -c ...`,
 but not an explicit `/bin/bash`, a wrapper, or a renamed interpreter; no finite deny list
 can classify every program that might execute code. Where program lookup ignores case, on

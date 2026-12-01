@@ -206,7 +206,7 @@ private[atc] object CommandLine:
         case end if end > 0 && isVariableName(program.substring(0, end)) =>
           throw IllegalArgumentException(
             s"exec runs no shell: the variable assignment '$program' in \"$line\" is not supported; " +
-              s"set it with withEnv(Map(\"${program.substring(0, end)}\" -> ...)) { exec(...) }"
+              s"pass ExecOptions(env = Map(\"${program.substring(0, end)}\" -> ...)) instead"
           )
         case _ => ()
       stages += Stage(arguments.toList, mergeErr)

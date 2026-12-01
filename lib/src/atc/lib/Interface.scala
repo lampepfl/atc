@@ -237,11 +237,13 @@ case class HttpResponse(status: Int, body: String)
 object HttpResponse
 
 /** Options for `exec`: the directory to run in (default: the working directory),
- *  the wall-clock limit (default 10 minutes; raise it for longer builds), and text to
+ *  the wall-clock limit (default 10 minutes; raise it for longer builds), text to
  *  feed to the command's standard input (stdin is closed either way, so a command
- *  that reads it gets EOF instead of hanging). */
+ *  that reads it gets EOF instead of hanging), and child-only environment variable
+ *  overrides (`env`, added on top of any enclosing `withEnv`). */
 @assumeSafe
-case class ExecOptions(workingDir: String = ".", timeoutMs: Long = 600_000L, stdin: String = "")
+case class ExecOptions(workingDir: String = ".", timeoutMs: Long = 600_000L, stdin: String = "",
+                       env: Map[String, String] = Map.empty)
 @assumeSafe
 object ExecOptions
 
@@ -549,6 +551,12 @@ trait Interface:
    *  ambient full `FileSystem^`. */
   def requestExec[T](commands: Iterable[String])(op: Exec^ ?=> T)(using UserIO^, Exec^): T
   def requestExec[T](commands: Iterable[String], reason: String)(op: Exec^ ?=> T)(using UserIO^, Exec^): T
+  /** Request commands with the same `env` map you will pass in `ExecOptions` (merged
+   *  over any enclosing `withEnv`); this does not set the variables itself. Overrides
+   *  pre-approved by `env` config need no prompt, `denyEnv` overrides are refused, and
+   *  unapproved values containing a literal `*` must be pre-approved in `env` config. */
+  def requestExec[T](commands: Iterable[String], reason: String, env: Map[String, String])
+                    (op: Exec^ ?=> T)(using UserIO^, Exec^): T
 
   /** Set environment variables for the commands run inside `op`: every `exec`,
    *  `execOutput` and `spawn` there, and each stage of a pipeline, starts with
@@ -557,26 +565,27 @@ trait Interface:
    *  back. A nested block adds to the outer one and wins on a shared name. Names
    *  are letters, digits and `_`, not starting with a digit.
    *
-   *  A command needs its own permission and, for each variable, one for
-   *  `NAME=value command`: running `cargo test` with `RUST_LOG=debug` needs
-   *  `cargo test` and `RUST_LOG=debug cargo test` (`RUST_LOG=* cargo *` permits any
-   *  value). A refusal names the patterns to request. A process spawned here keeps
-   *  its variables and outlives the block, but its handle cannot leave the block:
-   *  find it again with `runningProcesses`.
+   *  A command needs its own permission and, for each variable not pre-approved by `env` config
+   *  (and not refused by `denyEnv`), one for `NAME=value command`: running `cargo test` with
+   *  `RUST_LOG=debug` needs `cargo test` and `RUST_LOG=debug cargo test` (`RUST_LOG=* cargo *`
+   *  permits any value). A refusal names the patterns to request. `withEnv` reuses the caller's
+   *  `ex` permission scope rather than opening a new one, so a process spawned here keeps its
+   *  variables, outlives the block, and can be returned as `Process^{ex}` (while still remaining
+   *  confined to any enclosing `requestExec` block).
    *
    *  {{{
    *  withEnv(Map("RUST_LOG" -> "debug")) {
-   *    requestExec(Set("cargo test", "RUST_LOG=debug cargo test"), "debug logs") {
+   *    requestExec(Set("cargo test"), "debug logs", env = Map("RUST_LOG" -> "debug")) {
    *      println(exec("cargo test").stderr)
    *    }
    *  }
    *  }}} */
-  def withEnv[T](vars: Map[String, String])(op: Exec^ ?=> T)(using Exec^): T
+  def withEnv[T](vars: Map[String, String])(using ex: Exec^)(op: Exec^{ex} ?=> T): T
 
   /** Run a command without a general shell. A one-line `command` honors quotes
    *  and supports pipelines with `|`, input `<`, output `>` / `>>`, and `2>&1`.
    *  `&&`, `;`, `||`, `&`, `$(...)`, globs and `$VAR` are not interpreted; run
-   *  separate steps in Scala. A leading `NAME=value` is refused: use `withEnv`.
+   *  separate steps in Scala. A leading `NAME=value` is refused: use `ExecOptions(env = Map(...))`.
    *  With an explicit `args` sequence, `command` must be one program and every
    *  argument is passed verbatim.
    *
