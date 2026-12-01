@@ -568,9 +568,10 @@ trait Interface:
    *  A command needs its own permission and, for each variable not pre-approved by `env` config
    *  (and not refused by `denyEnv`), one for `NAME=value command`: running `cargo test` with
    *  `RUST_LOG=debug` needs `cargo test` and `RUST_LOG=debug cargo test` (`RUST_LOG=* cargo *`
-   *  permits any value). A refusal names the patterns to request. A process spawned here keeps
-   *  its variables and outlives the block, but its handle cannot leave the block:
-   *  find it again with `runningProcesses`.
+   *  permits any value). A refusal names the patterns to request. `withEnv` reuses the caller's
+   *  `ex` permission scope rather than opening a new one, so a process spawned here keeps its
+   *  variables, outlives the block, and can be returned as `Process^{ex}` (while still remaining
+   *  confined to any enclosing `requestExec` block).
    *
    *  {{{
    *  withEnv(Map("RUST_LOG" -> "debug")) {
@@ -579,7 +580,7 @@ trait Interface:
    *    }
    *  }
    *  }}} */
-  def withEnv[T](vars: Map[String, String])(op: Exec^ ?=> T)(using Exec^): T
+  def withEnv[T](vars: Map[String, String])(using ex: Exec^)(op: Exec^{ex} ?=> T): T
 
   /** Run a command without a general shell. A one-line `command` honors quotes
    *  and supports pipelines with `|`, input `<`, output `>` / `>>`, and `2>&1`.

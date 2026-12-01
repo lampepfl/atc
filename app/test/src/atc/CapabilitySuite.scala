@@ -359,6 +359,12 @@ class CapabilitySuite extends munit.FunSuite, ReplAssertions:
       assertOk(
         run(s"""addMonitor("process", $later) { () => val p: Process^{ex} = spawn($echo); send => send(p.read()) }""")
       )
+      env.host.stopMonitors()
+      assertOk(
+        run(
+          s"""withEnv(Map("APP_MODE" -> "debug")) { addMonitor("env", $later) { () => send => send(execOutput($echo)) } }"""
+        )
+      )
       assertOk(run("""val kept: UserIO^ = user"""))
       val rejected = List(
         s"""addMonitor("print", $later) { () => send => println("x") }""",
@@ -369,6 +375,7 @@ class CapabilitySuite extends munit.FunSuite, ReplAssertions:
         s"""addMonitor("chat", $later) { () => send => send(chat("x")) }""",
         s"""addMonitor("request", $later) { () => send => requestExec(List($echo)) { () } }""",
         s"""requestExec(List($echo)) { addMonitor("scoped exec", $later) { () => send => send(execOutput($echo)) } }""",
+        s"""requestExec(List($echo)) { withEnv(Map("APP_MODE" -> "debug")) { addMonitor("scoped env", $later) { () => send => send(execOutput($echo)) } } }""",
         s"""requestExec(List($echo)) {
            |  val e: Exec^ = summon[Exec^]
            |  addMonitor("kept exec", $later) { () => send => send(execOutput($echo)(using e, fs)) }

@@ -60,7 +60,7 @@ private[host] trait HostProcesses:
 
   /** The block's capability keeps its parent's scope: it grants nothing, since every
     * command it runs is authorized with its variables at use (`authorizeCommands`). */
-  def withEnv[T](vars: Map[String, String])(op: Exec ?=> T)(using parent: Exec): T =
+  def withEnv[T](vars: Map[String, String])(using parent: Exec)(op: Exec ?=> T): T =
     validateVariables(vars, "withEnv")
     op(using ExecImpl(scopeOf(parent), withVariables(envOf(parent), vars)))
 

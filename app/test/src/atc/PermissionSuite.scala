@@ -987,19 +987,23 @@ class PermissionSuite extends munit.FunSuite:
       assert(r.success, r.render)
       assert(env.agentOut.toString.contains("from-repl"), env.agentOut.toString)
 
-  test("REPL: a process spawned in withEnv is found again with runningProcesses"):
+  test("REPL: a process spawned in withEnv can return as Process^{ex} and stays confined to requestExec"):
     val cat = fixture("cat")
     withSession(commands = List(ProcessFixture.pattern("cat"), "GREETING=*")): (env, s) =>
-      // The handle carries the block's capability, so it cannot leave the block.
-      val escaped = s.run(s"""val leaked = withEnv(Map("GREETING" -> "hi")) { spawn(${ujson.write(cat)}) }""")
-      assert(!escaped.success, escaped.render)
-      val found = s.run(
-        s"""withEnv(Map("GREETING" -> "hi")) { spawn(${ujson.write(cat)}); () }
-           |val p: Process^{ex} = runningProcesses.last
+      // `withEnv` reuses `ex`'s scope (`Exec^{ex}`), so the spawned handle can return out of `withEnv`.
+      val returned = s.run(
+        s"""val p: Process^{ex} = withEnv(Map("GREETING" -> "hi")) { spawn(${ujson.write(cat)}) }
            |p.sendLine("back"); println(p.readUntil("back\\n", 5000).trim); p.kill()""".stripMargin
       )
-      assert(found.success, found.render)
-      assert(found.output.contains("back"), found.output)
+      assert(returned.success, returned.render)
+      assert(returned.output.contains("back"), returned.output)
+      // Inside `requestExec`, `withEnv` inherits that block's fresh `Exec^`, so handles still cannot escape it.
+      val leaked = s.run(
+        s"""val escaped = requestExec(Set(${ujson.write(ProcessFixture.pattern("cat"))})) {
+           |  withEnv(Map("GREETING" -> "hi")) { spawn(${ujson.write(cat)}) }
+           |}""".stripMargin
+      )
+      assert(!leaked.success, leaked.render)
       env.host.killProcesses()
 
   test("REPL: a rejected command inside a granted scope still throws at runtime"):
