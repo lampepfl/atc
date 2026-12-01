@@ -36,6 +36,28 @@ class TuiSuite extends munit.FunSuite:
       System.setOut(savedOut)
       System.setErr(savedErr)
 
+  test("diffLine styles additions green and removals red, preserves plain markers, and escapes controls"):
+    val spans = List(
+      Tui.DiffSpan.Plain("unchanged, "),
+      Tui.DiffSpan.Added("added\u001b[31m\u202e\nnext"),
+      Tui.DiffSpan.Plain(", "),
+      Tui.DiffSpan.Removed("removed"),
+    )
+    val colored = Tui.formatDiffLine(spans, (text, code) => Ansi.styled(text, code))
+    assertEquals(
+      colored,
+      s"    unchanged, ${Ansi.styled("+ added\\u001b[31m\\u202e\\nnext", Ansi.Green)}, ${Ansi.styled("- removed", Ansi.Red)}",
+    )
+    val out = ByteArrayOutputStream()
+    val tui = scripted(out, out)
+    try
+      tui.diffLine(spans)
+      assertEquals(
+        out.toString(StandardCharsets.UTF_8),
+        "    unchanged, + added\\u001b[31m\\u202e\\nnext, - removed\n",
+      )
+    finally tui.close()
+
   test("a scripted run writes the model's answer to standard output and the rest to standard error"):
     val (answer, rest) = (ByteArrayOutputStream(), ByteArrayOutputStream())
     val tui = scripted(answer, rest)

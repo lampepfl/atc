@@ -260,6 +260,11 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
   /** A plain line supplied by the application. Config values, policy summaries
     * and paths may be repository-controlled, so terminal controls never pass. */
   def println(s: String = ""): Unit = renderedLine(Ansi.sanitize(s))
+  /** Print an indented line whose added and removed spans are colored green and red;
+    * their `+ ` / `- ` prefixes stay visible on terminals without color. */
+  def diffLine(spans: List[Tui.DiffSpan]): Unit =
+    renderedLine(Tui.formatDiffLine(spans, (text, code) => styled(text, code)))
+
   def info(s: String): Unit = renderedLine(styled(Ansi.sanitize(s), Dim))
   /** One dim line of context, set apart from what came before. */
   def preview(s: String): Unit = frame:
@@ -765,6 +770,21 @@ object Tui:
   private[ui] def glyphs(encoding: Charset | Null, forceAscii: Boolean): Glyphs =
     if !forceAscii && Option(encoding).exists(_.name.nn.toUpperCase(Locale.ROOT).contains("UTF")) then Glyphs.unicode
     else Glyphs.ascii
+
+  /** One span of an inline diff line: unchanged text, an addition (`+ `), or a removal (`- `). */
+  enum DiffSpan(val text: String):
+    case Plain(value: String) extends DiffSpan(value)
+    case Added(value: String) extends DiffSpan("+ " + value)
+    case Removed(value: String) extends DiffSpan("- " + value)
+
+  private[ui] def formatDiffLine(spans: List[DiffSpan], style: (String, Int) => String): String =
+    val line = spans.map: span =>
+      val text = PermissionRequest.visible(span.text)
+      span match
+        case _: DiffSpan.Added => style(text, Green)
+        case _: DiffSpan.Removed => style(text, Red)
+        case _: DiffSpan.Plain => text
+    "    " + line.mkString
 
   /** What a turn cost, for the summary line `endTurn` prints. */
   final case class TurnStats(
