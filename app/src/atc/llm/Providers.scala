@@ -61,6 +61,35 @@ private[atc] object Providers:
 
   private val WebSearchMarkers = List("web_search", "web search", "websearch", "web-search")
 
+  /** Ends a CLI session when a cancelled request closes it before it finished. */
+  private[llm] final class CancelGuard(onCancel: () => Unit) extends AutoCloseable:
+    @volatile var finished = false
+    def close(): Unit = if !finished then onCancel()
+
+  /** The first message of a new CLI session: the request itself, or the history as a transcript
+    * followed by the latest user message. */
+  private[atc] def transcript(history: List[Msg]): String = history match
+    case List(message) => message.userText.getOrElse(formatTranscript(history))
+    case _ => formatTranscript(history)
+
+  private def formatTranscript(history: List[Msg]): String =
+    val latest = history.lastOption.flatMap(_.userText)
+    val earlier = if latest.isDefined then history.init else history
+    val entries = earlier.flatMap:
+      case Msg.User(text) => List(s"[user]\n$text")
+      case Msg.Continuation(text) => List(s"[user]\n$text")
+      case Msg.Assistant(text, calls, _) =>
+        Option.when(text.nonEmpty)(s"[assistant]\n$text").toList ++
+          calls.map(c => s"[tool call ${c.name}, id ${c.id}]\n${c.arguments}")
+      case Msg.ToolResults(results) =>
+        results.map(r => s"[tool result, id ${r.callId}${if r.isError then ", error" else ""}]\n${r.output}")
+    val ending = latest.fold("Continue from where the transcript ends.")(text => s"[user, the latest message]\n$text")
+    (TranscriptIntro :: (entries :+ ending)).mkString("\n\n")
+
+  private val TranscriptIntro =
+    "This conversation continues from an earlier session, whose transcript follows. The tool calls in it " +
+      "have run and their results are shown; do not run them again."
+
   /** Lazy, thread-safe holder for a provider client or HTTP pool that is created
     * on first use and released idempotently on [[close]]. */
   private[llm] final class LazyClient[A](open: () => A, shutdown: A => Unit) extends AutoCloseable:

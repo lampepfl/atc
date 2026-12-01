@@ -29,7 +29,8 @@ final case class ModelConfig(
     * its provider's `api` knows. `[]`: the model takes no effort setting. */
   efforts: Option[List[String]] = None,
   /** Anthropic: adaptive thinking (default on); `false` disables it. Claude Code:
-    * `false` runs the CLI with `--thinking=disabled`. OpenAI-compatible vendors with a
+    * `false` runs the CLI with `--thinking=disabled`. Antigravity: `false` selects
+    * the model's lowest thinking level. OpenAI-compatible vendors with a
     * `thinking: {"type": ...}` switch (DeepSeek, GLM, Kimi, MiniMax): sends
     * `enabled`/`disabled`; leave it unset for OpenAI itself, which rejects the parameter. */
   thinking: Option[Boolean] = None,
@@ -66,8 +67,9 @@ object ModelConfig:
   * OpenAI-compatible server such as Ollama, vLLM, LM Studio via `url`),
   * `openai-responses` (the Responses API), `chatgpt` (the models of a ChatGPT
   * plan, signed in through the browser instead of a key), `claude-code` (the
-  * models of a Claude plan, through the user's signed-in Claude Code CLI), or
-  * `echo` (the key-less test model). */
+  * models of a Claude plan, through the user's signed-in Claude Code CLI),
+  * `antigravity` (the models of an Antigravity plan, through the user's
+  * signed-in Antigravity CLI), or `echo` (the key-less test model). */
 final case class ProviderConfig(
   /** Optional only so a later layer can add models to a provider an earlier
     * one defined; every provider needs an `api` once the layers are combined. */
@@ -142,6 +144,8 @@ object ProviderConfig:
     "chat" -> "openai",
     "chatgpt" -> "chatgpt",
     "claude-code" -> "claude-code",
+    "antigravity" -> "antigravity",
+    "agy" -> "antigravity",
     "echo" -> "echo",
   )
 
