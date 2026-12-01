@@ -5,6 +5,7 @@ import atc.llm.{ChatModel, Msg, TokenUsage}
 
 import java.util.concurrent.atomic.AtomicLong
 import scala.annotation.tailrec
+import scala.util.control.NonFatal
 
 /** Predicts the next user input on one background worker using the agent model.
   * A generation counter discards stale results. Repeated starts replace the
@@ -80,7 +81,7 @@ final class InputPredictor(
         try InputPredictor.predict(job.model, job.history, spent)
         catch
           case _: InterruptedException => None
-          case e: Exception =>
+          case NonFatal(e) =>
             Debug.log(s"input prediction failed: $e")
             Debug.trace(e)
             None
@@ -90,7 +91,7 @@ final class InputPredictor(
       if generation.get == job.generation then
         try show(guess)
         catch
-          case e: Exception =>
+          case NonFatal(e) =>
             Debug.log(s"displaying input prediction failed: $e")
             Debug.trace(e)
 
@@ -138,6 +139,8 @@ object InputPredictor:
     if t.length <= MessageChars then t
     else TextFiles.takeChars(t, MessageChars / 2) + " […] " + TextFiles.takeRightChars(t, MessageChars / 2)
 
+  private val Spaces = " +".r
+
   /** The first non-empty line, unquoted and capped; empty answers and no-prediction markers are hidden. */
   def clean(answer: String): Option[String] =
     answer.linesIterator.map(safeLine).find(_.nonEmpty).map { line =>
@@ -148,16 +151,16 @@ object InputPredictor:
         if unprefixed.length >= 2 && "\"'`".contains(unprefixed.head) && unprefixed.last == unprefixed.head
         then unprefixed.drop(1).dropRight(1).trim
         else unprefixed
-      unquoted.take(MaxChars).trim
+      TextFiles.takeChars(unquoted, MaxChars).trim
     }.filter(text => text.nonEmpty && !text.equalsIgnoreCase(NoPrediction))
 
   /** Prediction text can be inserted into the terminal input buffer. Reduce it
     * to visible single-line text: whitespace becomes a space, terminal controls
-    * and Unicode formatting controls (including bidi overrides) are removed. */
+    * and Unicode formatting controls (including bidi overrides and tag code points) are removed. */
   private def safeLine(line: String): String =
-    line.iterator
-      .map(c => if Character.isWhitespace(c) || Character.isSpaceChar(c) then ' ' else c)
-      .filterNot(c => Character.isISOControl(c) || Character.getType(c) == Character.FORMAT)
-      .mkString
-      .replaceAll(" +", " ")
-      .trim
+    val out = new java.lang.StringBuilder(line.length)
+    line.codePoints().forEach: cp =>
+      if Character.isWhitespace(cp) || Character.isSpaceChar(cp) then out.append(' ')
+      else if !Character.isISOControl(cp) && Character.getType(cp) != Character.FORMAT then out.appendCodePoint(cp)
+      ()
+    Spaces.replaceAllIn(out.toString, " ").trim

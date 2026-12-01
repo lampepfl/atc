@@ -4,20 +4,21 @@ import atc.ui.Ansi
 
 import java.nio.file.{AccessDeniedException, DirectoryNotEmptyException, FileAlreadyExistsException}
 import java.nio.file.{FileSystemException, NoSuchFileException, NotDirectoryException}
+import scala.util.Using
 
 /** `ATC_DEBUG=1`: stack traces and terminal/stream diagnostics on stderr. */
 object Debug:
   /** Include nested transport failures without requiring a full stack trace. */
   def describe(error: Throwable): String =
-    causes(error).map(c => c.getClass.getSimpleName + Option(c.getMessage).filter(_.nonEmpty).fold("")(": " + _))
+    causes(error).map(c => c.getClass.getSimpleName.nn + Option(c.getMessage).filter(_.nonEmpty).fold("")(": " + _))
       .mkString("\nCaused by: ")
 
-  /** `error` and its causes, at most eight and each once, so a cyclic chain ends. */
+  /** `error` and its causes, at most eight and each once, so a cyclic chain terminates. */
   def causes(error: Throwable): Iterator[Throwable] =
     Iterator.iterate[Throwable | Null](error)(_.nn.getCause).takeWhile(_ != null).map(_.nn).take(8).distinct
 
-  /** The message of `error`, or its class name when it has none: for one-line reports. A file
-    * system exception's message is often the path alone, so what went wrong there is added. */
+  /** The message of `error`, or its class name when it has none, for one-line reports.
+    * A filesystem exception's message is often the path alone, so the failure reason is appended. */
   def message(error: Throwable): String =
     val text = Option(error.getMessage).filter(_.nonEmpty)
     error match
@@ -30,17 +31,17 @@ object Debug:
           case _: DirectoryNotEmptyException => "directory not empty"
           case other => other.getClass.getSimpleName.nn
         text.fold(problem)(path => s"$path: $problem")
-      case _ => text.getOrElse(error.getClass.getSimpleName.nn)
+      case _ => text.getOrElse(Option(error.getClass.getSimpleName).getOrElse("Throwable"))
 
   val enabled: Boolean = ProcessEnvironment.contains("ATC_DEBUG")
   /** The process's own stderr: the REPL redirects `System.err` while it evaluates, and
-    * a line logged then from another thread would land in its output, where a set-up
-    * round reads "error" in it as a compile failure. */
+    * a line logged then from another thread would land in its output, where a setup
+    * round interprets "error" as a compilation failure. */
   private val stderr = java.io.PrintStream(java.io.FileOutputStream(java.io.FileDescriptor.err), true)
   inline def log(inline message: String): Unit = if enabled then stderr.println(line(message))
   def trace(e: Throwable): Unit = if enabled then
     val text = java.io.StringWriter()
-    e.printStackTrace(java.io.PrintWriter(text))
+    Using.resource(java.io.PrintWriter(text))(e.printStackTrace)
     stderr.print(Ansi.sanitize(text.toString))
 
   /** A logged line without terminal controls: messages carry provider and exception

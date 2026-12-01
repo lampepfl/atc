@@ -43,19 +43,19 @@ object CodeValidator:
   private val StopSignals = List("InterruptedException", "ThreadDeath")
 
   /** Every type name whose catch could swallow a fatal error or a stop signal. Renaming one on
-    * import (`import java.lang.Throwable as Fatal`) would defeat the catch rules, in every mode. */
+    * import or export (`import java.lang.Throwable as Fatal`) would defeat the catch rules,
+    * in every mode. */
   private val FatalTypeNames = FatalClasses ++ TopTypes ++ StopSignals
+  private val FatalTypeNameSet = FatalTypeNames.toSet
+  private val FatalCatchTypeSet = (FatalClasses ++ TopTypes).toSet
 
   /** A regex alternative of `names`, each optionally qualified by a package or object path. */
   private def typeNameAlternatives(names: List[String]): String = raw"(?:[\w.]+\.)?(?:${names.mkString("|")})\b"
 
-  /** The `catch-fatal` rule, shared by the per-line scan and the catch-arm
-    * scanner (which reports an ascription the per-line regex cannot see). */
-  private val CatchFatalRe: Regex =
-    (raw"\bcase\s+(?!class\b|object\b)[^=]*:(?:(?!=>|\bif\b)[^=])*\b" +
-      typeNameAlternatives(FatalClasses ++ TopTypes)).r
   private val CatchFatalDescription: String =
     "Catching Throwable/Error/a fatal error is forbidden; catch a specific non-fatal type instead, e.g. case _: Exception (or a RuntimeException subtype)"
+  private val CatchFatalAliasDescription: String =
+    "Aliasing Throwable/Error/a fatal error type is forbidden; it would defeat the ban on catching fatal throwables"
 
   private val forbidden: List[Forbidden] = List(
     // File IO bypass
@@ -81,7 +81,7 @@ object CodeValidator:
     // Sandbox internals
     Forbidden(
       "atc-host",
-      raw"atc\.(host|agent|sandbox|perms|config|llm|ui)\b".r,
+      raw"atc\.(host|agent|sandbox|perms|config|llm|ui|commands|platform)\b".r,
       "application internals are not accessible"
     ),
     Forbidden(
@@ -146,19 +146,6 @@ object CodeValidator:
     ),
     Forbidden("sys-thread", raw"\bnew\s+Thread\b".r, "Creating threads is forbidden"),
     Forbidden("sys-thread2", raw"\bThread\s*\(".r, "Creating threads is forbidden"),
-    // Catching fatal throwables. The sandbox's ThreadDeath stop signal is an Error, so a
-    // catch of Throwable, Error or another fatal type could let a loop swallow a timeout or
-    // an interrupt, and a fatal error must end the evaluation. Secret-dependent failures do
-    // not reach these catches: `Classified.map` keeps everything its callback throws inside
-    // the classified value. A typed catch of Throwable/Error/a fatal type is rejected here; a
-    // bare catch-all is caught by the cross-line `catch-all` rule below. A typed catch of a
-    // non-fatal type (`case _: Exception`, a RuntimeException subtype, ...) stays allowed.
-    // The fatal type may appear anywhere in the ascription, so a parenthesised
-    // (`case _: (Throwable)`) or union (`case _: (RuntimeException | Throwable)`)
-    // type does not slip past. The scan of the ascription stops before the arm
-    // arrow `=>` and before an `if` guard, so a guard that merely mentions a
-    // fatal type (`case _: Foo if Throwable.check() =>`) is not a false positive.
-    Forbidden("catch-fatal", CatchFatalRe, CatchFatalDescription),
     // An erased type parameter bounded by a fatal type would defeat `catch-fatal`:
     // `def g[T <: Throwable] = try ... catch case _: T` erases to a catch of the
     // bound. `Any`/`AnyRef` are left out: `[T <: AnyRef]` is a common, legitimate
@@ -172,17 +159,6 @@ object CodeValidator:
       "throwable-interrupted",
       raw"\bInterruptedException\b".r,
       "InterruptedException may not be used in agent code (throwing or catching it can defeat the interrupt/timeout)"
-    ),
-    // A type alias for a fatal type would defeat `catch-fatal`: `type T = Throwable`
-    // followed by `catch case _: T =>` names no forbidden type textually. The fatal
-    // type must be a top-level constituent of the right-hand side (the alias target
-    // itself or a `|`/`&` member); a fatal type nested inside type arguments is fine
-    // (`type M = Map[String, AnyRef]` aliases Map, not AnyRef), so the RHS scan does
-    // not cross a `[`.
-    Forbidden(
-      "catch-fatal-alias",
-      (raw"\btype\s+\w+(?:\[[^\]\n]*\])?\s*=\s*(?:[^\[=\n|&]*[|&]\s*)*" + typeNameAlternatives(FatalTypeNames)).r,
-      "Aliasing Throwable/Error/a fatal error type is forbidden; it would defeat the ban on catching fatal throwables"
     ),
     Forbidden(
       "throwable-threaddeath",
@@ -222,56 +198,56 @@ object CodeValidator:
     Forbidden("scala-quoted", raw"scala\.quoted\b".r, "scala.quoted access is forbidden"),
     Forbidden(
       "language-import",
-      raw"import\s+(scala\.)?language\.experimental\b".r,
+      raw"\bimport\s+(scala\.)?language\.experimental\b".r,
       "language imports are managed by the sandbox",
-      keepComments = true
     ),
   )
 
-  private[sandbox] inline def isIdentChar(c: Char): Boolean = Character.isLetterOrDigit(c) || c == '_'
-  private[sandbox] inline def isIdentStart(c: Char): Boolean = Character.isLetter(c) || c == '_'
+  private[sandbox] inline def isIdentChar(c: Char): Boolean = Character.isLetterOrDigit(c) || c == '_' || c == '$'
+  private[sandbox] inline def isIdentStart(c: Char): Boolean = Character.isLetter(c) || c == '_' || c == '$'
 
-  /** Blank string literals, character literals and comments (keeping the code of `${...}`
+  /** Blank string literals, character literals, and comments (keeping the code of `${...}`
     * and `$name` interpolations), preserving newlines and character offsets. */
-  def stripLiteralsAndComments(code: String): String = strip(code, blankComments = true)
+  def stripLiteralsAndComments(code: String): String = stripBoth(code)._1
 
   /** Blank string and character literals only; comments are kept (directives live there). */
-  def stripStringLiteralsOnly(code: String): String = strip(code, blankComments = false)
+  def stripStringLiteralsOnly(code: String): String = stripBoth(code)._2
 
   private lazy val scanContext: Context = (new ContextBase).initialCtx
 
-  /** The compiler's own scanner says where the literals and the comments are, so the checks
-    * read as code exactly what the compiler reads as code. A scan written here differs from it
-    * somewhere, and code in the difference passes unchecked: the `$"` and `$$` escapes, a
-    * `\${...}` after `raw`, a string right after a keyword, a quote inside backticks, an
-    * interpolator named `x_+`. Text the scanner rejects stays as it is; it does not compile. */
-  private def strip(code: String, blankComments: Boolean): String =
-    val out = code.toCharArray
-    def blank(from: Int, until: Int): Unit =
-      for i <- from.max(0) until until.min(out.length) do if out(i) != '\n' then out(i) = ' '
+  /** Scan `code` once with the compiler's own scanner so the checks read as code exactly
+    * what the compiler reads as code. Returns `(withoutLiteralsAndComments, withoutLiteralsOnly)`.
+    * Text the scanner rejects stays as it is; it does not compile. */
+  private def stripBoth(code: String): (String, String) =
+    val noLiterals = code.toCharArray
+    def blank(buf: Array[Char], from: Int, until: Int): Unit =
+      for i <- from.max(0) until until.min(buf.length) do if buf(i) != '\n' then buf(i) = ' '
+    var commentSpans = List.empty[(Int, Int)]
     try
       synchronized:
         val source = SourceFile.virtual("<snippet>", code)
         given Context = scanContext.fresh.setSource(source).setReporter(StoreReporter())
         val scanner = Scanner(source)
         var tokens = 0
-        while scanner.token != Tokens.EOF && tokens <= code.length do
+        val maxTokens = code.length * 2 + 1
+        while scanner.token != Tokens.EOF && tokens <= maxTokens do
           val start = scanner.offset
           val token = scanner.token
           scanner.nextToken()
           tokens += 1
           if token == Tokens.STRINGLIT || token == Tokens.STRINGPART || token == Tokens.CHARLIT then
-            blank(start, scanner.lastOffset)
-        if blankComments then scanner.comments.foreach(comment => blank(comment.span.start, comment.span.end))
+            blank(noLiterals, start, scanner.lastOffset)
+        commentSpans = scanner.comments.map(comment => (comment.span.start, comment.span.end)).toList
     catch case NonFatal(_) => ()
-    String(out)
+    val noComments = noLiterals.clone()
+    commentSpans.foreach((start, end) => blank(noComments, start, end))
+    (String(noComments), String(noLiterals))
 
   private val CatchAllDescription: String =
     "A bare catch-all also catches fatal errors and the sandbox stop signal; catch a specific non-fatal type instead, e.g. case _: Exception"
 
-  private val FatalTypeRe = (raw"\b" + typeNameAlternatives(FatalTypeNames)).r
   private val FatalImportAliasDescription: String =
-    "Renaming Throwable/Error/a fatal type on import is forbidden; it would defeat the ban on catching fatal throwables"
+    "Renaming Throwable/Error/a fatal type on import or export is forbidden; it would defeat the ban on catching fatal throwables"
   private val CatchExtractorDescription: String =
     "A catch arm must be a typed pattern such as case e: IllegalStateException; an extractor or identifier pattern (case NonFatal(e), case Handler()) runs code that can match fatal errors and the sandbox stop signal"
   private val CatchHandlerDescription: String =
@@ -288,18 +264,22 @@ object CodeValidator:
   private val ImportAliasDescription: String =
     "Import aliases are forbidden when safe mode is off because they can hide restricted packages, classes, and methods from validation"
 
-  /** Offsets of `as` / `=>` aliases inside import statements, and separately those that
-    * rename a fatal type. Imports may have selectors over several lines, so a per-line
-    * regex is not sufficient. */
+  /** Offsets of `as` / `=>` aliases inside `import` and `export` statements, and separately
+    * those that rename a fatal type. Selectors may span multiple lines, so a per-line regex
+    * is not sufficient. */
   private final case class ImportAliases(all: List[Int], fatal: List[Int])
   private def importAliasOffsets(code: String): ImportAliases =
-    val hits = mutable.ListBuffer[Int]()
-    val fatal = mutable.ListBuffer[Int]()
+    val hits = List.newBuilder[Int]
+    val fatal = List.newBuilder[Int]
     val len = code.length
     var i = 0
     while i < len do
-      if keywordAt(code, i, "import") then
-        var k = i + "import".length
+      val clauseLen =
+        if keywordAt(code, i, "import") then "import".length
+        else if keywordAt(code, i, "export") then "export".length
+        else 0
+      if clauseLen > 0 then
+        var k = i + clauseLen
         var braces = 0
         var brackets = 0
         var parens = 0
@@ -307,7 +287,7 @@ object CodeValidator:
         var previousName = "" // the selector an `as`/`=>` renames
         def alias(at: Int): Unit =
           hits += at
-          if FatalTypeNames.contains(previousName) then fatal += at
+          if FatalTypeNameSet.contains(previousName) then fatal += at
         while k < len && !stop do
           code.charAt(k) match
             case '{' => braces += 1; k += 1
@@ -324,7 +304,9 @@ object CodeValidator:
             case ';' if braces == 0 && brackets == 0 && parens == 0 => stop = true; k += 1
             case '\n' if braces == 0 && brackets == 0 && parens == 0 =>
               var before = k - 1
-              while before >= 0 && (code.charAt(before) == ' ' || code.charAt(before) == '\t') do before -= 1
+              while before >= 0 &&
+                (code.charAt(before) == ' ' || code.charAt(before) == '\t' || code.charAt(before) == '\r')
+              do before -= 1
               var after = k + 1
               while after < len && (code.charAt(after) == ' ' || code.charAt(after) == '\t') do after += 1
               val continues = (before >= 0 && (code.charAt(before) == '.' || code.charAt(before) == ',')) ||
@@ -334,7 +316,64 @@ object CodeValidator:
             case _ => k += 1
         i = k
       else i += 1
-    ImportAliases(hits.toList, fatal.toList)
+    ImportAliases(hits.result(), fatal.result())
+
+  /** Offsets of `type Alias[...] = RHS` declarations whose top-level RHS (outside `[...]`
+    * type arguments, across parens and lines) names a fatal type. */
+  private def fatalTypeAliasOffsets(code: String): List[Int] =
+    val hits = List.newBuilder[Int]
+    val len = code.length
+    def skipWs(from: Int): Int =
+      var k = from
+      while k < len &&
+        (code.charAt(k) == ' ' || code.charAt(k) == '\t' || code.charAt(k) == '\n' || code.charAt(k) == '\r')
+      do k += 1
+      k
+    var i = 0
+    while i < len do
+      if isIdentStart(code.charAt(i)) then
+        val start = i
+        while i < len && isIdentChar(code.charAt(i)) do i += 1
+        if keywordAt(code, start, "type") then
+          var k = skipWs(i)
+          if k < len && isIdentStart(code.charAt(k)) then
+            while k < len && isIdentChar(code.charAt(k)) do k += 1
+            k = skipWs(k)
+            if k < len && code.charAt(k) == '[' then
+              val close = CatchArms.matchingBracket(code, k)
+              if close > k then k = skipWs(close + 1)
+            if k < len && code.charAt(k) == '=' && (k + 1 >= len || code.charAt(k + 1) != '>') then
+              k = skipWs(k + 1)
+              val rhsStart = k
+              var brackets = 0
+              var parens = 0
+              var stop = false
+              while k < len && !stop do
+                code.charAt(k) match
+                  case '[' => brackets += 1; k += 1
+                  case ']' => brackets = math.max(0, brackets - 1); k += 1
+                  case '(' => parens += 1; k += 1
+                  case ')' => parens = math.max(0, parens - 1); k += 1
+                  case ';' | '{' | '}' if brackets == 0 && parens == 0 => stop = true
+                  case '\n' if brackets == 0 && parens == 0 =>
+                    var before = k - 1
+                    while before >= rhsStart &&
+                      (code.charAt(before) == ' ' || code.charAt(before) == '\t' || code.charAt(before) == '\r')
+                    do before -= 1
+                    var after = k + 1
+                    while after < len && (code.charAt(after) == ' ' || code.charAt(after) == '\t') do after += 1
+                    val continues =
+                      (before >= rhsStart &&
+                        (code.charAt(before) == '|' || code.charAt(before) == '&' || code.charAt(before) == '.')) ||
+                        (after < len &&
+                          (code.charAt(after) == '|' || code.charAt(after) == '&' || code.charAt(after) == '.'))
+                    if !continues then stop = true
+                    k += 1
+                  case _ => k += 1
+              val rhs = code.substring(rhsStart, k)
+              if CatchArms.topLevelTypeNames(rhs).exists(FatalTypeNameSet.contains) then hits += start
+      else i += 1
+    hits.result()
 
   private val dotWhitespace = raw"\s*\.\s*".r
   private def squeezeDots(line: String): String = dotWhitespace.replaceAllIn(line, ".")
@@ -342,7 +381,7 @@ object CodeValidator:
   /** Join physical lines connected by member-access dots so `java.\n io` is
     * seen as `java.io`. Returns `(line, startIndex)`. */
   private def logicalLines(strippedLines: Array[String]): List[(String, Int)] =
-    val result = mutable.ListBuffer[(String, Int)]()
+    val result = List.newBuilder[(String, Int)]
     var i = 0
     while i < strippedLines.length do
       val start = i
@@ -354,7 +393,7 @@ object CodeValidator:
         i += 1
       result += ((squeezeDots(sb.toString), start))
       i += 1
-    result.toList
+    result.result()
 
   /** The violations in `code`. Safe mode resolves an import alias before admitting an API, so
     * aliases are allowed there; without it this check is the remaining barrier, and an alias
@@ -364,9 +403,10 @@ object CodeValidator:
     // `java.`io``) without changing what they resolve to. Blank them so the
     // dotted-token normalization and forbidden patterns see the real name while
     // character offsets/newlines remain stable for diagnostics.
-    val stripped = stripLiteralsAndComments(code).replace('`', ' ')
+    val (rawStripped, rawStringStripped) = stripBoth(code)
+    val stripped = rawStripped.replace('`', ' ')
     val originalLines = code.linesIterator.toArray
-    val stringStripped = stripStringLiteralsOnly(code).replace('`', ' ').linesIterator.zipWithIndex.toList
+    val stringStripped = rawStringStripped.replace('`', ' ').linesIterator.zipWithIndex.toList
     val logical = logicalLines(stripped.linesIterator.toArray)
     /** The violation of `pattern` on line `idx`, quoting the original source. */
     def violation(pattern: Forbidden, idx: Int, fallback: String): Violation =
@@ -383,14 +423,15 @@ object CodeValidator:
       val idx = stripped.substring(0, pos).count(_ == '\n')
       Violation(id, description, idx + 1, originalLines.lift(idx).getOrElse("").trim)
     val catches = CatchArms.scan(stripped)
-    // A multi-line ascription is invisible to the per-line `catch-fatal` regex
-    // (`case _:\n Throwable =>`), so the arm scanner reports that case.
+    // Every typed catch arm's ascriptions are checked uniformly (single-line, multi-line,
+    // parenthesized, union, and `|` alternatives) via `CatchArms`.
     val fatalArms = catches.typedArms.collect:
-      case (offset, typed) if typed.contains('\n') && FatalTypeRe.findFirstIn(typed).isDefined =>
+      case (offset, typed) if CatchArms.topLevelTypeNames(typed).exists(FatalCatchTypeSet.contains) =>
         at("catch-fatal", CatchFatalDescription, offset)
     val catchIssues = catches.catchAlls.map(at("catch-all", CatchAllDescription, _)) ++
       catches.extractors.map(at("catch-extractor", CatchExtractorDescription, _)) ++ fatalArms ++
       catches.handlers.map(at("catch-handler", CatchHandlerDescription, _))
+    val fatalAliases = fatalTypeAliasOffsets(stripped).map(at("catch-fatal-alias", CatchFatalAliasDescription, _))
     val aliases = importAliasOffsets(stripped)
     val importAliases =
       aliases.fatal.map(at("import-fatal-alias", FatalImportAliasDescription, _)) ++
@@ -402,9 +443,9 @@ object CodeValidator:
         catches.typedArms.collect:
           case (offset, typed) if CatchArms.topLevelTypeNames(typed).exists(abstractTypes.contains) =>
             at("catch-type-param", TypeParamCatchDescription, offset)
-    perLine ++ catchIssues ++ importAliases ++ abstractTypeCatches
+    perLine ++ catchIssues ++ fatalAliases ++ importAliases ++ abstractTypeCatches
 
   def formatErrors(violations: List[Violation]): String =
-    val header = s"Code validation failed (${violations.size} violation${if violations.size > 1 then "s" else ""}):"
+    val header = s"Code validation failed (${violations.size} violation${if violations.size == 1 then "" else "s"}):"
     val details = violations.map(v => s"  [${v.ruleId}] Line ${v.lineNumber}: ${v.description}\n    > ${v.snippet}")
     (header :: details).mkString("\n")

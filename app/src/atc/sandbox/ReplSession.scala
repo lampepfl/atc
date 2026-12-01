@@ -21,13 +21,15 @@ object ReplSession:
     * from the stop check, or the `ExceptionInInitializerError` it surfaces as in a
     * top-level definition): it is the last thing printed and says nothing to the model.
     * Only a trace that ends the output goes: the snippet may print such a line itself. */
+  private val ElidedTraceLine = """^\.\.\. \d+ (more|elided)$""".r
+
   private[atc] def withoutStopTrace(output: String): String =
     val lines = output.linesIterator.toVector
     val start = lines.lastIndexWhere: line =>
       line.startsWith("java.lang.ThreadDeath") || line.startsWith("java.lang.ExceptionInInitializerError")
     def traceLine(line: String) =
       val text = line.trim
-      text.isEmpty || text.startsWith("at ") || text.startsWith("Caused by:") || text.startsWith("...")
+      text.isEmpty || text.startsWith("at ") || text.startsWith("Caused by:") || ElidedTraceLine.matches(text)
     if start < 0 || !lines.drop(start + 1).forall(traceLine) then output
     else lines.take(start).mkString("\n").stripTrailing()
 
@@ -40,26 +42,34 @@ object ReplSession:
     * drops what a monitor's run writes too, which is no part of the evaluation. */
   final class BoundedOutputStream(limit: Int) extends OutputStream:
     private val buffer = ByteArrayOutputStream(math.min(limit, 8192))
-    @volatile var truncated: Boolean = false
+    private var isTruncated: Boolean = false
+
+    def truncated: Boolean = synchronized(isTruncated)
 
     override def write(b: Int): Unit =
       if ClassifiedImpl.running || Host.inMonitor then ()
-      else if buffer.size() < limit then buffer.write(b)
-      else truncated = true
+      else
+        synchronized:
+          if buffer.size() < limit then buffer.write(b)
+          else isTruncated = true
 
     override def write(b: Array[Byte], off: Int, len: Int): Unit =
-      val room = limit - buffer.size()
-      if ClassifiedImpl.running || Host.inMonitor then ()
-      else if room <= 0 then truncated = true
+      if len <= 0 || ClassifiedImpl.running || Host.inMonitor then ()
       else
-        if len > room then truncated = true
-        buffer.write(b, off, math.min(len, room))
+        synchronized:
+          val room = limit - buffer.size()
+          if room <= 0 then isTruncated = true
+          else
+            if len > room then isTruncated = true
+            buffer.write(b, off, math.min(len, room))
 
-    def resetCapture(): Unit =
+    def resetCapture(): Unit = synchronized:
       buffer.reset()
-      truncated = false
+      isTruncated = false
 
-    def capturedString: String = buffer.toString(StandardCharsets.UTF_8)
+    def capturedString: String = synchronized(buffer.toString(StandardCharsets.UTF_8))
+
+    def snapshot(): (String, Boolean) = synchronized((buffer.toString(StandardCharsets.UTF_8), isTruncated))
 
   private final class OpenReplDriver(
     settings: Array[String],
@@ -122,7 +132,7 @@ object ReplSession:
     *
     * `atc.lib.Runtime.current`/`.rootIO` are `@rejectSafe`: the preamble is
     * compiled before the safe-mode import, agent code after it, so agent code
-    * cannot name them (nor `api.host`/`api.root`, which are private).
+    * cannot name them (nor `api.host`, which is private).
     *
     * They are strict `implicit val`s, not givens. A given is a lazy val, and the
     * checker charges a closure that uses one with the whole line wrapper holding
@@ -144,7 +154,7 @@ object ReplSession:
          |  private val host: Interface = atc.lib.Runtime.current
          |  export host.*
          |import api.*""".stripMargin
-    val givens = mode match
+    val capabilities = mode match
       case Mode.Full =>
         List(
           "@assumeSafe implicit val io: IOCap^ = atc.lib.Runtime.rootIO",
@@ -166,7 +176,7 @@ object ReplSession:
           "@assumeSafe implicit val user: UserIO^ = atc.lib.Runtime.rootUser",
           "@assumeSafe implicit val fs: FileSystem^{io.rd} = atc.lib.Runtime.readOnlyFileSystem",
         )
-    base :: givens
+    base :: capabilities
 
   private val SafeModeImport = "import language.experimental.safe"
 
@@ -307,13 +317,13 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
     * when an `interrupt()` it caused may already have been cleared, it keeps the code from
     * running. */
   def run(code: String, cancelled: () => Boolean): ExecutionResult =
-    clock.reset() // per run, whichever way it ends (callers read `clock.paused` afterwards)
-    // Cleared before validation, so that a stop arriving while the code is checked or parsed
-    // still prevents it from running; one that arrived earlier shows in `cancelled`.
-    stopRequested = false
-    if cancelled() then stopRequested = true
     if closed then ExecutionResult.failed("The sandbox session is closed; start a new one.")
     else
+      clock.reset() // per run, whichever way it ends (callers read `clock.paused` afterwards)
+      // Cleared before validation, so that a stop arriving while the code is checked or parsed
+      // still prevents it from running; one that arrived earlier shows in `cancelled`.
+      stopRequested = false
+      if cancelled() then stopRequested = true
       // The validator's scan and the parser run here, on the caller's thread, and both recurse
       // with the nesting of the code. Code nested thousands deep must fail like any other
       // code the compiler cannot take, not end the program with a stack overflow.
@@ -341,7 +351,7 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
     dispatchWithTimeout(res, config.executionTimeoutMs.getOrElse(Long.MaxValue))
 
   /** `started` is released once the output stream is ours (or we gave up waiting for it). */
-  private def evaluate(res: ParseResult, started: CountDownLatch = CountDownLatch(0)): Evaluated =
+  private def evaluate(res: ParseResult, started: CountDownLatch): Evaluated =
     var newState = state
     val (output, thrown) = withOutputCapture(onEnter = started.countDown()) {
       // An interrupt may have landed while we waited for the output lock. `run`
@@ -365,7 +375,7 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
     // REPL called to show a value. Its message is agent code and is read here, on the
     // evaluation thread and within its limits, not by the caller.
     val problem = thrown.map: e =>
-      try Option(e.getMessage).getOrElse(e.toString)
+      try Option(e.getMessage).filter(_.nonEmpty).getOrElse(e.toString)
       catch case NonFatal(_) => e.getClass.getName.nn
     Evaluated(newState, output, problem, driver.evaluationThrew)
 
@@ -408,6 +418,10 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
     val resultRef = AtomicReference[Evaluated]()
     val started = CountDownLatch(1)
     val worker = Threads.daemon("atc-repl-eval")(() => resultRef.set(evaluate(res, started)))
+    // Keep fatal errors (including `ThreadDeath`) off the terminal's stderr, which JLine owns.
+    worker.setUncaughtExceptionHandler((_, error) =>
+      if !error.isInstanceOf[ThreadDeath] then atc.Debug.trace(error)
+    )
     evalThread = worker
     worker.start()
     try
@@ -450,7 +464,7 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
           case null =>
             // The worker died without a result; its wrapper may be half-initialized.
             skipInvalidWrapper(previousIndex)
-            ExecutionResult.failed(NoResultMessage)
+            ExecutionResult.failed(if stopRequested then InterruptedMessage else NoResultMessage)
           case evaluated => adopt(res, evaluated)
     finally evalThread = null
 
@@ -487,8 +501,9 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
   /** The output captured so far. Only trailing whitespace is dropped: the UI removes the
     * agent's own prints (already shown live) from this text and needs an exact match. */
   private def capturedSoFar: String =
-    val captured = outputCapture.capturedString.stripTrailing()
-    if outputCapture.truncated then captured + TruncationMarker else captured
+    val (raw, wasTruncated) = outputCapture.snapshot()
+    val captured = raw.stripTrailing()
+    if wasTruncated then captured + TruncationMarker else captured
 
   private def formatDiagnostics(diags: List[Diagnostic]): String =
     diags.map: d =>

@@ -13,7 +13,7 @@ private[ui] final class TailBuffer(cap: Int):
     sb.append(text)
     if sb.length > cap + cap / 2 then
       val nl = sb.indexOf("\n", sb.length - cap)
-      sb.delete(0, if nl >= 0 then nl + 1 else sb.length - cap)
+      sb.delete(0, if nl >= 0 && nl < sb.length - 1 then nl + 1 else sb.length - cap)
   /** Everything retained: the whole text while under the cap, then at least the lines of its last `cap` characters. */
   def text: String = sb.toString
   /** Lines ever appended (each `\n` ends one), plus an unfinished last line. */

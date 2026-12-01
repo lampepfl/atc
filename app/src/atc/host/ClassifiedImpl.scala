@@ -24,12 +24,27 @@ object ClassifiedImpl:
     * Agent code cannot name either type; they come from a stop request, not from the
     * data. The interrupt status needs no repair, since the exception is rethrown. */
   def attempt[B](op: => B): Try[B] =
-    depth.set(depth.get + 1)
+    val next = depth.get + 1
+    depth.set(next)
     try Success(op)
     catch
       case stop @ (_: ThreadDeath | _: InterruptedException) => throw stop
       case other: Throwable => Failure(other)
-    finally depth.set(depth.get - 1)
+    finally
+      if next <= 1 then depth.remove()
+      else depth.set(next - 1)
+
+  /** Propagate the caller's classified-execution state onto a worker thread (such as
+    * a `Host.parallel` worker) so output written there remains suppressed from the model. */
+  private[host] def withRunning[A](isRunning: Boolean)(op: => A): A =
+    if !isRunning then op
+    else
+      val next = depth.get + 1
+      depth.set(next)
+      try op
+      finally
+        if next <= 1 then depth.remove()
+        else depth.set(next - 1)
 
   /** How many [[attempt]]s are running on this thread. */
   private val depth: ThreadLocal[Int] = ThreadLocal.withInitial(() => 0).nn

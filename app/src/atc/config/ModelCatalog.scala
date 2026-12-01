@@ -8,7 +8,7 @@ import upickle.default.*
 import java.nio.file.{Files, Path}
 import java.time.Duration
 import java.util.Locale
-import java.util.concurrent.{CompletableFuture, Executors, TimeUnit, TimeoutException}
+import java.util.concurrent.{CompletableFuture, ExecutionException, Executors, TimeUnit, TimeoutException}
 import scala.collection.mutable
 import scala.util.control.NonFatal
 
@@ -79,8 +79,10 @@ final class ModelCatalog(
 
   private val providers: Set[String] = providerNames ++ configured.map(_.provider) ++ discoverable.map(_.provider)
 
+  private lazy val configuredRefs: Set[String] = configured.map(_.ref).toSet
+
   private lazy val aliasCount: Map[String, Int] =
-    configured.groupBy(m => lower(m.alias)).map((a, ms) => a -> ms.size)
+    configured.groupMapReduce(m => lower(m.alias))(_ => 1)(_ + _)
 
   /** The lists kept from earlier sessions, read once. */
   private lazy val stored: Map[String, List[ModelSpec]] = store.fold(Map.empty)(_.load(discoverable))
@@ -102,9 +104,9 @@ final class ModelCatalog(
       synchronized:
         fetches.getOrElseUpdate(provider.provider, CompletableFuture.supplyAsync(() => fetch(), ModelCatalog.Listing))
 
-  /** The finished fetch of `provider`, if any. */
+  /** The finished fetch of `provider`, if any (ignoring exceptionally completed futures). */
   private def fetched(provider: ModelSpec): Option[Option[List[ModelSpec]]] =
-    synchronized(fetches.get(provider.provider)).filter(_.isDone).map(_.join())
+    synchronized(fetches.get(provider.provider)).filter(f => f.isDone && !f.isCompletedExceptionally).map(_.join())
 
   /** The newest list of `provider` known without waiting: this session's, else the stored one. */
   private def known(provider: ModelSpec): Option[List[ModelSpec]] =
@@ -120,6 +122,7 @@ final class ModelCatalog(
     try CompletableFuture.allOf(pending*).get(listWait.toMillis, TimeUnit.MILLISECONDS)
     catch
       case _: TimeoutException => Debug.log(s"model lists still loading after ${listWait.toSeconds} s")
+      case e: ExecutionException => Debug.log(s"model list fetch failed: ${Debug.describe(e)}")
       case _: InterruptedException => Thread.currentThread().interrupt()
     available
 
@@ -128,7 +131,7 @@ final class ModelCatalog(
 
   /** The shortest name that identifies `m` on its own. */
   def label(m: ModelSpec): String =
-    if !configured.exists(_.ref == m.ref) || aliasCount.getOrElse(lower(m.alias), 0) > 1 then m.ref else m.alias
+    if !configuredRefs.contains(m.ref) || aliasCount.getOrElse(lower(m.alias), 0) > 1 then m.ref else m.alias
 
   /** The labels of every model known without waiting for a list, for Tab completion. */
   def labels: List[String] = available.map(label)
@@ -138,14 +141,16 @@ final class ModelCatalog(
     * ambiguous. A reference that starts with a provider's name and `/` names a model of that
     * provider only, never a listed id of another one. */
   def find(reference: String): ModelSpec =
-    val wanted = lower(reference.trim)
+    val trimmed = reference.trim
+    val wanted = lower(trimmed)
     if wanted.isEmpty then throw IllegalArgumentException("No model given")
-    findConfigured(reference).getOrElse {
+    findConfigured(reference, wanted).getOrElse {
       provided(wanted) match
         case Some((provider, id)) =>
           known(provider).flatMap(_.find(m => lower(m.alias) == id)).getOrElse {
             if fetched(provider).exists(_.isDefined) then throw unknown(reference)
-            provider.listed(reference.trim.drop(provider.provider.length + 1), provider.settings)
+            val rawId = trimmed.drop(trimmed.indexOf('/') + 1).trim
+            provider.listed(rawId, provider.settings)
           }
         case None if providers.exists(p => wanted.startsWith(lower(p) + "/")) => throw unknown(reference)
         case None =>
@@ -155,8 +160,7 @@ final class ModelCatalog(
             case many => throw ambiguous(reference, many)
     }
 
-  private def findConfigured(reference: String): Option[ModelSpec] =
-    val wanted = lower(reference.trim)
+  private def findConfigured(reference: String, wanted: String): Option[ModelSpec] =
     configured.find(m => lower(m.ref) == wanted).orElse {
       configured.filter(m => lower(m.alias) == wanted) match
         case Nil => None
@@ -164,12 +168,13 @@ final class ModelCatalog(
         case many => throw ambiguous(reference, many)
     }
 
-  /** The discoverable provider a `provider/model-id` reference names, with the id. */
+  /** The discoverable provider a `provider/model-id` reference names, with the trimmed lowercase id. */
   private def provided(wanted: String): Option[(ModelSpec, String)] =
-    discoverable.collectFirst {
-      case p if wanted.startsWith(lower(p.provider) + "/") && wanted.length > p.provider.length + 1 =>
-        p -> wanted.drop(p.provider.length + 1)
-    }
+    discoverable.collectFirst:
+      case p if wanted.startsWith(lower(p.provider) + "/") =>
+        val id = wanted.drop(lower(p.provider).length + 1).trim
+        Option.when(id.nonEmpty)(p -> id)
+    .flatten
 
   /** Names the configured models; listed ones can be too many to name. */
   private def unknown(reference: String) =
@@ -230,7 +235,7 @@ object ModelCatalog:
           if p.models.isEmpty && !ProviderConfig.canonicalApi(endpoint.api).contains("echo") &&
             (endpoint.apiKey.isDefined || (p.key.isEmpty && p.keyEnv.isEmpty)) => endpoint
     }
-    ModelCatalog(configured, discoverable, discover, store, providerNames = config.providers.keySet.toSet)
+    ModelCatalog(configured, discoverable, discover, store, providerNames = config.providers.keySet)
 
   /** The provider `name` as an endpoint whose models can be listed, whatever models it
     * configures and whether it is on; `None` when its key is not bound. */
@@ -260,9 +265,14 @@ final class ModelListStore(path: Path):
     val found =
       for
         p <- providers
-        list <- saved.get(p.provider) if list.api == p.api && list.url == p.baseUrl
+        list <- saved.get(p.provider)
+        if sameApi(list.api, p.api) && list.url == p.baseUrl
       yield p.provider -> list.models.map(m => p.listed(m.id, m.settings.copy(webSearch = p.settings.webSearch)))
     found.toMap
+
+  private def sameApi(savedApi: String, currentApi: String): Boolean =
+    ProviderConfig.canonicalApi(savedApi).getOrElse(savedApi) ==
+      ProviderConfig.canonicalApi(currentApi).getOrElse(currentApi)
 
   def save(provider: ModelSpec, models: List[ModelSpec]): Unit = ModelListStore.synchronized:
     try

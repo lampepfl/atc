@@ -1,5 +1,7 @@
 package atc.ui
 
+import java.util.Locale
+
 /** When Enter continues the input on another line instead of submitting it.
   * Pure, so the rules are testable without a terminal; [[PromptReader]] applies them
   * through a JLine `Parser` (an `EOFError` on accept makes JLine insert a
@@ -26,7 +28,7 @@ object Continuation:
 
   /** The line is a `/run`-like command followed by code. */
   def isCode(buffer: String): Boolean =
-    CodeCommands.contains(buffer.trim.takeWhile(!_.isWhitespace).toLowerCase)
+    CodeCommands.contains(buffer.trim.takeWhile(!_.isWhitespace).toLowerCase(Locale.ROOT))
 
   /** What Scala `code` leaves open, innermost first: the closers `)`, `]`,
     * `}`, `"`, `"""` and the end of a block comment. A lexer that knows
@@ -51,7 +53,10 @@ object Continuation:
           else i += 1
         case Some("\"") =>
           at(i) match
-            case '\\' => i += 2
+            case '\\' =>
+              // A trailing backslash before a newline cannot escape the line break in a Scala string literal.
+              if at(i + 1) == '\n' then stack = stack.tail
+              i += 2
             case '"' | '\n' => stack = stack.tail; i += 1
             case _ => i += 1
         case Some("*/") =>

@@ -1,5 +1,7 @@
 package atc.llm
 
+import java.util.concurrent.atomic.AtomicInteger
+
 /** A local, key-less model for smoke tests and demos (`"api": "echo"`). It
   * replies with the user's text; a message of the form `run: <scala>` makes it
   * call `run_scala` with that code and then report the result. */
@@ -11,7 +13,7 @@ final class EchoModel(val alias: String, override val ref: String, override val 
   val modelId = "echo"
   val providerKey = "echo"
   val webSearch = false
-  private var counter = 0
+  private val counter = AtomicInteger()
 
   def complete(
     system: SystemPrompt,
@@ -20,6 +22,7 @@ final class EchoModel(val alias: String, override val ref: String, override val 
     sink: StreamSink,
     cancelled: () => Boolean
   ): Completion =
+    if cancelled() then throw CancelledException()
     def reply(text: String, calls: List[ToolCall] = Nil): Completion =
       sink.text(text)
       Completion(
@@ -34,10 +37,10 @@ final class EchoModel(val alias: String, override val ref: String, override val 
       case Some(Msg.User(text)) =>
         runPayload(text) match
           case Some(code) =>
-            counter += 1
+            val id = counter.incrementAndGet()
             reply(
               "Running that in the sandbox.",
-              List(ToolCall(s"echo-$counter", "run_scala", ujson.write(ujson.Obj("code" -> code))))
+              List(ToolCall(s"echo-$id", "run_scala", ujson.write(ujson.Obj("code" -> code))))
             )
           case None => reply(s"echo: $text")
       case Some(Msg.Continuation(text)) => reply(s"echo: $text")

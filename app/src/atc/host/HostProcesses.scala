@@ -1,6 +1,6 @@
 package atc.host
 
-import atc.{LauncherEnvironment, ScalaSource}
+import atc.{LauncherEnvironment, ScalaSource, TextFiles}
 import atc.lib.*
 import atc.perms.ScopeId
 import atc.platform.{Platform, WindowsExecutable}
@@ -8,6 +8,7 @@ import atc.platform.{Platform, WindowsExecutable}
 import java.lang.ProcessBuilder.Redirect
 import java.nio.file.Path
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
 import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
 import scala.util.control.NonFatal
@@ -169,14 +170,16 @@ private[host] trait HostProcesses:
     Prepared(pbs, pipeline.stages.map(_.line), (assignments :+ pipeline.line).mkString(" "))
 
   def exec(command: String, args: Seq[String], options: ExecOptions)(using ex: Exec, fs: FileSystem): ProcessResult =
+    execPrepared(prepare(command, args, options), options)._1
+
+  private def execPrepared(prepared: Prepared, options: ExecOptions): (ProcessResult, String) =
     if options.timeoutMs <= 0 then
       throw IllegalArgumentException(s"exec: timeoutMs must be positive (got ${options.timeoutMs})")
-    val prepared = prepare(command, args, options)
     val port = output
     val live = new Processes.LiveOutput:
       def begin(): Unit = port.commandRunning(prepared.line)
       def output(text: String): Unit = port.commandOutput(text)
-    output.whileCommandRuns(
+    val result = output.whileCommandRuns(
       Processes.run(
         prepared.pbs,
         prepared.stageLines,
@@ -186,23 +189,29 @@ private[host] trait HostProcesses:
         options.stdin
       )
     )
+    (result, prepared.line)
 
   // The registry is per host; ids are never reused within a session.
   private val spawned = mutable.LinkedHashMap[Int, ProcessImpl]()
   private var nextProcessId = 0
 
+  private def checkProcessRoom(): Unit = spawned.synchronized:
+    reapProcesses()
+    if spawned.size >= Host.MaxProcesses then
+      throw IllegalStateException(
+        s"spawn: ${Host.MaxProcesses} processes are already running (${spawned.keys.map(id => s"p$id").mkString(", ")}); kill() one first"
+      )
+
   def spawn(command: String)(using Exec, FileSystem): Process = spawn(command, ExecOptions())
 
   def spawn(command: String, options: ExecOptions)(using ex: Exec, fs: FileSystem): Process =
+    checkProcessRoom()
     val prepared = prepare(command, Nil, options)
+    val announced = CountDownLatch(1)
+    val port = output
     val started = spawned.synchronized:
-      reapProcesses()
-      if spawned.size >= Host.MaxProcesses then
-        throw IllegalStateException(
-          s"spawn: ${Host.MaxProcesses} processes are already running (${spawned.keys.map(id => s"p$id").mkString(", ")}); kill() one first"
-        )
-      nextProcessId += 1
-      val id = nextProcessId
+      checkProcessRoom() // a parallel task may have spawned one while `prepare` ran
+      val id = nextProcessId + 1
       val managed = Processes.ManagedProcess.start(
         prepared.pbs,
         prepared.stageLines,
@@ -212,13 +221,17 @@ private[host] trait HostProcesses:
         live = None,
         keepHead = false,
         onExit = code =>
-          output.processExited(id, code)
+          try announced.await()
+          catch case _: InterruptedException => Thread.currentThread().interrupt()
+          port.processExited(id, code)
           reportBackground(),
       )
-      val handle = ProcessImpl(id, managed, output, scopeOf(ex), policy)
+      nextProcessId = id
+      val handle = ProcessImpl(id, managed, port, scopeOf(ex), policy)
       spawned(id) = handle
-      output.processStarted(id, prepared.line)
       handle
+    try port.processStarted(started.id, prepared.line)
+    finally announced.countDown()
     reportBackground()
     started
 
@@ -230,25 +243,31 @@ private[host] trait HostProcesses:
 
   private def reapProcesses(): Unit = spawned.filterInPlace((_, process) => process.managed.isAlive)
 
+  private def killQuietly(processes: List[ProcessImpl]): Unit =
+    processes.foreach: process =>
+      try process.managed.kill()
+      catch case NonFatal(_) => ()
+
   /** Kill the processes owned by a closing `request*` scope. */
   private[host] def killProcessesInScope(id: ScopeId): Unit =
-    val killed = spawned.synchronized:
-      val owned = spawned.values.toList.filter(_.scope == id)
-      owned.foreach: process =>
-        try process.managed.kill()
-        catch case NonFatal(_) => ()
-      reapProcesses()
-      owned.nonEmpty
-    if killed then reportBackground()
+    val owned = spawned.synchronized:
+      val matching = spawned.values.toList.filter(_.scope == id)
+      matching.foreach(p => spawned.remove(p.id))
+      matching
+    if owned.nonEmpty then
+      killQuietly(owned)
+      reportBackground()
 
   /** Kill every spawned process at session end or for `/kill all`. */
   private[atc] def killProcesses(): Unit =
-    killAll()
-    reportBackground()
+    val all = takeAllSpawned()
+    killQuietly(all)
+    if all.nonEmpty then reportBackground()
 
-  private def killAll(): Unit = spawned.synchronized:
-    spawned.values.foreach(_.managed.kill())
+  private def takeAllSpawned(): List[ProcessImpl] = spawned.synchronized:
+    val all = spawned.values.toList
     spawned.clear()
+    all
 
   private[host] def processCount: Int = spawned.synchronized:
     reapProcesses()
@@ -261,22 +280,28 @@ private[host] trait HostProcesses:
     if result.isRight then reportBackground()
     result
 
-  private def killProcessByUser(ref: String): Either[String, String] = spawned.synchronized:
-    reapProcesses()
+  private def killProcessByUser(ref: String): Either[String, String] =
     ref.trim.toLowerCase(Locale.ROOT) match
       // Stopping everything takes the word: a bare `/kill`, which the command list also
       // fills in for `/k`, must not end a server the user meant to keep.
       case "" => Left("/kill p<number> stops one process (see /ps); /kill all stops every one")
       case "all" =>
-        val count = spawned.size
-        killAll()
-        if count == 0 then Left("no process is running")
-        else Right(s"killed $count process${if count == 1 then "" else "es"}")
+        val all = spawned.synchronized:
+          reapProcesses()
+          val live = spawned.values.toList
+          spawned.clear()
+          live
+        if all.isEmpty then Left("no process is running")
+        else
+          killQuietly(all)
+          Right(s"killed ${all.size} process${if all.size == 1 then "" else "es"}")
       case value =>
-        value.stripPrefix("p").toIntOption.flatMap(spawned.get) match
+        val target = spawned.synchronized:
+          reapProcesses()
+          value.stripPrefix("p").toIntOption.flatMap(spawned.remove)
+        target match
           case Some(process) =>
-            process.managed.kill()
-            spawned.remove(process.id)
+            killQuietly(List(process))
             Right(s"killed p${process.id} (${process.commandLine})")
           case None => Left(s"no running process '$ref' (see /ps)")
 
@@ -292,12 +317,13 @@ private[host] trait HostProcesses:
     execOutput(command, args, ExecOptions())
 
   def execOutput(command: String, args: Seq[String], options: ExecOptions)(using Exec, FileSystem): String =
-    val result = exec(command, args, options)
+    val pipeline = withArgs(command, args)
+    val (result, _) = execPrepared(prepare(command, args, options), options)
     if result.exitCode != 0 then
       val error = result.stderr.trim
-      val tail = if error.isEmpty then "" else s"; stderr: ${error.takeRight(Host.ExecErrorTailChars)}"
+      val tail = if error.isEmpty then "" else s"; stderr: ${TextFiles.takeRightChars(error, Host.ExecErrorTailChars)}"
       throw RuntimeException(
-        s"'${withArgs(command, args).line}' exited with ${result.exitCode}$tail (use exec(...) to inspect a failure)"
+        s"'${pipeline.line}' exited with ${result.exitCode}$tail (use exec(...) to inspect a failure)"
       )
     result.stdout
 
@@ -311,7 +337,10 @@ private[host] object HostProcesses:
     * end of that variable too when it is set. A `-c` on git's own command line still comes
     * later; the command pattern has to permit it. */
   def refuseImplicitBareRepositories(environment: java.util.Map[String, String]): Unit =
-    val count = Option(environment.get("GIT_CONFIG_COUNT")).flatMap(_.trim.toIntOption).filter(_ >= 0).getOrElse(0)
+    val count = Option(environment.get("GIT_CONFIG_COUNT"))
+      .flatMap(_.trim.toIntOption)
+      .filter(c => c >= 0 && c < Int.MaxValue)
+      .getOrElse(0)
     environment.put(s"GIT_CONFIG_KEY_$count", "safe.bareRepository")
     environment.put(s"GIT_CONFIG_VALUE_$count", "explicit")
     environment.put("GIT_CONFIG_COUNT", (count + 1).toString)

@@ -6,6 +6,7 @@ import org.jline.terminal.{Attributes, Terminal}
 import org.jline.utils.NonBlockingReader
 
 import java.io.IOException
+import scala.util.control.NonFatal
 
 /** During turns, read corrections and Ctrl-O in raw mode on a thread of its own.
   * Enter submits a correction (`onSubmit`); unsent text is reported as a draft
@@ -18,8 +19,12 @@ private[ui] final class KeyReader(
   onToggle: () => Unit,
   onSubmit: String => Unit,
   onDraft: String => Unit,
+  emit: Option[String => Unit] = None,
 ):
   private val out = terminal.writer()
+  private val writeControl: String => Unit = emit.getOrElse: text =>
+    out.print(text)
+    out.flush()
   private var thread: Option[Thread] = None
   private var saved: Option[Attributes] = None
   @volatile private var running = false
@@ -37,8 +42,7 @@ private[ui] final class KeyReader(
   def start(): Unit = if !plain && thread.isEmpty then
     saved = Some(terminal.enterRawMode())
     alerts.reportFocus(true)
-    out.print(Ansi.PasteOn)
-    out.flush()
+    writeControl(Ansi.PasteOn)
     pasting = false
     running = true
     val t = Threads.daemon("atc-keys")(() => loop())
@@ -50,15 +54,22 @@ private[ui] final class KeyReader(
   def stop(): Unit =
     running = false
     pauseLock.synchronized(pauseLock.notifyAll())
-    thread.foreach(t => t.join(2500))
-    thread = None
-    // Still in raw mode: a report arriving now waits unechoed for the next reader.
-    alerts.reportFocus(false)
-    saved.foreach(terminal.setAttributes)
-    saved = None
-    if !plain then
-      out.print(Ansi.PasteOff)
-      out.flush()
+    try
+      thread.foreach: t =>
+        try t.join(2500)
+        catch case _: InterruptedException => Thread.currentThread().interrupt()
+    finally
+      thread = None
+      // Still in raw mode: a report arriving now waits unechoed for the next reader.
+      try alerts.reportFocus(false)
+      catch case NonFatal(_) => ()
+      saved.foreach: attrs =>
+        try terminal.setAttributes(attrs)
+        catch case NonFatal(_) => ()
+      saved = None
+      if !plain then
+        try writeControl(Ansi.PasteOff)
+        catch case NonFatal(_) => ()
 
   /** Run `body` with the key thread idle (a pop-up is about to read the terminal). */
   def withPaused[T](body: => T): T =
@@ -68,18 +79,19 @@ private[ui] final class KeyReader(
         while reading do pauseLock.wait()
       body
     finally
-      pauseLock.synchronized:
+      val resume = pauseLock.synchronized:
         pauseDepth -= 1
         // The pop-up read what followed, including the end of a paste the key thread was in.
         pasting = false
-        if pauseDepth == 0 && running then
-          alerts.reportFocus(true) // an answer read by the line reader turned it off
-          out.print(Ansi.PasteOn)
-          out.flush()
+        val active = pauseDepth == 0 && running
         pauseLock.notifyAll()
+        active
+      if resume then
+        alerts.reportFocus(true) // an answer read by the line reader turned it off
+        writeControl(Ansi.PasteOn)
 
   /** Hand the type-ahead to the next prompt. */
-  def takeTypeAhead(): String =
+  def takeTypeAhead(): String = typeAhead.synchronized:
     val text = typeAhead.toString
     typeAhead.clear()
     text
@@ -88,43 +100,51 @@ private[ui] final class KeyReader(
     val in: NonBlockingReader = terminal.reader()
     var skipLf = false // a CR already added the newline of a CRLF
     /** Enter, typed: a `\` right before it continues the line, as at the prompt. A terminal
-      * that cannot report Shift-Enter is set up to send that pair. */
-    def enter(): Unit =
+      * that cannot report Shift-Enter is set up to send that pair. Returns submitted text if any. */
+    def enter(): Option[String] = typeAhead.synchronized:
       val last = typeAhead.length - 1
-      if last >= 0 && typeAhead.charAt(last) == '\\' then typeAhead.setCharAt(last, '\n') else submit()
-    def submit(): Unit =
-      val text = typeAhead.toString.trim
-      if text.nonEmpty then
-        onSubmit(text)
-        typeAhead.clear()
+      if last >= 0 && typeAhead.charAt(last) == '\\' then
+        typeAhead.setCharAt(last, '\n')
+        None
+      else
+        val text = typeAhead.toString.trim
+        if text.nonEmpty then
+          typeAhead.clear()
+          Some(text)
+        else None
     while running do
       val mayRead = pauseLock.synchronized:
         while pauseDepth > 0 && running do pauseLock.wait()
         reading = running
         reading
       if mayRead then
+        var toggle = false
+        var submitted = Option.empty[String]
+        var draftUpdate = Option.empty[String]
         try
           val c =
             try in.read(100L)
-            catch case _: Exception => -1
+            catch case NonFatal(_) => -1
           if c >= 0 && c != 27 then alerts.touch()
           c match
             case NonBlockingReader.READ_EXPIRED => () // no key read: leave skipLf pending
             case -1 => running = false
             case '\r' =>
-              if pasting then typeAhead.append('\n') else enter()
+              if pasting then typeAhead.synchronized(typeAhead.append('\n'))
+              else submitted = enter()
               skipLf = true
             // Only an LF right after a CR completes a CRLF; any other key clears `skipLf`.
             case '\n' =>
               if !skipLf then
-                if pasting then typeAhead.append('\n') else enter()
+                if pasting then typeAhead.synchronized(typeAhead.append('\n'))
+                else submitted = enter()
               skipLf = false
             case other =>
               skipLf = false
               other match
-                case 15 => onToggle() // Ctrl-O
+                case 15 if !pasting => toggle = true // Ctrl-O
                 // Swallow the rest of an escape sequence (arrow keys, function keys): its
-                // bytes are all ≥ 32 and would otherwise land in the type-ahead as stray
+                // bytes are all >= 32 and would otherwise land in the type-ahead as stray
                 // `[A` text.
                 case 27 => KeyReader.readEscapeSequence(() => in.read(30L)) match
                     case "[I" => alerts.focusChanged(true)
@@ -133,26 +153,32 @@ private[ui] final class KeyReader(
                       alerts.touch()
                       if sequence == "[200~" then pasting = true
                       else if sequence == "[201~" then pasting = false
-                case 127 | 8 =>
-                  if typeAhead.nonEmpty then
-                    val end = typeAhead.length
-                    val removed =
-                      if end >= 2 && Character.isSurrogatePair(typeAhead.charAt(end - 2), typeAhead.charAt(end - 1))
-                      then 2
-                      else 1
-                    typeAhead.setLength(end - removed)
+                case (127 | 8) if !pasting =>
+                  typeAhead.synchronized:
+                    if typeAhead.nonEmpty then
+                      val end = typeAhead.length
+                      val removed =
+                        if end >= 2 && Character.isSurrogatePair(typeAhead.charAt(end - 2), typeAhead.charAt(end - 1))
+                        then 2
+                        else 1
+                      typeAhead.setLength(end - removed)
                 // ch.toChar alone would truncate a non-BMP code point; UTF-16 units
                 // (a reader that delivers surrogates) pass through reassembled.
-                case ch if ch > 0xffff => typeAhead.append(String(Character.toChars(ch)))
-                case ch if ch >= 32 || ch == '\t' => typeAhead.append(ch.toChar)
+                case ch if ch > 0xffff => typeAhead.synchronized(typeAhead.append(String(Character.toChars(ch))))
+                case ch if ch >= 32 || ch == '\t' => typeAhead.synchronized(typeAhead.append(ch.toChar))
                 case _ => ()
           // A paste reports its text once, at its end, not with every byte; a pause
           // in the input still reports it, which also keeps the footer's clock going.
-          if !pasting || c == NonBlockingReader.READ_EXPIRED then onDraft(typeAhead.toString)
+          if !pasting || c == NonBlockingReader.READ_EXPIRED then
+            draftUpdate = Some(typeAhead.synchronized(typeAhead.toString))
         finally
           pauseLock.synchronized:
             reading = false
             pauseLock.notifyAll()
+        // Dispatch UI callbacks after releasing `reading` so a pop-up waiting on `withPaused` never stalls.
+        if toggle then onToggle()
+        submitted.foreach(onSubmit)
+        draftUpdate.foreach(onDraft)
 
 private[ui] object KeyReader:
   /** Consume CSI/SS3 bytes after ESC, stopping on a final byte, EOF or timeout. */

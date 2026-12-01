@@ -155,7 +155,7 @@ class AgentCoreLoopSuite extends munit.FunSuite:
 
   test("a runner exception keeps the completed results and closes the batch before propagating"):
     val ids = List("completed-before-throw", "throws", "not-reached")
-    val (_, _, agent) = setup(Seq(toolStep(ids*), ScriptedModel.Reply("recovered")))
+    val (model, _, agent) = setup(Seq(toolStep(ids*), ScriptedModel.Reply("recovered")))
     val failure = RuntimeException("runner exploded")
     val runner = RecordingRunner(call =>
       if call.id == "throws" then throw failure
@@ -183,6 +183,10 @@ class AgentCoreLoopSuite extends munit.FunSuite:
     assertEquals(agent.toolCalls, 2)
     // The history stays valid for the provider, so the next turn completes.
     assertEquals(agent.runTurn(RecordingRunner(), "again", () => false), TurnOutcome.Finished)
+    assertEquals(
+      model.seenHistories(1).takeRight(2),
+      List(Msg.Assistant(AgentMessages.pausedForUpdate, Nil, None), Msg.User("again")),
+    )
     assertEquals(agent.history.last, Msg.Assistant("recovered", Nil, None))
 
   test("turn outcomes distinguish completion, interruption, refusal and budget limits"):

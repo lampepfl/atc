@@ -66,8 +66,10 @@ object ToolOutput:
     val bounded =
       if hinted.length <= maxChars then hinted
       else
-        val head = TextFiles.takeChars(hinted, maxChars * 2 / 3)
-        val tail = TextFiles.takeRightChars(hinted, maxChars / 3)
+        val tailMax = maxChars / 3
+        val headMax = maxChars - tailMax
+        val head = TextFiles.takeChars(hinted, headMax)
+        val tail = TextFiles.takeRightChars(hinted, tailMax)
         s"$head\n... [${hinted.length - head.length - tail.length} characters omitted] ...\n$tail"
     val withCodeHint = codeHint(code).fold(bounded)(h => s"$bounded\nHint: $h")
     if decisions.isEmpty then withCodeHint else s"$withCodeHint\n${decisionNote(decisions)}"

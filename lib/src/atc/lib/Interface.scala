@@ -573,7 +573,7 @@ trait Interface:
    *  }}} */
   def withEnv[T](vars: Map[String, String])(op: Exec^ ?=> T)(using Exec^): T
 
-  /** Run a command without a general shell. A one-line `command` honours quotes
+  /** Run a command without a general shell. A one-line `command` honors quotes
    *  and supports pipelines with `|`, input `<`, output `>` / `>>`, and `2>&1`.
    *  `&&`, `;`, `||`, `&`, `$(...)`, globs and `$VAR` are not interpreted; run
    *  separate steps in Scala. A leading `NAME=value` is refused: use `withEnv`.

@@ -25,17 +25,17 @@ final class OpenAIChatModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
     spec.reasoningStyle.flatMap(s => if thinking then s.request else s.requestOff)
       .map(ReasoningStyle.withEffort(_, if thinking then requestEffort(thinking) else None))
 
-  /** The `reasoning_effort` of a call, unless the provider's style fragment goes in its place. */
-  private def reasoningEffort(thinking: Boolean): Option[ReasoningEffort] =
-    if styleFragment(thinking).isDefined then None else requestEffort(thinking).map(ReasoningEffort.of)
-
   /** What `params` and `simple` both set: the output limit, the sampling, the reasoning (the
     * style fragment, else `effort`) and the `thinking` switch. */
-  private def configure(b: ChatCompletionCreateParams.Builder, thinking: Boolean, effort: Option[ReasoningEffort])
-    : Unit =
+  private def configure(
+    b: ChatCompletionCreateParams.Builder,
+    thinking: Boolean,
+    fragment: Option[ujson.Value],
+    effort: Option[ReasoningEffort],
+  ): Unit =
     settings.maxTokens.foreach(n => b.maxCompletionTokens(n.toLong))
     settings.temperature.foreach(b.temperature)
-    for fragment <- styleFragment(thinking); (key, value) <- fragment.obj do
+    for f <- fragment; (key, value) <- f.obj do
       b.putAdditionalBodyProperty(key, JsonValue.from(SdkJson.toJava(value)))
     effort.foreach(b.reasoningEffort)
     thinkingSwitch(thinking).foreach(b.putAdditionalBodyProperty("thinking", _))
@@ -56,7 +56,9 @@ final class OpenAIChatModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
   private def params(system: SystemPrompt, history: List[Msg], tools: List[ToolSpec]): ChatCompletionCreateParams =
     val b = ChatCompletionCreateParams.builder().model(modelId).addSystemMessage(system)
     b.streamOptions(ChatCompletionStreamOptions.builder().includeUsage(true).build())
-    configure(b, thinking = true, reasoningEffort(thinking = true))
+    val fragment = styleFragment(thinking = true)
+    val effort = if fragment.isDefined then None else requestEffort(thinking = true).map(ReasoningEffort.of)
+    configure(b, thinking = true, fragment, effort)
     tools.foreach(t => b.addTool(functionTool(t)))
     if searches(tools) then b.webSearchOptions(ChatCompletionCreateParams.WebSearchOptions.builder().build())
     history.foreach:
@@ -80,10 +82,13 @@ final class OpenAIChatModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
           b.addMessage(ChatCompletionToolMessageParam.builder().toolCallId(r.callId).content(r.output).build())
     b.build()
 
+  private def messageText(msg: Option[ChatCompletionMessage]): String =
+    answer(msg.flatMap(m => m.content().toScala.filter(_.nonEmpty).orElse(m.refusal().toScala)).getOrElse(""))
+
   private def extract(c: ChatCompletion, extras: Map[Long, JsonValue]): Completion =
     val choice = c.choices().asScala.headOption
     val msg = choice.map(_.message())
-    val text = answer(msg.flatMap(_.content().toScala).getOrElse(""))
+    val text = messageText(msg)
     val calls = msg.flatMap(_.toolCalls().toScala).map(_.asScala.toList).getOrElse(Nil).flatMap: tc =>
       tc.function().toScala.map(f => ToolCall(f.id(), f.function().name(), f.function().arguments()))
     val stop = choice.map(_.finishReason().toString.toLowerCase(Locale.ROOT)).getOrElse("stop")
@@ -111,12 +116,13 @@ final class OpenAIChatModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
               val delta = choice.delta()
               // Reasoning is not part of the official schema: DeepSeek sends `reasoning_content`,
               // OpenRouter `reasoning`. A mixed chunk ends reasoning before starting the answer.
-              List("reasoning_content", "reasoning").iterator
+              OpenAIChatModel.ReasoningFields.iterator
                 .flatMap(key => Option(delta._allProperties().get(key)).flatMap(_.asString().toScala))
                 .filter(_.nonEmpty)
                 .nextOption().foreach(sink.thinking)
               delta.content().toScala.filter(_.nonEmpty).foreach: text =>
                 split.fold(sink.text(text))(s => show(s.push(text)))
+              delta.refusal().toScala.filter(_.nonEmpty).foreach(sink.text)
         }.onCompleteFuture()
       }
       split.foreach(s => show(s.finish()))
@@ -127,16 +133,19 @@ final class OpenAIChatModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
     OpenAIChatModel.usageOf(c.usage().toScala)
 
   def simple(system: Option[String], prompt: String, thinking: Boolean): Reply =
+    val fragment = styleFragment(thinking)
+    val initialEffort = if fragment.isDefined then None else requestEffort(thinking).map(ReasoningEffort.of)
     def request(effort: Option[ReasoningEffort]): ChatCompletion =
       val b = ChatCompletionCreateParams.builder().model(modelId)
       system.foreach(b.addSystemMessage)
       b.addUserMessage(prompt)
-      configure(b, thinking, effort)
+      configure(b, thinking, fragment, effort)
       client.chat().completions().create(b.build())
-    val c = withEffortFallback(thinking, reasoningEffort(thinking))(request)
-    Reply(answer(c.choices().asScala.headOption.flatMap(_.message().content().toScala).getOrElse("")), usageOf(c))
+    val c = withEffortFallback(thinking, initialEffort)(request)
+    Reply(messageText(c.choices().asScala.headOption.map(_.message())), usageOf(c))
 
 object OpenAIChatModel:
+  private val ReasoningFields = List("reasoning_content", "reasoning")
   /** An assistant turn as it is sent again: its answer `text`, without reasoning written
     * between tags. A turn of only tool calls has no text, and the SDK writes absent fields
     * as `null`, which Gemini refuses where it expects a string: they are left out. Each call
@@ -174,6 +183,7 @@ object OpenAIChatModel:
   /** Splits streamed text into reasoning, between `open` and `close`, and answer. A tag
     * may arrive split across chunks, so a tail that could begin one waits for the next. */
   private[atc] final class TagSplitter(open: String, close: String):
+    require(open.nonEmpty && close.nonEmpty, "Reasoning tags must be non-empty")
     private var inside = false
     private var held = ""
 
@@ -216,6 +226,7 @@ object OpenAIChatModel:
   private[atc] final class ChunkFeed:
     private val acc = ChatCompletionAccumulator.create()
     private var finished = false
+    private var usageApplied = false
     private var usage: Option[CompletionUsage] = None
     private var last: Option[ChatCompletionChunk] = None
     private val text = StringBuilder()
@@ -229,7 +240,10 @@ object OpenAIChatModel:
       reported.foreach(u => usage = Some(u))
       if !chunk.choices().isEmpty && !finished then
         last = Some(chunk)
-        chunk.choices().asScala.headOption.flatMap(_.delta().content().toScala).foreach(text.append(_))
+        chunk.choices().asScala.headOption.foreach: choice =>
+          val delta = choice.delta()
+          delta.content().toScala.foreach(text.append(_))
+          delta.refusal().toScala.foreach(text.append(_))
         // The usage is fed to the accumulator once, after the choices; a chunk without it is passed as it is.
         val fragments = numbered(chunk)
         acc.accumulate(
@@ -256,7 +270,7 @@ object OpenAIChatModel:
               if f.id().isPresent || calls == 0 then calls += 1
               (calls - 1, f.toBuilder().index(calls - 1).build())
           calls = calls.max(i + 1)
-          Option(f._allProperties().get("extra_content")).foreach(extra => extras(i) = extra)
+          Option(f._allProperties().get("extra_content")).filterNot(_.isNull).foreach(extra => extras(i) = extra)
           numberedFragment
         if fragments.lazyZip(fixed).forall(_ eq _) then choice
         else choice.toBuilder().delta(choice.delta().toBuilder().toolCalls(fixed.asJava).build()).build()
@@ -275,7 +289,8 @@ object OpenAIChatModel:
     /** The accumulated completion, with the usage if any was reported; throws when the
       * stream ended before its finish chunk. */
     def completion(): ChatCompletion =
-      if finished then
+      if finished && !usageApplied then
+        usageApplied = true
         for u <- usage; c <- last do
           acc.accumulate(c.toBuilder().choices(java.util.List.of[ChatCompletionChunk.Choice]()).usage(u).build())
       acc.chatCompletion()

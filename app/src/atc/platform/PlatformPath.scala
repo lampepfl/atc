@@ -18,9 +18,40 @@ private[atc] object PlatformPath:
 
   /** [[portable]] text for messages to the user: under `~` when inside the home directory. */
   def display(path: Path): String =
-    if path == userHome then "~"
-    else if path.startsWith(userHome) then "~/" + portable(userHome.relativize(path).nn)
+    if within(path, userHome) then
+      if path.getNameCount == userHome.getNameCount then "~"
+      else "~/" + portable(path.subpath(userHome.getNameCount, path.getNameCount).nn)
     else portable(path)
+
+  /** Whether `path` equals `root` or lies underneath it, using the host filesystem's case semantics. */
+  def within(path: Path, root: Path): Boolean =
+    if !Platform.caseInsensitivePaths then path == root || path.startsWith(root)
+    else
+      sameRoot(path, root) &&
+      path.getNameCount >= root.getNameCount &&
+      (0 until root.getNameCount).forall(i => Platform.samePathName(path.getName(i).toString, root.getName(i).toString))
+
+  /** Whether `a` and `b` denote the same path after canonical resolution, using platform case semantics. */
+  def samePath(a: Path, b: Path): Boolean =
+    val left = canonical(a)
+    val right = canonical(b)
+    if !Platform.caseInsensitivePaths then left == right
+    else
+      sameRoot(left, right) &&
+      left.getNameCount == right.getNameCount &&
+      (0 until left.getNameCount).forall(i =>
+        Platform.samePathName(left.getName(i).toString, right.getName(i).toString)
+      )
+
+  private def sameRoot(left: Path, right: Path): Boolean =
+    (Option(left.getRoot), Option(right.getRoot)) match
+      case (Some(l), Some(r)) => Platform.samePathName(l.toString, r.toString)
+      case (None, None) => true
+      case _ => false
+
+  /** `path` followed by each parent directory up to its root. */
+  def ancestors(path: Path): Iterator[Path] =
+    Iterator.iterate[Path | Null](path)(_.nn.getParent).takeWhile(_ != null).map(_.nn)
 
   /** Convert slash-based path text to the current filesystem's spelling. */
   def native(value: String): String =
@@ -33,9 +64,8 @@ private[atc] object PlatformPath:
 
   def hasSeparator(value: String): Boolean = value.exists(isSeparator)
 
-  def isRoot(value: String): Boolean =
-    value == "/" ||
-      (Platform.isWindows && (value == "\\" || value.matches("(?i)^[a-z]:[\\\\/]$")))
+  def isRoot(value: String): Boolean = (value.nonEmpty && value.forall(_ == '/')) ||
+    (Platform.isWindows && (value.nonEmpty && value.forall(isSeparator) || WindowsRootRe.matches(value)))
 
   /** Remove path separators from the end. A root loses its separator too, so call
     * [[isRoot]] first when roots have special meaning. */
@@ -46,12 +76,18 @@ private[atc] object PlatformPath:
     char == '/' || (Platform.isWindows && char == '\\')
 
   /** Resolve `~` and `~/...` using the process home directory. Both slash
-    * spellings are accepted after `~`, on every platform. */
+    * spellings are accepted after `~`, on every platform. Implemented with pure
+    * string operations so globs and unvalidated inputs never touch `java.nio` here
+    * and leading extra slashes cannot escape the home directory. */
   def expandHome(value: String): String =
     if value == "~" then userHome.toString
     else if value.startsWith("~/") || value.startsWith("~\\") then
-      val relative = value.drop(2).map(c => if c == '/' || c == '\\' then Platform.fileSeparator else c)
-      userHome.resolve(relative).toString
+      val suffix = value.drop(2).dropWhile(c => c == '/' || c == '\\')
+        .map(c => if c == '/' || c == '\\' then Platform.fileSeparator else c)
+      if suffix.isEmpty then userHome.toString
+      else
+        val base = stripTrailingSeparators(userHome.toString)
+        (if base.isEmpty then Platform.fileSeparator.toString else base + Platform.fileSeparator) + suffix
     else value
 
   /** Parse path text from the user or the agent: expand `~`, refuse what [[validationError]]
@@ -73,26 +109,25 @@ private[atc] object PlatformPath:
     Option.when(Platform.isWindows && isDriveRelative(value))(DriveRelativeError)
 
   /** Why a path is unsafe under Win32 name resolution. Kept string-based so
-    * callers can reject device namespaces before java.nio touches them. */
+    * callers can reject device namespaces before `java.nio` touches them. */
   def windowsValidationError(value: String): Option[String] =
     val normalized = value.replace('/', '\\')
-    val lower = normalized.toLowerCase(Locale.ROOT)
-    if lower.startsWith("\\\\.\\") || lower.startsWith("\\\\?\\") || lower.startsWith("\\??\\") then
+    if normalized.startsWith("\\\\.\\") || normalized.startsWith("\\\\?\\") || normalized.startsWith("\\??\\") then
       Some("Win32 device namespaces are not allowed")
     else if isDriveRelative(normalized) then Some(DriveRelativeError)
     else
-      normalized.split("\\\\+", -1).iterator
-        .filterNot(c => c.isEmpty || c == "." || c == ".." || c.matches("(?i)[a-z]:")) // not file names
-        .flatMap: component =>
+      val leadingSlash = normalized.startsWith("\\")
+      normalized.split("\\\\+", -1).iterator.zipWithIndex
+        .filterNot: (c, idx) =>
+          c.isEmpty || c == "." || c == ".." || (idx == 0 && !leadingSlash && WindowsDriveRe.matches(c))
+        .flatMap: (component, _) =>
           if component.contains(':') then Some("alternate data streams are not allowed")
           else if component.endsWith(".") || component.endsWith(" ") then
             Some("path components ending in a dot or space are not allowed")
           else
-            val stem = component.takeWhile(_ != '.').reverse.dropWhile(c => c == '.' || c == ' ').reverse
-              .toUpperCase(Locale.ROOT)
+            val stem = component.takeWhile(_ != '.').reverse.dropWhile(_ == ' ').reverse.toUpperCase(Locale.ROOT)
             val reserved =
-              Set("CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$").contains(stem) ||
-                stem.matches("COM[1-9¹²³]") || stem.matches("LPT[1-9¹²³]")
+              ReservedWindowsNames.contains(stem) || WindowsComRe.matches(stem) || WindowsLptRe.matches(stem)
             Option.when(reserved)(s"'$component' is a reserved Windows device name")
         .nextOption()
 
@@ -101,12 +136,19 @@ private[atc] object PlatformPath:
     Platform.isWindows && Option(path.getRoot).exists(_.toString.startsWith("\\\\"))
 
   private val DriveRelativeError = "drive-relative paths such as 'C:work' are ambiguous; use 'C:/work'"
+  private val WindowsRootRe = "(?i)^[a-z]:[\\\\/]+$".r
+  private val WindowsDriveRe = "(?i)[a-z]:".r
+  private val DriveRelativeRe = "(?i)^[a-z]:(?:$|[^\\\\].*)".r
+  private val WindowsComRe = "COM[1-9¹²³]".r
+  private val WindowsLptRe = "LPT[1-9¹²³]".r
+  private val ReservedWindowsNames = Set("CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$")
 
   private def isDriveRelative(value: String): Boolean =
-    value.replace('/', '\\').matches("(?i)^[a-z]:(?:$|[^\\\\].*)")
+    DriveRelativeRe.matches(value.replace('/', '\\'))
 
-  /** Whether `path` itself is a symbolic link or another reparse point (a Windows junction
-    * is not reported as a link, but its no-follow attributes are `isOther`). */
+  /** Whether `path` itself is a symbolic link, a Windows reparse point (such as a directory
+    * junction), or another non-regular special filesystem entry (`isOther`, including Unix
+    * FIFOs, sockets, and device nodes). */
   def isLink(path: Path): Boolean =
     try
       val attributes = Files.readAttributes(path, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS).nn
@@ -117,7 +159,8 @@ private[atc] object PlatformPath:
     * the policy evaluates and the operation then opens. Dangling links are resolved too,
     * because writing through one creates its target. No name of the result is a link the OS
     * would follow, so what is opened is what was judged; a path that cannot be resolved that
-    * far, a link loop or a chain past [[MaxLinkDepth]], is refused with a `FileSystemException`.
+    * far, such as a link loop, an unresolvable reparse point, or a chain past [[MaxLinkDepth]],
+    * is refused with a `FileSystemException`.
     *
     * The OS resolves a path that exists. Otherwise a name is missing, a link dangles, or the
     * kernel gave up on the links (it follows 32 to 40 in one lookup): then the nearest
@@ -126,11 +169,11 @@ private[atc] object PlatformPath:
   def canonical(path: Path): Path =
     // The names below `current` still to be resolved, the next one first.
     val pending = java.util.ArrayDeque[Path]()
-    var current = path.toAbsolutePath.normalize
+    var current: Path = path.toAbsolutePath.nn.normalize.nn
     var real = false
     while !real do
       try
-        current = current.toRealPath()
+        current = current.toRealPath().nn
         real = true
       catch
         case _: IOException =>
@@ -148,7 +191,7 @@ private[atc] object PlatformPath:
         case ".." => current = Option(current.getParent).getOrElse(current)
         case _ =>
           val candidate = current.resolve(name).nn
-          try current = candidate.toRealPath()
+          try current = candidate.toRealPath().nn
           catch
             case _: IOException if Files.isSymbolicLink(candidate) =>
               followed += 1
@@ -162,8 +205,10 @@ private[atc] object PlatformPath:
                 if target.getRoot != null then candidate.resolveSibling(target).nn
                 else if Platform.isWindows then candidate.resolveSibling(target).nn.normalize.nn
                 else target
-              if names.getRoot != null then current = names.getRoot
+              if names.getRoot != null then current = names.getRoot.nn
               for i <- names.getNameCount - 1 to 0 by -1 do pending.push(names.getName(i))
+            case _: IOException if isLink(candidate) =>
+              throw FileSystemException(path.toString, null, "Unresolvable link or reparse point")
             case _: IOException => current = candidate // a missing name
     current
 

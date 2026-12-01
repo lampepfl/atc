@@ -39,7 +39,7 @@ private[atc] object SessionStore:
   def write(path: Path, session: SessionSnapshot): Unit =
     val bytes = encodeWithinLimit(session)
     val target = path.toAbsolutePath.nn.normalize.nn
-    Files.createDirectories(target.getParent)
+    Option(target.getParent).foreach(Files.createDirectories(_))
     OwnerOnlyFiles.create(target, bytes)
 
   /** Refuses what [[read]] would refuse, so that a save never replaces one that can be resumed. */
@@ -91,20 +91,21 @@ private[atc] object SessionStore:
   /** Every batch of tool calls has distinct IDs and is answered by the next message, one
     * result per call. */
   private def requirePairedCalls(history: List[Msg]): Unit =
-    var pending = Set.empty[String]
-    history.foreach:
-      case Msg.ToolResults(results) =>
-        if results.map(_.callId).toSet != pending || results.size != pending.size || pending.isEmpty then
-          throw IllegalArgumentException("The session has mismatched tool results")
-        pending = Set.empty
-      case message =>
-        if pending.nonEmpty then throw IllegalArgumentException("The session has unanswered tool calls")
-        message match
-          case Msg.Assistant(_, calls, _) =>
-            pending = calls.map(_.id).toSet
-            if pending.size != calls.size then throw IllegalArgumentException("The session has duplicate tool call IDs")
-          case _ => ()
-    if pending.nonEmpty then throw IllegalArgumentException("The session has unanswered tool calls")
+    val remaining = history.foldLeft(Set.empty[String]): (pending, message) =>
+      message match
+        case Msg.ToolResults(results) =>
+          if results.map(_.callId).toSet != pending || results.size != pending.size || pending.isEmpty then
+            throw IllegalArgumentException("The session has mismatched tool results")
+          Set.empty
+        case other =>
+          if pending.nonEmpty then throw IllegalArgumentException("The session has unanswered tool calls")
+          other match
+            case Msg.Assistant(_, calls, _) =>
+              val ids = calls.map(_.id).toSet
+              if ids.size != calls.size then throw IllegalArgumentException("The session has duplicate tool call IDs")
+              ids
+            case _ => Set.empty
+    if remaining.nonEmpty then throw IllegalArgumentException("The session has unanswered tool calls")
 
   private[atc] def decode(text: String): SessionSnapshot =
     val data = ujson.read(text)

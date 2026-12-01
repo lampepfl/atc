@@ -19,7 +19,8 @@ private[host] trait HostInteraction:
       throw IllegalArgumentException(
         s"Task notes exceed ${HostInteraction.MaxTaskNotesChars} characters; summarize completed work."
       )
-    notes = value
+    todoLock.synchronized:
+      notes = value
 
   def taskNotes(using UserIO): TaskNotes = notes
   private[atc] def currentTaskNotes: TaskNotes = notes
@@ -67,8 +68,12 @@ private[host] trait HostInteraction:
       classifiedUserText(ClassifiedImpl.unwrap(classified))
     case other => other
 
-  private def emit(value: Any, suffix: String = ""): Unit =
-    output.print(String.valueOf(agentView(value)) + suffix, String.valueOf(userView(value)) + suffix)
+  private def emit(value: Any, suffix: String = ""): Unit = value match
+    case _: Classified[?] =>
+      output.print(String.valueOf(agentView(value)) + suffix, String.valueOf(userView(value)) + suffix)
+    case other =>
+      val rendered = String.valueOf(other) + suffix
+      output.print(rendered, rendered)
 
   def println(value: Any)(using UserIO): Unit = emit(value, "\n")
   def help(name: String)(using UserIO): Unit = println(atc.ApiReference.help(atc.ApiReference.full, name))
@@ -76,7 +81,11 @@ private[host] trait HostInteraction:
   def print(value: Any)(using UserIO): Unit = emit(value)
   def printf(format: String, args: Any*)(using UserIO): Unit =
     // Preserve the types of plain arguments for numeric and date conversions.
-    output.print(format.format(args.map(agentView)*), format.format(args.map(userView)*))
+    if args.exists(_.isInstanceOf[Classified[?]]) then
+      output.print(format.format(args.map(agentView)*), format.format(args.map(userView)*))
+    else
+      val rendered = format.format(args*)
+      output.print(rendered, rendered)
 
   def ask(question: String)(using UserIO): Option[String] = ui.askUser(question, Nil, false)
   def ask(question: String, options: List[String])(using UserIO): Option[String] =

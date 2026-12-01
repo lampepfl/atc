@@ -185,3 +185,10 @@ class RenderSuite extends munit.FunSuite:
     assert(Highlight.scalaTail("/* open\nstill")._2)
     assert(Highlight.scalaTail("val s = \"\"\"a\nb")._2)
     assert(!Highlight.scalaTail("/* closed */ val x = \"\"\"a\"\"\"")._2)
+
+  test("closing fence at EOF without newline is consumed and odd star runs hold back safely"):
+    assertEquals(render("```sh\necho hi\n```"), "G echo hi\n")
+    val m = md()
+    assertEquals(m.push("a ***"), s"a ${R}${B}")
+    assertEquals(m.push("*b\n"), s"${R}b\n")
+    assertEquals(Continuation.unclosed("val s = \"abc\\\n"), Nil)

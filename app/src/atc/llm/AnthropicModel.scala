@@ -15,45 +15,42 @@ import java.util.Locale
 import scala.jdk.CollectionConverters.*
 import scala.jdk.OptionConverters.*
 import scala.util.Try
+import scala.util.control.NonFatal
 
-/** Anthropic Messages API (official Java SDK), streaming, with the
+/** Anthropic Messages API adapter (official Java SDK), streaming, with the
   * server-side web-search tool when enabled. */
-final class AnthropicModel(spec: ModelSpec) extends SpecModel(spec):
+final class AnthropicModel(spec: ModelSpec) extends SpecModel(spec, AnthropicModel.Efforts):
   val providerKey: String = "anthropic"
-  protected def knownEfforts: List[String] = AnthropicModel.Efforts
   private val maxTokens: Int = settings.maxTokens.getOrElse(AnthropicModel.DefaultMaxTokens)
   /** What the request asks for: the context fitter reserves exactly this. */
   override val maxOutputTokens: Option[Int] = Some(maxTokens)
 
   private final case class Connection(client: AnthropicClient, transport: HttpClient)
-  private var opened: Option[Connection] = None
-  private def connection: Connection = synchronized:
-    opened.getOrElse:
-      val backendBuilder = AnthropicBackend.builder()
-      Providers.key(spec).fold(backendBuilder.fromEnv())(backendBuilder.apiKey)
-      spec.baseUrl.foreach(backendBuilder.baseUrl)
-      val backend = backendBuilder.build()
-      val timeout = Timeout.builder().request(Providers.RequestTimeout).build()
-      // The SDK builds and owns the OkHttp client (since 2.63 its transport takes no outside one);
-      // cancellation goes through `ModelRequest.scopedTransport` instead of an OkHttp event listener.
-      val transport =
-        withHeaders(com.anthropic.client.okhttp.OkHttpClient.builder().timeout(timeout).backend(backend).build())
-      val options = ClientOptions.builder().httpClient(transport)
-        .baseUrl(backend.baseUrl()).timeout(Providers.RequestTimeout)
-      backend.applyCredentials(transport, options)
-      val created = Connection(AnthropicClientImpl(options.build()), transport)
-      opened = Some(created)
-      created
-  private def client: AnthropicClient = connection.client
+  private val connections = Providers.LazyClient(openConnection, _.client.close())
+
+  private def openConnection(): Connection =
+    val backendBuilder = AnthropicBackend.builder()
+    Providers.key(spec).fold(backendBuilder.fromEnv())(backendBuilder.apiKey)
+    spec.baseUrl.foreach(backendBuilder.baseUrl)
+    val backend = backendBuilder.build()
+    val timeout = Timeout.builder().request(Providers.RequestTimeout).build()
+    // The SDK builds and owns the OkHttp client (since 2.63 its transport takes no outside one);
+    // cancellation goes through `ModelRequest.scopedTransport` instead of an OkHttp event listener.
+    val transport =
+      withHeaders(com.anthropic.client.okhttp.OkHttpClient.builder().timeout(timeout).backend(backend).build())
+    val options = ClientOptions.builder().httpClient(transport)
+      .baseUrl(backend.baseUrl()).timeout(Providers.RequestTimeout)
+    backend.applyCredentials(transport, options)
+    Connection(AnthropicClientImpl(options.build()), transport)
+
+  private def client: AnthropicClient = connections.get().client
   private def streamingClient: AnthropicClient =
-    val current = connection
+    val current = connections.get()
     current.client.withOptions(
       _.httpClient(ModelRequest.scopedTransport(current.transport)).timeout(AnthropicModel.StreamTimeout)
     )
 
-  override def close(): Unit = synchronized:
-    opened.foreach(_.client.close())
-    opened = None
+  override def close(): Unit = connections.close()
 
   /** `base` with the provider's headers on every request, model lists included. */
   private def withHeaders(base: HttpClient): HttpClient =
@@ -66,7 +63,7 @@ final class AnthropicModel(spec: ModelSpec) extends SpecModel(spec):
       def executeAsync(request: HttpRequest, options: RequestOptions) = base.executeAsync(headed(request), options)
       def close(): Unit = base.close()
 
-  private def toolUnion(t: ToolSpec): Tool =
+  private def functionTool(t: ToolSpec): Tool =
     val schema = ujson.read(t.parametersJson)
     val props = Tool.InputSchema.Properties.builder()
     for properties <- schema.obj.get("properties"); (k, v) <- properties.obj do
@@ -90,7 +87,7 @@ final class AnthropicModel(spec: ModelSpec) extends SpecModel(spec):
       .systemOfTextBlockParams(List(systemBlock).asJava)
     configuredThinking(b)
     // `temperature` is not applied: current Anthropic models reject sampling parameters.
-    tools.foreach(t => b.addTool(toolUnion(t)))
+    tools.foreach(t => b.addTool(functionTool(t)))
     if searches(tools) then
       settings.webSearchVersion.getOrElse("20260209") match
         case "20250305" => b.addTool(ToolUnion.ofWebSearchTool20250305(WebSearchTool20250305.builder().build()))
@@ -141,7 +138,7 @@ final class AnthropicModel(spec: ModelSpec) extends SpecModel(spec):
       block.toolUse().toScala.foreach: tu =>
         val json =
           try ujson.write(SdkJson.fromJava(tu._input().convert(classOf[java.util.Map[String, AnyRef]])))
-          catch case _: Exception => "{}"
+          catch case NonFatal(_) => "{}"
         calls += ToolCall(tu.id(), tu.name(), json)
     val stop = m.stopReason().toScala.map(_.toString).getOrElse("end_turn").toLowerCase(Locale.ROOT)
     val toolCalls = calls.result()
@@ -201,7 +198,8 @@ final class AnthropicModel(spec: ModelSpec) extends SpecModel(spec):
     val b = MessageCreateParams.builder().model(modelId)
       .maxTokens(settings.maxTokens.getOrElse(AnthropicModel.SimpleMaxTokens).toLong).addUserMessage(prompt)
     system.foreach(b.system)
-    if thinking then configuredThinking(b) else b.thinking(ThinkingConfigDisabled.builder().build())
+    if thinking then configuredThinking(b)
+    else if settings.thinking.getOrElse(true) then b.thinking(ThinkingConfigDisabled.builder().build())
     val m = client.messages().create(b.build())
     Reply(m.content().asScala.flatMap(_.text().toScala).map(_.text()).mkString, usageOf(m))
 
@@ -215,18 +213,17 @@ final class AnthropicModel(spec: ModelSpec) extends SpecModel(spec):
     client.models().list(params, options).autoPager().asScala.toList.map: info =>
       val capabilities = optional(info.capabilities().toScala).flatten
       val efforts = capabilities.flatMap: c =>
-        optional:
-          val e = c.effort()
-          if !e.supported() then Nil
+        optional(c.effort()).map: e =>
+          if !optional(e.supported()).getOrElse(false) then Nil
           else
             val levels = List(
-              "low" -> Some(e.low()),
-              "medium" -> Some(e.medium()),
-              "high" -> Some(e.high()),
-              "xhigh" -> e.xhigh().toScala,
-              "max" -> Some(e.max()),
+              "low" -> optional(e.low()),
+              "medium" -> optional(e.medium()),
+              "high" -> optional(e.high()),
+              "xhigh" -> optional(e.xhigh().toScala).flatten,
+              "max" -> optional(e.max()),
             )
-            levels.collect { case (level, Some(s)) if s.supported() => level }
+            levels.collect { case (level, Some(s)) if optional(s.supported()).getOrElse(false) => level }
       val adaptive =
         capabilities.flatMap(c => optional(c.thinking().supported() && c.thinking().types().adaptive().supported()))
       spec.listed(
@@ -235,7 +232,7 @@ final class AnthropicModel(spec: ModelSpec) extends SpecModel(spec):
           efforts = efforts,
           thinking = adaptive.filterNot(identity),
           contextWindow = info.maxInputTokens().toScala.flatMap(n => Tokens.from(n)),
-          displayName = optional(info.displayName().linesIterator.nextOption()).flatten.map(_.trim).filter(_.nonEmpty),
+          displayName = optional(info.displayName()).flatMap(Providers.singleLine),
         ),
       )
 

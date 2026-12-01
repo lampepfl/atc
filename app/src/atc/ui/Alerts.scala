@@ -32,9 +32,14 @@ private[ui] final class Alerts(
   @volatile private var focused = true
   /** Whether the terminal has sent a focus report, so `focused` means something. */
   @volatile private var focusKnown = false
-  /** The alert waiting for input, with its text; guarded by `this`. */
-  private var pending: Option[(ScheduledFuture[?], String)] = None
-  private lazy val timer = Executors.newSingleThreadScheduledExecutor(Threads.daemon("atc-alert")(_)).nn
+  /** The alert waiting for input, with its generation and text; guarded by `this`. */
+  private var generation = 0L
+  private var pending: Option[(Long, ScheduledFuture[?], String)] = None
+  @volatile private var closed = false
+  @volatile private var timerStarted = false
+  private lazy val timer =
+    timerStarted = true
+    Executors.newSingleThreadScheduledExecutor(Threads.daemon("atc-alert")(_)).nn
 
   /** Tell the user that a question or permission request waits for them. */
   def alert(body: String): Unit = schedule(body, questionDelayMillis)
@@ -42,12 +47,14 @@ private[ui] final class Alerts(
   /** Tell the user after `delayMillis` unless they type or focus the terminal
     * first. Nothing is sent while the terminal is known to be focused: they are
     * looking at it. Until the terminal reports focus, only typing counts. */
-  private def schedule(body: String, delayMillis: Long): Unit = if !plain && notifier != Notifier.Off then
+  private def schedule(body: String, delayMillis: Long): Unit = if !plain && !closed && notifier != Notifier.Off then
     synchronized:
       take()
-      if !(focusKnown && focused) then
-        val task: Runnable = () => take().foreach(send)
-        pending = Some((timer.schedule(task, delayMillis, TimeUnit.MILLISECONDS).nn, body))
+      if !closed && !(focusKnown && focused) then
+        generation += 1
+        val gen = generation
+        val task: Runnable = () => takeIf(gen).foreach(send)
+        pending = Some((gen, timer.schedule(task, delayMillis, TimeUnit.MILLISECONDS).nn, body))
 
   /** The user typed or answered, so they have seen what waits. */
   def touch(): Unit = take()
@@ -60,9 +67,18 @@ private[ui] final class Alerts(
 
   /** Cancel the pending alert and return its text. */
   private def take(): Option[String] = synchronized:
-    val body = pending.map((future, body) => { future.cancel(false); body })
+    generation += 1
+    val body = pending.map((_, future, body) => { future.cancel(false); body })
     pending = None
     body
+
+  /** Claim the pending alert only if it still belongs to `expectedGen`. */
+  private def takeIf(expectedGen: Long): Option[String] = synchronized:
+    pending match
+      case Some((gen, _, body)) if gen == expectedGen =>
+        pending = None
+        Some(body)
+      case _ => None
 
   private def send(body: String): Unit = notifier.send(title, body, emit)
 
@@ -70,16 +86,23 @@ private[ui] final class Alerts(
 
   /** Whether the terminal can report focus changes (`ESC[I` / `ESC[O`). */
   val focusSupported: Boolean = !plain && terminal.hasFocusSupport
+  private val focusLock = new AnyRef
   @volatile private var reporting = false
 
-  def reportFocus(on: Boolean): Unit = if focusSupported && on != reporting then
-    reporting = on
-    terminal.trackFocus(on)
+  def reportFocus(on: Boolean): Unit = if focusSupported then
+    focusLock.synchronized:
+      if on != reporting then
+        reporting = on
+        terminal.trackFocus(on)
 
   /** Run `body` with focus reports on (a menu, which reads them), as they were after it. */
   def withFocusReports[T](body: => T): T =
-    val was = reporting
-    reportFocus(true)
+    val was = focusLock.synchronized:
+      val previous = reporting
+      if focusSupported && !reporting then
+        reporting = true
+        terminal.trackFocus(true)
+      previous
     try body
     finally reportFocus(was)
 
@@ -106,7 +129,10 @@ private[ui] final class Alerts(
   def turnEnded(stats: Tui.TurnStats): Unit = schedule(turnText(stats), turnDelayMillis)
 
   def close(): Unit =
-    take()
+    synchronized:
+      closed = true
+      take()
+    if timerStarted then timer.shutdownNow()
     reportFocus(false)
 
 private[ui] object Alerts:

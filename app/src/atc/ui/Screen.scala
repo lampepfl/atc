@@ -31,16 +31,23 @@ private[ui] final class Screen(
   val Indent = "  "
   /** Terminal columns, measured once per resize (`resized`): `getSize` is a system
     * call, and the live views ask for the width for every line of every token. */
-  @volatile private var columns = measureColumns()
-  @volatile private var rows = measureRows()
-  private def measureColumns(): Int = { val w = terminal.getSize.getColumns; if w <= 0 then 80 else w }
-  private def measureRows(): Int = { val h = terminal.getSize.getRows; if h <= 0 then 24 else h }
+  @volatile private var columns = 80
+  @volatile private var rows = 24
+  private def measure(): (Int, Int) =
+    val size = terminal.getSize
+    val c = if size.getColumns <= 0 then 80 else size.getColumns
+    val r = if size.getRows <= 0 then 24 else size.getRows
+    (c, r)
+  locally:
+    val (c, r) = measure()
+    columns = c
+    rows = r
   def width: Int = columns
   /** Terminal rows, footer included; a live region must stay shorter to be redrawn. */
   def height: Int = rows
   /** Measure the terminal again; whether its size changed. */
   def resized(): Boolean =
-    val (c, r) = (measureColumns(), measureRows())
+    val (c, r) = measure()
     val changed = c != columns || r != rows
     columns = c
     rows = r
@@ -81,7 +88,7 @@ private[ui] final class Screen(
     case None => write(s)
     case Some(stream) =>
       if s.nonEmpty then
-        out.flush()
+        flush()
         stream.print(s)
         stream.flush()
         written(s)
@@ -212,8 +219,8 @@ private[ui] final class Screen(
         val elapsed = if secs >= 2 then s" $secs s" else ""
         Screen.this.synchronized:
           if running then
-            out.print(ClearLine + prefix +
-              styled(s"${g.spinner(i % g.spinner.length)} $text${g.ellipsis}$elapsed", Dim))
+            val line = fit(prefix + styled(s"${g.spinner(i % g.spinner.length)} $text${g.ellipsis}$elapsed", Dim), 0)
+            out.print(ClearLine + line)
             out.flush()
         i += 1
         try Thread.sleep(80)
@@ -224,7 +231,8 @@ private[ui] final class Screen(
       out.print(ClearLine) // back to the line start we began on; `tail` still ends with "\n"
       out.flush()
 
-  def spin(prefix: String, text: String): Unit =
+  def spin(prefix: String, text: String): Unit = synchronized:
+    stopSpinner()
     val s = Spinner(prefix, text)
     s.setDaemon(true)
     spinner = Some(s)
@@ -262,25 +270,30 @@ object Screen:
     * line would continue at column 0, outside its block's gutter. Rows are written from
     * screen column `origin`, which tab stops count from. */
   def breakLines(text: String, column: Int, room: Int, origin: Int = 0): (String, Int) =
-    val out = StringBuilder()
+    val out = java.lang.StringBuilder(text.length)
+    var active = ""
     var col = column
     var i = 0
     while i < text.length do
       val styleEnd = sgrEnd(text, i)
       if styleEnd > 0 then
-        out.append(text.substring(i, styleEnd))
+        out.append(text, i, styleEnd)
+        active = nextSgr(text, i, styleEnd)
         i = styleEnd
       else
         val cp = text.codePointAt(i)
+        val count = Character.charCount(cp)
         if cp == '\n' then col = 0
         else
           val w = cellWidth(cp, origin + col)
           if col > 0 && col + w > room then
+            if active.nonEmpty then out.append(Reset)
             out.append('\n')
+            if active.nonEmpty then out.append(active)
             col = 0
           col += cellWidth(cp, origin + col)
-        out.appendAll(Character.toChars(cp))
-        i += Character.charCount(cp)
+        out.append(text, i, i + count)
+        i += count
     (out.toString, col)
 
   /** Display width in terminal cells of `s` starting at column 0; SGR sequences take none. */
@@ -306,3 +319,9 @@ object Screen:
       while k < s.length && (s.charAt(k).isDigit || s.charAt(k) == ';') do k += 1
       if k < s.length && s.charAt(k) == 'm' then k + 1 else -1
     else -1
+
+  /** Active SGR sequence after applying `s[start, end)`: empty for reset (`ESC[0m` or `ESC[m`). */
+  private[ui] def nextSgr(s: String, start: Int, end: Int): String =
+    val isReset = (end == start + 3 && s.charAt(start + 2) == 'm') ||
+      (end == start + Reset.length && s.startsWith(Reset, start))
+    if isReset then "" else s.substring(start, end)

@@ -221,3 +221,7 @@ class GitIgnoreSuite extends munit.FunSuite:
   test("config default is on and the flag round-trips"):
     assert(atc.config.Config().respectGitignore)
     assert(!upickle.default.read[atc.config.Config]("""{"respectGitignore": false}""").respectGitignore)
+
+  test("trailing unescaped spaces are ignored while escaped trailing spaces are kept"):
+    val root = repo("foo.log   \nbar\\ \n", "foo.log" -> "", "bar " -> "", "bar" -> "")
+    assertEquals(ignoredIn(root, "foo.log", "bar ", "bar"), List(true, true, false))

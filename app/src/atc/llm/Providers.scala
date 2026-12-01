@@ -59,9 +59,52 @@ private[atc] object Providers:
         throw IOException(s"The provider header $name is not valid HTTP")
     defaults ++ configured
 
+  private val WebSearchMarkers = List("web_search", "web search", "websearch", "web-search")
+
+  /** Lazy, thread-safe holder for a provider client or HTTP pool that is created
+    * on first use and released idempotently on [[close]]. */
+  private[llm] final class LazyClient[A](open: () => A, shutdown: A => Unit) extends AutoCloseable:
+    private var opened: Option[A] = None
+
+    def get(): A = synchronized:
+      opened.getOrElse:
+        val created = open()
+        opened = Some(created)
+        created
+
+    def close(): Unit =
+      val current = synchronized:
+        val existing = opened
+        opened = None
+        existing
+      current.foreach(shutdown)
+
   def httpClient(connect: Duration, read: Duration, write: Duration, request: Duration): okhttp3.OkHttpClient =
     okhttp3.OkHttpClient.Builder().retryOnConnectionFailure(false)
       .connectTimeout(connect).readTimeout(read).writeTimeout(write).callTimeout(request).build()
+
+  /** Release an OkHttp client's dispatcher executor, connection pool, and optional cache. */
+  def closeOkHttp(client: okhttp3.OkHttpClient): Unit =
+    client.dispatcher.executorService.shutdown()
+    client.connectionPool.evictAll()
+    Option(client.cache).foreach(_.close())
+
+  /** First non-empty trimmed line of a provider-reported display name. */
+  def singleLine(text: String): Option[String] =
+    text.linesIterator.nextOption().map(_.trim).filter(_.nonEmpty)
+
+  /** Normalize provider-reported effort levels against `allowed`, preserving order. */
+  def validEfforts(levels: IterableOnce[String], allowed: Set[String]): Option[List[String]] =
+    val normalized = levels.iterator.map(_.trim.toLowerCase(Locale.ROOT)).filter(allowed.contains).distinct.toList
+    Option.when(normalized.nonEmpty)(normalized)
+
+  /** Normalize a provider-reported default effort level so it belongs to `efforts` (or `allowed`). */
+  def validDefaultEffort(
+    level: Option[String],
+    efforts: Option[List[String]],
+    allowed: Set[String],
+  ): Option[String] =
+    level.map(_.trim.toLowerCase(Locale.ROOT)).filter(e => efforts.fold(allowed.contains(e))(_.contains(e)))
 
   /** Request clients share the model's connection pool and executor. SDK cleanup, including
     * garbage collection, must not close these resources; the model owns their lifetime. */
@@ -71,7 +114,7 @@ private[atc] object Providers:
       def executeAsync(request: HttpRequest, options: RequestOptions) = transport.executeAsync(request, options)
       def close(): Unit = ()
 
-  /** Whether a 400 specifically rejects the guessed reasoning-effort setting.
+  /** Whether a 400 or 422 specifically rejects the guessed reasoning-effort setting.
     * Arbitrary bad requests are not retried: that duplicates traffic and can
     * permanently misclassify a model as not supporting effort. */
   def isReasoningEffortRejection(param: Option[String], message: String): Boolean =
@@ -90,8 +133,7 @@ private[atc] object Providers:
 
   private def rejectsWebSearch(status: Int, message: String | Null): Boolean =
     val text = Option(message).getOrElse("").toLowerCase(Locale.ROOT)
-    (status == 400 || status == 422) &&
-    List("web_search", "web search", "websearch", "web-search").exists(text.contains)
+    (status == 400 || status == 422) && WebSearchMarkers.exists(text.contains)
 
   /** The body of a `thinking` switch: `{"type": "enabled"}` / `{"type": "disabled"}`. */
   def thinkingSwitch(on: Boolean): JsonValue =

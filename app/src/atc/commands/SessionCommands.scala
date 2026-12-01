@@ -5,6 +5,7 @@ import atc.agent.{Agent, ScalaToolRunner, SessionSnapshot, SessionStore}
 import atc.llm.CancelledException
 import atc.perms.Mode
 import atc.platform.PlatformPath
+import atc.ui.Format
 
 import java.nio.file.{FileAlreadyExistsException, Files, Path}
 import scala.util.control.NonFatal
@@ -52,6 +53,11 @@ final class SessionCommands(app: App):
   def reset(): Unit =
     if restartRepl("you asked for /reset") then tui.success("REPL cleared; starts with the next tool call")
 
+  /** Return input queued during an interrupted command to the next prompt instead of auto-sending it. */
+  private def restoreQueuedInput(): Unit =
+    val queued = agent.takeQueuedInput()
+    if queued.nonEmpty then tui.draft(queued.mkString("\n"))
+
   /** `/compact`. */
   def compact(instructions: String): Unit =
     predictor.invalidate()
@@ -63,7 +69,10 @@ final class SessionCommands(app: App):
           tui.info("Nothing to compact: the conversation fits the retention budget; history unchanged.")
         case Agent.CompactOutcome.SummaryNotSmaller =>
           tui.warn("The summary was no smaller than the history it would replace; history unchanged.")
-    catch case _: CancelledException => tui.info("Compaction cancelled; history unchanged.")
+    catch
+      case _: CancelledException =>
+        restoreQueuedInput()
+        tui.info("Compaction cancelled; history unchanged.")
     finally
       tui.endTurn()
       predictor.start()
@@ -112,8 +121,12 @@ final class SessionCommands(app: App):
         tui.toolStart(code, "/run")
         val (result, decisions) = ScalaToolRunner.evaluate(s, policy, tui, code, Map.empty, () => tui.isInterrupted)
         agent.noteUserRan(code, result, decisions)
+        if tui.isInterrupted then restoreQueuedInput()
       catch
-        case e: Exception =>
+        case _: CancelledException =>
+          restoreQueuedInput()
+          tui.info("Cancelled.")
+        case NonFatal(e) =>
           tui.error(Debug.describe(e))
           Debug.trace(e)
       finally tui.endTurn()
@@ -191,5 +204,5 @@ final class SessionCommands(app: App):
       if saved.model != agent.model.ref then
         tui.info(s"Using ${agent.model.ref}; the saved session used ${saved.model}.")
       tui.success(
-        s"Resumed ${saved.history.size} messages with fresh permissions and REPL state. No tool calls were replayed."
+        s"Resumed ${Format.plural(saved.history.size, "message")} with fresh permissions and REPL state. No tool calls were replayed."
       )

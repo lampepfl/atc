@@ -26,15 +26,19 @@ private[atc] object CompletionPolicy:
     val unsafeCalls = raw.toolCalls.nonEmpty && (resumable || blocked)
     val emptyTerminal = raw.text.trim.isEmpty && raw.toolCalls.isEmpty && !resumable
 
+    val emptyTruncated = raw.stop == CompletionStop.Truncated && raw.text.trim.isEmpty && !unsafeCalls
+
     // A resumed model must learn that its calls were dropped, or it only repeats them.
     val text =
       if raw.stop == CompletionStop.Incomplete && raw.text.trim.isEmpty then AgentMessages.incompleteStream
       else if unsafeCalls && raw.text.trim.isEmpty then AgentMessages.unsafeResponse(raw.stopReason)
       else if unsafeCalls && resumable then s"${raw.text}\n\n${AgentMessages.unsafeResponse(raw.stopReason)}"
-      else if emptyTerminal then AgentMessages.emptyResponse(raw.stopReason)
+      else if emptyTerminal || emptyTruncated then AgentMessages.emptyResponse(raw.stopReason)
       else raw.text
     val calls = if unsafeCalls then Nil else raw.toolCalls
-    val native = if unsafeCalls || emptyTerminal || raw.stop == CompletionStop.Incomplete then None else raw.native
+    val native =
+      if unsafeCalls || emptyTerminal || emptyTruncated || raw.stop == CompletionStop.Incomplete then None
+      else raw.native
 
     val next = raw.stop match
       case CompletionStop.Blocked => Next.Blocked

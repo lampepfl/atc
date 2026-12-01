@@ -68,6 +68,12 @@ class InputPredictorSuite extends munit.FunSuite:
     assertEquals(InputPredictor.clean("x" * 500).map(_.length), Some(InputPredictor.MaxChars))
     assertEquals(InputPredictor.clean("fix\u0007 \u202eabc\t now"), Some("fix abc now"))
     assertEquals(InputPredictor.clean("run\tthe\ttests"), Some("run the tests"))
+    // Surrogate pairs are kept whole when capped, and supplementary format characters are stripped.
+    val rocket = "\uD83D\uDE80"
+    val tag = String(Character.toChars(0xe0001))
+    assertEquals(InputPredictor.clean(s"ship $tag$rocket"), Some(s"ship $rocket"))
+    val capped = InputPredictor.clean("a" * (InputPredictor.MaxChars - 1) + rocket)
+    assertEquals(capped.map(_.length), Some(InputPredictor.MaxChars - 1))
 
   test("no-prediction markers are hidden after whitespace, quotes and role prefixes are removed"):
     for marker <- List(InputPredictor.NoPrediction, "[no_prediction]") do

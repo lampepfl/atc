@@ -4,6 +4,7 @@ import atc.perms.Mode
 import atc.platform.PlatformPath
 
 import java.nio.file.{Files, Path}
+import scala.annotation.tailrec
 
 /** Command-line data, parsing, path resolution, and validation. */
 private[atc] object Cli:
@@ -30,7 +31,7 @@ private[atc] object Cli:
     val cwd = resolve(base, raw.cwd)
     raw.copy(cwd = cwd, config = raw.config.map(resolve(cwd, _)))
 
-  private def parseRaw(arguments: List[String], current: Args): Args = arguments match
+  @tailrec private def parseRaw(arguments: List[String], current: Args): Args = arguments match
     case Nil => current
     case ("-c" | "--config") :: value :: rest =>
       parseRaw(rest, current.copy(config = Some(PlatformPath.parse(value))))

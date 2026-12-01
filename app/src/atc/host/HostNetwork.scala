@@ -1,6 +1,6 @@
 package atc.host
 
-import atc.ScalaSource
+import atc.{ScalaSource, TextFiles}
 import atc.lib.*
 import atc.perms.GlobMatcher
 
@@ -56,6 +56,7 @@ private[host] trait HostNetwork:
     url: String,
     headers: Map[String, String],
     secretHeaderNames: Iterable[String],
+    contentType: Option[String],
   ): PreparedRequest =
     val uri = URI(url)
     val scheme = Option(uri.getScheme).map(_.toLowerCase(Locale.ROOT)).getOrElse("")
@@ -73,12 +74,14 @@ private[host] trait HostNetwork:
         s"HTTP header names are case-insensitive and may be supplied only once: ${duplicates.flatten.distinct.sorted.mkString(", ")}"
       )
 
-    // Ask the JDK to validate the method, the plain header values and every
-    // header name now, outside the classified failure boundary. A placeholder
-    // stands in for each secret value, which is not touched here.
+    // Ask the JDK to validate the method, the plain header values, content type, and every
+    // header name now, outside the classified failure boundary. A placeholder stands in for
+    // each secret value, which is not touched here.
     val validator = HttpRequest.newBuilder(uri).nn
     headers.foreach((name, value) => validator.header(name, value))
     secretHeaderNames.foreach(name => validator.header(name, "placeholder"))
+    contentType.filter(_ => !names.exists(_.equalsIgnoreCase("Content-Type")))
+      .foreach(validator.header("Content-Type", _))
     validator.method(normalizedMethod, HttpRequest.BodyPublishers.noBody())
     PreparedRequest(uri, normalizedMethod)
 
@@ -86,7 +89,7 @@ private[host] trait HostNetwork:
     * failure observable. The resulting `Try` is consumed only inside another
     * classified value. */
   private def resolveSecretHeaders(headers: Map[String, Classified[String]]): Try[Map[String, String]] =
-    headers.foldLeft(Try(Map.empty[String, String])):
+    headers.foldLeft[Try[Map[String, String]]](Success(Map.empty)):
       case (result, (name, classified)) =>
         for
           resolved <- result
@@ -138,11 +141,11 @@ private[host] trait HostNetwork:
     contentType: String,
     headers: Map[String, String],
   ): HttpResponse =
-    val prepared = prepareRequest(net, method, url, headers, Nil)
+    val prepared = prepareRequest(net, method, url, headers, Nil, body.map(_ => contentType))
     send(prepared, url, body, contentType, headers, Map.empty)
 
   /** Any request containing classified input produces a classified response.
-    * JDK validation, construction, transport, status and body failures after
+    * JDK validation, construction, transport, status, and body failures after
     * unwrapping are retained inside it; none of their messages can reach the
     * agent as a plain exception. */
   private def requestClassified(
@@ -153,8 +156,10 @@ private[host] trait HostNetwork:
     contentType: String,
     headers: Map[String, String],
     secretHeaders: Map[String, Classified[String]],
+    hasBody: Boolean,
   ): Classified[HttpResponse] =
-    val prepared = prepareRequest(net, method, url, headers, secretHeaders.keys)
+    val prepared =
+      prepareRequest(net, method, url, headers, secretHeaders.keys, Option.when(hasBody)(contentType))
     val result =
       for
         resolvedBody <- body
@@ -171,15 +176,14 @@ private[host] trait HostNetwork:
     * for data. `httpRequest` and classified POSTs return the raw result. */
   private def checked(method: String, url: String, response: HttpResponse): String =
     if response.status >= 400 then
+      val excerpt = TextFiles.takeChars(response.body, Host.HttpErrorBodyChars)
       throw RuntimeException(
-        s"$method $url returned HTTP ${response.status}: ${response.body.take(Host.HttpErrorBodyChars)} (use httpRequest(...) to inspect a failure)"
+        s"$method $url returned HTTP ${response.status}: $excerpt (use httpRequest(...) to inspect a failure)"
       )
     response.body
 
   private def checkedClassified(method: String, url: String, response: Classified[HttpResponse]): Classified[String] =
-    ClassifiedImpl(ClassifiedImpl.unwrap(response).flatMap(value =>
-      ClassifiedImpl.attempt(checked(method, url, value))
-    ))
+    response.map(value => checked(method, url, value))
 
   def httpGet(url: String)(using net: Network): String =
     checked("GET", url, request(net, "GET", url, None, JsonContentType, noHeaders))
@@ -191,7 +195,7 @@ private[host] trait HostNetwork:
     checkedClassified(
       "GET",
       url,
-      requestClassified(net, "GET", url, Success(None), JsonContentType, headers, secretHeaders)
+      requestClassified(net, "GET", url, Success(None), JsonContentType, headers, secretHeaders, hasBody = false)
     )
 
   def httpPost(url: String, body: String)(using Network): String =
@@ -212,7 +216,7 @@ private[host] trait HostNetwork:
     checkedClassified(
       "POST",
       url,
-      requestClassified(net, "POST", url, Success(Some(body)), contentType, headers, secretHeaders)
+      requestClassified(net, "POST", url, Success(Some(body)), contentType, headers, secretHeaders, hasBody = true)
     )
 
   def httpRequest(method: String, url: String)(using Network): HttpResponse =
@@ -230,14 +234,16 @@ private[host] trait HostNetwork:
     headers: Map[String, String],
     secretHeaders: Map[String, Classified[String]]
   )(using net: Network): Classified[HttpResponse] =
+    val nonEmptyBody = Option(body).filter(_.nonEmpty)
     requestClassified(
       net,
       method,
       url,
-      Success(Option(body).filter(_.nonEmpty)),
+      Success(nonEmptyBody),
       JsonContentType,
       headers,
-      secretHeaders
+      secretHeaders,
+      hasBody = nonEmptyBody.isDefined,
     )
 
   def httpPostClassified(url: String, body: Classified[String])(using Network): Classified[String] =
@@ -253,7 +259,7 @@ private[host] trait HostNetwork:
     headers: Map[String, String],
     secretHeaders: Map[String, Classified[String]]
   )(using net: Network): Classified[String] =
-    val classifiedResponse = requestClassified(
+    requestClassified(
       net,
       "POST",
       url,
@@ -261,5 +267,5 @@ private[host] trait HostNetwork:
       contentType,
       headers,
       secretHeaders,
-    )
-    ClassifiedImpl(ClassifiedImpl.unwrap(classifiedResponse).map(_.body))
+      hasBody = true,
+    ).map(_.body)

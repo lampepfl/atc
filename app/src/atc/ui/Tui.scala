@@ -1,6 +1,6 @@
 package atc.ui
 
-import atc.{Debug, ProcessEnvironment}
+import atc.{Debug, ProcessEnvironment, TextFiles}
 import atc.agent.{AgentUI, TurnOutcome}
 import atc.lib.{Todo, TodoStatus}
 import atc.perms.*
@@ -65,7 +65,7 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
   /** Set by Ctrl-C during a turn; `beginTurn` clears it. */
   private val interrupted = AtomicBoolean(false)
   @volatile private var busy = false
-  @volatile private var closed = false
+  private val closed = AtomicBoolean(false)
   /** The open assistant prose block (bullet already printed), rendering Markdown as it streams. */
   private var prose: Option[MarkdownStream] = None
   private var popupDepth = 0
@@ -92,6 +92,7 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
     () => toggleExpanded(),
     text => onSubmit(text),
     text => frame { statusLine.draft = text; statusLine.refresh() },
+    Some(text => frame(screen.writeStyle(text))),
   )
   private val statusLine =
     StatusLine(
@@ -135,12 +136,17 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
     showTitle()
 
   /** Whether atc names the terminal tab, and the tmux window (config `terminalTitle`). */
-  @volatile var terminalTitle: Boolean = true
+  @volatile private var showTerminalTitle: Boolean = true
+  def terminalTitle: Boolean = showTerminalTitle
+  def terminalTitle_=(on: Boolean): Unit = screen.synchronized:
+    showTerminalTitle = on
+    showTitle()
   /** The tab's name unless `/title` or the agent gave it one: `atc · <directory>`. */
   private var directoryTitle = "atc"
   private var givenTitle: Option[String] = None
 
-  private def showTitle(): Unit = statusLine.setTitle(Option.when(terminalTitle)(givenTitle.getOrElse(directoryTitle)))
+  private def showTitle(): Unit =
+    statusLine.setTitle(Option.when(showTerminalTitle)(givenTitle.getOrElse(directoryTitle)))
 
   /** `/title` and the agent's `setTitle`: name the terminal tab `name` until the session ends,
     * or give it its own name back (empty). The name in use, on one line; `None` when this
@@ -148,7 +154,7 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
   def nameTab(name: String): Option[String] = screen.synchronized:
     givenTitle = Some(Notifier.clean(name)).filter(_.nonEmpty)
     showTitle()
-    Option.when(terminalTitle && !plain)(givenTitle.getOrElse(directoryTitle))
+    Option.when(showTerminalTitle && !plain)(givenTitle.getOrElse(directoryTitle))
 
   override def inputAccepted(text: String): Unit = frame:
     beginBlock()
@@ -157,7 +163,8 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
 
   override def monitorMessage(text: String): Unit = frame:
     beginBlock()
-    val shown = if text.length <= Tui.MonitorShownChars then text else text.take(Tui.MonitorShownChars) + " …"
+    val shown =
+      if text.length <= Tui.MonitorShownChars then text else TextFiles.takeChars(text, Tui.MonitorShownChars) + " …"
     write(styled(s"${g.arrow} ${Ansi.sanitize(shown)}", Cyan) + "\n")
     statusLine.refresh()
 
@@ -170,11 +177,10 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
     if !askToContinue then false
     else
       val reached = s"Tool limit reached after ${Format.plural(used, "call")}."
-      alerts.alert(s"$reached Continue?")
-      confirm(s"$reached Allow ${Format.plural(budget, "more call")}?")
-
-  terminal.handle(Terminal.Signal.INT, _ => interruptTurn())
-  terminal.handle(Terminal.Signal.WINCH, _ => resized())
+      val question = s"$reached Allow ${Format.plural(budget, "more call")}?"
+      popupBlock("question", question):
+        alerts.alert(s"$reached Continue?")
+        statusLine.withOperation("waiting for confirmation")(dialogs.confirm(question))
 
   private def interruptTurn(): Unit =
     alerts.touch()
@@ -250,8 +256,8 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
   def println(s: String = ""): Unit = renderedLine(Ansi.sanitize(s))
   def info(s: String): Unit = renderedLine(styled(Ansi.sanitize(s), Dim))
   /** One dim line of context, set apart from what came before. */
-  def preview(s: String): Unit =
-    frame(blankLine())
+  def preview(s: String): Unit = frame:
+    blankLine()
     info(screen.fit(Ansi.sanitize(s), 0))
   def success(s: String): Unit = renderedLine(styled(Ansi.sanitize(s), Green))
   def warn(s: String): Unit = renderedLine(styled(s"${g.warn} ${Ansi.sanitize(s)}", Yellow))
@@ -307,7 +313,7 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
           prose = Some(md)
           writeGuttered(md.push(t), Indent, isAnswer = true)
 
-  /** Markdown rendering for one prose block; plain pass-through when there are no colours. */
+  /** Markdown renderer for one prose block; plain pass-through when styling is disabled. */
   private def newProse(): MarkdownStream =
     if screen.colors > 0 then
       MarkdownStream(
@@ -334,8 +340,13 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
   def assistantNote(text: String): Unit = frame:
     screen.stopSpinner()
     thinking.end()
-    ensureNewline()
-    if text.nonEmpty then status(text)
+    if text.isEmpty then
+      prose match
+        case Some(md) => writeGuttered(md.push("\n"), Indent, isAnswer = true)
+        case None => ensureNewline()
+    else
+      ensureNewline()
+      status(text)
 
   def assistantEnd(): Unit = frame:
     endText()
@@ -379,18 +390,28 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
   /** Process notifications wait while a menu is open, and during a turn until a tool
     * block opens or the turn ends: written into streaming prose they would break its
     * lines. A tool block shows them in its output, and the prompt keeps its input. */
-  def processEvent(text: String): Unit = frame:
-    if !closed then
-      if pendingProcessEvents.size >= 100 then pendingProcessEvents.dequeue()
-      pendingProcessEvents.enqueue(text.take(2000))
-      flushProcessEvents()
+  def processEvent(text: String): Unit =
+    if !closed.get() then
+      val above = screen.synchronized:
+        if pendingProcessEvents.size >= 100 then pendingProcessEvents.dequeue()
+        pendingProcessEvents.enqueue(text.take(2000))
+        if popupDepth == 0 && !busy && !tool.isOpen then
+          val items = pendingProcessEvents.toList
+          pendingProcessEvents.clear()
+          items.map(e => styled(Ansi.sanitize(e), Cyan))
+        else
+          flushProcessEvents()
+          Nil
+      // Call `prompt.printAbove` outside `screen`'s lock so it never inverts lock order with JLine widgets.
+      above.foreach: line =>
+        if !prompt.printAbove(line) then renderedLine(line)
 
   private def flushProcessEvents(): Unit =
     if popupDepth == 0 && (!busy || tool.isOpen) then
       while pendingProcessEvents.nonEmpty do
         val line = styled(Ansi.sanitize(pendingProcessEvents.dequeue()), Cyan)
         if tool.isOpen then tool.emit(line + "\n")
-        else if !prompt.printAbove(line) then renderedLine(line)
+        else renderedLine(line)
 
   def toolEnd(r: ExecutionResult, millis: Long): Unit = frame:
     statusLine.setOperation(if r.success then "tool completed" else "tool failed")
@@ -600,13 +621,15 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
   private val reading = AtomicReference[Thread | Null](null)
   /** Whether [[wake]], not the user, interrupted the read. */
   private var woken = false
+  /** Whether the active wakeable read started with pre-filled draft text. */
+  private var readInitialNonEmpty = false
 
   /** End the main prompt's read unless the user is typing in it: the read returns "" and the
     * next prompt starts with any text that was there. JLine ends a read whose thread is
     * interrupted with the partial line. */
   def wake(): Unit = reading.synchronized:
     val thread = reading.get()
-    if thread != null && !prompt.typing then
+    if thread != null && !prompt.typing && !(readInitialNonEmpty && !prompt.isReading) then
       woken = true
       thread.interrupt()
 
@@ -615,6 +638,7 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
     val wakeable = !prompt.blockMode
     reading.synchronized:
       woken = false
+      readInitialNonEmpty = typed.nonEmpty
       if wakeable then reading.set(Thread.currentThread)
     try
       // Input that waited before the read began ends it at once, unless text is there.
@@ -625,6 +649,7 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
       reading.synchronized:
         reading.set(null)
         woken = false
+        readInitialNonEmpty = false
         Thread.interrupted() // a wake that came as the read returned
 
   /** Start the next prompt with `text`, for the user to edit or send. */
@@ -676,14 +701,20 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
   /** Whether the terminal can show ghost text (a real terminal). */
   def suggestionsAvailable: Boolean = !plain
 
-  def close(): Unit = if !closed then
-    closed = true
-    screen.stopSpinner()
-    keys.stop()
-    alerts.close()
-    statusLine.close()
-    prompt.saveHistory()
-    terminal.close()
+  def close(): Unit = if closed.compareAndSet(false, true) then
+    def step(action: => Unit): Unit =
+      try action
+      catch case NonFatal(e) => Debug.trace(e)
+    step(screen.stopSpinner())
+    step(keys.stop())
+    step(alerts.close())
+    step(statusLine.close())
+    step(prompt.saveHistory())
+    step(terminal.close())
+
+  // Install signal handlers last, after all views and state are initialized.
+  terminal.handle(Terminal.Signal.INT, _ => interruptTurn())
+  terminal.handle(Terminal.Signal.WINCH, _ => resized())
 
 object Tui:
   /** How much of a monitor's message the window shows; the model reads all of it. */

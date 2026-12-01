@@ -8,9 +8,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 import scala.reflect.ClassTag
 import scala.util.control.NonFatal
 
-/** What every provider adapter takes from its [[ModelSpec]]: the names, the per-model
-  * settings, and the context window and output limit the agent loop reads. */
-private[llm] abstract class SpecModel(val spec: ModelSpec) extends ChatModel:
+/** Shared behavior for provider adapters backed by a [[ModelSpec]]: naming,
+  * per-model settings, context and output limits, and web-search fallback.
+  *
+  * @param knownEfforts effort levels the provider's API accepts when the model
+  *   config does not specify its own list. */
+private[llm] abstract class SpecModel(val spec: ModelSpec, knownEfforts: List[String]) extends ChatModel:
   val alias: String = spec.alias
   override val ref: String = spec.ref
   val modelId: String = spec.modelId
@@ -20,9 +23,6 @@ private[llm] abstract class SpecModel(val spec: ModelSpec) extends ChatModel:
   override val efforts: List[String] = settings.efforts.getOrElse(knownEfforts).map(_.toLowerCase(Locale.ROOT))
   override val defaultEffort: Option[String] = settings.reasoning.map(_.toLowerCase(Locale.ROOT))
   effort = defaultEffort
-
-  /** Every effort the provider's api accepts, for a model whose config lists none. */
-  protected def knownEfforts: List[String]
 
   /** The models the provider's endpoint lists, each as a spec named by its model id. Called on
     * a model whose spec has an empty alias and model id ([[ChatModel.listModels]]). */

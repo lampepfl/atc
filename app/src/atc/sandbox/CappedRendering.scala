@@ -7,21 +7,21 @@ import dotty.tools.dotc.core.Denotations.Denotation
 import dotty.tools.dotc.reporting.{Diagnostic, NoExplanation}
 import dotty.vendored.fansi
 
-/** Renders REPL values (`val x: T = ...` echoes) like the stock REPL but cuts
-  * renderings longer than `maxChars`. Agent code tends to bind whole files and
-  * process outputs to top-level `val`s; echoing them in full duplicates what
-  * was already printed and floods the model's context.
+/** REPL value renderer that mirrors the stock renderer while truncating outputs
+  * beyond `maxChars`. Agent snippets frequently bind whole files or command outputs
+  * to top-level `val`s; echoing them verbatim duplicates printed output and wastes
+  * context tokens.
   *
-  * It also records whether an evaluation threw: the REPL reports an uncaught
-  * exception by rendering its trace as ordinary output, through
-  * [[renderError]], so this is the one place that sees the fact. */
+  * Also tracks whether an evaluation threw an uncaught exception: the REPL reports
+  * uncaught exceptions as ordinary rendered text via [[renderError]], making this
+  * the single authoritative hook to detect evaluation failure. */
 final class CappedRendering(parent: Option[ClassLoader], maxChars: Int) extends Rendering(parent):
-  /** Set when an evaluation threw since the last [[resetThrew]]. */
+  /** True if an uncaught exception was rendered since the last [[resetThrew]]. */
   @volatile var threw: Boolean = false
   def resetThrew(): Unit = threw = false
 
-  /** The trace of an exception the snippet threw, without the frames in the host or the
-    * runtime. Only this trace is trimmed: what the snippet printed reaches the model as is. */
+  /** Render an uncaught snippet exception with host and runtime stack frames stripped.
+    * Only REPL-rendered traces are trimmed; text printed by the snippet stays verbatim. */
   override def renderError(thr: Throwable, d: Denotation)(using Context): Diagnostic =
     threw = true
     val diag = super.renderError(thr, d)

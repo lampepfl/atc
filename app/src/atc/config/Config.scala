@@ -5,8 +5,10 @@ import atc.platform.{OwnerOnlyFiles, PlatformPath}
 
 import upickle.default.*
 
+import java.io.IOException
 import java.nio.file.{FileAlreadyExistsException, Files, LinkOption, Path, StandardOpenOption}
 import java.util.Locale
+import scala.util.control.NonFatal
 
 /** One model of a provider: the id the provider knows it by, plus the
   * settings that apply to this model only. Everything about *where* to send
@@ -24,7 +26,7 @@ final case class ModelConfig(
     * a session starts with; `/effort` switches it. Unset: no effort is sent. */
   reasoning: Option[String] = None,
   /** The efforts the model accepts, offered by `/effort`. Unset: every effort
-    * its provider's api knows. `[]`: the model takes no effort setting. */
+    * its provider's `api` knows. `[]`: the model takes no effort setting. */
   efforts: Option[List[String]] = None,
   /** Anthropic: adaptive thinking (default on); `false` disables it. Claude Code:
     * `false` runs the CLI with `--thinking=disabled`. OpenAI-compatible vendors with a
@@ -53,7 +55,7 @@ final case class ModelConfig(
 ) derives ReadWriter
 
 object ModelConfig:
-  /** Every effort a provider api knows, lowest first. */
+  /** Every effort a provider `api` knows, lowest first. */
   val ReasoningEfforts: List[String] = List("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
   /** The effort choice that sends no effort, leaving it to the provider. */
@@ -129,7 +131,7 @@ object ProviderConfig:
     * per request by `Providers.headers`. */
   val SessionRef = "${ATC_SESSION}"
 
-  /** Every name an `api` may be written as, in lower case, with the api it names. */
+  /** Every name an `api` may be written as, in lower case, mapped to its canonical `api`. */
   val Apis: Map[String, String] = Map(
     "anthropic" -> "anthropic",
     "claude" -> "anthropic",
@@ -143,10 +145,11 @@ object ProviderConfig:
     "echo" -> "echo",
   )
 
-  /** The api `name` stands for, ignoring case and surrounding whitespace; `None` for an unknown name. */
+  /** The canonical `api` that `name` stands for, ignoring case and surrounding whitespace;
+    * `None` for an unknown name. */
   def canonicalApi(name: String): Option[String] = Apis.get(name.trim.toLowerCase(Locale.ROOT))
 
-  /** The apis, each by its own name, for messages. */
+  /** The canonical `api` names, sorted, for diagnostic messages. */
   def apiNames: String = Apis.values.toList.distinct.sorted.mkString(" | ")
 
 /** A provider the first run can set up, from `atc/providers.json`; the starting
@@ -267,16 +270,16 @@ object Config:
   def globalKeysPath: Path = globalDir.resolve(KeysFile).nn
 
   /** `<dir>/.atc/config.json`, the project config of `dir`. */
-  def projectPath(dir: Path): Path = dir.resolve(".atc").resolve("config.json")
+  def projectPath(dir: Path): Path = dir.resolve(".atc").nn.resolve("config.json").nn
 
   /** `<dir>/.atc/keys.properties`, the key bindings of `dir`. */
-  def keysPath(dir: Path): Path = dir.resolve(".atc").resolve(KeysFile)
+  def keysPath(dir: Path): Path = dir.resolve(".atc").nn.resolve(KeysFile).nn
 
   /** The name of the key bindings file, in `.atc` beside a `config.json`. */
   val KeysFile = "keys.properties"
 
   /** Whether `a` and `b` name the same file, through links or not. Neither needs to exist. */
-  def samePath(a: Path, b: Path): Boolean = PlatformPath.canonical(a) == PlatformPath.canonical(b)
+  def samePath(a: Path, b: Path): Boolean = PlatformPath.samePath(a, b)
 
   /** The project a directory belongs to: the nearest ancestor of `from`
     * (itself included) whose `.atc` holds a `config.json` or a `keys.properties`. A
@@ -301,14 +304,22 @@ object Config:
 
   /** The directories at or above `from` whose `.atc` holds a project file, nearest first. */
   private def projectDirs(from: Path): Iterator[Path] =
-    Iterator.iterate[Path | Null](from.toAbsolutePath.nn.normalize)(_.nn.getParent).takeWhile(_ != null).map(_.nn)
+    PlatformPath.ancestors(from.toAbsolutePath.nn.normalize.nn)
       .filter(dir => Files.isRegularFile(projectPath(dir)) || Files.isRegularFile(keysPath(dir)))
 
-  /** The other user that the `.atc` of `dir`, or a project file in it, belongs to. The
-    * directory counts too: a link or a hard link in it can name a file of the user's own. */
+  /** The other user that the `.atc` of `dir`, a project file in it, or a symlink target
+    * of either belongs to. The directory counts too: a link or hard link in it can name
+    * a file of the user's own. */
   private def foreignOwner(dir: Path): Option[String] =
-    (dir.resolve(".atc").nn :: List(projectPath(dir), keysPath(dir)).filter(Files.isRegularFile(_)))
-      .flatMap(OwnerOnlyFiles.foreignOwner).headOption
+    val candidates =
+      dir.resolve(".atc").nn :: List(projectPath(dir), keysPath(dir)).filter(Files.exists(_, LinkOption.NOFOLLOW_LINKS))
+    candidates.iterator.flatMap { path =>
+      OwnerOnlyFiles.foreignOwner(path).orElse:
+        if PlatformPath.isLink(path) then
+          try OwnerOnlyFiles.foreignOwner(PlatformPath.canonical(path))
+          catch case _: IOException => None
+        else None
+    }.nextOption()
 
   /** Load every layer and combine them: `~/.atc/config.json` ← the project's
     * `.atc/config.json` ← `-c <file>`. See [[Configuration.combine]] for what
@@ -344,16 +355,19 @@ object Config:
       .map((origin, path) => ConfigLayer.read(origin, path))
     // Keys are read separately, most specific first: they are secrets, not
     // settings, so they never take part in the layer merge.
-    val projectKeys = root.map(keysPath).filter(Files.isRegularFile(_))
-    val keys = KeyBindings.load(projectKeys.toList :+ atcDir.resolve(KeysFile).nn)
+    val globalKeys = atcDir.resolve(KeysFile).nn
+    val projectKeys = root.map(keysPath).filter(p => Files.isRegularFile(p) && !samePath(p, globalKeys))
+    val keys = KeyBindings.load(projectKeys.toList :+ globalKeys)
     // Trust is judged on the same reading of the project's files that its layer and keys come from.
     val untrusted = !trustProject && root.exists: r =>
       val config = read.find(_.origin == Origin.Project).fold(ujson.Obj())(_.json)
-      val bindings = keys.files.collectFirst { case (p, b) if projectKeys.contains(p) => b }
+      val bindings = keys.files.collectFirst { case (p, b) if projectKeys.exists(samePath(p, _)) => b }
       ProjectTrust.pending(r, config, bindings.getOrElse(Map.empty), atcDir).isDefined
     val layers = read.map(l => if untrusted && l.origin == Origin.Project then ProjectTrust.withoutGrants(l) else l)
     val bundled = Option.when(bundledGlobal && !layers.exists(_.origin == Origin.Global))(ConfigLayer.bundled)
-    val trustedKeys = if untrusted then KeyBindings(keys.files.filterNot((p, _) => projectKeys.contains(p))) else keys
+    val trustedKeys =
+      if untrusted then KeyBindings(keys.files.filterNot((p, _) => projectKeys.exists(samePath(p, _))))
+      else keys
     Configuration.combine(bundled.toList ++ layers, trustedKeys)
 
   /** Create the global configuration and adjacent key bindings if they are
@@ -384,8 +398,8 @@ object Config:
     * modified, or an empty list if the configuration already exists.
     *
     * Throws `IllegalArgumentException` when the file would be the global config `global`, as it
-    * is in the home directory, or when `.atc` or its `.gitignore` is a symbolic link: a cloned
-    * repository can ship links that point the writes elsewhere. */
+    * is in the home directory, or when `.atc` or its `.gitignore` is a symbolic link or reparse
+    * point: a cloned repository can ship links that point the writes elsewhere. */
   def initProject(dir: Path, global: Path): List[Path] =
     val config = projectPath(dir)
     val atc = config.getParent.nn
@@ -394,7 +408,7 @@ object Config:
       throw IllegalArgumentException(s"$config is the global config; atc --init-global writes that one")
     if Files.exists(config, LinkOption.NOFOLLOW_LINKS) then Nil
     else
-      List(atc, ignore).find(Files.isSymbolicLink(_)).foreach: link =>
+      List(atc, ignore).find(PlatformPath.isLink).foreach: link =>
         throw IllegalArgumentException(s"$link is a symbolic link; atc does not write a project config through it")
       Files.createDirectories(atc)
       Files.writeString(config, projectTemplate, StandardOpenOption.CREATE_NEW, LinkOption.NOFOLLOW_LINKS)
@@ -405,8 +419,9 @@ object Config:
     val current = Option.when(Files.exists(path))(Files.readString(path).nn)
     // Git uses the last matching rule, and any negation after the exclusion may re-include the
     // key file (`!keys.properties`, `!*.properties`): only an exclusion after every negation holds.
+    // Leading spaces are significant in `.gitignore`, so strip only trailing unescaped spaces.
     val rules = current.toList.flatMap(text => TextFiles.splitLines(TextFiles.stripBom(text)).lines)
-      .map(_.trim).filter(line => line.nonEmpty && !line.startsWith("#"))
+      .map(trimTrailingUnescapedSpaces).filter(line => line.nonEmpty && !line.startsWith("#"))
     if rules.lastIndexOf(entry) > rules.lastIndexWhere(_.startsWith("!")) then false
     else
       val text = TextFiles.appendLine(current.getOrElse(""), entry)
@@ -418,6 +433,18 @@ object Config:
         LinkOption.NOFOLLOW_LINKS
       )
       true
+
+  private def trimTrailingUnescapedSpaces(line: String): String =
+    var end = line.length
+    while end > 0 && line.charAt(end - 1) == ' ' do
+      var slashes = 0
+      var i = end - 2
+      while i >= 0 && line.charAt(i) == '\\' do
+        slashes += 1
+        i -= 1
+      if (slashes & 1) == 1 then return line.substring(0, end)
+      end -= 1
+    line.substring(0, end)
 
   /** Set one top-level key of a config file, keeping the rest of the text as
     * it is (a config is hand-formatted: blank lines, several patterns per
@@ -431,7 +458,7 @@ object Config:
   def editFile(path: Path)(update: String => String): Unit =
     val text =
       try Files.readString(path).nn
-      catch case e: Exception => throw IllegalArgumentException(s"Cannot read config $path: ${Debug.message(e)}")
+      catch case NonFatal(e) => throw IllegalArgumentException(s"Cannot read config $path: ${Debug.message(e)}")
     val updated = update(text)
     if updated != text then
       OwnerOnlyFiles.replace(path.toRealPath().nn, TextFiles.strictUtf8(updated), keepPermissions = true)
@@ -444,8 +471,9 @@ object Config:
     val template = resource("/atc/config-template.json")
     val slot = "\"providers\": {}"
     require(template.contains(slot), s"the starting config template has no $slot to fill in")
+    val eol = TextFiles.lineEnding(template)
     val rendered = ujson.write(ujson.Obj.from(providers.map(p => p.name -> writeJs(p.config))), indent = 2)
-    template.replace(slot, "\"providers\": " + rendered.linesIterator.mkString("\n  "))
+    template.replace(slot, "\"providers\": " + rendered.linesIterator.mkString(eol + "  "))
 
   /** The starter key bindings written beside it. */
   def keysTemplate: String = resource("/atc/keys-template.properties")

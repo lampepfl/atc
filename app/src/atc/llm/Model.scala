@@ -4,7 +4,9 @@ import atc.config.{ModelSpec, ProviderConfig}
 
 import java.util.Locale
 
-/** A tool the model may call. `parametersJson` is a JSON-schema object. */
+import scala.util.Using
+
+/** A tool the model may call. `parametersJson` is a JSON Schema object. */
 final case class ToolSpec(name: String, description: String, parametersJson: String)
 
 final case class ToolCall(id: String, name: String, arguments: String)
@@ -40,6 +42,12 @@ enum Msg:
     * hit its output limit. Kept distinct from real user input for prediction,
     * context-cut boundaries and transcript accounting. */
   case Continuation(text: String)
+
+  /** The text of a user-role message (`User` or `Continuation`), or `None` for assistant and tool messages. */
+  def userText: Option[String] = this match
+    case Msg.User(text) => Some(text)
+    case Msg.Continuation(text) => Some(text)
+    case _ => None
 
 final case class TokenUsage(input: Long = 0, output: Long = 0, cacheRead: Long = 0):
   def +(o: TokenUsage): TokenUsage = TokenUsage(input + o.input, output + o.output, cacheRead + o.cacheRead)
@@ -95,7 +103,7 @@ type SystemPrompt = String
 final case class Reply(text: String, usage: TokenUsage)
 
 /** Thrown when the user cancels a streaming completion. */
-class CancelledException extends RuntimeException("cancelled")
+final class CancelledException extends RuntimeException("cancelled")
 
 /** Where a streaming completion reports progress. */
 trait StreamSink:
@@ -117,9 +125,9 @@ object StreamSink:
       def note(t: String): Unit = onNote(t)
       def thinking(delta: String): Unit = onThinking(delta)
 
-trait ChatModel:
+trait ChatModel extends AutoCloseable:
   /** Release provider resources when the application closes. */
-  def close(): Unit = ()
+  override def close(): Unit = ()
   /** Alias from the config. */
   def alias: String
   /** The name that identifies this model unambiguously (`provider/alias`). */
@@ -179,9 +187,6 @@ object ChatModel:
   /** The models a provider's endpoint lists (`provider` has an empty alias and
     * model id), each as a spec named by its model id. */
   def listModels(provider: ModelSpec): List[ModelSpec] =
-    val client = create(provider)
-    try
-      client match
-        case m: SpecModel => m.listModels()
-        case _ => Nil
-    finally client.close()
+    Using.resource(create(provider)):
+      case m: SpecModel => m.listModels()
+      case _ => Nil

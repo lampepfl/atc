@@ -47,7 +47,7 @@ object Sandbox:
     * Class resources (`*.class`) are hidden: with interrupt instrumentation
     * enabled, the REPL loader would otherwise read the bytecode of every
     * non-JDK class through its parent and re-define an instrumented copy of it,
-    * `atc.lib.Interface` included, whose static state holds the installed host.
+    * `atc.lib.Runtime` included, whose static state holds the installed host.
     * Without the resource the REPL falls back to normal delegation, so shared
     * classes stay shared and only REPL-defined classes are instrumented. */
   final class SandboxLoader(app: ClassLoader) extends ClassLoader("atc-sandbox", ClassLoader.getPlatformClassLoader):

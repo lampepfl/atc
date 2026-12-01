@@ -52,7 +52,7 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
 
   /** Open a code block titled `title` for `code` and the `texts` its call sent. */
   def start(code: String, title: String, texts: List[(String, String)]): Unit =
-    this.title = title
+    this.title = Ansi.sanitize(title)
     currentCode = code
     currentTexts = texts
     // The code is model-written: sanitize before highlighting/printing.
@@ -76,7 +76,9 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
       redraw()
     else writeHead()
 
-  private def titleRow(title: String): String = styled(g.bullet, Magenta) + " " + styled(title, Magenta, Bold)
+  private def titleRow(title: String): String =
+    val clean = Ansi.sanitize(title)
+    styled(g.bullet, Magenta) + " " + styled(clean, Magenta, Bold)
 
   /** The code's rows at `wrappedWidth`, kept: the compact view redraws on every output chunk. */
   private var wrapped = List.empty[String]
@@ -84,7 +86,10 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
   private def codeRows: List[String] =
     if wrappedWidth != width then
       wrapped =
-        codeLines.flatMap(line => TextLayout.wrap(line, width - GutterWidth - 1, GutterWidth)).map(gutter(Magenta) + _)
+        if plain then codeLines.map(gutter(Magenta) + _)
+        else
+          codeLines.flatMap(line => TextLayout.wrap(line, width - GutterWidth - 1, GutterWidth)).map(gutter(Magenta) +
+            _)
       wrappedWidth = width
     wrapped
 
@@ -128,14 +133,15 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
   /** Display-ready text in the output section, which the first output opens. While a
     * pop-up reads (`hold`), the text waits in `held` for `release`. */
   def emit(text: String): Unit =
-    if holding then held.append(text)
-    else
-      screen.stopSpinner()
-      output.append(text)
-      if compact then
-        outputStarted = true
-        redraw()
-      else writeOutput(text)
+    if text.nonEmpty then
+      if holding then held.append(text)
+      else
+        screen.stopSpinner()
+        output.append(text)
+        if compact then
+          outputStarted = true
+          redraw()
+        else writeOutput(text)
 
   /** Write `text` out in the output section, which the first output opens. Long lines break
     * at the row's end, so they stay inside the gutter. */
@@ -220,8 +226,8 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
 
   /** The start of the verdict row: `└ ok 12 ms` or `└ failed 12 ms`. */
   private def verdict(success: Boolean, millis: Long): String =
-    val (word, colour) = if success then ("ok", Green) else ("failed", Red)
-    Indent + styled(s"${g.end} $word $millis ms", colour)
+    val (word, color) = if success then ("ok", Green) else ("failed", Red)
+    Indent + styled(s"${g.end} $word $millis ms", color)
 
   /** Where the whole result can be read again. */
   private def outputLink(id: Int): String = styled(s" ${g.dot} /output $id", Dim)
@@ -250,8 +256,23 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
       live.freeze()
       region = None
     else writeResult(r, millis, record.id)
+    resetState()
+
+  private def resetState(): Unit =
     open = false
     compact = false
+    printed.clear()
+    liveCaptured.clear()
+    liveTruncated = false
+    fileChanges.clear()
+    output.clear()
+    held.clear()
+    holding = false
+    currentCode = ""
+    currentTexts = Nil
+    codeLines = Nil
+    wrapped = Nil
+    wrappedWidth = -1
 
   private def writeResult(r: ExecutionResult, millis: Long, id: Int): Unit =
     ensureNewline()
@@ -294,8 +315,7 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
   /** The turn is over: what the block shows stays, and no block is open. */
   def endTurn(): Unit =
     endOutput()
-    open = false
-    compact = false
+    resetState()
 
   def resize(): Unit = if region.isDefined then redraw(force = true)
 
@@ -315,7 +335,9 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
         val lines = output.lineCount - shownFrom
         val started = outputStarted
         outputStarted = false // the region's output section is gone: a new one opens
-        if started && lines > 0 then writeOutput(output.tail(lines.min(Int.MaxValue).toInt).mkString("", "\n", "\n"))
+        if started && lines > 0 then
+          val suffix = if output.text.endsWith("\n") then "\n" else ""
+          writeOutput(output.tail(lines.min(Int.MaxValue).toInt).mkString("", "\n", suffix))
     else if !compact then
       compact = true
       headed = false
@@ -338,23 +360,22 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
     val times = column(entries.map(_.millis.toString), numbers = true)
     entries.indices.foreach: i =>
       val e = entries(i)
-      val (word, colour) = if e.success then ("ok    ", Green) else ("failed", Red)
+      val (word, color) = if e.success then ("ok    ", Green) else ("failed", Red)
       val head = Indent + styled(ids(i), Bold) + "  " + styled(titles(i), Magenta) + "  " +
-        styled(word, colour) + " " + styled(s"${times(i)} ms", Dim) + "  "
+        styled(word, color) + " " + styled(s"${times(i)} ms", Dim) + "  "
       val code = Ansi.sanitize(e.code).linesIterator.map(_.trim).filter(_.nonEmpty).toList
       val first = code.headOption.getOrElse("") + (if code.size > 1 then s" ${g.ellipsis}" else "")
       write(head + screen.fit(first, Screen.displayWidth(head)) + "\n")
 
-  /** `/output <id> [line]`: retained call `e` written out as the expanded view writes a
-    * block. Its code, texts, output, command output and file previews count as one run of lines;
-    * the page holds [[RetainedPage]] of them from line `from` on, each part under its
-    * heading, and ends with the verdict or with where the next page starts. Nothing is
-    * written when `from` is past the last line. Returns the number of lines. */
+  /** Render retained call `e` for `/output <id> [line]` in expanded block layout.
+    * Code, texts, output, command output, and file previews are numbered continuously
+    * and paginated [[RetainedPage]] lines at a time starting at 1-based line `from`.
+    * Returns the total line count (writing nothing if `from` exceeds it). */
   def writeRetained(e: ToolHistory.Entry, from: Int): Int =
     def lines(text: String) = text.linesIterator.map(Ansi.sanitize).toList
     val code = Ansi.sanitize(e.code)
     val (result, resultBar) = if e.success then ("output", Dim) else ("error", Red)
-    // Each part: its heading row, if any, the colour of its gutter and its lines.
+    // Each section pairs an optional heading, gutter SGR color, and sanitized lines.
     val parts: List[(Option[String], Int, List[String])] =
       (None, Magenta, if screen.colors > 0 then Highlight.scala(code) else code.linesIterator.toList) ::
         e.texts.map((name, text) => (Some(textHeading(name)), Dim, lines(text))) :::
@@ -363,13 +384,14 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
         e.changes.map: c =>
           (Some(section(Ansi.sanitize(s"${c.path}: ${c.summary}"), Cyan)), Dim, lines(c.preview).map(diffLine))
     val total = parts.map(_._3.size).sum
-    if from <= total then
-      val end = (from.toLong - 1 + ToolBlock.RetainedPage).min(total.toLong).toInt
-      val page = if from > 1 || end < total then s" ${g.dot} lines $from to $end of $total" else ""
-      write(titleRow(Ansi.sanitize(e.title)) + styled(s"  /output ${e.id}$page", Dim) + "\n")
+    val start = from.max(1)
+    if start <= total then
+      val end = (start.toLong - 1 + ToolBlock.RetainedPage).min(total.toLong).toInt
+      val page = if start > 1 || end < total then s" ${g.dot} lines $start to $end of $total" else ""
+      write(titleRow(e.title) + styled(s"  /output ${e.id}$page", Dim) + "\n")
       var first = 1 // the number of the part's first line
       parts.foreach: (heading, bar, partLines) =>
-        val shown = partLines.slice(from - first, end - first + 1)
+        val shown = partLines.slice(start - first, end - first + 1)
         if shown.nonEmpty then
           heading.foreach(h => write(h))
           shown.flatMap(outputRows).foreach(row => write(gutter(bar) + row + "\n"))
@@ -411,6 +433,7 @@ private[ui] object ToolBlock:
           if heading.startsWith("[") then heading else message.getOrElse(heading)
     r.error.flatMap(first).orElse(first(withoutPrinted(r.output, printed)))
       .map(_.replaceFirst("^java\\.lang\\.(?=\\w+(?:Exception|Error)\\b)", ""))
+      .filter(_.nonEmpty)
 
   /** The REPL output without the agent's own prints. The host wrote those to
     * the same stream, so they occur verbatim and contiguously: remove the

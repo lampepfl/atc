@@ -33,26 +33,25 @@ object ExecutionResult:
   * count. Pauses nest: the clock runs again when the outermost one ends. */
 final class ExecutionClock:
   private var pausedNanos: Long = 0L
-  /** When the current pause began, or -1 while the clock is running. */
-  private var pauseStart: Long = -1L
+  /** Timestamp when the outermost active pause began (valid only while `depth > 0`). */
+  private var pauseStart: Long = 0L
   private var depth: Int = 0
 
   def pause(): Unit = synchronized:
+    if depth == 0 then pauseStart = System.nanoTime()
     depth += 1
-    if pauseStart < 0 then pauseStart = System.nanoTime()
 
   def resume(): Unit = synchronized:
-    if depth > 0 then depth -= 1
-    if depth == 0 && pauseStart >= 0 then
-      pausedNanos += System.nanoTime() - pauseStart
-      pauseStart = -1L
+    if depth > 0 then
+      depth -= 1
+      if depth == 0 then pausedNanos += System.nanoTime() - pauseStart
 
   /** Nanoseconds spent paused since the last `reset()`, including an open pause. */
-  def paused: Long = synchronized(pausedNanos + (if pauseStart >= 0 then System.nanoTime() - pauseStart else 0L))
+  def paused: Long = synchronized(pausedNanos + (if depth > 0 then System.nanoTime() - pauseStart else 0L))
 
   def reset(): Unit = synchronized:
     pausedNanos = 0L
-    pauseStart = -1L
+    pauseStart = 0L
     depth = 0
 
 final case class SandboxConfig(

@@ -7,7 +7,7 @@ import java.util.Locale
 
 import Ansi.{Bold, Cyan, Dim}
 
-/** A key a menu acts on, decoded from the terminal's bytes. */
+/** Keyboard event decoded from raw terminal input for menu navigation. */
 private[ui] enum MenuKey:
   case Up, Down, PageUp, PageDown, Home, End, Enter, Space, Backspace, Escape, Cancel, FocusIn, FocusOut, Ignore
   /** The start and end of a bracketed paste. */
@@ -53,15 +53,16 @@ private[ui] final class MenuState(
 ):
   /** A list longer than a window is filtered by typing. */
   val filterable: Boolean = labels.size > MenuState.MaxRows
+  private val validTicked: Set[Int] = ticked.filter(labels.indices.contains)
   private val order: IndexedSeq[Int] =
-    if multi then labels.indices.filter(ticked) ++ labels.indices.filterNot(ticked) else labels.indices
+    if multi then labels.indices.filter(validTicked) ++ labels.indices.filterNot(validTicked) else labels.indices
   private var query = ""
   private var shown: IndexedSeq[Int] = order
   /** The cursor, as a position in `shown`. */
   private var at = initial.max(0).min((labels.size - 1).max(0))
-  /** The first position in view; `-1` until the first window, which centres the cursor. */
+  /** First index in the visible window; `-1` until the initial layout centers the cursor. */
   private var first = -1
-  var checked: Set[Int] = ticked
+  var checked: Set[Int] = validTicked
 
   def filter: String = query
   def matches: IndexedSeq[Int] = shown
@@ -164,10 +165,10 @@ private[ui] final class ListMenu(screen: Screen, status: StatusLine, alerts: Ale
       val outcome = status.withHint(keys):
         alerts.withFocusReports:
           val saved = screen.terminal.enterRawMode()
-          // Bracketed paste on, so `read` can tell a pasted newline from Enter. Between turns
-          // nothing else has it on, and an answer read inside a pop-up turns it off.
-          screen.frame(screen.writeStyle(Ansi.HideCursor + Ansi.PasteOn))
           try
+            // Bracketed paste on, so `read` can tell a pasted newline from Enter. Between turns
+            // nothing else has it on, and an answer read inside a pop-up turns it off.
+            screen.frame(screen.writeStyle(Ansi.HideCursor + Ansi.PasteOn))
             draw()
             read(state, () => page, draw)
           finally
@@ -203,16 +204,20 @@ private[ui] final class ListMenu(screen: Screen, status: StatusLine, alerts: Ale
     // `EnterDelayNanos`: a line the user was typing as the menu opened must not end on a choice.
     var quietSince = System.nanoTime()
     var pasting = false
+    var skipLf = false
     var size = (screen.width, screen.height)
     var outcome: MenuState.Outcome = MenuState.Outcome.Continue
     while outcome == MenuState.Outcome.Continue do
+      val currentSize = (screen.width, screen.height)
+      if currentSize != size then
+        size = currentSize
+        draw(true)
       next(100L) match
-        case NonBlockingReader.READ_EXPIRED =>
-          if (screen.width, screen.height) != size then
-            size = (screen.width, screen.height)
-            draw(true)
+        case NonBlockingReader.READ_EXPIRED => ()
         case c if c < 0 => outcome = MenuState.Outcome.Cancelled
+        case '\n' if skipLf => skipLf = false
         case c =>
+          skipLf = c == '\r'
           MenuKey.decode(c, () => next(30L)) match
             case MenuKey.PasteStart => pasting = true
             case MenuKey.PasteEnd => pasting = false
@@ -221,11 +226,16 @@ private[ui] final class ListMenu(screen: Screen, status: StatusLine, alerts: Ale
             // must not land on the row the menu opened on.
             case MenuKey.Enter if System.nanoTime() - quietSince < ListMenu.EnterDelayNanos =>
               quietSince = System.nanoTime()
-            case MenuKey.Text(_) | MenuKey.Backspace if !state.filterable => quietSince = System.nanoTime()
-            case MenuKey.Space if !state.filterable && !state.multi => quietSince = System.nanoTime()
+            case MenuKey.Text(_) | MenuKey.Backspace if !state.filterable =>
+              alerts.touch()
+              quietSince = System.nanoTime()
+            case MenuKey.Space if !state.filterable && !state.multi =>
+              alerts.touch()
+              quietSince = System.nanoTime()
             case MenuKey.FocusIn => alerts.focusChanged(true)
             case MenuKey.FocusOut => alerts.focusChanged(false)
             case key =>
+              alerts.touch()
               outcome = state(key, page())
               if outcome == MenuState.Outcome.Continue then draw(false)
     outcome

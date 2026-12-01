@@ -7,6 +7,7 @@ import atc.llm.ChatModel
 import java.nio.file.Files
 import java.util.Locale
 import scala.util.Try
+import scala.util.control.NonFatal
 
 /** `/model`, `/models`, `/effort` and `/classifiedmodel`: which models the
   * agent uses, and what happens to them when the configuration changes. */
@@ -55,8 +56,7 @@ final class ModelCommands(app: App):
       models.rememberLast(spec.ref)
       app.updateStatus()
       app.predictor.start()
-      val saved = remember("model", Some(ujson.Str(models.catalog.label(spec))))
-      remember("effort", None)
+      val saved = rememberAll(List("model" -> Some(ujson.Str(models.catalog.label(spec))), "effort" -> None), "model")
       tui.success(s"model -> ${models.describe(model)}" + saved)
 
   /** `/classifiedmodel`: the trusted isolated model used by `classifiedChat`. `none` (or
@@ -65,7 +65,6 @@ final class ModelCommands(app: App):
     val current = agent.classifiedModel.map(models.describe).getOrElse("(none)")
     def disable(): Unit =
       agent.classifiedModel = None
-      app.predictor.start()
       tui.success(
         "classified model -> (none): classified data is no longer sent to any model" +
           remember("classifiedModel", Some(ujson.Null))
@@ -77,7 +76,6 @@ final class ModelCommands(app: App):
       choose(arg, "classified model", current, agent.classifiedModel.map(_.ref), Some(noneRow), disable): spec =>
         val m = models.client(spec)
         agent.classifiedModel = Some(m)
-        app.predictor.start()
         val saved = remember("classifiedModel", Some(ujson.Str(models.catalog.label(spec))))
         tui.success(s"classified model -> ${models.describe(m)}" + saved)
 
@@ -160,6 +158,11 @@ final class ModelCommands(app: App):
     * run but is not touched from a sub-directory. Returns the note to append to
     * the confirmation. */
   private def remember(key: String, value: Option[ujson.Value]): String =
+    rememberAll(List(key -> value), key)
+
+  /** Apply one or more top-level updates to the working directory's project config
+    * atomically, reloading configuration so validation and override notes stay current. */
+  private def rememberAll(updates: List[(String, Option[ujson.Value])], reportKey: String): String =
     val path = Config.projectPath(app.cwd)
     // In the home directory that path is the global config, which a choice made for one
     // directory must not change for every other.
@@ -167,11 +170,17 @@ final class ModelCommands(app: App):
     else
       try
         ConfigCommands.editConfigs(app.cwd, Config.globalDir, List(path)) {
-          value match
-            case Some(v) => Config.setTopLevel(path, key, v, after = List("model"))
-            case None => Config.editFile(path)(ObjectText.withMember(_, List(key), None, path.toString))
-        }(ConfigCommands.saved(models.configuration, app.cwd, key, path))
+          Config.editFile(path): text =>
+            updates.foldLeft(text):
+              case (current, (key, Some(v))) =>
+                ObjectText.withTopLevel(current, key, v, after = List("model"), where = path.toString)
+              case (current, (key, None)) =>
+                ObjectText.withMember(current, List(key), None, path.toString)
+        } {
+          models.reload()
+          ConfigCommands.saved(models.configuration, app.cwd, reportKey, path)
+        }
       catch
-        case e: Exception =>
+        case NonFatal(e) =>
           tui.error(s"could not save the choice to ${ConfigCommands.display(app.cwd, path)}: ${Debug.message(e)}")
           ""

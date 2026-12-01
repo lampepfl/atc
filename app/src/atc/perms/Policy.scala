@@ -32,8 +32,8 @@ final case class FileRule(
   locked: Boolean = false,
   grantsWithin: Option[Path] = None,
 ):
-  /** Whether this rule may grant `p` access, or only take it away. */
-  def grants(p: Path): Boolean = grantsWithin.forall(root => p == root || p.startsWith(root))
+  /** Whether this rule may grant `p` access, or only restrict it. */
+  def grants(p: Path): Boolean = grantsWithin.forall(PlatformPath.within(p, _))
 
   /** A rule that only marks paths classified; the summary folds these. */
   def classifiedOnly: Boolean = classified.contains(true) && access.isEmpty && !locked
@@ -44,7 +44,8 @@ final case class FileRule(
       classified.filter(identity).map(_ => "classified"),
       Option.when(locked)("locked"),
     ).flatten
-    val note = grantsWithin.map(root => s"from the project config, granting only inside ${PlatformPath.portable(root)}")
+    val note = grantsWithin.filter(_ => access.exists(_ != Access.None))
+      .map(root => s"from the project config, granting only inside ${PlatformPath.portable(root)}")
     s"$pattern: ${if parts.isEmpty then "(no constraint)" else parts.mkString(", ")}${note.fold("")(n => s" ($n)")}"
 
 /** A grant the user made for the session, as `/perms` lists it and `/perms revoke` removes it. */
@@ -112,8 +113,7 @@ final class Policy(
   /** Refuse an operation on a handle, such as a spawned `Process`, after its
     * scope closes. This is the same check applied to an escaped capability. */
   def requireScopeOpen(id: ScopeId): Unit =
-    scope(id)
-    ()
+    val _ = scope(id)
 
   /** Whether a capability in `caller` may reach a handle created in `owned`.
     * Both scopes must remain open and belong to the same chain, meaning one is
@@ -127,15 +127,10 @@ final class Policy(
 
   // ── files ─────────────────────────────────────────────────────────
 
-  /** `matchingRules`' memo is bounded so a huge walk cannot keep an unbounded
-    * number of entries alive; eviction only costs recomputation, never a
-    * wrong answer, because the rules themselves are immutable. */
-  private val MatchingRulesCacheSize = 16384
-
   private val matchingRulesCache =
     new LinkedHashMap[Path, List[FileRule]](256, 0.75f, true):
       override def removeEldestEntry(eldest: JMap.Entry[Path, List[FileRule]]): Boolean =
-        size > MatchingRulesCacheSize
+        size > Policy.MatchingRulesCacheSize
 
   /** The configured rules matching a canonical path (itself or an ancestor).
     *
@@ -153,8 +148,10 @@ final class Policy(
         val computed = Option(p.getParent) match
           case Some(parent) =>
             val inherited = matchingRules(parent)
-            val inheritedSet = inherited.toSet
-            inherited ::: rules.filter(r => !inheritedSet.contains(r) && r.pattern.matchesChild(p))
+            if inherited.isEmpty then rules.filter(_.pattern.matchesChild(p))
+            else
+              val inheritedSet = inherited.toSet
+              inherited ::: rules.filter(r => !inheritedSet.contains(r) && r.pattern.matchesChild(p))
           case None => rules.filter(_.pattern.matches(p))
         matchingRulesCache.put(p, computed)
         computed
@@ -165,8 +162,8 @@ final class Policy(
     val matching = matchingRules(p)
     // Nothing grants by default; every matching rule is a ceiling, so the most
     // restrictive one wins however many layers wrote it.
-    val granted = matching.filter(_.grants(p)).flatMap(_.access).reduceOption(_.max(_)).getOrElse(Access.None)
-    val ceiling = matching.flatMap(_.access).reduceOption(_.min(_)).getOrElse(Access.Write)
+    val granted = matching.filter(_.grants(p)).flatMap(_.access).maxOption.getOrElse(Access.None)
+    val ceiling = matching.flatMap(_.access).minOption.getOrElse(Access.Write)
     Perm(
       granted.min(ceiling),
       classified = matching.exists(_.classified.contains(true)),
@@ -174,8 +171,8 @@ final class Policy(
     )
 
   private def grantedAccess(s: Scope, p: Path): Access =
-    s.chain.flatMap(_.fileGrants).collect { case (granted, access) if p == granted || p.startsWith(granted) => access }
-      .reduceOption(_.max(_)).getOrElse(Access.None)
+    s.chain.flatMap(_.fileGrants).collect { case (granted, access) if PlatformPath.within(p, granted) => access }
+      .maxOption.getOrElse(Access.None)
 
   /** Effective permission in `scopeId`. `p` must be canonical. */
   def effective(scopeId: ScopeId, p: Path): Perm =
@@ -201,7 +198,8 @@ final class Policy(
       if current.locked then
         throw SecurityException(s"Access denied: '$shown' is locked to ${current.access.label} by the configuration")
       decide(FileRequest(p, access, current, reason), s"${access.label} on '$shown'") {
-        base.synchronized(base.fileGrants ::= (p -> access))
+        base.synchronized:
+          if !base.fileGrants.contains(p -> access) then base.fileGrants ::= (p -> access)
       }
       openScope(parent, fileGrants = List(p -> access))
 
@@ -239,7 +237,8 @@ final class Policy(
     val missing = commands.filterNot(permits(commandPatterns(parent), _))
     if missing.nonEmpty then
       decide(ExecRequest(missing, reason), s"commands ${missing.mkString(", ")}") {
-        base.synchronized(base.commands ++= missing)
+        base.synchronized:
+          base.commands = (base.commands ++ missing).distinct
       }
     openScope(parent, commands = missing)
 
@@ -266,7 +265,8 @@ final class Policy(
     val missing = hosts.filterNot(host => hostPatterns(parent).exists(GlobMatcher.matchesHost(host, _)))
     if missing.nonEmpty then
       decide(NetRequest(missing, reason), s"hosts ${missing.mkString(", ")}") {
-        base.synchronized(base.hosts ++= missing)
+        base.synchronized:
+          base.hosts = (base.hosts ++ missing).distinct
       }
     openScope(parent, hosts = missing)
 
@@ -347,10 +347,9 @@ final class Policy(
 
   /** Forget everything decided during the session: the "allow for the session"
     * grants and every scope still open (a `request*` block whose capability
-    * outlived it). The configured rules, the deny lists and the mode stay. */
+    * outlived it). The configured rules, the deny lists, and the mode stay. */
   def resetSession(): Unit =
-    scopes.clear()
-    scopes.put(ScopeId.Base, base)
+    scopes.filterInPlace((id, _) => id == ScopeId.Base)
     base.synchronized:
       base.fileGrants = Nil
       base.commands = Nil
@@ -364,7 +363,7 @@ final class Policy(
 
   /** Current session grants, in display order. Configuration rules are separate. */
   def sessionGrants: List[SessionGrant] =
-    base.fileGrants.reverse.map((path, access) => SessionGrant.File(path, access)) ++
+    base.fileGrants.reverse.distinct.map((path, access) => SessionGrant.File(path, access)) ++
       base.commands.distinct.map(SessionGrant.Command(_)) ++ base.hosts.distinct.map(SessionGrant.Host(_))
 
   /** The session file grants. Every change replaces the list, so a caller can
@@ -394,10 +393,11 @@ final class Policy(
   private def render(withSession: Boolean): String =
     // Rules that only mark paths classified are folded into one line; there are
     // a dozen of them in a normal config and each says the same thing.
-    val (classifiedOnly, explicit) = rules.partition(r => r.grantsWithin.isEmpty && r.classifiedOnly)
+    val (classifiedOnly, explicit) = rules.partition(_.classifiedOnly)
     def listOf(patterns: List[String]) = if patterns.isEmpty then "(none)" else patterns.mkString(", ")
     def session(patterns: List[String]) =
-      if !withSession || patterns.isEmpty then "" else s"  + session: ${patterns.mkString(", ")}"
+      val unique = patterns.distinct
+      if !withSession || unique.isEmpty then "" else s"  + session: ${unique.mkString(", ")}"
     val lines = List.newBuilder[String]
     lines += s"Mode: ${mode.label} (${mode.description})"
     lines += "File rules (strictest matching rule wins; unmatched paths are inaccessible):"
@@ -406,9 +406,15 @@ final class Policy(
       lines += s"  classified patterns: ${classifiedOnly.map(_.pattern).mkString(", ")}"
     if withSession && base.fileGrants.nonEmpty then
       lines += "Session file grants:"
-      lines ++= base.fileGrants.reverse.map((p, a) => s"  ${PlatformPath.portable(p)}: ${a.label}")
+      lines ++= base.fileGrants.reverse.distinct.map((p, a) => s"  ${PlatformPath.portable(p)}: ${a.label}")
     lines += s"Commands: ${listOf(baseCommands)}${session(base.commands)}"
     if denyCommands.nonEmpty then lines += s"  always refused: ${denyCommands.mkString(", ")}"
     lines += s"Hosts:    ${listOf(baseHosts)}${session(base.hosts)}"
     if denyHosts.nonEmpty then lines += s"  always refused: ${denyHosts.mkString(", ")}"
     lines.result().mkString("\n")
+
+object Policy:
+  /** `matchingRules`' memo is bounded so a huge walk cannot keep an unbounded
+    * number of entries alive; eviction only costs recomputation, never a
+    * wrong answer, because the rules themselves are immutable. */
+  private val MatchingRulesCacheSize = 16384

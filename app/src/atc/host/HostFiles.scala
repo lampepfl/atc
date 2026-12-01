@@ -4,11 +4,11 @@ import atc.{ScalaSource, TextFiles}
 import atc.lib.*
 import atc.platform.{Interruptible, PathGlob, Platform, PlatformPath}
 
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.charset.{CharacterCodingException, CodingErrorAction, StandardCharsets}
 import java.nio.file.Paths
 import java.util.regex.{Matcher, Pattern}
-import scala.collection.mutable
 import scala.util.Using
 import scala.util.matching.Regex
 
@@ -57,7 +57,7 @@ private[host] trait HostFiles:
     * are kept. */
   def cat(path: String)(using fs: FileSystem, user: UserIO): Unit =
     val entry = impl(fs.access(path))
-    val kept = mutable.ListBuffer[CappedLine]()
+    val kept = List.newBuilder[CappedLine]
     var lineCount = 0
     val cut = entry.scanLines("cat", Host.CatMaxLineChars, Host.CatMaxReadChars): (prefix, chars, number) =>
       lineCount = number
@@ -66,13 +66,17 @@ private[host] trait HostFiles:
     val text =
       if lineCount == 0 then "[empty file]\n"
       else
-        val body = numbered(kept.toList, 1)
+        val body = numbered(kept.result(), 1)
         val more = if cut then "+" else ""
         if lineCount <= Host.CatMaxLines && !cut then body
+        else if lineCount <= Host.CatMaxLines then
+          val continuation =
+            s"cat(${ScalaSource.stringLiteral(path)}, ${lineCount + 1}, ${lineCount + Host.CatMaxLines})"
+          body + s"... [read limit reached after $lineCount lines: $continuation continues]\n"
         else
-          val next = math.min(math.max(lineCount, Host.CatMaxLines + 1), 2 * Host.CatMaxLines)
+          val next = math.min(lineCount, 2 * Host.CatMaxLines)
           val continuation = s"cat(${ScalaSource.stringLiteral(path)}, ${Host.CatMaxLines + 1}, $next)"
-          val remaining = (lineCount - Host.CatMaxLines).max(0)
+          val remaining = lineCount - Host.CatMaxLines
           body + s"... [$remaining$more more lines ($lineCount$more in all): $continuation shows the next]\n"
     output.print(text, text)
 
@@ -109,13 +113,13 @@ private[host] trait HostFiles:
     last: Int,
     to: Int
   ): (List[CappedLine], Int, Boolean) =
-    val kept = mutable.ListBuffer[CappedLine]()
+    val kept = List.newBuilder[CappedLine]
     var lineCount = 0
     val limited = entry.scanLines(operation, Host.CatMaxLineChars, Host.ReadRangeMaxChars): (prefix, chars, number) =>
       lineCount = number
       if number >= from && number <= last then kept += CappedLine(prefix, chars)
       number < to && number <= last
-    (kept.toList, lineCount, limited)
+    (kept.result(), lineCount, limited)
 
   private def numbered(lines: List[CappedLine], first: Int): String =
     val result = StringBuilder()
@@ -212,7 +216,7 @@ private[host] trait HostFiles:
       val char = replacement.charAt(index)
       if char == '\\' && index + 1 < replacement.length then
         replacement.charAt(index + 1) match
-          case digit if digit.isDigit => result.append('$').append(digit)
+          case digit if digit >= '0' && digit <= '9' => result.append('$').append(digit)
           case 'n' => result.append('\n')
           case 't' => result.append('\t')
           case other => result.append('\\').append(other)
@@ -280,14 +284,14 @@ private[host] trait HostFiles:
   def walk(dir: String)(using fs: FileSystem): List[String] = fs.access(dir).walk().map(entry => fromCwd(entry.path))
 
   private def grepEntry(entry: FileEntryImpl, operation: String, regex: Regex): List[GrepMatch] =
-    val matches = mutable.ListBuffer[GrepMatch]()
+    val matches = List.newBuilder[GrepMatch]
     val shown = fromCwd(entry.path)
     entry.forEachLine(
       operation,
       (line, number) =>
         if regex.findFirstIn(Interruptible(line)).isDefined then matches += GrepMatch(shown, number, line)
     )
-    matches.toList
+    matches.result()
 
   def grep(path: String, pattern: String)(using fs: FileSystem): List[GrepMatch] =
     grepEntry(impl(fs.access(path)), "grep", pattern.r)
@@ -297,7 +301,9 @@ private[host] trait HostFiles:
 
   def grepRecursive(dir: String, pattern: String, glob: String)(using fs: FileSystem): List[GrepMatch] =
     val regex = pattern.r
-    filesNamed(dir, glob, classified = false).toList.flatMap(grepEntry(_, "grepRecursive", regex))
+    filesNamed(dir, glob, classified = false).toList.flatMap: entry =>
+      try grepEntry(entry, "grepRecursive", regex)
+      catch case _: IOException => Nil
 
   def find(dir: String, glob: String)(using fs: FileSystem): List[String] =
     filesNamed(dir, glob, classified = true).map(entry => fromCwd(entry.path)).toList
@@ -316,31 +322,37 @@ private[host] trait HostFiles:
       )
     val regex = pattern.r
     val entries = filesNamed(dir, glob, classified = false)
-    val matches = mutable.ListBuffer[GrepMatch]()
+    val matches = List.newBuilder[GrepMatch]
+    var matchCount = 0
     var scanned = 0
     // `limited` is set only where something was left out: a line cut at the
     // character cap, a line past the per-file line budget, or a match past the
     // match cap. A budget reached exactly at the end of the input cuts nothing.
     var limited = false
-    while matches.size < options.maxMatches && scanned < options.maxFiles && entries.hasNext do
+    while matchCount < options.maxMatches && scanned < options.maxFiles && entries.hasNext do
       val entry = entries.next()
-      scanned += 1
-      val readLimit =
-        entry.scanLines("search", options.maxLineChars, options.maxCharsPerFile): (line, chars, number) =>
-          if number > options.maxLinesPerFile then
-            limited = true
-            false
-          else
-            if chars > line.length then limited = true
-            val hit = regex.findFirstIn(Interruptible(line)).isDefined
-            if hit && matches.size >= options.maxMatches then
+      val shown = fromCwd(entry.path)
+      try
+        val readLimit =
+          entry.scanLines("search", options.maxLineChars, options.maxCharsPerFile): (line, chars, number) =>
+            if number > options.maxLinesPerFile then
               limited = true
               false
             else
-              if hit then matches += GrepMatch(fromCwd(entry.path), number, line)
-              true
-      if readLimit then limited = true
-    SearchResult(matches.toList, scanned, limited || entries.hasNext)
+              if chars > line.length then limited = true
+              val hit = regex.findFirstIn(Interruptible(line)).isDefined
+              if hit && matchCount >= options.maxMatches then
+                limited = true
+                false
+              else
+                if hit then
+                  matches += GrepMatch(shown, number, line)
+                  matchCount += 1
+                true
+        scanned += 1
+        if readLimit then limited = true
+      catch case _: IOException => ()
+    SearchResult(matches.result(), scanned, limited || entries.hasNext)
 
   /** Select the files of [[FileEntryImpl.files]] by filename or relative-path glob. */
   private def filesNamed(dir: String, glob: String, classified: Boolean)(using

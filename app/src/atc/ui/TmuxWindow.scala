@@ -5,6 +5,8 @@ import atc.platform.Platform
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.concurrent.{Executor, LinkedBlockingQueue, ThreadPoolExecutor, TimeUnit}
+import scala.util.Using
+import scala.util.control.NonFatal
 
 /** The name of the tmux window atc runs in, which tmux shows as the window's tab. tmux
   * names a window after the command of its pane (`automatic-rename`), which for atc is
@@ -16,7 +18,12 @@ import java.util.concurrent.{Executor, LinkedBlockingQueue, ThreadPoolExecutor, 
   * `run` runs a tmux command and gives its output, `None` when it failed. The commands go
   * to `executor` one after another, so the caller, which holds the screen's lock, never
   * waits for tmux. */
-private[ui] final class TmuxWindow(pane: String, run: List[String] => Option[String], executor: Executor):
+private[ui] final class TmuxWindow(
+  pane: String,
+  run: List[String] => Option[String],
+  executor: Executor,
+  onClose: () => Unit = () => (),
+):
   /** The window's own `automatic-rename` before atc named it: empty when it followed the
     * session's setting. `None` when tmux does not name this window, or cannot be asked. */
   private lazy val before: Option[String] =
@@ -45,6 +52,11 @@ private[ui] final class TmuxWindow(pane: String, run: List[String] => Option[Str
         run(List("set-option", "-w", "-t", pane) ++ handBack)
         ()
 
+  /** Restore window naming and release executor resources. */
+  def close(): Unit =
+    restore()
+    onClose()
+
 private[ui] object TmuxWindow:
   /** How long a tmux command may take: a server that does not answer is given up on. */
   private val TimeoutMillis = 2000L
@@ -57,7 +69,7 @@ private[ui] object TmuxWindow:
       _ <- env("TMUX").filter(_.nonEmpty)
       pane <- env("TMUX_PANE").filter(_.nonEmpty)
     yield
-      // One thread, and a name that comes after the hook below shut it down is dropped.
+      // One thread, and a name that comes after shutdown is dropped.
       val commands = ThreadPoolExecutor(
         1,
         1,
@@ -67,12 +79,25 @@ private[ui] object TmuxWindow:
         Threads.daemon("atc-tmux")(_),
         ThreadPoolExecutor.DiscardPolicy(),
       )
-      val window = TmuxWindow(pane, tmux, commands)
-      Runtime.getRuntime.nn.addShutdownHook(Thread: () =>
-        window.restore()
+      var hook: Thread | Null = null
+      def shutdownExecutor(): Unit =
         commands.shutdown()
-        commands.awaitTermination(TimeoutMillis, TimeUnit.MILLISECONDS)
-        ())
+        try commands.awaitTermination(TimeoutMillis, TimeUnit.MILLISECONDS)
+        catch case _: InterruptedException => Thread.currentThread().interrupt()
+        ()
+      val window = TmuxWindow(
+        pane,
+        tmux,
+        commands,
+        onClose = () =>
+          Option(hook).foreach: h =>
+            try Runtime.getRuntime.nn.removeShutdownHook(h)
+            catch case _: IllegalStateException => ()
+          shutdownExecutor(),
+      )
+      val shutdownHook = Thread(() => { window.restore(); shutdownExecutor() })
+      hook = shutdownHook
+      Runtime.getRuntime.nn.addShutdownHook(shutdownHook)
       window
 
   /** Run `tmux` with `arguments`, which reach it as they are, without a shell. Its output
@@ -83,12 +108,13 @@ private[ui] object TmuxWindow:
         .redirectInput(ProcessBuilder.Redirect.from(Platform.nullDevice))
         .redirectError(ProcessBuilder.Redirect.DISCARD)
         .start()
-      if process.waitFor(TimeoutMillis, TimeUnit.MILLISECONDS) then
-        Option.when(process.exitValue == 0)(String(process.getInputStream.nn.readAllBytes(), UTF_8))
-      else
-        process.destroyForcibly()
-        None
+      Using.resource(process.getInputStream.nn): in =>
+        if process.waitFor(TimeoutMillis, TimeUnit.MILLISECONDS) then
+          Option.when(process.exitValue == 0)(String(in.readAllBytes(), UTF_8))
+        else
+          process.destroyForcibly()
+          None
     catch
-      case e: Exception =>
+      case NonFatal(e) =>
         Debug.log(s"tmux ${arguments.headOption.getOrElse("")} failed: $e")
         None

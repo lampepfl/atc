@@ -1,10 +1,11 @@
 package atc.ui
 
-import atc.{Debug, ProcessEnvironment, Threads}
+import atc.{Debug, ProcessEnvironment, TextFiles, Threads}
 import atc.platform.Platform
 
 import java.nio.charset.StandardCharsets
 import java.util.{Base64, Locale}
+import scala.util.control.NonFatal
 
 import Ansi.{Bel, Esc}
 
@@ -44,7 +45,7 @@ enum Notifier:
               .start()
             ()
           catch
-            case e: Exception =>
+            case NonFatal(e) =>
               Debug.log(s"notification command ${command.head} failed: $e")
               emit(Bel)
         Threads.daemon("atc-notify")(show).start()
@@ -66,6 +67,8 @@ object Notifier:
       case Notify => s"$Esc]777;notify;${title.replace(';', ',')};${body.replace(';', ',')}$Bel"
 
   private val MaxChars = 200
+  private val LineLead = """^(#{1,6}|>|[-*+]|\d+[.)])\s+""".r
+  private val Spaces = """\s+""".r
 
   /** The notifier a `notifications` setting (validated by the config) selects. `auto` prefers the
     * terminal's own notifications, since they work over SSH and focus the
@@ -100,18 +103,20 @@ object Notifier:
     var inFence = false
     markdown.linesIterator
       .filter: line =>
-        val fence = line.trim.startsWith("```") || line.trim.startsWith("~~~")
+        val trimmed = line.trim
+        val fence = (trimmed.startsWith("```") && !trimmed.drop(3).contains("```")) ||
+          (trimmed.startsWith("~~~") && !trimmed.drop(3).contains("~~~"))
         if fence then inFence = !inFence
         !fence && !inFence
-      .map(_.trim.replaceFirst("^(#{1,6}|>|[-*+]|\\d+[.)])\\s+", "").nn)
+      .map(line => LineLead.replaceFirstIn(line.trim, ""))
       .map(_.replace("**", "").replace("__", "").replace("`", ""))
       .filter(_.nonEmpty)
       .mkString(" ")
 
   /** The text as one line with single spaces, without control characters or anything past [[MaxChars]]. */
   private[ui] def clean(text: String): String =
-    val line = Ansi.sanitize(text).replaceAll("\\s+", " ").nn.trim
-    if line.length <= MaxChars then line else line.take(MaxChars - 1) + "…"
+    val line = Spaces.replaceAllIn(Ansi.sanitize(text), " ").trim
+    if line.length <= MaxChars then line else TextFiles.takeChars(line, MaxChars - 1) + "…"
 
   /** tmux drops unknown OSC sequences unless they are wrapped for passthrough
     * (which also needs `set -g allow-passthrough on`). */

@@ -22,10 +22,7 @@ sealed trait PermissionRequest:
     * as escapes. The reason is one line, capped, and comes first, so that what is granted
     * stays next to the question. */
   final def details: List[String] =
-    val why = PermissionRequest.visible(reason.replaceAll("\\s+", " ").trim)
-    val shortWhy =
-      if why.length <= PermissionRequest.MaxReason then why
-      else why.take(PermissionRequest.MaxReason).stripSuffix("\\") + "…"
+    val shortWhy = PermissionRequest.visibleCapped(reason.replaceAll("\\s+", " ").trim, PermissionRequest.MaxReason)
     val rows = Option.when(shortWhy.nonEmpty)("reason" -> shortWhy).toList ++
       fields.map((label, value) => label -> PermissionRequest.visible(value))
     val width = rows.map(_._1.length).maxOption.getOrElse(0) + 1
@@ -34,20 +31,48 @@ sealed trait PermissionRequest:
 object PermissionRequest:
   private val MaxReason = 300
 
-  /** `value` with controls, line separators and format characters (zero-width and bidi
-    * controls among them) written as `\n`, `\t` or `\uXXXX`. */
+  /** `value` with controls, line separators, lone surrogates, and format characters (zero-width
+    * and bidi controls among them) written as `\n`, `\r`, `\t`, `\uXXXX`, or `\u{XXXXX}`. */
   def visible(value: String): String =
-    val out = StringBuilder()
-    value.codePoints.forEach: cp =>
-      val kind = Character.getType(cp)
-      if cp == '\n' then out.append("\\n")
-      else if cp == '\r' then out.append("\\r")
-      else if cp == '\t' then out.append("\\t")
-      else if Character.isISOControl(cp) || kind == Character.FORMAT || kind == Character.LINE_SEPARATOR ||
-        kind == Character.PARAGRAPH_SEPARATOR
-      then out.append(f"\\u$cp%04x")
-      else out.appendAll(Character.toChars(cp))
+    val out = StringBuilder(value.length)
+    var i = 0
+    while i < value.length do
+      val cp = value.codePointAt(i)
+      appendVisible(out, cp)
+      i += Character.charCount(cp)
     out.toString
+
+  /** [[visible]] capped at `maxChars` UTF-16 code units without splitting an escape sequence
+    * or a surrogate pair; appends `…` when truncated. */
+  private[perms] def visibleCapped(value: String, maxChars: Int): String =
+    val out = StringBuilder(value.length.min(maxChars + 1))
+    val token = StringBuilder(12)
+    var i = 0
+    var truncated = false
+    while i < value.length && !truncated do
+      val cp = value.codePointAt(i)
+      token.clear()
+      appendVisible(token, cp)
+      if out.length + token.length > maxChars then truncated = true
+      else
+        out.append(token)
+        i += Character.charCount(cp)
+    if truncated then out.append('…')
+    out.toString
+
+  private def appendVisible(out: StringBuilder, cp: Int): Unit =
+    val kind = Character.getType(cp)
+    cp match
+      case '\n' => out.append("\\n")
+      case '\r' => out.append("\\r")
+      case '\t' => out.append("\\t")
+      case _
+          if Character.isISOControl(cp) || kind == Character.FORMAT || kind == Character.LINE_SEPARATOR ||
+            kind == Character.PARAGRAPH_SEPARATOR || kind == Character.SURROGATE =>
+        if cp <= 0xffff then out.append(f"\\u$cp%04x") else out.append(f"\\u{$cp%x}")
+      case _ =>
+        if Character.isBmpCodePoint(cp) then out.append(cp.toChar)
+        else out.append(Character.highSurrogate(cp)).append(Character.lowSurrogate(cp))
 
 final case class FileRequest(path: Path, access: Access, current: Perm, reason: String) extends PermissionRequest:
   def title: String = s"File access: ${access.label}"

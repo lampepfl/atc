@@ -34,15 +34,18 @@ enum SlashCommand(val usage: String, val help: String, val aliases: String*):
   case Quit extends SlashCommand("/quit", "save the session and exit", "/exit", "/q")
 
   /** The name as typed, e.g. `/help`. */
-  def name: String = usage.takeWhile(_ != ' ')
+  val name: String = usage.takeWhile(_ != ' ')
   private def answersTo(typed: String): Boolean = typed == name || aliases.contains(typed)
 
 object SlashCommand:
   /** The names, in `/help` order, for Tab completion (aliases are accepted but not offered). */
-  def names: List[String] = values.toList.map(_.name)
+  val names: List[String] = values.toList.map(_.name)
 
   /** Usage and description of each command, as `/help` and the prompt's command list show them. */
-  def table: List[(String, String)] = values.toList.map(command => command.usage -> command.help)
+  val table: List[(String, String)] = values.toList.map(command => command.usage -> command.help)
+
+  /** Split a command's argument string into whitespace-delimited tokens. */
+  def words(arg: String): List[String] = arg.trim.split("\\s+").toList.filter(_.nonEmpty)
 
   /** Whether a typed line is meant as a command: its first word starts with `/` and holds no
     * other `/`. A line that starts with an absolute path, such as a pasted `/Users/me/a.txt`,

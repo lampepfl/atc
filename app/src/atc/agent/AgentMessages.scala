@@ -17,9 +17,13 @@ object AgentMessages:
     "model kept requesting tools after exhausting the tool budget; stopping this turn"
   val cancelledBeforeExecution: String = "Cancelled by the user before execution."
   val notRunAfterFailure: String = "Not executed: an earlier tool call in this batch failed."
+  private val BacktickRun = "`+".r
+
+  private def errorDetail(error: Throwable): String =
+    Option(error.getMessage).filter(_.nonEmpty).getOrElse(error.toString)
+
   def toolCallFailed(error: Throwable): String =
-    val detail = Option(error.getMessage).getOrElse(error.toString)
-    s"Tool call failed: $detail. Some of its effects may have taken place."
+    s"Tool call failed: ${errorDetail(error)}. Some of its effects may have taken place."
   val skippedAfterFeedback: String =
     "Not executed: the user supplied new instructions. Revise the plan before requesting more tools."
   val missingCodeArgument: String = "Missing 'code' argument."
@@ -31,7 +35,7 @@ object AgentMessages:
 
   val thinkingStatus: String = "waiting for model"
   val runningScalaStatus: String = "running Scala"
-  val compactingStatus: String = "Compacting context…"
+  val compactingStatus: String = "compacting context"
 
   val compactedWarning: String = "Conversation compacted into a summary."
   val compactionNotSmallerWarning: String = "Context compaction produced no smaller summary; history unchanged."
@@ -96,9 +100,7 @@ object AgentMessages:
     * from queued input alone has no text of its own yet. */
   def userMessage(notes: List[String], input: String): String = (notes :+ input).filter(_.nonEmpty).mkString("\n\n")
 
-  def turnFailed(error: Throwable): String =
-    val detail = Option(error.getMessage).getOrElse(error.toString)
-    s"[turn failed: $detail]"
+  def turnFailed(error: Throwable): String = s"[turn failed: ${errorDetail(error)}]"
 
   def emptyResponse(stopReason: String): String =
     s"[model returned no response; stop_reason=$stopReason]"
@@ -144,11 +146,12 @@ object AgentMessages:
       case ContextOverflowCause.FixedPrompt => "the system prompt and tool schema alone"
       case ContextOverflowCause.RetainedExchange => "the latest retained exchange (which cannot be dropped)"
     val reserveWhy = maxOutputTokens match
-      case Some(n) if n.toLong >= window.toLong / 8 => s"$reserve tokens reserved for configured maxTokens=$n"
+      case Some(n) if n.toLong >= window.toLong / ContextManager.OutputReserveDivisor =>
+        s"$reserve tokens reserved for configured maxTokens=$n"
       case _ => s"$reserve tokens reserved for the answer and estimation slack"
     s"context window of $modelAlias ($window tokens): $causeText needs an estimated $estimatedInput input tokens, " +
       s"but only ${availableInput.max(0L)} remain with $reserveWhy; the provider may reject this request. " +
       "Shorten the request or configure a larger contextWindow/maxTokens combination."
 
   private def longestBacktickRun(text: String): Int =
-    "`+".r.findAllIn(text).map(_.length).maxOption.getOrElse(0)
+    BacktickRun.findAllIn(text).map(_.length).maxOption.getOrElse(0)

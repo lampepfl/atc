@@ -1,19 +1,21 @@
 package atc
 
-/** The agent API as the model reads it, from the `Interface.scala` the build bundles: the full
-  * source, a compact form that cuts each doc comment to its first sentence, and the whole
-  * documentation of one name, which `help` prints for the compact form's readers. */
+import java.util.Locale
+
+/** Agent-facing API documentation derived from the bundled `Interface.scala` source:
+  * the full source, a compact form retaining only the first sentence of each doc comment,
+  * and per-symbol lookup printed by `help`. */
 object ApiReference:
-  /** The bundled source, or a note when it is missing (a classpath the build did not produce). */
+  /** Bundled `Interface.scala` source, or a fallback notice if the resource is missing. */
   private[atc] lazy val bundled: String =
     Resources.text("/atc/Interface.scala.txt").getOrElse("(API reference unavailable)")
 
-  /** The source without the [[KeepWhole]] markers. */
+  /** Complete API source with internal [[KeepWhole]] directives stripped. */
   lazy val full: String = bundled.split("\n", -1).filterNot(isMarker).mkString("\n")
 
   lazy val compact: String = compact(bundled)
 
-  /** A line of its own in a doc comment that the compact form keeps whole; neither form shows it. */
+  /** Doc-comment directive preserving the entire comment in compact mode; stripped from both outputs. */
   val KeepWhole = "@keepWhole"
   private def isMarker(line: String): Boolean = line.trim.stripPrefix("*").trim == KeepWhole
 
@@ -21,10 +23,11 @@ object ApiReference:
   private val Declaration =
     """(?:(?:abstract|case|sealed|final|override|private(?:\[\w+\])?|update)\s+)*(def|val|class|trait|object|enum|case)\s+([A-Za-z_][A-Za-z0-9_]*).*""".r
   private val TypeKeywords = Set("class", "trait", "object", "enum")
+  private val Abbreviations = Set("e.g", "i.e", "etc", "vs")
 
   private def indentOf(line: String): Int = line.takeWhile(_ == ' ').length
 
-  /** Where the ` = ` that starts a method body is, outside brackets; none for an abstract method. */
+  /** Position of the ` = ` starting a method body outside brackets, or `None` for an abstract method. */
   private def bodyStart(line: String): Option[Int] =
     var depth = 0
     line.indices
@@ -32,12 +35,13 @@ object ApiReference:
         line.charAt(i) match
           case '(' | '[' | '{' => depth += 1; false
           case ')' | ']' | '}' => depth -= 1; false
-          case '=' => depth == 0 && line.startsWith(" =", i - 1) && (i + 1 == line.length || line.charAt(i + 1) == ' ')
+          case '=' =>
+            depth == 0 && i > 0 && line.startsWith(" =", i - 1) && (i + 1 == line.length || line.charAt(i + 1) == ' ')
           case _ => false
       .map(_ - 1)
 
-  /** The first sentence of `text`: up to a `.`, `!` or `?` that is outside backticks, ends a
-    * word other than an abbreviation, and comes before a space or the end. */
+  /** The first sentence of `text`: up to a `.`, `!`, or `?` outside backticks that ends a
+    * word other than an abbreviation and precedes a space or the end of the string. */
   private[atc] def firstSentence(text: String): String =
     var inCode = false
     var end = -1
@@ -46,8 +50,10 @@ object ApiReference:
       val c = text.charAt(i)
       if c == '`' then inCode = !inCode
       else if !inCode && ".!?".contains(c) && (i + 1 == text.length || text.charAt(i + 1) == ' ') then
-        val word = text.take(i).reverse.takeWhile(ch => !ch.isWhitespace && ch != '(').reverse
-        if !Set("e.g", "i.e", "etc", "vs").contains(word) then end = i + 1
+        var wordStart = i
+        while wordStart > 0 && !text.charAt(wordStart - 1).isWhitespace && text.charAt(wordStart - 1) != '(' do
+          wordStart -= 1
+        if !Abbreviations.contains(text.substring(wordStart, i)) then end = i + 1
       i += 1
     if end < 0 then text else text.take(end)
 
@@ -155,32 +161,36 @@ object ApiReference:
       else going = false
     lines.slice(start, i).filterNot(_.trim.startsWith("@"))
 
-  /** Line `i`'s declaration with what belongs to it: a method's continued signature, a type's members. */
+  /** Line `i`'s declaration with what belongs to it: a method's continued signature or a type's members. */
   private def declaredBlock(lines: Vector[String], i: Int): Vector[String] =
     val indent = indentOf(lines(i))
     val rest = lines.drop(i + 1).takeWhile(l => l.trim.isEmpty || indentOf(l) > indent)
-    (lines(i) +: rest).reverse.dropWhile(_.trim.isEmpty).reverse
+    val lastNonEmpty = rest.lastIndexWhere(_.trim.nonEmpty)
+    lines(i) +: rest.take(lastNonEmpty + 1)
 
-  /** The whole documentation of `query` in `source`: each declaration of that name with its
-    * doc comment, a type with its members; `Type.member` keeps one type's. For an unknown
-    * name, the names that contain it or that it contains. */
+  /** The complete documentation of `query` in `source`: each declaration of that name with its
+    * doc comment, and a type with its members; `Type.member` selects one type's member. For an
+    * unknown name, returns similar names that contain it or that it contains. */
   def help(source: String, query: String): String =
     val lines = source.split("\n", -1).toVector
     val all = declarations(lines)
-    val (owner, name) = query.trim.lastIndexOf('.') match
-      case -1 => (None, query.trim)
-      case dot => (Some(query.trim.take(dot)), query.trim.drop(dot + 1))
+    val trimmed = query.trim
+    val (owner, name) = trimmed.lastIndexOf('.') match
+      case -1 => (None, trimmed)
+      case dot => (Some(trimmed.take(dot)), trimmed.drop(dot + 1))
     val found = all.filter(d => d.name == name && owner.forall(_ == d.owner))
     if found.isEmpty then
-      val q = name.toLowerCase
+      val q = name.toLowerCase(Locale.ROOT)
       val similar = all.map(_.name).distinct
-        .filter(n => n.toLowerCase.contains(q) || n.length >= 3 && q.contains(n.toLowerCase))
+        .filter: n =>
+          val lower = n.toLowerCase(Locale.ROOT)
+          lower.contains(q) || n.length >= 3 && q.contains(lower)
         .sorted
       if similar.isEmpty then s"No API name `$query`."
       else s"No API name `$query`; similar names: ${similar.take(12).mkString(", ")}."
     else
-      val labelled = found.map(_.owner).distinct.size > 1
-      // Each declaration with its comments and lines; overloads that follow one another stay together.
+      val labeled = found.map(_.owner).distinct.size > 1
+      // Group each declaration with its leading comments, coalescing adjacent overloads.
       val blocks = found.map: d =>
         val above = commentsAbove(lines, d.line)
         val declared = declaredBlock(lines, d.line)
@@ -192,5 +202,5 @@ object ApiReference:
       groups.map: (d, _, block) =>
         val margin = block.filter(_.trim.nonEmpty).map(indentOf).minOption.getOrElse(0)
         val owner = if d.owner.isEmpty || d.owner == "Interface" then "" else d.owner + "."
-        (Option.when(labelled)(s"// $owner${d.name}").toVector ++ block.map(_.drop(margin))).mkString("\n")
+        (Option.when(labeled)(s"// $owner${d.name}").toVector ++ block.map(_.drop(margin))).mkString("\n")
       .mkString("\n\n")

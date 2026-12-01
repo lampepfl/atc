@@ -2,7 +2,6 @@ package atc
 
 import java.nio.CharBuffer
 import java.nio.charset.StandardCharsets.UTF_8
-import scala.collection.mutable
 
 /** Small, platform-independent text conventions. Line splitting accepts LF, CRLF,
   * and bare CR; rewriting uses the first ending found so mixed files have a stable
@@ -62,7 +61,7 @@ object TextFiles:
   def splitLines(text: String): LineSplit =
     if text.isEmpty then LineSplit(Nil, DefaultLineEnding, trailingLineEnding = true)
     else
-      val lines = mutable.ListBuffer[String]()
+      val lines = List.newBuilder[String]
       var firstEnding: Option[String] = None
       var start = 0
       var index = 0
@@ -76,7 +75,7 @@ object TextFiles:
             start = index
       val trailing = start == text.length
       if !trailing then lines += text.substring(start)
-      LineSplit(lines.toList, firstEnding.getOrElse(DefaultLineEnding), trailing)
+      LineSplit(lines.result(), firstEnding.getOrElse(DefaultLineEnding), trailing)
 
   /** Append one logical line, preserving the existing text and its first line
     * ending. A missing final ending is supplied; an existing one is replaced

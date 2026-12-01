@@ -1,6 +1,6 @@
 package atc.host
 
-import atc.Threads
+import atc.{TextFiles, Threads}
 import atc.lib.ProcessResult
 import atc.platform.WindowsExecutable
 
@@ -9,6 +9,8 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, TimeUnit}
 import java.util.regex.Pattern
 import scala.jdk.CollectionConverters.*
+import scala.util.Using
+import scala.util.control.NonFatal
 
 /** Running external processes with bounded, deadlock-free output capture. */
 object Processes:
@@ -59,7 +61,7 @@ object Processes:
     gate: Option[LiveGate],
   ):
     private val stdin = procs.head.getOutputStream.nn
-    private var drains: List[Thread] = Nil
+    @volatile private var drains: List[Thread] = Nil
     @volatile private var stdinClosed = false
     /** Released once the input given at the start is written, so later input comes after it. */
     private val fed = CountDownLatch(1)
@@ -93,11 +95,11 @@ object Processes:
         try stdin.close()
         catch case _: IOException => ()
 
-    /** Unread stdout, consumed; "" when there is none. */
+    /** Consume and return unread stdout, or `""` when empty. */
     def read(): String = stdoutBuf.take()
-    /** Unread stderr of every stage, consumed (labelled per stage when there are several). */
-    def readErr(): String = labelled(stderrBufs.map(_.take()))
-    private def labelled(texts: List[String]): String =
+    /** Consume and return unread stderr across all stages, labeled per stage in multi-stage pipelines. */
+    def readErr(): String = labeled(stderrBufs.map(_.take()))
+    private def labeled(texts: List[String]): String =
       if texts.lengthIs == 1 then texts.head
       else
         stageLines.zip(texts).zipWithIndex.collect {
@@ -105,10 +107,10 @@ object Processes:
             s"[stage ${index + 1}: $stageLine]\n" + (if text.endsWith("\n") then text else text + "\n")
         }.mkString
 
-    /** Wait until `regex` matches the unread stdout (returns the text up to and
-      * including the match, consumed), the process exits without it matching, or
-      * `timeoutMs` passes; the latter two throw `RuntimeException` carrying what
-      * did arrive (left unread, so `read()` can still fetch it). */
+    /** Wait until `regex` matches unread stdout (consuming and returning everything
+      * through the match), the process exits without matching, or `timeoutMs` elapses.
+      * Process exit or timeout throws `RuntimeException` including received output,
+      * which remains unread for subsequent [[read]] calls. */
     def readUntil(regex: String, timeoutMs: Long): String =
       val pattern = Pattern.compile(regex)
       val started = System.nanoTime()
@@ -116,17 +118,17 @@ object Processes:
       var found = tryMatch()
       while found.isEmpty do
         if !isAlive then
-          drains.foreach(_.join(500)) // let the last chunks land
+          drains.headOption.foreach(_.join(500)) // let the last stdout chunks land
           found = tryMatch()
           if found.isEmpty then
             throw RuntimeException(
-              s"'$line' exited with code ${exitCode.getOrElse(-1)} before '$regex' matched; unread output:\n${stdoutBuf.peek.takeRight(TimeoutTailChars)}"
+              s"'$line' exited with code ${exitCode.getOrElse(-1)} before '$regex' matched; unread output:\n${TextFiles.takeRightChars(stdoutBuf.peek, TimeoutTailChars)}"
             )
         else
           val remaining = timeoutMs - (System.nanoTime() - started) / 1_000_000L
           if remaining <= 0 then
             throw RuntimeException(
-              s"timed out after ${timeoutMs}ms waiting for '$regex' from '$line'; output so far (still unread):\n${stdoutBuf.peek.takeRight(TimeoutTailChars)}"
+              s"timed out after ${timeoutMs}ms waiting for '$regex' from '$line'; output so far (still unread):\n${TextFiles.takeRightChars(stdoutBuf.peek, TimeoutTailChars)}"
             )
           found = stdoutBuf.awaitMatch(pattern, remaining) // InterruptedException propagates (Ctrl-C)
       found.get
@@ -145,21 +147,20 @@ object Processes:
       ProcessResult(
         exitCode.getOrElse(-1),
         stdoutBuf.take() + stdoutBuf.marker,
-        labelled(stderrBufs.map(buffer => buffer.take() + buffer.marker)),
+        labeled(stderrBufs.map(buffer => buffer.take() + buffer.marker)),
       )
 
     /** The last part of each stream, unread text included, for an error message. */
     def tails: (String, String) =
-      (stdoutBuf.peek.takeRight(TimeoutTailChars), stderrBufs.map(_.peek).mkString.takeRight(TimeoutTailChars))
+      (
+        TextFiles.takeRightChars(stdoutBuf.peek, TimeoutTailChars),
+        TextFiles.takeRightChars(stderrBufs.map(_.peek).mkString, TimeoutTailChars),
+      )
 
     def goLive(): Unit = gate.foreach(_.goLive())
 
     private def descendants(): List[ProcessHandle] =
-      procs.flatMap { process =>
-        val stream = process.descendants().nn
-        try stream.iterator().nn.asScala.toList
-        finally stream.close()
-      }.distinct
+      procs.flatMap(process => Using.resource(process.descendants().nn)(_.iterator().nn.asScala.toList)).distinct
 
     /** Terminate every descendant and pipeline stage, give them a moment, then
       * force what is left. Wrapper scripts on Windows commonly start the real
@@ -168,9 +169,13 @@ object Processes:
       val children = descendants()
       children.reverse.foreach(_.destroy())
       procs.foreach(_.destroy())
-      val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2000)
+      // Kept below ReplSession's 2000ms stop grace so a timed-out/interrupted worker
+      // finishes killing its child process before the caller gives up joining it.
+      val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1000)
       var interrupted = false
-      while !interrupted && (procs.exists(_.isAlive) || children.exists(_.isAlive)) && System.nanoTime() < deadline do
+      while !interrupted && (procs.exists(_.isAlive) || children.exists(_.isAlive)) &&
+        System.nanoTime() - deadline < 0
+      do
         try Thread.sleep(20)
         catch case _: InterruptedException => interrupted = true
       children.reverse.filter(_.isAlive).foreach(_.destroyForcibly())
@@ -183,7 +188,11 @@ object Processes:
     /** Every started, not yet exited process tree of this JVM: killed at
       * shutdown so an agent's dev server cannot outlive atc. */
     private val live = ConcurrentHashMap.newKeySet[ManagedProcess]().nn
-    java.lang.Runtime.getRuntime.nn.addShutdownHook(Thread(() => live.forEach(_.kill())))
+    java.lang.Runtime.getRuntime.nn.addShutdownHook(Thread(() =>
+      live.forEach: process =>
+        try process.kill()
+        catch case NonFatal(_) => ()
+    ))
 
     /** Start the stages (one `ProcessBuilder` each; the caller may already have
       * redirected the first's input / the last's output to files), feed `stdin`
@@ -215,7 +224,6 @@ object Processes:
         procs.map(_ => OutputBuffer(MaxStreamChars, keepHead)),
         gate
       )
-      ManagedProcess.live.add(m)
       // stdin: written on its own thread (a large input would deadlock against the drains).
       if stdin.isEmpty then
         m.fed.countDown()
@@ -231,7 +239,8 @@ object Processes:
         started("atc-process-output"): () =>
           val text = TextSink: decoded =>
             into.append(decoded)
-            gate.foreach(_.feed(decoded))
+            try gate.foreach(_.feed(decoded))
+            catch case NonFatal(_) => ()
           val bytes = new Array[Byte](8192)
           try
             var count = stream.read(bytes)
@@ -245,6 +254,7 @@ object Processes:
             catch case _: IOException => ()
       m.drains = drainer(procs.last.getInputStream.nn, m.stdoutBuf) ::
         procs.zip(m.stderrBufs).map((process, buffer) => drainer(process.getErrorStream.nn, buffer))
+      ManagedProcess.live.add(m)
       started("atc-process-exit"): () =>
         procs.foreach: process =>
           try process.waitFor()
@@ -265,7 +275,7 @@ object Processes:
     * feed `stdin` to the first and close it, wait at most `timeoutMs` for every
     * stage (switching the live view on after [[LiveAfterMs]]), kill them all on a
     * timeout (the error quotes the output so far), and return the last stage's
-    * stdout, every stage's stderr (labelled when there are several) and the
+    * stdout, every stage's stderr (labeled when there are several), and the
     * pipefail-style exit code. */
   def run(
     pbs: List[ProcessBuilder],
@@ -276,18 +286,19 @@ object Processes:
     stdin: String,
   ): ProcessResult =
     val m = ManagedProcess.start(pbs, stageLines, name, stdin, closeStdinAfter = true, live, keepHead = true, _ => ())
+    var completed = false
     try
       val firstWait = math.min(LiveAfterMs, timeoutMs)
       if !m.awaitExit(firstWait) then
-        m.goLive()
-        if !m.awaitExit(timeoutMs - firstWait) then
+        val remaining = timeoutMs - firstWait
+        if remaining > 0 then m.goLive()
+        if remaining <= 0 || !m.awaitExit(remaining) then
           val (out, err) = m.tails
           val stderr = if err.isEmpty then "" else s"\n[stderr]\n$err"
           throw RuntimeException(
             s"Process '$name' timed out after ${timeoutMs}ms (raise it with ExecOptions(timeoutMs = ...)); output so far:\n$out$stderr"
           )
-      m.result()
-    catch
-      case e: Exception => // a timeout, or an interrupt while waiting: the command must not outlive the call
-        m.kill()
-        throw e
+      val res = m.result()
+      completed = true
+      res
+    finally if !completed then m.kill()

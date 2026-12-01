@@ -5,8 +5,9 @@ import atc.perms.{Perm, ScopeId}
 import atc.platform.PlatformPath
 
 import java.io.{InputStream, InputStreamReader}
+import java.nio.channels.Channels
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{FileAlreadyExistsException, Files, NoSuchFileException, Path}
+import java.nio.file.{FileAlreadyExistsException, Files, NoSuchFileException, Path, StandardOpenOption}
 import java.nio.file.attribute.PosixFilePermissions
 import scala.util.Using
 
@@ -154,7 +155,10 @@ final class FileEntryImpl(fs: FileSystemImpl, at: Path) extends FileEntry:
               afterCr = true
             else if char == '\n' then emit()
             else
-              if lineChars < maxChars.toLong then prefix.append(char)
+              // Keep UTF-16 surrogate pairs whole when capping the prefix at `maxChars`.
+              if lineChars < maxChars.toLong &&
+                !(lineChars == maxChars.toLong - 1 && Character.isHighSurrogate(char))
+              then prefix.append(char)
               lineChars += 1
           index += 1
           consumed += 1
@@ -182,12 +186,19 @@ final class FileEntryImpl(fs: FileSystemImpl, at: Path) extends FileEntry:
     if !sameFile then
       host.withFileChange(p, "copied"):
         host.ensureParent(p)
-        // A new file gets the source's permissions before it gets the content, as `cp` and
-        // `mv` give it: a private file stays private, and a script stays executable.
-        if !Files.exists(p) then
-          try Files.createFile(p, PosixFilePermissions.asFileAttribute(Files.getPosixFilePermissions(sourcePath)))
-          catch case _: UnsupportedOperationException | _: FileAlreadyExistsException => ()
-        Using.resource(Files.newOutputStream(p).nn)(out => in.transferTo(out))
+        // A new file gets the source's permissions at creation time through the same
+        // open file descriptor (like POSIX `cp`), so read-only (`0444`) files copy
+        // cleanly without exposing wider intermediate permissions.
+        val created =
+          if Files.exists(p) then false
+          else
+            try
+              val attr = PosixFilePermissions.asFileAttribute(Files.getPosixFilePermissions(sourcePath))
+              val opts = java.util.EnumSet.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+              Using.resource(Channels.newOutputStream(Files.newByteChannel(p, opts, attr).nn).nn)(in.transferTo)
+              true
+            catch case _: UnsupportedOperationException | _: FileAlreadyExistsException => false
+        if !created then Using.resource(Files.newOutputStream(p).nn)(in.transferTo)
 
   def write(content: String)(using FileSystem): Unit =
     host.writeFile(scope, canonicalPath, content, append = false)

@@ -34,10 +34,10 @@ private[ui] final class Dialogs(screen: Screen, alerts: Alerts, status: StatusLi
   private def menu(labels: List[String], escape: String, initial: Int = 0): Option[String] =
     menus.run("", labels, multi = false, initial, Set.empty, escape, Under).flatMap(_.headOption).flatMap(labels.lift)
 
-  private def note(text: String): Unit = write(Under + styled(text, Dim) + "\n")
+  private def note(text: String): Unit = screen.frame(write(Under + styled(text, Dim) + "\n"))
 
   /** A question, wrapped with its lines under the first one's text. */
-  private def ask(question: String): Unit =
+  private def ask(question: String): Unit = screen.frame:
     TextLayout.wrap(Ansi.sanitize(question), width - 5, Under.length).zipWithIndex.foreach: (line, index) =>
       write(Indent + styled((if index == 0 then "? " else "  ") + line, Cyan, Bold) + "\n")
 
@@ -45,18 +45,20 @@ private[ui] final class Dialogs(screen: Screen, alerts: Alerts, status: StatusLi
     * agent. A cancelled menu denies, so Esc is shown as deny; empty or cancelled instructions
     * return to the menu. A plain terminal reads a typed reply ([[Menus.permissionReply]]). */
   def permission(req: PermissionRequest): Decision =
-    // The request embeds model-chosen paths and command lines: sanitize.
-    write(Indent + styled(s"${g.warn} Permission request: ${Ansi.sanitize(req.title)}", Yellow, Bold) + "\n")
-    val rows = req.details.flatMap(detail => TextLayout.wrap(Ansi.sanitize(detail), width - 5, Under.length))
-    rows.foreach(line => write(Indent + Indent + styled(line, Yellow) + "\n"))
     val choices = List(Menus.AllowOnce, Menus.AllowSession, Menus.DenyLabel, Menus.ReviseLabel)
-    // A request with more rows than the window has scrolls its first ones out of sight, the
-    // title among them, and its patterns are sorted, so filler can choose which. The menu
-    // then says so and opens on the denial: Enter alone must not allow what was not read.
-    val scrolled = !plain && 1 + rows.size + choices.size + 2 > screen.height
-    if scrolled then
-      val warning = s"${g.warn} ${rows.size} rows: the first are above this window. Scroll up and read them all."
-      write(Under + styled(warning, Yellow, Bold) + "\n")
+    val scrolled = screen.frame:
+      // The request embeds model-chosen paths and command lines: sanitize.
+      write(Indent + styled(s"${g.warn} Permission request: ${Ansi.sanitize(req.title)}", Yellow, Bold) + "\n")
+      val rows = req.details.flatMap(detail => TextLayout.wrap(Ansi.sanitize(detail), width - 5, Under.length))
+      rows.foreach(line => write(Under + styled(line, Yellow) + "\n"))
+      // A request with more rows than the window has scrolls its first ones out of sight, the
+      // title among them, and its patterns are sorted, so filler can choose which. The menu
+      // then says so and opens on the denial: Enter alone must not allow what was not read.
+      val tooTall = !plain && 1 + rows.size + choices.size + 2 > screen.height
+      if tooTall then
+        val warning = s"${g.warn} ${rows.size} rows: the first are above this window. Scroll up and read them all."
+        write(Under + styled(warning, Yellow, Bold) + "\n")
+      tooTall
     /** The decision, `None` when the menu is cancelled. After empty instructions the menu
       * opens again on that row, never on Allow once. */
     @tailrec def choose(initial: Int): Option[Decision] =
@@ -79,13 +81,13 @@ private[ui] final class Dialogs(screen: Screen, alerts: Alerts, status: StatusLi
     // The menu echoes the choice and the instructions stay where they were typed; confirm
     // only what the user did not see.
     decision match
-      case Decision.Revise(_) => write(Under + styled(s"${g.arrow} sent to the agent", Cyan) + "\n")
+      case Decision.Revise(_) => screen.frame(write(Under + styled(s"${g.arrow} sent to the agent", Cyan) + "\n"))
       case _ if plain || chosen.isEmpty =>
         val label = decision match
           case Decision.AllowOnce => styled(s"${g.arrow} allowed once", Green)
           case Decision.AllowSession => styled(s"${g.arrow} allowed for this session", Green)
           case _ => styled(s"${g.arrow} denied", Red)
-        write(Under + label + "\n")
+        screen.frame(write(Under + label + "\n"))
       case _ => ()
     decision
 
@@ -97,7 +99,8 @@ private[ui] final class Dialogs(screen: Screen, alerts: Alerts, status: StatusLi
       if plain then freeText(Under + styled("[y/N]: ", Cyan)).exists(a => Set("y", "yes")(a.toLowerCase(Locale.ROOT)))
       else menu(List(Menus.YesLabel, Menus.NoLabel), escape = "cancel").contains(Menus.YesLabel)
     if plain then
-      write(Under + styled(s"${g.arrow} ${if yes then "yes" else "no"}", if yes then Green else Red) + "\n")
+      screen.frame(write(Under + styled(s"${g.arrow} ${if yes then "yes" else "no"}", if yes then Green else Red) +
+        "\n"))
     yes
 
   /** A secret such as an API key: the typed text is shown as `*` and never enters the
@@ -111,7 +114,7 @@ private[ui] final class Dialogs(screen: Screen, alerts: Alerts, status: StatusLi
   def text(question: String): Option[String] =
     ask(question)
     val reply = freeText(Under + styled("> ", Cyan))
-    reply.foreach(a => write(Under + styled(s"${g.arrow} ${Ansi.sanitize(a)}", Green) + "\n"))
+    reply.foreach(a => screen.frame(write(Under + styled(s"${g.arrow} ${Ansi.sanitize(a)}", Green) + "\n")))
     reply
 
   /** A question from the agent. Options render as a menu (or checkboxes when `multiple`),
@@ -124,8 +127,10 @@ private[ui] final class Dialogs(screen: Screen, alerts: Alerts, status: StatusLi
     val answerPrompt = Under + styled("answer> ", Cyan)
     val reply =
       if cleanOptions.isEmpty || plain then
-        cleanOptions.foreach(o => write(Under + styled(s"- $o", Cyan) + "\n"))
-        if cleanOptions.nonEmpty then note("Choose a listed answer or type your own answer or instructions.")
+        if cleanOptions.nonEmpty then
+          screen.frame:
+            cleanOptions.foreach(o => write(Under + styled(s"- $o", Cyan) + "\n"))
+            write(Under + styled("Choose a listed answer or type your own answer or instructions.", Dim) + "\n")
         freeText(answerPrompt)
       else if multiple then
         val labels = cleanOptions :+ Menus.AddAnswerLabel
@@ -141,9 +146,9 @@ private[ui] final class Dialogs(screen: Screen, alerts: Alerts, status: StatusLi
     // A single-choice menu echoes the selection itself; confirm the other outcomes.
     reply match
       case Some(a) if options.isEmpty || plain || multiple || !options.contains(a) =>
-        write(Under + styled(s"${g.arrow} ${Ansi.sanitize(a)}", Green) + "\n")
+        screen.frame(write(Under + styled(s"${g.arrow} ${Ansi.sanitize(a)}", Green) + "\n"))
       case Some(_) => ()
-      case None => write(Under + styled(s"${g.arrow} No answer", Dim) + "\n")
+      case None => screen.frame(write(Under + styled(s"${g.arrow} No answer", Dim) + "\n"))
     reply
 
   private def freeText(promptText: String): Option[String] = answerField(prompt.readAnswer(promptText))

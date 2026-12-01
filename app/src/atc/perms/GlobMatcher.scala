@@ -10,6 +10,8 @@ import scala.util.Try
   * everything else is literal. Adapted from TACIT. */
 object GlobMatcher:
   private val WindowsExecutableSuffixes = List(".exe", ".com", ".cmd", ".bat")
+  private val AssignmentNameRe = "[A-Za-z_][A-Za-z0-9_]*".r
+  private val AssignmentNamePatternRe = "[A-Za-z_*][A-Za-z0-9_*]*".r
 
   /** Full-string glob matching without regex compilation. A `*` matches any characters, line
     * terminators included: a rendered argument may hold U+2028, and a deny pattern must still
@@ -51,7 +53,10 @@ object GlobMatcher:
     * `ls -la` and `"git status"` permits `git status --short`, while `"git diff*"` also permits
     * `git difftool`. */
   def matchesCommand(commandLine: String, pattern: String): Boolean =
-    matchesWhole(normalizeCommand(commandLine.trim), normalizeCommand(pattern.trim))
+    matchesWhole(
+      normalizeCommand(commandLine.trim, isPattern = false),
+      normalizeCommand(pattern.trim, isPattern = true)
+    )
 
   /** [[matchesCommand]] for an allow pattern. A line and a pattern that both begin with
     * `NAME=value` match in two parts: the assignment against the pattern's assignment, then the
@@ -60,10 +65,13 @@ object GlobMatcher:
     * `PATH="x npm y" make`. Deny patterns keep matching the whole line, so one whose `*` spans the
     * value and the command (`FOO=*curl*`) still refuses `FOO=1 curl x`. */
   def permitsCommand(commandLine: String, pattern: String): Boolean =
-    permitsNormalized(normalizeCommand(commandLine.trim), normalizeCommand(pattern.trim))
+    permitsNormalized(
+      normalizeCommand(commandLine.trim, isPattern = false),
+      normalizeCommand(pattern.trim, isPattern = true),
+    )
 
   private def permitsNormalized(command: String, p: String): Boolean =
-    (assignmentEnd(command), assignmentEnd(p)) match
+    (assignmentEnd(command, allowWildcardName = true), assignmentEnd(p, allowWildcardName = true)) match
       case (Some(commandEnd), Some(patternEnd)) =>
         val assignment = command.substring(0, commandEnd)
         val assignmentPattern = p.substring(0, patternEnd)
@@ -87,51 +95,58 @@ object GlobMatcher:
   private def programWord(command: String): (Int, Int) =
     if !Platform.caseInsensitivePaths then (0, 0)
     else
-      val start = assignmentEnd(command).fold(0)(end => (end + 1).min(command.length))
+      val start = assignmentEnd(command, allowWildcardName = true).fold(0)(skipSpaces(command, _))
       (start, wordEnd(command, start))
 
-  /** Where the word of `value` that begins at `start` ends: after its closing quote, or at the
-    * next space. */
+  private def skipSpaces(value: String, from: Int): Int =
+    var index = from
+    while index < value.length && value.charAt(index) == ' ' do index += 1
+    index
+
+  /** Where the word of `value` beginning at `start` ends: at the next unquoted space or the end,
+    * honoring `"..."` quotes and `\"` / `\\` escapes inside them. */
   private def wordEnd(value: String, start: Int): Int =
-    val end = if value.startsWith("\"", start) then value.indexOf('"', start + 1) + 1 else value.indexOf(' ', start)
-    if end <= 0 then value.length else end
+    var index = start
+    var quoted = false
+    while index < value.length && (quoted || value.charAt(index) != ' ') do
+      value.charAt(index) match
+        case '\\' if quoted => index += 1
+        case '"' => quoted = !quoted
+        case _ => ()
+      index += 1
+    index.min(value.length)
 
   /** Windows spellings of one command. A variable's name ignores case, and in the program word
     * `\` separates like `/` and the standard executable and script suffixes are details, so a
     * deny on `git push*` cannot be bypassed as `GIT.EXE push`. Explicit paths stay explicit and
     * must still be granted as such. The case of the program word is [[programWord]]'s matter. */
-  private def normalizeCommand(value: String): String =
+  private def normalizeCommand(value: String, isPattern: Boolean): String =
     if !Platform.isWindows then value
     else
-      assignmentEnd(value) match
+      assignmentEnd(value, allowWildcardName = isPattern) match
         case Some(end) =>
           // `NAME=value command`, how a variable is permitted: the name ignores case,
           // the value keeps it, and the command after it is normalized as usual.
           val equals = value.indexOf('=')
           val assignment = value.substring(0, equals).toUpperCase(Locale.ROOT) + value.substring(equals, end)
-          if end >= value.length then assignment else assignment + " " + normalizeCommand(value.substring(end + 1))
+          val restStart = skipSpaces(value, end)
+          if restStart >= value.length then assignment
+          else assignment + " " + normalizeCommand(value.substring(restStart), isPattern)
         case None => normalizeProgram(value)
 
   /** Whether a command line or pattern begins with a `NAME=` word: how a variable a command
     * runs with is matched. */
-  def startsWithAssignment(value: String): Boolean = assignmentEnd(value.trim).isDefined
+  def startsWithAssignment(value: String): Boolean =
+    assignmentEnd(value.trim, allowWildcardName = true).isDefined
 
   /** Where a leading `NAME=value` word ends (at the space after it, or the end): the
     * value as `CommandLine.assignment` renders it, plain or in `"..."` with `\` escapes.
     * A program word never has that shape; the command parser refuses it. */
-  private def assignmentEnd(value: String): Option[Int] =
+  private def assignmentEnd(value: String, allowWildcardName: Boolean): Option[Int] =
     val equals = value.indexOf('=')
-    if equals <= 0 || !value.substring(0, equals).matches("[A-Za-z_][A-Za-z0-9_]*") then None
-    else
-      var index = equals + 1
-      var quoted = false
-      while index < value.length && (quoted || value.charAt(index) != ' ') do
-        value.charAt(index) match
-          case '\\' if quoted => index += 1
-          case '"' => quoted = !quoted
-          case _ => ()
-        index += 1
-      Some(index.min(value.length))
+    val nameRe = if allowWildcardName then AssignmentNamePatternRe else AssignmentNameRe
+    if equals <= 0 || !nameRe.matches(value.substring(0, equals)) then None
+    else Some(wordEnd(value, equals + 1))
 
   private def normalizeProgram(value: String): String =
     val boundary = wordEnd(value, 0)
@@ -140,12 +155,16 @@ object GlobMatcher:
     val plainName = !command.exists(c => c == '/' || c == '*' || c == '?')
     val executableSuffix =
       if !plainName then None
-      else WindowsExecutableSuffixes.find(s => command.regionMatches(true, command.length - s.length, s, 0, s.length))
+      else
+        WindowsExecutableSuffixes.find(s =>
+          command.length > s.length && command.regionMatches(true, command.length - s.length, s, 0, s.length)
+        )
     executableSuffix.fold(command)(extension => command.dropRight(extension.length)) + suffix
 
   /** Normalize a concrete host or host pattern without resolving DNS names. Exact numeric literals
-    * are canonicalized; globs keep their shape. Both policy patterns and request hosts pass
-    * through this, so an exact `::1` rule also covers `[0:0:0:0:0:0:0:1]`. */
+    * are canonicalized (including octal/hex IPv4 spellings and IPv6 zone IDs); globs keep their
+    * shape. Both policy patterns and request hosts pass through this, so an exact `::1` rule also
+    * covers `[0:0:0:0:0:0:0:1]` and `[::1%lo0]`. */
   def normalizeHost(value: String): String =
     val normalized = value.trim.stripSuffix(".").toLowerCase(Locale.ROOT)
     if normalized.contains('*') then normalized
@@ -154,8 +173,14 @@ object GlobMatcher:
         if normalized.startsWith("[") && normalized.endsWith("]") then
           (normalized.substring(1, normalized.length - 1), true)
         else (normalized, false)
+      val ipv6Candidate = bare.indexOf('%') match
+        case -1 => bare
+        case zone => bare.substring(0, zone)
       literalIpAddress(bare)
-        .orElse(if bare.contains(':') && (bracketed || looksLikeIpv6(bare)) then ipv6Literal(bare) else None)
+        .orElse(
+          if ipv6Candidate.contains(':') && (bracketed || looksLikeIpv6(ipv6Candidate)) then ipv6Literal(ipv6Candidate)
+          else None
+        )
         .getOrElse(bare)
 
   private def looksLikeIpv6(value: String): Boolean =
@@ -170,16 +195,13 @@ object GlobMatcher:
     try Some(InetAddress.getByName(s"[$value]").nn.getHostAddress.nn)
     catch case _: UnknownHostException => None
 
-  /** Convert a numeric IPv4 literal with one to four decimal parts into canonical dotted-quad form
-    * without a DNS lookup. */
+  /** Convert a numeric IPv4 literal with one to four decimal, octal, or hexadecimal parts
+    * (`inet_aton` syntax) into canonical dotted-quad form without a DNS lookup. */
   private def literalIpAddress(value: String): Option[String] =
     val parts = value.split("\\.", -1).toList
-    // Decimal digits only (`toLongOption` would also take a sign), and no overflow.
-    val numbers = parts.filter(part => part.nonEmpty && part.forall(char => char >= '0' && char <= '9'))
-      .flatMap(_.toLongOption)
-
-    if parts.isEmpty || parts.lengthIs > 4 then None
+    if parts.lengthIs > 4 then None
     else
+      val numbers = parts.flatMap(parseIpv4Part)
       for
         values <- Option.when(numbers.lengthIs == parts.length)(numbers)
         lastMax = 1L << (8 * (5 - values.length))
@@ -190,6 +212,20 @@ object GlobMatcher:
         bytes = Array.tabulate(4)(index => ((address >> (8 * (3 - index))) & 0xff).toByte)
         canonical <- Try(InetAddress.getByAddress(bytes).nn.getHostAddress.nn).toOption
       yield canonical
+
+  private def parseIpv4Part(part: String): Option[Long] =
+    if part.isEmpty then None
+    else if part.startsWith("0x") || part.startsWith("0X") then
+      val hex = part.drop(2)
+      if hex.isEmpty || !hex.forall(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))
+      then None
+      else Try(java.lang.Long.parseUnsignedLong(hex, 16)).toOption.filter(_ <= 0xffffffffL)
+    else if part.length > 1 && part.startsWith("0") then
+      if !part.forall(c => c >= '0' && c <= '7') then None
+      else Try(java.lang.Long.parseUnsignedLong(part, 8)).toOption.filter(_ <= 0xffffffffL)
+    else if part.forall(c => c >= '0' && c <= '9') then
+      part.toLongOption.filter(_ <= 0xffffffffL)
+    else None
 
   /** Host matching: normalized plain glob on the host name (case-insensitive). */
   def matchesHost(host: String, pattern: String): Boolean =

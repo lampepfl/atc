@@ -2,24 +2,24 @@ package atc.agent
 
 import atc.sandbox.ExecutionResult
 
-/** Events the agent and its tool adapter report to the terminal. */
+/** Terminal callbacks for streaming agent turns and tool execution. */
 trait AgentUI:
   def assistantDelta(text: String): Unit
-  /** Out-of-band note during streaming ("web search"); empty = paragraph break. */
+  /** Out-of-band status note during streaming (such as `"web search"`); empty string marks a paragraph break. */
   def assistantNote(text: String): Unit
   def assistantEnd(): Unit
-  /** A piece of the model's reasoning, when the provider streams it. */
+  /** Incremental reasoning delta when streamed by the provider. */
   def thinkingDelta(text: String): Unit
-  /** A `run_scala` call starts: its `code` and the `texts` it sent, in the order sent. */
+  /** Signal the start of a `run_scala` invocation with its source code and named `texts`. */
   def toolStart(code: String, texts: List[(String, String)]): Unit
-  /** `millis` is execution time excluding the time spent waiting for the user. */
+  /** Signal completion of a `run_scala` invocation; `millis` excludes user wait time. */
   def toolEnd(result: ExecutionResult, millis: Long): Unit
   def status(text: String): Unit
   def warn(text: String): Unit
-  /** A queued correction has entered the conversation at a tool boundary. */
+  /** Notify that queued mid-turn steering input entered the conversation at a tool boundary. */
   def inputAccepted(text: String): Unit = ()
-  /** A monitor's message was added to the conversation. */
+  /** Notify that a background monitor message was appended to the conversation. */
   def monitorMessage(text: String): Unit = ()
-  /** Ask whether the turn may run another `budget` tool calls after using up its
-    * budget. `used` is how many it has run, `budget` the configured allocation. */
+  /** Prompt the user to extend the per-turn tool-call budget by another `budget` calls
+    * after `used` calls have already executed. */
   def confirmMoreToolCalls(used: Int, budget: Int): Boolean = false

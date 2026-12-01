@@ -9,6 +9,7 @@ import atc.ui.Format
 import upickle.default.writeJs
 
 import java.nio.file.{Files, Path}
+import scala.annotation.tailrec
 import scala.util.control.NonFatal
 
 /** `/providers`: the provider list, back to it after each change until the
@@ -26,13 +27,15 @@ final class ProvidersMenu(app: App, modelCommands: ModelCommands):
     val settings = models.configuration.settings
     val names = settings.providers.keys.toList.sorted
     val width = names.map(_.length).maxOption.getOrElse(0)
+    val endpoints = names.flatMap: name =>
+      val p = settings.providers(name)
+      if p.models.isEmpty then None else ModelCatalog.endpoint(name, p, models.configuration.keys)
+    val storedByProvider = if endpoints.isEmpty then Map.empty else models.lists.load(endpoints)
     val providers = names.map: name =>
       val p = settings.providers(name)
       val offered =
         if p.models.isEmpty then "offers every model it lists"
-        else
-          val stored = ModelCatalog.endpoint(name, p, models.configuration.keys).flatMap(models.lists.load)
-          ProviderEdits.offered(p, stored.getOrElse(Nil))
+        else ProviderEdits.offered(p, storedByProvider.getOrElse(name, Nil))
       s"${name.padTo(width, ' ')}  ${if p.enabled then "on " else "off"}  $offered" -> (() => actions(name))
     val addable = ProviderPreset.all.filterNot(p => settings.providers.contains(p.name))
     providers :+ ("Add a provider" -> (() => add(addable)))
@@ -40,43 +43,48 @@ final class ProvidersMenu(app: App, modelCommands: ModelCommands):
   /** The actions on one provider, until one of them is carried out (back to the
     * provider list, which shows the change) or the user goes back. An action
     * returns whether it was carried out. */
+  @tailrec
   private def actions(name: String): Unit =
-    var open = true
-    while open do
-      val p = models.configuration.settings.providers(name)
-      /** Whether no model of this provider is in use; says which one is when one is. */
-      def unused(): Boolean =
-        modelCommands.inUse.find(_._1.provider == name) match
-          case Some((m, role)) =>
-            tui.error(s"${m.ref} is $role; switch to another model first")
-            false
-          case None => true
-      val toggle = (if p.enabled then "Turn off" else "Turn on") ->
-        (() =>
-          (!p.enabled || unused()) &&
-            applyEdits(ProviderEdits.setEnabled(name, !p.enabled), s"$name turned ${if p.enabled then "off" else "on"}")
-        )
-      // Dropping the entries removes every alias of the provider, so none of its models may be in use.
-      val showAll = "Offer every model it lists (drop its model entries)" ->
-        (() =>
-          val edits = ProviderEdits.showAll(name)
-          val files = byFile(edits, None).keys.map(PlatformPath.display).mkString(" and ")
-          val question = s"Drop the ${p.models.size} model entries of $name and their settings from $files?"
-          unused() && tui.chooseOrBack(question, List("Drop them")).isDefined &&
-          applyEdits(edits, s"$name offers every model it lists")
-        )
-      val signIn = "Sign in with ChatGPT" ->
-        (() =>
-          val signedIn = Setup.signIn(Setup.firstRunUi(tui), again = true)
-          if signedIn then modelCommands.reload()
-          signedIn
-        )
-      val offered = List(toggle, "Choose its models" -> (() => chooseModels(name, p))) ++
-        Option.when(p.models.nonEmpty)(showAll) ++
-        Option.when(p.api.flatMap(ProviderConfig.canonicalApi).contains("chatgpt"))(signIn)
-      tui.chooseOrBack(name, offered.map(_._1)) match
-        case Some(index) => open = !offered(index)._2()
-        case None => open = false
+    models.configuration.settings.providers.get(name) match
+      case None => ()
+      case Some(p) =>
+        /** Whether no model of this provider is in use; says which one is when one is. */
+        def unused(): Boolean =
+          modelCommands.inUse.find(_._1.provider == name) match
+            case Some((m, role)) =>
+              tui.error(s"${m.ref} is $role; switch to another model first")
+              false
+            case None => true
+        val toggle = (if p.enabled then "Turn off" else "Turn on") ->
+          (() =>
+            (!p.enabled || unused()) &&
+              applyEdits(
+                ProviderEdits.setEnabled(name, !p.enabled),
+                s"$name turned ${if p.enabled then "off" else "on"}"
+              )
+          )
+        // Dropping the entries removes every alias of the provider, so none of its models may be in use.
+        val showAll = "Offer every model it lists (drop its model entries)" ->
+          (() =>
+            val edits = ProviderEdits.showAll(name)
+            val files = byFile(edits, None).keys.toList.map(PlatformPath.display).sorted.mkString(" and ")
+            val entriesLabel = Format.plural(p.models.size, "model entry", "model entries")
+            val question = s"Drop the $entriesLabel of $name and their settings from $files?"
+            unused() && tui.chooseOrBack(question, List("Drop them")).isDefined &&
+            applyEdits(edits, s"$name offers every model it lists")
+          )
+        val signIn = "Sign in with ChatGPT" ->
+          (() =>
+            val signedIn = Setup.signIn(Setup.firstRunUi(tui), again = true)
+            if signedIn then modelCommands.reload()
+            signedIn
+          )
+        val offered = List(toggle, "Choose its models" -> (() => chooseModels(name, p))) ++
+          Option.when(p.models.nonEmpty)(showAll) ++
+          Option.when(p.api.flatMap(ProviderConfig.canonicalApi).contains("chatgpt"))(signIn)
+        tui.chooseOrBack(name, offered.map(_._1)) match
+          case Some(index) if !offered(index)._2() => actions(name)
+          case _ => ()
 
   /** Tick the models to offer. A provider without entries starts with only the
     * models in use ticked; ticking none keeps offering everything it lists.
@@ -114,9 +122,13 @@ final class ProvidersMenu(app: App, modelCommands: ModelCommands):
     else
       tui.chooseMany(s"Models $name offers", labels, checked).exists: ticked =>
         val chosen = ticked.map(choices)
-        choices.filterNot(chosen).find(isUsed) match
-          case Some(c) =>
-            tui.error(s"${labels(choices.indexOf(c))} is in use; switch to another model first")
+        val droppedUsed = used.find: (m, _) =>
+          !chosen.exists:
+            case Choice.Configured(alias, _) => m.alias == alias
+            case Choice.Listed(spec) => spec.modelId == m.modelId
+        droppedUsed match
+          case Some((m, role)) =>
+            tui.error(s"${m.ref} is $role; switch to another model first")
             false
           case None =>
             val edits = ProviderEdits.shortlist(name, p, choices, chosen)
@@ -140,14 +152,15 @@ final class ProvidersMenu(app: App, modelCommands: ModelCommands):
       outcome match
         case Some(ready) =>
           // The key is bound first, since the reload builds the new model with it; a failed
-          // edit puts the key file back as it was.
+          // edit puts the key file back as it was when this setup wrote one.
           val keyFile = Config.globalKeysPath
-          val keysBefore = Option.when(Files.exists(keyFile))(Files.readAllBytes(keyFile).nn)
+          val keysBefore =
+            if ready.key.isDefined && Files.exists(keyFile) then Some(Files.readAllBytes(keyFile).nn) else None
           Setup.saveKeyAndModels(ready)
           val edit = ProviderEdits.Edit(List("providers", ready.provider.name), Some(writeJs(ready.provider.config)))
           if applyEdits(List(edit), s"${ready.provider.label} added", into = Some(Config.globalPath)) then
             modelCommands.switchModel(ready.model.ref)
-          else
+          else if ready.key.isDefined then
             try
               keysBefore match
                 case Some(bytes) => OwnerOnlyFiles.replace(keyFile.toRealPath().nn, bytes, keepPermissions = false)
@@ -173,7 +186,8 @@ final class ProvidersMenu(app: App, modelCommands: ModelCommands):
             es.foldLeft(text)((t, e) => ObjectText.withMember(t, e.path, e.value, path.toString))
       } {
         modelCommands.reload()
-        tui.success(s"$done (saved to ${files.keys.map(PlatformPath.display).mkString(", ")})")
+        val shown = files.keys.toList.map(PlatformPath.display).sorted.mkString(", ")
+        tui.success(s"$done (saved to $shown)")
       }
       true
     catch

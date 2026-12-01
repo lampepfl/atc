@@ -1,43 +1,44 @@
 package atc.config
 
 import java.nio.file.Path
+import java.util.Locale
 import scala.collection.mutable
 
-/** The config changes `/providers` makes. A change goes to the file holding the
-  * most of its path: layers merge a model entry as a whole, so writing part of
-  * an entry to another file would replace the entry defined there. A removal
-  * goes to every file that holds the member ([[files]]). */
+/** Configuration mutations performed by `/providers`. Updates target the layer
+  * owning the longest matching key prefix (because layers merge each model entry
+  * atomically, writing a partial entry into another layer would shadow the original).
+  * Removals apply to every file-backed layer defining the key ([[files]]). */
 object ProviderEdits:
-  /** Set (`Some`) or remove (`None`) the member at `path`. */
+  /** JSON member update (`Some`) or removal (`None`) at `path`. */
   final case class Edit(path: List[String], value: Option[ujson.Value])
 
-  /** A model `/providers` can offer: a configured entry, or one the provider lists. */
+  /** Model candidate presented by `/providers`: an explicit config entry or a discovered model. */
   enum Choice:
     case Configured(alias: String, model: ModelConfig)
     case Listed(spec: ModelSpec)
 
-  /** Turn `provider` on or off; on removes the switch, as that is the default. */
+  /** Enable or disable `provider`; enabling removes the key since enabled is the default. */
   def setEnabled(provider: String, on: Boolean): List[Edit] =
     List(Edit(List("providers", provider, "enabled"), Option.when(!on)(ujson.False)))
 
-  /** Drop every model entry, so the provider offers all the models it lists. */
+  /** Clear explicit model entries so the provider falls back to dynamic model discovery. */
   def showAll(provider: String): List[Edit] = List(Edit(List("providers", provider, "models"), None))
 
-  /** The configured entries, then the listed models no entry names. */
+  /** Configured model entries sorted by alias, followed by unconfigured discovered models. */
   def choices(provider: ProviderConfig, listed: List[ModelSpec]): List[Choice] =
     val configured = provider.models.toList.sortBy(_._1)
     val named = configured.map((alias, m) => m.name.getOrElse(alias)).toSet
     configured.map(Choice.Configured(_, _)) ++ listed.filterNot(s => named.contains(s.modelId)).map(Choice.Listed(_))
 
-  /** What a provider with entries offers, for the `/providers` row: how many of its
-    * choices (entries, and the `listed` models no entry names) are on. */
+  /** Human-readable summary of enabled models for a `/providers` menu row. */
   def offered(provider: ProviderConfig, listed: List[ModelSpec]): String =
     val on = provider.models.count(_._2.enabled)
     val all = choices(provider, listed).size
-    if on == all then s"$on model${if on == 1 then "" else "s"} on" else s"$on of $all models on"
+    if on == all then s"$on model${if on == 1 then "" else "s"} on"
+    else s"$on of $all model${if all == 1 then "" else "s"} on"
 
-  /** The edits that leave exactly `chosen` enabled: a configured entry is
-    * switched, a listed model becomes an entry with what the list reported. */
+  /** Compute the minimal set of edits leaving exactly `chosen` enabled: existing entries
+    * toggle `enabled`, while newly chosen discovered models materialize as full entries. */
   def shortlist(providerName: String, provider: ProviderConfig, choices: List[Choice], chosen: Set[Choice])
     : List[Edit] =
     val models = List("providers", providerName, "models")
@@ -52,47 +53,57 @@ object ProviderEdits:
         Some(Edit(models :+ alias, Some(entry(alias, spec))))
       case _ => None
 
-  /** An alias for a listed id: aliases cannot contain `/`, so an OpenRouter id
-    * such as `vendor/model` becomes `model`, or `vendor-model` when taken. */
+  /** An alias for a listed id: aliases cannot contain `/` or control characters,
+    * so an OpenRouter id such as `vendor/model` becomes `model`, or `vendor-model`
+    * when taken (compared case-insensitively to match config validation). */
   def aliasFor(id: String, taken: Set[String]): String =
-    val candidates = LazyList(id.split('/').last, id.replace('/', '-')) ++
-      LazyList.from(2).map(n => s"${id.replace('/', '-')}-$n")
-    candidates.find(a => a.trim.nonEmpty && !taken.contains(a)).get
+    val takenLower = taken.map(_.toLowerCase(Locale.ROOT))
+    val cleaned = id.filterNot(_.isControl).trim
+    val tail = cleaned.split('/').lastOption.map(_.trim).getOrElse("")
+    val dashed = cleaned.replace('/', '-').trim
+    val base = if dashed.nonEmpty then dashed else "model"
+    val candidates = LazyList(tail, base) ++ LazyList.from(2).map(n => s"$base-$n")
+    candidates.find(a => a.nonEmpty && !a.contains('/') && !takenLower.contains(a.toLowerCase(Locale.ROOT))).get
 
   private def entry(alias: String, spec: ModelSpec): ujson.Value =
     val s = spec.settings
+    val displayName = s.displayName.map(_.replaceAll("[\r\n]+", " ").trim).filter(_.nonEmpty)
+    val efforts = s.efforts.map: list =>
+      list.map(_.trim.toLowerCase(Locale.ROOT)).filter(ModelConfig.ReasoningEfforts.contains).distinct
+    val reasoning = s.reasoning.map(_.trim.toLowerCase(Locale.ROOT))
+      .filter(r => ModelConfig.ReasoningEfforts.contains(r) && efforts.forall(_.contains(r)))
     ujson.Obj.from(
       Option.when(alias != spec.modelId)("name" -> ujson.Str(spec.modelId)).toList ++
-        s.displayName.map("displayName" -> ujson.Str(_)) ++
-        s.contextWindow.map { t =>
-          val short = Tokens.format(t)
-          "contextWindow" -> short.toIntOption.fold[ujson.Value](ujson.Str(short))(ujson.Num(_))
-        } ++
-        s.efforts.map(e => "efforts" -> ujson.Arr.from(e.map(ujson.Str(_)))) ++
+        displayName.map("displayName" -> ujson.Str(_)) ++
+        s.contextWindow.map(t => "contextWindow" -> Tokens.toJson(t)) ++
+        efforts.map(e => "efforts" -> ujson.Arr.from(e.map(ujson.Str(_)))) ++
         // The default effort the list reported, which the listed model starts with; validation
-        // refuses a level the config does not know.
-        s.reasoning.filter(ModelConfig.ReasoningEfforts.contains).map("reasoning" -> ujson.Str(_)) ++
+        // refuses a level the config does not know or that is not in `efforts`.
+        reasoning.map("reasoning" -> ujson.Str(_)) ++
         s.thinking.map("thinking" -> ujson.Bool(_))
     )
 
-  /** The layer an edit of `path` belongs to: the last one holding the longest
-    * prefix of it, at least `providers.<name>`. */
+  /** Owning layer for `path`: the highest-precedence file-backed layer containing the
+    * longest prefix of `path` (at least `providers.<name>`). */
   def owner(layers: List[ConfigLayer], path: List[String]): Option[ConfigLayer] =
-    val scored = layers.map(l => l -> depth(l.json, path))
-    val best = scored.map(_._2).maxOption.getOrElse(0)
-    Option.when(best >= 2)(scored.filter(_._2 == best).last._1)
+    layers.reverseIterator
+      .filter(_.origin != Origin.Session)
+      .map(l => l -> depth(l.json, path))
+      .filter(_._2 >= 2)
+      .maxByOption(_._2)
+      .map(_._1)
 
-  /** The files `edit` goes to. A change goes to the file of its [[owner]]. A removal goes to
-    * every layer that holds the member, since layers merge a provider's `models` and its
-    * `enabled` across files: one left in any file would keep what is removed. A layer without
-    * a file, the bundled starting config, stands for `global`, which is written from it. */
+  /** Target config files for `edit`. Updates write to the [[owner]] layer's file;
+    * removals write to every file-backed layer defining the key because `models` and
+    * `enabled` merge across layers. An in-memory template layer maps to `global`. */
   def files(layers: List[ConfigLayer], edit: Edit, global: Path): List[Path] =
+    val fileLayers = layers.filter(_.origin != Origin.Session)
     def file(layer: ConfigLayer) = layer.path.getOrElse(global)
     edit.value match
-      case Some(_) => List(owner(layers, edit.path).fold(global)(file))
-      case None => layers.filter(l => depth(l.json, edit.path) == edit.path.size).map(file).distinct
+      case Some(_) => List(owner(fileLayers, edit.path).fold(global)(file))
+      case None => fileLayers.filter(l => depth(l.json, edit.path) == edit.path.size).map(file).distinct
 
-  /** How many keys of `path`, from the start, `json` holds. */
+  /** Length of the longest matching prefix of `path` present in `json`. */
   private def depth(json: ujson.Value, path: List[String]): Int = (json, path) match
     case (o: ujson.Obj, key :: more) if o.value.contains(key) => 1 + depth(o(key), more)
     case _ => 0

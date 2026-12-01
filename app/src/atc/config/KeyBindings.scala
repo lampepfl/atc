@@ -1,7 +1,7 @@
 package atc.config
 
 import atc.{Debug, ProcessEnvironment, TextFiles}
-import atc.platform.OwnerOnlyFiles
+import atc.platform.{OwnerOnlyFiles, PlatformPath}
 import atc.ui.Ansi
 
 import java.io.StringReader
@@ -10,6 +10,7 @@ import java.nio.file.attribute.PosixFilePermission
 import java.util.Properties
 import java.util.regex.Pattern
 import scala.jdk.CollectionConverters.*
+import scala.util.control.NonFatal
 
 /** API-key bindings from project and global `keys.properties` files.
   * Configuration files reference keys with `${VAR}` instead of storing them.
@@ -38,7 +39,7 @@ final case class KeyBindings(files: List[(Path, Map[String, String])]):
 
   /** The provider's key: `key` (a literal or `${VAR}`), else the variable
     * `keyEnv` names, else none, which leaves the SDK to resolve its own default
-    * variable. */
+    * variable when `url` is unset. */
   def apiKey(p: ProviderConfig): Option[String] = p.key.flatMap(resolve).orElse(p.keyEnv.flatMap(get))
 
   /** The provider's extra headers with `${VAR}` values resolved; a header whose
@@ -64,7 +65,8 @@ object KeyBindings:
     * and no `url` is set (`Providers.key`), which includes a configured `key` or `keyEnv`
     * whose variable is unset. */
   def variables(p: ProviderConfig): Set[String] =
-    val named = (p.key.toList ++ p.headers.values).flatMap(envRefName) ++ p.keyEnv
+    val headerRefs = p.headers.values.filter(_ != ProviderConfig.SessionRef)
+    val named = (p.key.toList ++ headerRefs).flatMap(envRefName) ++ p.keyEnv.filter(_.trim.nonEmpty)
     val sdkDefaults =
       if p.url.nonEmpty then Nil
       else
@@ -81,10 +83,14 @@ object KeyBindings:
           case _ => Nil
     (named ++ sdkDefaults).toSet
 
+  private val BindingName = """[A-Za-z_][A-Za-z0-9_]*""".r
+
   /** Bind `name` to `value` in the key file at `path`: an existing binding of
-    * `name` is replaced and every other line is kept. The file is replaced
-    * atomically and is readable by its owner only afterwards. */
+    * `name` (including any backslash-continued lines) is replaced and every other
+    * line is kept. The file is replaced atomically and is readable by its owner
+    * only afterwards. */
   def bind(path: Path, name: String, value: String): Unit =
+    require(BindingName.matches(name), s"invalid key variable name '$name'")
     require(!value.exists(c => c == '\n' || c == '\r'), "a key must be a single line")
     val line = s"$name=${value.replace("\\", "\\\\")}"
     if !Files.exists(path) then
@@ -92,16 +98,31 @@ object KeyBindings:
       val text = s"# API keys for the providers in config.json, one NAME=value per line.\n$line\n"
       OwnerOnlyFiles.create(path, TextFiles.strictUtf8(text))
     else
-      val lines = TextFiles.splitLines(TextFiles.stripBom(Files.readString(path).nn)).lines
+      val existing = TextFiles.stripBom(Files.readString(path).nn)
+      val split = TextFiles.splitLines(existing)
       val binds = s"^\\s*${Pattern.quote(name)}\\s*[=:\\s]".r
-      val kept = lines.filterNot(l => binds.findFirstIn(l + " ").isDefined)
-      val text = (kept :+ line).mkString("", "\n", "\n")
+      val kept = List.newBuilder[String]
+      var skippingContinuation = false
+      for current <- split.lines do
+        if skippingContinuation then skippingContinuation = endsWithOddBackslashes(current)
+        else if binds.findFirstIn(current + " ").isDefined then skippingContinuation = endsWithOddBackslashes(current)
+        else kept += current
+      val eol = split.lineEnding
+      val text = (kept.result() :+ line).mkString("", eol, eol)
       OwnerOnlyFiles.replace(path.toRealPath().nn, TextFiles.strictUtf8(text), keepPermissions = false)
+
+  private def endsWithOddBackslashes(line: String): Boolean =
+    var count = 0
+    var i = line.length - 1
+    while i >= 0 && line.charAt(i) == '\\' do
+      count += 1
+      i -= 1
+    (count & 1) == 1
 
   /** Read existing `keys.properties` files from most to least specific. Warn if
     * a file containing API keys is readable by other users. */
   def load(paths: List[Path]): KeyBindings =
-    val present = paths.filter(Files.isRegularFile(_)).distinctBy(_.toAbsolutePath.normalize)
+    val present = paths.filter(Files.isRegularFile(_)).distinctBy(PlatformPath.canonical)
     present.foreach: p =>
       if sharedReadable(p) then
         System.err.println(
@@ -115,7 +136,7 @@ object KeyBindings:
     try
       val permissions = Files.getPosixFilePermissions(p).nn
       permissions.contains(PosixFilePermission.GROUP_READ) || permissions.contains(PosixFilePermission.OTHERS_READ)
-    catch case _: Exception => false
+    catch case NonFatal(_) => false
 
   /** The bindings of one file, in the standard `.properties` format (`#` and
     * `!` comments, `=` or `:` after the name, `\` escapes and continuations;
@@ -126,7 +147,7 @@ object KeyBindings:
     try
       val text = TextFiles.stripBom(Files.readString(path).nn)
       props.load(StringReader(text))
-    catch case e: Exception => throw IllegalArgumentException(s"Cannot read keys $path: ${Debug.message(e)}")
+    catch case NonFatal(e) => throw IllegalArgumentException(s"Cannot read keys $path: ${Debug.message(e)}")
     props.stringPropertyNames().nn.asScala.iterator
       .map(name => name -> props.getProperty(name).nn.trim)
       .filter((_, value) => value.nonEmpty)

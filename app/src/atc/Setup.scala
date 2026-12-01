@@ -8,27 +8,23 @@ import atc.ui.Tui
 
 import java.nio.file.{Files, LinkOption, Path}
 
-/** What happens before a session starts: the first-run setup and the offer of
-  * a project config. */
+/** Pre-session bootstrap: first-run provider setup, starter project configuration,
+  * and untrusted project grant confirmation. */
 object Setup:
 
-  /** Load the configuration, offering to write what is missing first. No
-    * configuration is written without asking, and nothing is asked in a
-    * scripted (`-p`) run:
+  /** Load configuration layers, prompting to create missing files or trust project
+    * grants when running interactively. Nothing is written or prompted in `-p` mode:
     *
-    *  - no `~/.atc/config.json`: offer [[FirstRun]], which sets up one provider,
-    *    or writes the starting config and key bindings for the user to edit.
-    *    Declined (or `-p`), the bundled starting config stands in for this run.
-    *  - no config grants the working directory and it has no `.atc/config.json`
-    *    of its own: offer to write the starting project config there (as
-    *    `--init` does), and use it at once.
-    *  - the project's config pre-approves commands or hosts, names a classified
-    *    model or comes with keys, and the user has not trusted that ([[ProjectTrust]]):
-    *    ask to trust it, run without those grants, or quit. A `-p` run goes without
-    *    them unless `--approve-all` was given.
+    *  - Missing `~/.atc/config.json`: invokes [[FirstRun]] to configure one provider
+    *    or write starter files for manual editing; declining (or `-p`) falls back to
+    *    the bundled template.
+    *  - Unreachable working directory without `.atc/config.json`: offers to initialize
+    *    a starter project configuration and applies it immediately.
+    *  - Untrusted project grants (commands, hosts, classified model, web search, or
+    *    key files via [[ProjectTrust]]): prompts to trust, run without those grants,
+    *    or exit. Non-interactive runs omit them unless `--approve-all` is set.
     *
-    * When the user chooses to edit the starting config, the program stops after
-    * writing it (via [[App.Exit]]), so they can fill in the keys and start again. */
+    * Throws [[App.Exit]] when the user opts to edit the starter config manually or quit. */
   def load(args: Cli.Args, tui: Tui): Configuration =
     val interactive = args.prompt.isEmpty
     val global = Config.globalPath

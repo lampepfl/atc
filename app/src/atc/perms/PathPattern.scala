@@ -1,6 +1,6 @@
 package atc.perms
 
-import atc.platform.{Interruptible, PathGlob, Platform, PlatformPath}
+import atc.platform.{Interruptible, PathGlob, PlatformPath}
 
 import java.nio.file.{Path, Paths}
 import java.util.regex.Pattern
@@ -9,16 +9,17 @@ import java.util.regex.Pattern
   *
   *  - no `/` in the pattern: matches any path component by glob
   *    (`.env`, `.env.*`, `node_modules`, `*.pem`)
-  *  - relative pattern with `/`: relative to `base` (the working directory),
-  *    supports `*`, `**`, `?`, `[…]` and `{a,b}` (`src/main`, `build/[a-z]*`)
+  *  - relative pattern with `/`: relative to `base` (the project root for a project
+  *    layer, or the working directory otherwise), supports `*`, `**`, `?`, `[…]`, and
+  *    `{a,b}` (`src/main`, `build/[a-z]*`)
   *  - absolute pattern (or starting with `~`): matched against the absolute
   *    path (`/etc`, `~/notes`, `~/proj/x/build`)
-  *  - `.` means `base` itself
+  *  - `.` means `base` itself and `..` means `base`'s parent
   *  - a trailing `/` is stripped
   *
   * A pattern matches a path if it matches the path itself or any ancestor,
   * so a rule on a directory covers its whole subtree. Names compare the way the
-  * file system does, case-insensitively on Windows and macOS: canonicalization
+  * filesystem does, case-insensitively on Windows and macOS: canonicalization
   * corrects the case of existing names only, so a rule must also cover a new name
   * spelled in another case.
   */
@@ -29,13 +30,13 @@ final class PathPattern private (val raw: String, private val kind: PathPattern.
     case Kind.Component(glob) =>
       (0 until p.getNameCount).exists(i => glob.matcher(Interruptible(p.getName(i).toString)).matches())
     case Kind.Anchored(root, matchers) =>
-      within(p, root) && {
+      PlatformPath.within(p, root) && {
         val relative =
           if p.getNameCount == root.getNameCount then ""
-          else PlatformPath.portable(p.subpath(root.getNameCount, p.getNameCount))
+          else PlatformPath.portable(p.subpath(root.getNameCount, p.getNameCount).nn)
         matchers.exists(_.matcher(Interruptible(relative)).matches())
       }
-    case Kind.Exact(path) => within(p, path)
+    case Kind.Exact(path) => PlatformPath.within(p, path)
 
   /** [[matches]] for a path whose parent this pattern does not match. A component glob can then
     * match only the path's last name, since every other name is also the parent's. */
@@ -54,11 +55,6 @@ object PathPattern:
     case Anchored(root: Path, matchers: List[Pattern])
     case Exact(path: Path)
 
-  /** Whether `p` is `root` or below it, comparing names with the file system's case semantics. */
-  private def within(p: Path, root: Path): Boolean =
-    p.getRoot == root.getRoot && p.getNameCount >= root.getNameCount &&
-      (0 until root.getNameCount).forall(i => Platform.samePathName(p.getName(i).toString, root.getName(i).toString))
-
   private val globChars = "*?[{"
 
   /** Parse `pattern`, resolving a relative one against `base`. Throws `IllegalArgumentException`
@@ -68,7 +64,9 @@ object PathPattern:
     val trimmed = if PlatformPath.isRoot(expanded) then expanded else PlatformPath.stripTrailingSeparators(expanded)
     val path = if trimmed.isEmpty then "." else trimmed
     requireValid(PlatformPath.driveRelativeValidationError(path))
-    if path == "." then new PathPattern(pattern, Kind.Exact(PlatformPath.canonical(base)))
+    if path == "." || path == ".." then
+      val resolved = if path == "." then base else base.resolve("..").nn
+      new PathPattern(pattern, Kind.Exact(PlatformPath.canonical(resolved)))
     else if !PlatformPath.hasSeparator(path) then
       if !globChars.exists(path.contains(_)) then requireValid(PlatformPath.validationError(path))
       new PathPattern(pattern, Kind.Component(PathGlob.pattern(path)))

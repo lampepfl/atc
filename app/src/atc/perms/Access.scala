@@ -13,11 +13,13 @@ enum Access(val label: String):
   def max(that: Access): Access = if ordinal >= that.ordinal then this else that
 
 object Access:
+  given Ordering[Access] = Ordering.by(_.ordinal)
+
   def parse(s: String): Access = s.trim.toLowerCase(Locale.ROOT) match
     case "none" | "deny" | "no" => None
     case "read" | "r" | "ro" => Read
     case "write" | "w" | "rw" | "readwrite" | "read-write" => Write
-    case other => throw IllegalArgumentException(s"Unknown access level '$other' (expected none|read|write)")
+    case _ => throw IllegalArgumentException(s"Unknown access level '$s' (expected none|read|write)")
 
 /** The effective permission of a path. `classified` means the content (and, for directories, the
   * structure) may only be observed through `Classified` values; `locked` means the configuration

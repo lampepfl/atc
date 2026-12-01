@@ -26,6 +26,7 @@ import java.nio.file.attribute.{PosixFileAttributeView, PosixFilePermissions}
 import java.nio.file.{FileAlreadyExistsException, Files, LinkOption, Path}
 import java.util.Locale
 import scala.jdk.CollectionConverters.*
+import scala.util.control.NonFatal
 
 import Ansi.{Bold, Cyan}
 
@@ -110,6 +111,8 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
   @volatile var commandList: List[(String, String)] = Nil
   /** The main prompt is reading, not an answer, a secret or a block: it lists commands and shows ghost text. */
   private var mainPrompt = false
+  /** Reading a secret (`readSecret`): disables `\`+Enter continuation so trailing backslashes stay literal. */
+  private var secretMode = false
   /** The buffer the selection was made for; typing resets the selection. */
   private var listedFor = ""
   private var selected = 0
@@ -202,7 +205,7 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
     override def beginPaste(): Boolean =
       val start = buf.cursor
       val read = super.beginPaste()
-      if collapsePastes then
+      if read && collapsePastes && buf.cursor > start then
         pasted.collapse(buf.substring(start, buf.cursor).nn).foreach: placeholder =>
           buf.backspace(buf.cursor - start)
           buf.write(placeholder)
@@ -219,135 +222,145 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
     override protected def finish(line: String): String = super.finish(pasted.expand(line))
 
   val reader: LineReaderImpl = Reader()
-  reader.setHistory(DefaultHistory())
-  reader.setHighlighter(ghostHighlighter)
-  reader.setCompleter(commandCompleter)
-  reader.setParser(continuationParser)
-  reader.setVariable(LineReader.HISTORY_FILE, historyPath)
-  reader.setVariable(LineReader.INDENTATION, 2)
-  reader.option(LineReader.Option.DISABLE_EVENT_EXPANSION, true)
 
-  // Continuation lines: a bar under the prompt, padded (`%P`) to the prompt's
-  // width. ASCII, because JLine turns box glyphs in a prompt into DEC
-  // line-drawing escapes.
-  reader.setVariable(LineReader.SECONDARY_PROMPT_PATTERN, "%P " + screen.styled("| ", Cyan, Bold))
+  locally:
+    reader.setHistory(DefaultHistory())
+    reader.setHighlighter(ghostHighlighter)
+    reader.setCompleter(commandCompleter)
+    reader.setParser(continuationParser)
+    reader.setVariable(LineReader.HISTORY_FILE, historyPath)
+    reader.setVariable(LineReader.INDENTATION, 2)
+    reader.option(LineReader.Option.DISABLE_EVENT_EXPANSION, true)
 
-  /** The key map the bindings below go into. */
-  private val keyMap = reader.getKeyMaps.get(LineReader.MAIN)
+    // Continuation lines: a bar under the prompt, padded (`%P`) to the prompt's
+    // width. ASCII, because JLine turns box glyphs in a prompt into DEC
+    // line-drawing escapes.
+    reader.setVariable(LineReader.SECONDARY_PROMPT_PATTERN, "%P " + screen.styled("| ", Cyan, Bold))
 
-  if !plain && keyMap != null then
-    // At the main prompt only: the key map is shared with answers and secrets, where the
-    // line this submits would be taken as the answer, the instructions or the key.
-    // On the command list the key goes back through it instead, as Tab goes forward.
-    val cycle: Widget = () =>
-      if mainPrompt && reader.getBuffer.length == 0 then
-        reader.getBuffer.write(PromptReader.CycleModeLine)
-        reader.callWidget(LineReader.ACCEPT_LINE)
-      else cycleSelection(-1)
-      true
-    reader.getWidgets.put("atc-cycle-mode", cycle)
-    // JLine binds Ctrl-O to accept-line-and-down-history, which would send a half-typed
-    // request; here it switches the view, as it does during a turn.
-    reader.getWidgets.put("atc-toggle-view", (() => { onToggle(); true }): Widget)
-    keyMap.bind(Reference("atc-toggle-view"), "\u000f")
-    /** What `capability` sends according to the terminfo, when it says, then the usual `fallbacks`. */
-    def key(capability: InfoCmp.Capability, fallbacks: String*): List[String] =
-      (Option(KeyMap.key(terminal, capability)).toList ++ fallbacks).distinct.filter(_.nonEmpty)
-    keyMap.bind(Reference("atc-cycle-mode"), key(InfoCmp.Capability.back_tab, "\u001b[Z")*) // Shift-Tab
-    def fallback(previous: Binding | Null): Boolean = previous match
-      case r: Reference => reader.callWidget(r.name); true
-      case w: Widget => w.apply()
-      case _ => true
-    /** Bind `keys` to `action`; when it declines, they do what they did before. */
-    def intercept(name: String, keys: List[String], previous: Binding | Null)(action: () => Boolean): Unit =
-      reader.getWidgets.put(name, (() => action() || fallback(previous)): Widget)
-      keyMap.bind(Reference(name), keys*)
-    // Tab goes through the command list while it is shown; Tab and → accept
-    // the ghost text (when the cursor is at the end and there is some);
-    // otherwise they do what they did before.
-    def acceptGhost(): Boolean =
-      val buf = reader.getBuffer
-      ghost(buf.toString) match
-        case Some(rest) if buf.cursor == buf.length => buf.write(rest); true
-        case _ => false
-    intercept("atc-accept-suggestion-tab", List("\t"), keyMap.getBound("\t")): () =>
-      cycleSelection(1) || acceptGhost()
-    intercept(
-      "atc-accept-suggestion-right",
-      key(InfoCmp.Capability.key_right, "\u001b[C", "\u001bOC"),
-      Reference(LineReader.FORWARD_CHAR),
-    )(() => acceptGhost())
-    // ↑ and ↓ move through the command list while it is shown, and otherwise
-    // browse the history as before.
-    def arrow(name: String, keys: List[String], delta: Int): Unit =
-      val previous = keyMap.getBound(keys.head)
-      intercept(name, keys, previous): () =>
-        moveSelection(delta) || {
-          fallback(previous)
-          listState()
-          recalled = true
+    /** The key map the bindings below go into. */
+    val keyMap = reader.getKeyMaps.get(LineReader.MAIN)
+
+    if !plain && keyMap != null then
+      // At the main prompt only: the key map is shared with answers and secrets, where the
+      // line this submits would be taken as the answer, the instructions or the key.
+      // On the command list the key goes back through it instead, as Tab goes forward.
+      val cycle: Widget = () =>
+        if mainPrompt && reader.getBuffer.length == 0 then
+          reader.getBuffer.write(PromptReader.CycleModeLine)
+          reader.callWidget(LineReader.ACCEPT_LINE)
+        else cycleSelection(-1)
+        true
+      reader.getWidgets.put("atc-cycle-mode", cycle)
+      // JLine binds Ctrl-O to accept-line-and-down-history, which would send a half-typed
+      // request; here it switches the view, as it does during a turn.
+      reader.getWidgets.put("atc-toggle-view", (() => { onToggle(); true }): Widget)
+      keyMap.bind(Reference("atc-toggle-view"), "\u000f")
+      /** What `capability` sends according to the terminfo, when it says, then the usual `fallbacks`. */
+      def key(capability: InfoCmp.Capability, fallbacks: String*): List[String] =
+        (Option(KeyMap.key(terminal, capability)).toList ++ fallbacks).distinct.filter(_.nonEmpty)
+      keyMap.bind(Reference("atc-cycle-mode"), key(InfoCmp.Capability.back_tab, "\u001b[Z")*) // Shift-Tab
+      def fallback(previous: Binding | Null): Boolean = previous match
+        case r: Reference => reader.callWidget(r.name); true
+        case w: Widget => w.apply()
+        case _ => true
+      /** Bind `keys` to `action`; when it declines, they do what they did before. */
+      def intercept(name: String, keys: List[String], previous: Binding | Null)(action: () => Boolean): Unit =
+        reader.getWidgets.put(name, (() => action() || fallback(previous)): Widget)
+        keyMap.bind(Reference(name), keys*)
+      // Tab goes through the command list while it is shown; Tab and → accept
+      // the ghost text (when the cursor is at the end and there is some);
+      // otherwise they do what they did before.
+      def acceptGhost(): Boolean =
+        val buf = reader.getBuffer
+        ghost(buf.toString) match
+          case Some(rest) if buf.cursor == buf.length => buf.write(rest); true
+          case _ => false
+      intercept("atc-accept-suggestion-tab", List("\t"), keyMap.getBound("\t")): () =>
+        cycleSelection(1) || acceptGhost()
+      intercept(
+        "atc-accept-suggestion-right",
+        key(InfoCmp.Capability.key_right, "\u001b[C", "\u001bOC"),
+        Reference(LineReader.FORWARD_CHAR),
+      )(() => acceptGhost())
+      // ↑ and ↓ move through the command list while it is shown, and otherwise
+      // browse the history as before.
+      def arrow(name: String, keys: List[String], delta: Int): Unit =
+        val previous = keyMap.getBound(keys.head)
+        intercept(name, keys, previous): () =>
+          moveSelection(delta) || {
+            fallback(previous)
+            listState()
+            recalled = true
+            true
+          }
+      arrow("atc-command-up", key(InfoCmp.Capability.key_up, "\u001b[A", "\u001bOA"), -1)
+      arrow("atc-command-down", key(InfoCmp.Capability.key_down, "\u001b[B", "\u001bOB"), 1)
+
+    // Multi-line input by key (the parser handles open brackets, block mode and
+    // pastes): Enter on a line ending in `\` turns the backslash into a newline
+    // (typed by hand, or how terminals set up to send `\`+Enter for Shift+Enter
+    // arrive), and a Shift+Enter / Alt+Enter the terminal reports as such
+    // inserts one directly. Bound in every mode: piped input uses it too.
+    if keyMap != null then
+      val newline: Widget = () => { reader.getBuffer.write("\n"); true }
+      val enter: Widget = () =>
+        val buf = reader.getBuffer
+        if !secretMode && buf.length > 0 && buf.atChar(buf.length - 1) == '\\' then
+          buf.cursor(buf.length)
+          buf.backspace()
+          buf.write("\n")
+          // VS Code's Shift+Enter (as Claude Code's terminal setup binds it)
+          // sends `\`, CR, LF: drop the LF, or it would submit the new empty line.
+          if reader.getLastBinding == "\r" && reader.peekCharacter(50) == '\n' then reader.readCharacter()
           true
-        }
-    arrow("atc-command-up", key(InfoCmp.Capability.key_up, "\u001b[A", "\u001bOA"), -1)
-    arrow("atc-command-down", key(InfoCmp.Capability.key_down, "\u001b[B", "\u001bOB"), 1)
+        else
+          fillSelected(withSpace = false)
+          reader.callWidget(LineReader.ACCEPT_LINE)
+          true
+      reader.getWidgets.put("atc-newline", newline)
+      reader.getWidgets.put("atc-enter", enter)
+      keyMap.bind(Reference("atc-enter"), "\r", "\n")
+      // Shift+Enter as CSI u (kitty, Ghostty, WezTerm, foot, iTerm2 with it
+      // on), as xterm's modifyOtherKeys, and Alt/Option+Enter as ESC CR.
+      keyMap.bind(Reference("atc-newline"), "\u001b[13;2u", "\u001b[27;2;13~", "\u001b\r")
 
-  // Multi-line input by key (the parser handles open brackets, block mode and
-  // pastes): Enter on a line ending in `\` turns the backslash into a newline
-  // (typed by hand, or how terminals set up to send `\`+Enter for Shift+Enter
-  // arrive), and a Shift+Enter / Alt+Enter the terminal reports as such
-  // inserts one directly. Bound in every mode: piped input uses it too.
-  if keyMap != null then
-    val newline: Widget = () => { reader.getBuffer.write("\n"); true }
-    val enter: Widget = () =>
-      val buf = reader.getBuffer
-      if buf.length > 0 && buf.atChar(buf.length - 1) == '\\' then
-        buf.cursor(buf.length)
-        buf.backspace()
-        buf.write("\n")
-        // VS Code's Shift+Enter (as Claude Code's terminal setup binds it)
-        // sends `\`, CR, LF: drop the LF, or it would submit the new empty line.
-        if reader.getLastBinding == "\r" && reader.peekCharacter(50) == '\n' then reader.readCharacter()
-        true
-      else
-        fillSelected(withSpace = false)
-        reader.callWidget(LineReader.ACCEPT_LINE)
-        true
-    reader.getWidgets.put("atc-newline", newline)
-    reader.getWidgets.put("atc-enter", enter)
-    keyMap.bind(Reference("atc-enter"), "\r", "\n")
-    // Shift+Enter as CSI u (kitty, Ghostty, WezTerm, foot, iTerm2 with it
-    // on), as xterm's modifyOtherKeys, and Alt/Option+Enter as ESC CR.
-    keyMap.bind(Reference("atc-newline"), "\u001b[13;2u", "\u001b[27;2;13~", "\u001b\r")
-
-  // Called in raw mode: after `readLine` enters it (and installs its SIGINT
-  // handler, which it restores on leaving), and on Enter before it leaves it.
-  // In raw mode JLine's Unix terminals turn a Ctrl-C byte into both SIGINT and
-  // a key, and each ends a read: one would end the read after it, leaving an
-  // empty prompt line. Only the key remains, as on Windows, where it is the only one.
-  reader.getWidgets.put(
-    LineReader.CALLBACK_INIT,
-    (() =>
-      terminal.handle(Terminal.Signal.INT, _ => ())
-      if alerts.focusSupported then alerts.reportFocus(true)
-      true
-    ): Widget,
-  )
-  // Ctrl-L: JLine clears the window and redraws the footer, which VS Code shows twice unless
-  // the footer's scroll region is lifted first (see `Screen.beforeClear`).
-  if !plain then
-    val clear = reader.getWidgets.get(LineReader.CLEAR_SCREEN).nn
+    // Called in raw mode: after `readLine` enters it (and installs its SIGINT
+    // handler, which it restores on leaving), and on Enter before it leaves it.
+    // In raw mode JLine's Unix terminals turn a Ctrl-C byte into both SIGINT and
+    // a key, and each ends a read: one would end the read after it, leaving an
+    // empty prompt line. Only the key remains, as on Windows, where it is the only one.
     reader.getWidgets.put(
-      LineReader.CLEAR_SCREEN,
+      LineReader.CALLBACK_INIT,
       (() =>
-        terminal.writer().write(screen.beforeClear)
-        clear.apply()
+        terminal.handle(Terminal.Signal.INT, _ => ())
+        if alerts.focusSupported then alerts.reportFocus(true)
+        true
       ): Widget,
     )
+    // Ctrl-L: JLine clears the window and redraws the footer, which VS Code shows twice unless
+    // the footer's scroll region is lifted first (see `Screen.beforeClear`).
+    if !plain then
+      Option(reader.getWidgets.get(LineReader.CLEAR_SCREEN)).foreach: clear =>
+        reader.getWidgets.put(
+          LineReader.CLEAR_SCREEN,
+          (() =>
+            terminal.writer().write(screen.beforeClear)
+            clear.apply()
+          ): Widget,
+        )
 
-  if alerts.focusSupported then
-    reader.getWidgets.put(LineReader.FOCUS_IN, (() => { alerts.focusChanged(true); true }): Widget)
-    reader.getWidgets.put(LineReader.FOCUS_OUT, (() => { alerts.focusChanged(false); true }): Widget)
-    reader.getWidgets.put(LineReader.CALLBACK_FINISH, (() => { alerts.reportFocus(false); true }): Widget)
+    if alerts.focusSupported then
+      reader.getWidgets.put(LineReader.FOCUS_IN, (() => { alerts.focusChanged(true); true }): Widget)
+      reader.getWidgets.put(LineReader.FOCUS_OUT, (() => { alerts.focusChanged(false); true }): Widget)
+      reader.getWidgets.put(LineReader.CALLBACK_FINISH, (() => { alerts.reportFocus(false); true }): Widget)
+
+    reader.getWidgets.put("atc-run", (() => { action(); true }): Widget)
+
+  private def resetCommandPopup(): Unit =
+    listedFor = ""
+    selected = 0
+    recalled = false
+    cycleBase = None
 
   /** Read a line with `typed` already in the buffer (the turn's type-ahead). */
   def read(prompt: String, typed: String): String = read(prompt, typed, commands = !blockMode)
@@ -356,6 +369,7 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
     ghostHighlighter.seen = typed
     mainPrompt = commands && !plain
     pasted.clear()
+    resetCommandPopup()
     collapsePastes = !blockMode
     try reader.readLine(prompt, null: String | Null, null: MaskingCallback | Null, typed)
     finally
@@ -369,15 +383,21 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
 
   /** Read a secret: echoed as `*` and kept out of the history. */
   def readSecret(prompt: String): Option[String] =
+    ghostHighlighter.seen = ""
+    mainPrompt = false
+    collapsePastes = false
+    secretMode = true
+    pasted.clear()
+    resetCommandPopup()
     try withoutHistory(PromptReader.answerOf(reader.readLine(prompt, Character.valueOf('*'))))
-    finally alerts.reportFocus(false)
+    finally
+      secretMode = false
+      alerts.reportFocus(false)
 
   private def withoutHistory[T](body: => T): T =
     reader.setVariable(LineReader.DISABLE_HISTORY, true)
     try body
     finally reader.setVariable(LineReader.DISABLE_HISTORY, false)
-
-  reader.getWidgets.put("atc-run", (() => { action(); true }): Widget)
 
   /** Run `body` under the reader's lock while it reads, where JLine's own redisplay cannot
     * interleave with it; false, without running it, when it is not reading. */
@@ -388,6 +408,9 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
       true
     catch case _: IllegalStateException => false
     finally action = () => ()
+
+  /** Whether JLine is currently inside a read call. */
+  def isReading: Boolean = reader.isReading
 
   /** Whether the user has text at the prompt (read from another thread: a hint, not a lock). */
   def typing: Boolean = reader.isReading && reader.getBuffer.length > 0
@@ -405,7 +428,7 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
 
   def saveHistory(): Unit =
     try reader.getHistory.save()
-    catch case _: Exception => ()
+    catch case NonFatal(_) => ()
 
 private[ui] object PromptReader:
   /** The line `readLine` returns when the user presses Shift-Tab on an empty
@@ -441,13 +464,14 @@ private[ui] object PromptReader:
   ): AttributedString =
     val first = (selected - height + 1).max(0).min((rows.size - height).max(0))
     val usageWidth = rows.map(_._1.length).maxOption.getOrElse(0)
+    val markerWidth = Screen.displayWidth(marker)
     val text = AttributedStringBuilder()
     rows.zipWithIndex.slice(first, first + height).foreach: (row, index) =>
       val (usage, help) = row
       val chosen = index == selected
       val line = AttributedStringBuilder()
       line.append(
-        if chosen then marker + " " else " " * (marker.length + 1),
+        if chosen then marker + " " else " " * (markerWidth + 1),
         AttributedStyle.BOLD.foreground(AttributedStyle.CYAN)
       )
       line.append(

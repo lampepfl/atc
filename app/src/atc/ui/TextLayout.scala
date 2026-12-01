@@ -24,7 +24,12 @@ private[ui] object TextLayout:
           while end < plain.length && !full do
             val cp = plain.codePointAt(end)
             val size = Screen.cellWidth(cp, origin + used)
-            if used + size > room then full = true
+            if used + size > room then
+              if end == start then
+                // Always advance by at least one code point (e.g. a tab wider than a tiny terminal).
+                used += size
+                end += Character.charCount(cp)
+              full = true
             else
               if Character.isWhitespace(cp) then space = end
               used += size
@@ -41,8 +46,9 @@ private[ui] object TextLayout:
     val valueWidth = columns - labelWidth - 5
     rows.flatMap: (label, value) =>
       if valueWidth < 28 then
-        wrap(label, columns - 3).map("  " + _) ++ wrap(value, columns - 5).map("    " + _)
+        wrap(label, columns - 3, origin = 2).map("  " + _) ++ wrap(value, columns - 5, origin = 4).map("    " + _)
       else
         val prefix = "  " + label + " " * (labelWidth - Screen.displayWidth(label) + 2)
         val continuation = " " * (labelWidth + 4)
-        wrap(value, valueWidth).zipWithIndex.map((line, index) => (if index == 0 then prefix else continuation) + line)
+        wrap(value, valueWidth, origin = labelWidth + 4).zipWithIndex
+          .map((line, index) => (if index == 0 then prefix else continuation) + line)

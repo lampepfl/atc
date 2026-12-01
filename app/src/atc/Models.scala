@@ -12,30 +12,29 @@ import scala.collection.mutable
 import scala.util.Try
 import scala.util.control.NonFatal
 
-/** The models of a session: every model of every provider, and one client per
-  * model, created when first used. `/providers` changes the configuration they
-  * come from; the permission policy keeps the one loaded at start. `atcDir` holds
-  * the global config `start` was loaded with, and the state kept between sessions. */
+/** Session model registry and client cache. Manages the active [[ModelCatalog]] and
+  * instantiates at most one [[ChatModel]] client per model reference on first use.
+  * `/providers` and `/config` reload configuration here while the sandbox retains the
+  * permission policy loaded at startup. `atcDir` stores global configuration and
+  * cross-session state (cached model lists and last selected model). */
 final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
-  /** The model lists the providers returned, kept between sessions. */
+  /** Persistent cache of discovered provider model lists across sessions. */
   val lists: ModelListStore = ModelListStore.in(atcDir)
-  /** Every model of every configured provider, resolved with its key; a
-    * provider that configures none is asked for its list after the start. */
+  /** Active catalog combining configured models, resolved keys, and discovered lists. */
   var catalog: ModelCatalog = start.catalog(ChatModel.listModels, lists)
-  /** The configuration as `/providers` and `/config` last left it. */
+  /** Latest merged configuration after `/providers` or `/config` reloads. */
   var configuration: Configuration = start
   private val clients = mutable.Map[String, ChatModel]()
-  /** What `/config` set for this session only: a last layer, over every file. */
+  /** In-memory narrowing layer for session-scoped `/config` overrides. */
   private var session = Map.empty[String, ujson.Value]
 
-  /** Whether the sandbox mode reaches the network; provider web search is used only then. */
+  /** Whether the active sandbox mode permits network access (gating provider web search). */
   @volatile private var networkMode = true
 
-  /** Whether `-m` or the config's `model` named the model [[initial]] returned. Otherwise it
-    * is the one last chosen with `/model`, or the first one of the first usable provider. */
+  /** True when `-m` or config `model` explicitly selected the initial model; false on fallback. */
   var initialNamed: Boolean = false
 
-  /** The client for one model, created once per session. */
+  /** Cached model client for `spec`, instantiated once per session. */
   def client(spec: ModelSpec): ChatModel =
     clients.getOrElseUpdate(
       spec.ref, {
@@ -45,7 +44,7 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
       }
     )
 
-  /** Follow the sandbox mode: read-only and local mode keep the provider off the web too. */
+  /** Propagate sandbox mode changes so read-only and local modes disable provider web search. */
   def useMode(mode: Mode): Unit =
     networkMode = mode.allowsNetwork
     applyWebSearch()
@@ -121,8 +120,16 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
   private def settingFile(setting: String): String =
     start.layers.findLast(_.defines(setting)).flatMap(_.path).fold("the config")(PlatformPath.display)
 
-  /** `provider/alias — display-name-or-model-id`, how a model in use is named everywhere. */
-  def describe(m: ChatModel): String = Models.describe(m, catalog.find(m.ref))
+  /** `provider/alias — display-name-or-model-id`, how a model in use is named everywhere.
+    * Falls back to `model.modelId` when the active model was removed from disk before reload. */
+  def describe(m: ChatModel): String =
+    findSpec(m.ref).fold(Models.describe(m, None))(spec => Models.describe(m, Some(spec)))
+
+  /** Short label for the status bar, falling back to `m.ref` if the model was removed from the catalog. */
+  def label(m: ChatModel): String =
+    findSpec(m.ref).fold(m.ref)(catalog.label)
+
+  private def findSpec(ref: String): Option[ModelSpec] = Try(catalog.find(ref)).toOption
 
   /** Load the configuration again, with this session's settings over it, and
     * rebuild the catalog. The clients made so far take up the new `webSearch`. */
@@ -149,7 +156,7 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
     session = session.updated(key, value)
     try reload()
     catch
-      case e: Exception =>
+      case NonFatal(e) =>
         session = before
         throw e
 
@@ -165,7 +172,10 @@ object Models:
   /** For display only: references and provider requests use the configured
     * alias and the provider's model id. */
   private[atc] def describe(model: ChatModel, spec: ModelSpec): String =
-    s"${model.ref} — ${spec.displayName.getOrElse(model.modelId)}" +
+    describe(model, Some(spec))
+
+  private def describe(model: ChatModel, spec: Option[ModelSpec]): String =
+    s"${model.ref} — ${spec.flatMap(_.displayName).getOrElse(model.modelId)}" +
       (if model.webSearch then " (web search)" else "")
 
   private def lastPath(atcDir: Path): Path = atcDir.resolve("last-model").nn

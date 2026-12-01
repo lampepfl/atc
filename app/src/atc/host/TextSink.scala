@@ -8,11 +8,6 @@ import java.nio.charset.{Charset, CharsetDecoder, CodingErrorAction, StandardCha
   * becomes replacement text; `finish()` flushes an incomplete final sequence.
   * Not thread-safe: one drain thread feeds each sink. */
 final class TextSink(sink: String => Unit):
-  private val boms = List(
-    Array(0xef.toByte, 0xbb.toByte, 0xbf.toByte) -> StandardCharsets.UTF_8,
-    Array(0xff.toByte, 0xfe.toByte) -> StandardCharsets.UTF_16LE,
-    Array(0xfe.toByte, 0xff.toByte) -> StandardCharsets.UTF_16BE,
-  )
   private var decoder: CharsetDecoder | Null = null
   private var undecided: Array[Byte] = Array.empty
   /** Bytes of an incomplete character, waiting for the next write. */
@@ -30,13 +25,14 @@ final class TextSink(sink: String => Unit):
   private def feed(bytes: Array[Byte], endOfInput: Boolean): Unit =
     var input = bytes
     if decoder == null then
+      if bytes.isEmpty && undecided.isEmpty && endOfInput then return
       undecided ++= bytes
-      boms.find((bom, _) => startsWith(undecided, bom)) match
+      TextSink.Boms.find((bom, _) => startsWith(undecided, bom)) match
         case Some((bom, charset)) =>
           decoder = newDecoder(charset)
           input = undecided.drop(bom.length)
           undecided = Array.empty
-        case None if !endOfInput && boms.exists((bom, _) => startsWith(bom, undecided)) => return
+        case None if !endOfInput && TextSink.Boms.exists((bom, _) => startsWith(bom, undecided)) => return
         case None =>
           decoder = newDecoder(StandardCharsets.UTF_8)
           input = undecided
@@ -56,8 +52,16 @@ final class TextSink(sink: String => Unit):
 
   private def decode(in: ByteBuffer, endOfInput: Boolean): Unit =
     val current = decoder.nn
-    val out = CharBuffer.allocate(in.remaining * 2 + 4)
+    val capacity = math.min(in.remaining.toLong * 2L + 4L, Int.MaxValue.toLong).toInt
+    val out = CharBuffer.allocate(capacity)
     current.decode(in, out, endOfInput)
     if endOfInput then current.flush(out)
     out.flip()
     if out.hasRemaining then sink(out.toString)
+
+object TextSink:
+  private val Boms = List(
+    Array(0xef.toByte, 0xbb.toByte, 0xbf.toByte) -> StandardCharsets.UTF_8,
+    Array(0xff.toByte, 0xfe.toByte) -> StandardCharsets.UTF_16LE,
+    Array(0xfe.toByte, 0xff.toByte) -> StandardCharsets.UTF_16BE,
+  )
