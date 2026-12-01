@@ -30,6 +30,8 @@ final class Agent(
   @volatile var classifiedModel: Option[ChatModel],
   extraInstructions: Option[String],
   taskState: () => (TaskNotes, List[Todo]) = () => (TaskNotes(), Nil),
+  /** Auto-discovered project convention files (`AGENTS.md`, `CLAUDE.md`) framed as untrusted data. */
+  projectConventions: List[(String, String)] = Nil,
 ):
   @volatile private var currentModel = initialModel
   private val conversation = Conversation()
@@ -196,6 +198,7 @@ final class Agent(
           key.respectGitignore,
           compactReference = key.compactReference,
           extraInstructions,
+          projectConventions,
         )
         val tokens = ContextManager.estimateTokens(p) +
           key.tools.map(tool => ContextManager.estimateTokens(tool.description + tool.parametersJson)).sum

@@ -2,7 +2,7 @@ package atc
 
 import atc.agent.{Agent, AgentEnvironment, AgentUI, InputPredictor, TurnOutcome}
 import atc.commands.{Commands, SlashCommand}
-import atc.config.{Config, Configuration}
+import atc.config.{Config, Configuration, ProjectConventions}
 import atc.host.{FileChange, Host, HostLlm, HostOutput, HostUi}
 import atc.lib.Todo
 import atc.llm.{CancelledException, ChatGPTAuth, ChatModel, TokenUsage}
@@ -108,6 +108,8 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
 
   // ── agent ─────────────────────────────────────────────────────────
 
+  private val conventions: List[(String, String)] = ProjectConventions.load(cwd, policy)
+
   val agent: Agent = Agent(
     config,
     AgentEnvironment.current(cwd, userPresent = args.prompt.isEmpty),
@@ -117,6 +119,7 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
     initialClassified,
     config.instructions,
     () => (host.currentTaskNotes, host.currentTodos),
+    projectConventions = conventions,
   )
   // A line typed while the agent works is a correction for it. A slash command is not one:
   // sent on, `/mode read` would reach the model as text and change nothing.
@@ -231,6 +234,8 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
         BannerRow("model", models.describe(agent.model), BannerTone.Accent),
         BannerRow("mode", policy.mode.label, modeTone, s": ${policy.mode.description}"),
         BannerRow("directory", PlatformPath.display(cwd)),
+      ) ++ Option.when(conventions.nonEmpty)(
+        BannerRow("conventions", conventions.map(_._1).mkString(", "))
       ) ++ agent.classifiedModel.map(model => BannerRow("classified model", models.describe(model), BannerTone.Caution))
         ++ Option.when(args.approveAll)(
           BannerRow("permissions", "every request approved without asking (--approve-all)", BannerTone.Warning)
