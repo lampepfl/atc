@@ -108,6 +108,7 @@ final class AnthropicModel(spec: ModelSpec) extends SpecModel(spec, AnthropicMod
       msg match
         case Msg.User(text) => addUserText(text, mark)
         case Msg.Continuation(text) => addUserText(text, mark)
+        case Msg.Monitor(text) => addUserText(text, mark)
         case Msg.Assistant(text, calls, native) =>
           replay[MessageParam](native) match
             case Some(turn) => b.addMessage(turn)

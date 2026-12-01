@@ -78,6 +78,7 @@ private[atc] object Providers:
     val entries = earlier.flatMap:
       case Msg.User(text) => List(s"[user]\n$text")
       case Msg.Continuation(text) => List(s"[user]\n$text")
+      case Msg.Monitor(text) => List(s"[monitor]\n$text")
       case Msg.Assistant(text, calls, _) =>
         Option.when(text.nonEmpty)(s"[assistant]\n$text").toList ++
           calls.map(c => s"[tool call ${c.name}, id ${c.id}]\n${c.arguments}")

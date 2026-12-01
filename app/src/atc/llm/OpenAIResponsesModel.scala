@@ -63,6 +63,7 @@ class OpenAIResponsesModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
     history.foreach:
       case Msg.User(text) => input += message(EasyInputMessage.Role.USER, text)
       case Msg.Continuation(text) => input += message(EasyInputMessage.Role.USER, text)
+      case Msg.Monitor(text) => input += message(EasyInputMessage.Role.USER, text)
       case Msg.Assistant(text, calls, native) =>
         replay[java.util.List[ResponseOutputItem]](native) match
           case Some(items) => input ++= outputItemsToInput(items)

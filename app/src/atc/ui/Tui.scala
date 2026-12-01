@@ -265,7 +265,7 @@ final class Tui(historyFile: Path, nonInteractive: Boolean = false) extends Agen
   def diffLine(spans: List[Tui.DiffSpan]): Unit =
     renderedLine(Tui.formatDiffLine(spans, (text, code) => styled(text, code)))
 
-  def info(s: String): Unit = renderedLine(styled(Ansi.sanitize(s), Dim))
+  override def info(s: String): Unit = renderedLine(styled(Ansi.sanitize(s), Dim))
   /** One dim line of context, set apart from what came before. */
   def preview(s: String): Unit = frame:
     blankLine()

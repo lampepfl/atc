@@ -191,3 +191,11 @@ class InputPredictorSuite extends munit.FunSuite:
     assertEquals(model.maxActive.get, 1)
     assert(model.prompts.synchronized(model.prompts.last.contains("third")), model.prompts.toString)
     assert(!shown.synchronized(shown.contains(Some("stale"))), shown.toString)
+
+  test("clean strips full ANSI sequences and hides slash commands, quit words, and EchoModel guesses"):
+    assertEquals(InputPredictor.clean("\u001b[32mrun tests\u001b[0m"), Some("run tests"))
+    assertEquals(InputPredictor.clean("\"User: run tests\""), Some("run tests"))
+    for dangerous <- List("/mode full", "/run write(\"x\", \"y\")", ":q", "quit", "EXIT") do
+      assertEquals(InputPredictor.clean(dangerous), None, dangerous)
+    assertEquals(InputPredictor.clean("/Users/me/App.scala fails"), Some("/Users/me/App.scala fails"))
+    assertEquals(InputPredictor.predict(EchoModel("echo"), List(user("hi"), agent("ok")), _ => ()), None)

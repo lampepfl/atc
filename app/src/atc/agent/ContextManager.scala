@@ -41,6 +41,16 @@ final class ContextManager:
     val raw = fixedTokens + history.map(estimateFor(_, model)).sum
     ContextUsage((raw * tokenCalibration).round, model.contextWindow)
 
+  /** Detailed breakdown of the next request's context estimate: fixed overhead vs history,
+    * calibration factor, output reserve, and total tokens. */
+  def contextBreakdown(fixedTokens: Long, history: List[Msg], model: ModelContext): ContextBreakdown =
+    val historyRaw = history.map(estimateFor(_, model)).sum
+    val fixed = (fixedTokens * tokenCalibration).round
+    val total = ((fixedTokens + historyRaw) * tokenCalibration).round
+    val hist = (total - fixed).max(0L)
+    val reserve = model.contextWindow.map(w => outputReserve(w, model.maxOutputTokens))
+    ContextBreakdown(total, fixed, hist, model.contextWindow, reserve, tokenCalibration)
+
   /** Fit history to the model's input allowance. The result holds the history to send,
     * the uncalibrated estimate of that request, to pass to [[calibrate]] once the provider
     * has counted it, and warnings for the user. When messages are dropped, the first one
@@ -138,6 +148,15 @@ object ContextManager:
 
   final case class ContextUsage(tokens: Long, window: Option[Int])
 
+  final case class ContextBreakdown(
+    tokens: Long,
+    fixedTokens: Long,
+    historyTokens: Long,
+    window: Option[Int],
+    outputReserve: Option[Long],
+    calibration: Double,
+  )
+
   /** A model's window, the part reserved for the answer, and what is left for the request. */
   private final case class Allowance(window: Int, reserve: Long, input: Long)
 
@@ -160,6 +179,7 @@ object ContextManager:
   private def estimateTokens(msg: Msg, replayed: NativeTurn => Boolean): Long = msg match
     case Msg.User(text) => estimateTokens(text) + 4
     case Msg.Continuation(text) => estimateTokens(text) + 4
+    case Msg.Monitor(text) => estimateTokens(text) + 4
     case Msg.Assistant(text, calls, native) => estimateAssistantTokens(text, calls, native.filter(replayed))
     case Msg.ToolResults(results) => results.map(result => estimateTokens(result.output) + 12).sum + 4
 

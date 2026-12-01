@@ -1,8 +1,10 @@
 package atc.agent
 
 import atc.{Debug, TextFiles, Threads}
-import atc.llm.{ChatModel, Msg, TokenUsage}
+import atc.llm.{ChatModel, EchoModel, Msg, TokenUsage}
+import atc.ui.Ansi
 
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import scala.annotation.tailrec
 import scala.util.control.NonFatal
@@ -115,12 +117,14 @@ object InputPredictor:
 
   /** One synchronous guess. `None` when the model has nothing to offer. */
   def predict(model: ChatModel, history: List[Msg], spent: TokenUsage => Unit): Option[String] =
-    val transcript = render(history)
-    if transcript.isEmpty then None
+    if model.isInstanceOf[EchoModel] then None
     else
-      val reply = model.simple(Some(System), transcript, thinking = false)
-      spent(reply.usage)
-      clean(reply.text)
+      val transcript = render(history)
+      if transcript.isEmpty then None
+      else
+        val reply = model.simple(Some(System), transcript, thinking = false)
+        spent(reply.usage)
+        clean(reply.text)
 
   /** The last few user/assistant texts as JSON-quoted `User:` / `Agent:`
     * records. Quoting keeps embedded newlines and fake role labels inside the
@@ -140,19 +144,35 @@ object InputPredictor:
     else TextFiles.takeChars(t, MessageChars / 2) + " […] " + TextFiles.takeRightChars(t, MessageChars / 2)
 
   private val Spaces = " +".r
+  private val AnsiEscape = """\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)|[@-Z\\-_])""".r
+  private val QuitWords = Set("quit", "exit")
 
-  /** The first non-empty line, unquoted and capped; empty answers and no-prediction markers are hidden. */
+  /** Commands and exit words must never be suggested as ghost text: a prompt-injected
+    * transcript could otherwise propose `/mode full` or `/run ...` for a stray Tab+Enter. */
+  private def isCommandLike(text: String): Boolean =
+    val lower = text.toLowerCase(Locale.ROOT)
+    if QuitWords.contains(lower) || text.startsWith(":") then true
+    else if text.startsWith("/") then
+      val firstToken = text.takeWhile(!_.isWhitespace)
+      firstToken.indexOf('/', 1) < 0
+    else false
+
+  private def unquote(text: String): String =
+    if text.length >= 2 && "\"'`".contains(text.head) && text.last == text.head then
+      text.drop(1).dropRight(1).trim
+    else text
+
+  /** The first non-empty line, unquoted and capped; empty answers, command lines and no-prediction markers are hidden. */
   def clean(answer: String): Option[String] =
-    answer.linesIterator.map(safeLine).find(_.nonEmpty).map { line =>
-      val unprefixed =
-        if line.regionMatches(true, 0, "User:", 0, "User:".length) then line.drop("User:".length).trim
-        else line
-      val unquoted =
-        if unprefixed.length >= 2 && "\"'`".contains(unprefixed.head) && unprefixed.last == unprefixed.head
-        then unprefixed.drop(1).dropRight(1).trim
-        else unprefixed
-      TextFiles.takeChars(unquoted, MaxChars).trim
-    }.filter(text => text.nonEmpty && !text.equalsIgnoreCase(NoPrediction))
+    answer.linesIterator.map(line => safeLine(Ansi.sanitize(AnsiEscape.replaceAllIn(line, "")))).find(_.nonEmpty).map {
+      line =>
+        val unwrapped = unquote(line)
+        val unprefixed =
+          if unwrapped.regionMatches(true, 0, "User:", 0, "User:".length) then unwrapped.drop("User:".length).trim
+          else unwrapped
+        val unquoted = unquote(unprefixed)
+        TextFiles.takeChars(unquoted, MaxChars).trim
+    }.filter(text => text.nonEmpty && !text.equalsIgnoreCase(NoPrediction) && !isCommandLike(text))
 
   /** Prediction text can be inserted into the terminal input buffer. Reduce it
     * to visible single-line text: whitespace becomes a space, terminal controls

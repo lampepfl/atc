@@ -1,7 +1,7 @@
 package atc.commands
 
 import atc.{App, Debug}
-import atc.agent.{Agent, ScalaToolRunner, SessionSnapshot, SessionStore}
+import atc.agent.{Agent, AgentMessages, ScalaToolRunner, SessionSnapshot, SessionStore}
 import atc.llm.CancelledException
 import atc.perms.Mode
 import atc.platform.PlatformPath
@@ -65,7 +65,8 @@ final class SessionCommands(app: App):
     tui.beginTurn()
     try
       agent.compact(instructions, () => tui.isInterrupted) match
-        case Agent.CompactOutcome.Compacted => tui.success("conversation context compacted")
+        case Agent.CompactOutcome.Compacted(compacted, kept, before, after) =>
+          tui.success(AgentMessages.compactedInfo(compacted, kept, before, after))
         case Agent.CompactOutcome.NothingToCompact =>
           tui.info("Nothing to compact: the conversation fits the retention budget; history unchanged.")
         case Agent.CompactOutcome.SummaryNotSmaller =>

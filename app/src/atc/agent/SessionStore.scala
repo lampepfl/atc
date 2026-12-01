@@ -7,6 +7,7 @@ import atc.platform.OwnerOnlyFiles
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.util.HexFormat
 import scala.util.Using
@@ -25,6 +26,10 @@ private[atc] final case class SessionSnapshot(
 
 private[atc] object SessionStore:
   private val MaxBytes = 8 * 1024 * 1024
+  private val MaxJsonDepth = 32
+  private val MaxPendingNotes = 200
+  private val MaxTodos = 500
+  private val MaxTodoChars = 2000
 
   /** Keep automatic saves outside the project and separate them by canonical working directory. */
   def autoSavePath(home: Path, cwd: Path): Path =
@@ -33,13 +38,15 @@ private[atc] object SessionStore:
 
   /** Publish a complete checkpoint. A failed write leaves the previous save available. */
   def checkpoint(path: Path, session: SessionSnapshot): Unit =
-    OwnerOnlyFiles.replace(path.toAbsolutePath.nn.normalize.nn, encodeWithinLimit(session), keepPermissions = false)
+    val target = path.toAbsolutePath.nn.normalize.nn
+    Option(target.getParent).foreach(OwnerOnlyFiles.createDirectories)
+    OwnerOnlyFiles.replace(target, encodeWithinLimit(session), keepPermissions = false)
 
   /** Save to a new file; throws `FileAlreadyExistsException` when `path` exists. */
   def write(path: Path, session: SessionSnapshot): Unit =
     val bytes = encodeWithinLimit(session)
     val target = path.toAbsolutePath.nn.normalize.nn
-    Option(target.getParent).foreach(Files.createDirectories(_))
+    Option(target.getParent).foreach(OwnerOnlyFiles.createDirectories)
     OwnerOnlyFiles.create(target, bytes)
 
   /** Refuses what [[read]] would refuse, so that a save never replaces one that can be resumed. */
@@ -50,6 +57,9 @@ private[atc] object SessionStore:
     bytes
 
   def read(path: Path): SessionSnapshot =
+    // Refuse FIFOs, devices, and directories before opening so a crafted path cannot block forever.
+    val attrs = Files.readAttributes(path, classOf[BasicFileAttributes]).nn
+    if !attrs.isRegularFile then throw IllegalArgumentException(s"Saved session is not a regular file: $path")
     val bytes = Using.resource(Files.newInputStream(path).nn)(_.readNBytes(MaxBytes + 1).nn)
     if bytes.length > MaxBytes then throw IllegalArgumentException("Saved session exceeds the 8 MiB limit")
     decode(String(bytes, UTF_8))
@@ -59,6 +69,7 @@ private[atc] object SessionStore:
   private[agent] def messageJson(message: Msg): ujson.Obj = message match
     case Msg.User(text) => ujson.Obj("role" -> "user", "text" -> text)
     case Msg.Continuation(text) => ujson.Obj("role" -> "continuation", "text" -> text)
+    case Msg.Monitor(text) => ujson.Obj("role" -> "monitor", "text" -> text)
     case Msg.Assistant(text, calls, _) =>
       val entries = calls.map(call => ujson.Obj("id" -> call.id, "name" -> call.name, "arguments" -> call.arguments))
       ujson.Obj("role" -> "assistant", "text" -> text, "calls" -> ujson.Arr.from(entries))
@@ -107,7 +118,31 @@ private[atc] object SessionStore:
             case _ => Set.empty
     if remaining.nonEmpty then throw IllegalArgumentException("The session has unanswered tool calls")
 
+  /** Reject deeply nested JSON before `ujson` parses or renders it (recursive AST formatting
+    * otherwise overflows the JVM stack on crafted inputs). */
+  private def checkJsonDepth(text: String, maxDepth: Int): Unit =
+    var depth = 0
+    var inString = false
+    var escaped = false
+    var i = 0
+    while i < text.length do
+      val c = text.charAt(i)
+      if inString then
+        if escaped then escaped = false
+        else if c == '\\' then escaped = true
+        else if c == '"' then inString = false
+      else
+        c match
+          case '"' => inString = true
+          case '{' | '[' =>
+            depth += 1
+            if depth > maxDepth then throw IllegalArgumentException("Saved session JSON is too deeply nested")
+          case '}' | ']' => depth = (depth - 1).max(0)
+          case _ => ()
+      i += 1
+
   private[atc] def decode(text: String): SessionSnapshot =
+    checkJsonDepth(text, MaxJsonDepth)
     val data = ujson.read(text)
     if data("version").num != 1 then throw IllegalArgumentException("Unsupported saved-session version")
     def strings(value: ujson.Value): List[String] = value.arr.toList.map(_.str)
@@ -115,6 +150,7 @@ private[atc] object SessionStore:
       value("role").str match
         case "user" => Msg.User(value("text").str)
         case "continuation" => Msg.Continuation(value("text").str)
+        case "monitor" => Msg.Monitor(value("text").str)
         case "assistant" =>
           val calls = value("calls").arr.toList.map(c => ToolCall(c("id").str, c("name").str, c("arguments").str))
           Msg.Assistant(value("text").str, calls, None)
@@ -131,11 +167,17 @@ private[atc] object SessionStore:
     val requests = strings(data("userRequests"))
     if requests.size > Conversation.RecentRequests + 1 || requests.exists(_.length > Conversation.MaxRequestChars) then
       throw IllegalArgumentException("Saved user request history exceeds its limit")
+    val pendingNotes = strings(data("pendingNotes"))
+    if pendingNotes.size > MaxPendingNotes then
+      throw IllegalArgumentException(s"Saved pending notes exceed $MaxPendingNotes entries")
+    val todos = data("todos").arr.toList.map(t => Todo(t("text").str, TodoStatus.valueOf(t("status").str)))
+    if todos.size > MaxTodos || todos.exists(_.text.length > MaxTodoChars) then
+      throw IllegalArgumentException(s"Saved TODOs exceed $MaxTodos items or $MaxTodoChars characters")
     SessionSnapshot(
       history,
-      strings(data("pendingNotes")),
+      pendingNotes,
       requests,
       notes,
-      data("todos").arr.toList.map(t => Todo(t("text").str, TodoStatus.valueOf(t("status").str))),
+      todos,
       data("model").str
     )

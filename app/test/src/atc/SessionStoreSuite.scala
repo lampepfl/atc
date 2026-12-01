@@ -88,3 +88,11 @@ class SessionStoreSuite extends munit.FunSuite:
     assert(empty.copy(pendingNotes = List("User ran: println(42)")).nonEmpty)
     assert(empty.copy(task = TaskNotes(goal = "finish the tests")).nonEmpty)
     assert(empty.copy(history = List(Msg.User("hello"))).nonEmpty)
+
+  test("deeply nested JSON and non-regular files are rejected cleanly"):
+    val deep = "[" * 20000 + "]" * 20000
+    val err = intercept[IllegalArgumentException](SessionStore.decode(deep))
+    assert(err.getMessage.nn.contains("too deeply nested"), err.getMessage)
+    val dir = TestEnv.tempDir("atc-session-dir")
+    val nonRegular = intercept[IllegalArgumentException](SessionStore.read(dir))
+    assert(nonRegular.getMessage.nn.contains("not a regular file"), nonRegular.getMessage)

@@ -8,6 +8,7 @@ import atc.perms.{Decision, Policy}
 import atc.sandbox.{ExecutionResult, ReplSession}
 import atc.ui.Format
 
+import java.util.Locale
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.annotation.tailrec
@@ -76,8 +77,11 @@ final class Agent(
   def restore(saved: SessionSnapshot): Unit =
     clear()
     conversation.restore(saved.history, saved.pendingNotes, saved.userRequests)
-    noteSandboxRestarted("a saved conversation was resumed; previous tool calls were not replayed")
-    conversation.queueNote(AgentMessages.grantsNotRestored)
+    val restartNote =
+      AgentMessages.sandboxRestarted("a saved conversation was resumed; previous tool calls were not replayed")
+    if !conversation.notes.contains(restartNote) then conversation.queueNote(restartNote)
+    if !conversation.notes.contains(AgentMessages.grantsNotRestored) then
+      conversation.queueNote(AgentMessages.grantsNotRestored)
 
   def clear(): Unit =
     conversation.clear()
@@ -162,21 +166,46 @@ final class Agent(
       ToolOutput.renderForModel(result, config.maxToolOutputChars, decisions),
     ))
 
-  def systemPrompt: SystemPrompt =
-    Prompts.system(
-      environment,
-      policy,
+  private final case class PromptKey(
+    mode: atc.perms.Mode,
+    classified: Boolean,
+    safeMode: Boolean,
+    respectGitignore: Boolean,
+    compactReference: Boolean,
+    tools: List[ToolSpec],
+  )
+  @volatile private var cachedPrompt: Option[(PromptKey, SystemPrompt, Long)] = None
+
+  private def promptAndFixedTokens: (SystemPrompt, Long) =
+    val key = PromptKey(
+      policy.mode,
       classifiedModel.isDefined,
       config.safeMode,
       config.respectGitignore,
-      compactReference = config.apiReference.equalsIgnoreCase("compact"),
-      extraInstructions,
+      config.apiReference.equalsIgnoreCase("compact"),
+      tools,
     )
+    cachedPrompt match
+      case Some((k, p, tokens)) if k == key => (p, tokens)
+      case _ =>
+        val p = Prompts.system(
+          environment,
+          policy,
+          key.classified,
+          key.safeMode,
+          key.respectGitignore,
+          compactReference = key.compactReference,
+          extraInstructions,
+        )
+        val tokens = ContextManager.estimateTokens(p) +
+          key.tools.map(tool => ContextManager.estimateTokens(tool.description + tool.parametersJson)).sum
+        cachedPrompt = Some((key, p, tokens))
+        (p, tokens)
+
+  def systemPrompt: SystemPrompt = promptAndFixedTokens._1
 
   /** Tokens of every request besides the history: the system prompt and the tool schema. */
-  private def fixedTokens: Long =
-    ContextManager.estimateTokens(systemPrompt) +
-      tools.map(tool => ContextManager.estimateTokens(tool.description + tool.parametersJson)).sum
+  private def fixedTokens: Long = promptAndFixedTokens._2
 
   /** How full the model's context is: the estimated tokens of the next request
     * (system prompt, tool schema and history, corrected by the calibration
@@ -184,6 +213,10 @@ final class Agent(
     * when the config states it. What the TUI shows after each turn. */
   def contextUsage: ContextManager.ContextUsage =
     context.contextUsage(fixedTokens, history, ContextManager.ModelContext.from(model))
+
+  /** Detailed breakdown of fixed prompt vs history tokens for `/cost`. */
+  def contextBreakdown: ContextManager.ContextBreakdown =
+    context.contextBreakdown(fixedTokens, history, ContextManager.ModelContext.from(model))
 
   /** Task state that survives a context cut or a compaction, as JSON: the first and
     * the recent user requests, the task notes and the TODOs. */
@@ -214,8 +247,10 @@ final class Agent(
     val current = model
     val estimate = ContextManager.estimateTokens(_, current.providerKey, current.ref)
     def size(messages: List[Msg]): Long = messages.map(estimate).sum
-    val budget =
-      current.contextWindow.fold(0L)(window => (window.toDouble * config.compactKeepRatio / context.calibration).toLong)
+    val budget = current.contextWindow.fold(0L): window =>
+      val allowance = ContextManager.inputAllowance(window, current.maxOutputTokens)
+      val usableHistory = ((allowance.toDouble / context.calibration).toLong - fixedTokens).max(0L)
+      (usableHistory.toDouble * config.compactKeepRatio).toLong
     val (older, recent) = ContextManager.splitForCompaction(history, budget, estimate)
     if older.isEmpty then return Agent.CompactOutcome.NothingToCompact
     val input = ContextCompaction.transcript(older, focus)
@@ -240,15 +275,19 @@ final class Agent(
     if result.stop != CompletionStop.Complete || result.toolCalls.nonEmpty || result.text.trim.isEmpty then
       throw IllegalStateException("the model did not produce a complete summary")
     val replacement = ContextCompaction.replacement(result.text.trim, retained)
-    if size(replacement) >= size(older) then Agent.CompactOutcome.SummaryNotSmaller
+    val olderSize = size(older)
+    val replacementSize = size(replacement)
+    if replacementSize >= olderSize then Agent.CompactOutcome.SummaryNotSmaller
     else
       // Mid-turn, the current exchange itself may have been summarized: the request must
       // still end with a user-role message asking the model to carry on from the summary.
       val continuation =
         if inTurn && recent.isEmpty then List(Msg.Continuation(AgentMessages.compactionContinuation)) else Nil
+      val tokensBefore = contextUsage.tokens
       conversation.useHistory(replacement ++ recent ++ continuation)
+      val tokensAfter = contextUsage.tokens
       compactRetryAt = 0
-      Agent.CompactOutcome.Compacted
+      Agent.CompactOutcome.Compacted(older.size, recent.size, tokensBefore, tokensAfter)
 
   /** Run one user turn; returns when the model gives its final answer or the user interrupts. */
   def turn(session: => ReplSession, input: String, cancelled: () => Boolean): TurnOutcome =
@@ -309,12 +348,15 @@ final class Agent(
         prepared.warnings.foreach(ui.warn)
         ui.status(AgentMessages.thinkingStatus)
         completeRound() match
-          // Queued input cancelled the request; `steer` closes the open edge when it accepts it.
-          case None if !cancelled() && !queuedInput.isEmpty => Continue
+          // Queued input cancelled the request; wait briefly for cooperative worker teardown
+          // before starting the next round, then let `steer` close the open edge.
+          case None if !cancelled() && !queuedInput.isEmpty =>
+            request.awaitIdle(2000)
+            Continue
           case None => interrupted()
           case Some(raw) =>
             recordUsage(Agent.Turns, raw.usage)
-            context.calibrate(raw.usage.input, prepared.estimatedInput)
+            context.calibrate(raw.calibrationInput, prepared.estimatedInput)
 
             val accepted = CompletionPolicy(raw)
             conversation.append(accepted.message)
@@ -365,13 +407,16 @@ final class Agent(
           def retryLater(): Unit = compactRetryAt = usage.tokens + usage.window.getOrElse(0) / 10
           try
             compactHistory("", stop, inTurn = true) match
-              case Agent.CompactOutcome.Compacted => ui.warn(AgentMessages.compactedWarning)
+              case Agent.CompactOutcome.Compacted(compacted, kept, before, after) =>
+                ui.info(AgentMessages.compactedInfo(compacted, kept, before, after))
               case Agent.CompactOutcome.NothingToCompact => ()
               case Agent.CompactOutcome.SummaryNotSmaller =>
                 retryLater()
                 ui.warn(AgentMessages.compactionNotSmallerWarning)
           catch
-            case e: CancelledException => if cancelled() then throw e
+            case e: CancelledException =>
+              if cancelled() then throw e
+              else request.awaitIdle(2000)
             case NonFatal(e) =>
               retryLater()
               ui.warn(AgentMessages.compactionFailedWarning(Debug.describe(e)))
@@ -474,7 +519,7 @@ object Agent:
     * apart because the user is told something different about each. */
   enum CompactOutcome:
     /** The older exchanges were replaced by a summary. */
-    case Compacted
+    case Compacted(compactedMessages: Int, keptMessages: Int, tokensBefore: Long, tokensAfter: Long)
     /** Every exchange fits the retention budget, so no request was made. */
     case NothingToCompact
     /** The summary was no smaller than what it would replace, so history was kept. */
