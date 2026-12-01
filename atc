@@ -264,6 +264,7 @@ extract_assets_grep() {
   while IFS= read -r token; do
     if [[ "$token" =~ \"name\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then
       current_name="${BASH_REMATCH[1]}"
+      current_digest=""
       continue
     fi
     if [[ "$token" =~ \"digest\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then
@@ -492,7 +493,7 @@ offer_startup_update() {
   offer_release_update || return $?
   # Removes the staged wrapper when its download or the prompt is interrupted.
   SELF_UPDATE_TMP=""
-  trap 'rm -f -- "$SELF_UPDATE_TMP"; exit 130' INT TERM HUP
+  trap '[[ -z "$SELF_UPDATE_TMP" ]] || rm -f -- "$SELF_UPDATE_TMP"; exit 130' INT TERM HUP
   offer_self_update
   trap - INT TERM HUP
 }
@@ -788,7 +789,7 @@ cmd_self_update() (
   [[ -f "$source_path" ]] || fail "Current atc script was not found at ${source_path}."
   # Clean up the temp file on a signal too; global so the trap sees it at fire time.
   SELF_UPDATE_TMP=""
-  trap 'rm -f -- "$SELF_UPDATE_TMP"; trap - INT TERM; exit 130' INT TERM
+  trap '[[ -z "$SELF_UPDATE_TMP" ]] || rm -f -- "$SELF_UPDATE_TMP"; trap - INT TERM; exit 130' INT TERM
 
   echo "Checking ${SCRIPT_SOURCE_URL}"
   stage_latest_self "$source_path" || exit 1

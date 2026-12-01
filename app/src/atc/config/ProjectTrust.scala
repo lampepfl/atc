@@ -192,7 +192,7 @@ object ProjectTrust:
   /** The untrusted grants of the project `cwd` belongs to, with the store in `atcDir`; `None`
     * when it has none or they are trusted. */
   def pending(cwd: Path, atcDir: Path): Option[Pending] =
-    Config.projectRoot(cwd).flatMap(root => pending(root, readConfig(root), readKeys(root), atcDir))
+    Config.projectRoot(cwd).flatMap(root => pending(root, readConfig(root, atcDir), readKeys(root, atcDir), atcDir))
 
   /** As [[pending]], for the project at `root` whose config reads as `config` and whose key file
     * binds `keys`. In the home directory the "project" is the global config itself, which is the
@@ -213,7 +213,7 @@ object ProjectTrust:
 
   /** Trust what the project `cwd` belongs to grants now. */
   def trust(cwd: Path, atcDir: Path): Unit =
-    Config.projectRoot(cwd).foreach(root => record(root, of(readConfig(root), readKeys(root)), atcDir))
+    Config.projectRoot(cwd).foreach(root => record(root, of(readConfig(root, atcDir), readKeys(root, atcDir)), atcDir))
 
   /** Trust the grants `pending` describes, and not a later version of the files. */
   def trust(pending: Pending, atcDir: Path): Unit = record(pending.root, pending.grants, atcDir)
@@ -225,7 +225,7 @@ object ProjectTrust:
     val root = dir.toAbsolutePath.nn.normalize.nn
     val waiting = pending(root, atcDir).exists(p => Config.samePath(p.root, root))
     val created = Config.initProject(root, atcDir.resolve("config.json").nn)
-    if created.nonEmpty && !waiting then record(root, of(readConfig(root), readKeys(root)), atcDir)
+    if created.nonEmpty && !waiting then record(root, of(readConfig(root, atcDir), readKeys(root, atcDir)), atcDir)
     created
 
   private def record(root: Path, grants: Grants, atcDir: Path): Unit =
@@ -283,14 +283,18 @@ object ProjectTrust:
       yield s"$name/$alias" -> entry
     (switches, entries)
 
-  private def readConfig(root: Path): ujson.Obj =
+  private def readConfig(root: Path, atcDir: Path): ujson.Obj =
     val config = Config.projectPath(root)
-    if Files.isRegularFile(config) then ConfigLayer.parse(Files.readString(config).nn, config.toString)
+    val global = atcDir.resolve("config.json").nn
+    if Files.isRegularFile(config) && !Config.samePath(config, global) then
+      ConfigLayer.parse(Files.readString(config).nn, config.toString)
     else ujson.Obj()
 
-  private def readKeys(root: Path): Map[String, String] =
+  private def readKeys(root: Path, atcDir: Path): Map[String, String] =
     val keyFile = Config.keysPath(root)
-    if Files.isRegularFile(keyFile) then KeyBindings.read(keyFile) else Map.empty
+    val global = atcDir.resolve("keys.properties").nn
+    if Files.isRegularFile(keyFile) && !Config.samePath(keyFile, global) then KeyBindings.read(keyFile)
+    else Map.empty
 
   private def of(json: ujson.Obj, bindings: Map[String, String]): Grants =
     def strings(key: String) = json.value.get(key).flatMap(_.arrOpt).fold(Nil)(_.toList.flatMap(_.strOpt))

@@ -497,3 +497,74 @@ class PolicySuite extends munit.FunSuite:
   test("tilde expansion keeps leading slashes inside the home directory"):
     val home = Path.of(System.getProperty("user.home").nn).toAbsolutePath.nn.normalize.nn
     assertEquals(PlatformPath.parse("~//etc/passwd"), home.resolve("etc/passwd"))
+
+  test("IPv6 wildcard denyHosts match compressed, expanded, bracketed, and IPv4-mapped forms"):
+    assert(GlobMatcher.matchesHost("fe80::1", "fe80::*"))
+    assert(GlobMatcher.matchesHost("[fe80::1%eth0]", "[fe80:*]"))
+    assert(GlobMatcher.matchesHost("::1", "::*"))
+    assert(GlobMatcher.matchesHost("169.254.169.254", "[::ffff:*]"))
+    assert(GlobMatcher.matchesHost("[::ffff:127.0.0.1]", "::ffff:*"))
+    assert(!GlobMatcher.matchesHost("2001:db8::1", "fe80::*"))
+
+  test("requestExec refuses a denied command preceded by an environment variable assignment"):
+    val p = Policy(Nil, Nil, Nil, _ => Decision.AllowSession, List("bash"))
+    intercept[SecurityException](p.requestExec(ScopeId.Base, List("FOO=1 bash -c id"), "try bypass"))
+
+  test("directory FileRequest notes configured unlocked sub-rules whose access will change"):
+    var seen = List.empty[FileRequest]
+    val prompter: PermissionPrompter =
+      case f: FileRequest =>
+        seen :+= f
+        Decision.AllowOnce
+      case _ => Decision.Deny
+    val p = Policy(
+      rules(
+        (".", Some(Access.Read), None, false),
+        (".git", Some(Access.Read), None, false),
+        (".atc", Some(Access.None), None, true),
+        (".env", None, Some(true), false),
+        ("./secrets", Some(Access.None), None, false),
+        ("./build/*.jar", Some(Access.Read), None, false),
+        ("*.key", Some(Access.None), None, false),
+      ),
+      Nil,
+      Nil,
+      prompter,
+    )
+    // Widening `.` to write warns about every unlocked stricter rule under it, excluding locked `.atc` and classified-only `.env`.
+    val scope = p.requestFile(ScopeId.Base, root, Access.Write, "edit repo")
+    val req = seen.last
+    assertEquals(
+      req.alsoChanges,
+      List(".git (read -> write)", "secrets (none -> write)", "./build/*.jar (read -> write)", "*.key (none -> write)"),
+    )
+    assert(
+      req.details.exists(_.contains("approving this also changes configured access under this path:")),
+      req.details
+    )
+    // Approving `.` indeed widens `.git` to write while leaving locked `.atc` at none.
+    assertEquals(p.effective(scope, root.resolve(".git")).access, Access.Write)
+    assertEquals(p.effective(scope, root.resolve(".atc")).access, Access.None)
+    p.closeScope(scope)
+
+    // Requesting write on a single existing file or directly on `.git` emits no sub-path note.
+    seen = Nil
+    p.closeScope(p.requestFile(ScopeId.Base, root.resolve("src/main/A.scala"), Access.Write, "edit file"))
+    assertEquals(seen.last.alsoChanges, Nil)
+    p.closeScope(p.requestFile(ScopeId.Base, root.resolve(".git"), Access.Write, "edit git"))
+    assertEquals(seen.last.alsoChanges, Nil)
+
+    // Requesting read only notes rules stricter than read (i.e. `none`, not `read`).
+    val noneRoot = Policy(
+      rules(
+        (".git", Some(Access.Read), None, false),
+        ("./secrets", Some(Access.None), None, false),
+        (".atc", Some(Access.None), None, true),
+      ),
+      Nil,
+      Nil,
+      prompter,
+    )
+    seen = Nil
+    noneRoot.closeScope(noneRoot.requestFile(ScopeId.Base, root, Access.Read, "read repo"))
+    assertEquals(seen.last.alsoChanges, List("secrets (none -> read)"))

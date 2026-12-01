@@ -17,6 +17,13 @@ import scala.util.control.NonFatal
   * the filesystem's default access elsewhere. */
 private[atc] object OwnerOnlyFiles:
   private val OwnerOnly = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))
+  private val OwnerOnlyDir = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
+
+  /** Create `dir` (and any missing parents) as owner-only (`0700`) where POSIX permissions apply. */
+  def createDirectories(dir: Path): Unit =
+    try Files.createDirectories(dir, OwnerOnlyDir)
+    catch case _: UnsupportedOperationException => Files.createDirectories(dir)
+    ()
 
   /** The owner of `path` itself (without following links), when it is neither the user running
     * ATC nor a system administrator. Also returns `None` when the owner cannot be determined,

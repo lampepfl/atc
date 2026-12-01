@@ -1,5 +1,7 @@
 package atc
 
+import atc.platform.Platform
+
 import java.nio.file.{Path, Paths}
 
 /** Private environment protocol shared by the Windows wrapper and the JVM.
@@ -18,25 +20,34 @@ private[atc] object LauncherEnvironment:
   def isInternal(name: String): Boolean =
     name.regionMatches(true, 0, Prefix, 0, Prefix.length)
 
-  /** Restore arguments carried through the Unicode Windows environment. */
-  def arguments(argv: List[String], environment: String => Option[String]): List[String] =
-    environment(ArgCount) match
-      case None => argv
-      case Some(rawCount) =>
-        val count = rawCount.toIntOption.filter(n => n >= 0 && n <= MaxArguments).getOrElse(
-          throw IllegalArgumentException(s"Invalid internal launcher argument count: $rawCount")
-        )
-        List.tabulate(count): index =>
-          val encoded = environment(ArgPrefix + index).getOrElse(
-            throw IllegalArgumentException(s"Windows launcher did not provide argument $index of $count")
+  /** Restore arguments carried through the Unicode Windows environment. Active on Windows only. */
+  def arguments(
+    argv: List[String],
+    environment: String => Option[String],
+    enabled: Boolean = Platform.isWindows,
+  ): List[String] =
+    if !enabled then argv
+    else
+      environment(ArgCount) match
+        case None => argv
+        case Some(rawCount) =>
+          val count = rawCount.toIntOption.filter(n => n >= 0 && n <= MaxArguments).getOrElse(
+            throw IllegalArgumentException(s"Invalid internal launcher argument count: $rawCount")
           )
-          if !encoded.startsWith(EncodedArgSentinel) then
-            throw IllegalArgumentException(s"Windows launcher provided an invalid argument $index of $count")
-          encoded.drop(EncodedArgSentinel.length)
+          List.tabulate(count): index =>
+            val encoded = environment(ArgPrefix + index).getOrElse(
+              throw IllegalArgumentException(s"Windows launcher did not provide argument $index of $count")
+            )
+            if !encoded.startsWith(EncodedArgSentinel) then
+              throw IllegalArgumentException(s"Windows launcher provided an invalid argument $index of $count")
+            encoded.drop(EncodedArgSentinel.length)
 
   /** The user's launch directory. The Windows wrapper starts Java in the jar
     * directory so that it opens the jars by name, not through a legacy argv path. */
-  def workingDirectory(environment: String => Option[String] = ProcessEnvironment.get): Path =
-    environment(WorkingDirectory)
+  def workingDirectory(
+    environment: String => Option[String] = ProcessEnvironment.get,
+    enabled: Boolean = Platform.isWindows,
+  ): Path =
+    Option.when(enabled)(environment(WorkingDirectory)).flatten
       .map(value => Paths.get(value).nn.toAbsolutePath.nn.normalize.nn)
       .getOrElse(Paths.get("").nn.toAbsolutePath.nn.normalize)

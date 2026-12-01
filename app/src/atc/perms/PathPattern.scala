@@ -27,7 +27,7 @@ final class PathPattern private (val raw: String, private val kind: PathPattern.
   import PathPattern.*
 
   def matches(p: Path): Boolean = kind match
-    case Kind.Component(glob) =>
+    case Kind.Component(glob, _) =>
       (0 until p.getNameCount).exists(i => glob.matcher(Interruptible(p.getName(i).toString)).matches())
     case Kind.Anchored(root, matchers) =>
       PlatformPath.within(p, root) && {
@@ -41,16 +41,37 @@ final class PathPattern private (val raw: String, private val kind: PathPattern.
   /** [[matches]] for a path whose parent this pattern does not match. A component glob can then
     * match only the path's last name, since every other name is also the parent's. */
   private[perms] def matchesChild(p: Path): Boolean = kind match
-    case Kind.Component(glob) =>
+    case Kind.Component(glob, _) =>
       Option(p.getFileName).exists(name => glob.matcher(Interruptible(name.toString)).matches())
     case _ => matches(p)
+
+  /** How this pattern can match paths strictly beneath `p`, or `None` when it already matches `p`
+    * or cannot match any descendant of `p`. */
+  private[perms] def descendantUnder(p: Path, isDirectory: Boolean): Option[PathPattern.Descendant] =
+    if matches(p) then None
+    else
+      kind match
+        case Kind.Exact(target) if target != p && PlatformPath.within(target, p) =>
+          Some(PathPattern.Descendant.Exact(target))
+        case Kind.Anchored(root, _) if PlatformPath.within(root, p) =>
+          Some(PathPattern.Descendant.Anchored(root, raw))
+        case Kind.Anchored(root, _) if isDirectory && PlatformPath.within(p, root) =>
+          Some(PathPattern.Descendant.Anchored(p, raw))
+        case Kind.Component(_, literal) if isDirectory =>
+          Some(PathPattern.Descendant.Component(raw, literal))
+        case _ => None
 
   override def toString: String = raw
 
 object PathPattern:
+  private[perms] enum Descendant:
+    case Exact(target: Path)
+    case Anchored(root: Path, raw: String)
+    case Component(raw: String, literal: Option[String])
+
   private enum Kind:
-    /** Matched against each name of the path. */
-    case Component(glob: Pattern)
+    /** Matched against each name of the path; `literal` is set when the pattern has no glob characters. */
+    case Component(glob: Pattern, literal: Option[String])
     /** `root` is an absolute, real path; matchers are applied to the path relative to it. */
     case Anchored(root: Path, matchers: List[Pattern])
     case Exact(path: Path)
@@ -68,8 +89,9 @@ object PathPattern:
       val resolved = if path == "." then base else base.resolve("..").nn
       new PathPattern(pattern, Kind.Exact(PlatformPath.canonical(resolved)))
     else if !PlatformPath.hasSeparator(path) then
-      if !globChars.exists(path.contains(_)) then requireValid(PlatformPath.validationError(path))
-      new PathPattern(pattern, Kind.Component(PathGlob.pattern(path)))
+      val isLiteral = !globChars.exists(path.contains(_))
+      if isLiteral then requireValid(PlatformPath.validationError(path))
+      new PathPattern(pattern, Kind.Component(PathGlob.pattern(path), Option.when(isLiteral)(path)))
     else
       // Windows refuses `*`, `?` and several other glob characters in a Path,
       // so never hand the glob-bearing suffix to Paths.get. Split it as text,

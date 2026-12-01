@@ -22,7 +22,13 @@ final class Commands(app: App):
 
   /** Completion candidates for the words typed so far: command names, then a command's choices. */
   def complete(words: List[String]): List[String] =
-    Commands.complete(words, models.catalog.labels, modelCommands.effortChoices)
+    Commands.complete(
+      words,
+      models.catalog.labels,
+      modelCommands.effortChoices,
+      modelCommands.classifiedLabels,
+      configCommands.availableScopeNames,
+    )
 
   /** Handle a slash command line; returns false to quit. */
   def run(line: String): Boolean =
@@ -84,20 +90,28 @@ object Commands:
   /** As [[Commands.complete]], with the model labels and the agent model's efforts, each read
     * only for the command that offers them. A command is named as [[SlashCommand.parse]] reads
     * it, so its aliases complete too. */
-  def complete(words: List[String], labels: => List[String], efforts: => List[String]): List[String] = words match
+  def complete(words: List[String], labels: => List[String], efforts: => List[String]): List[String] =
+    complete(words, labels, efforts, labels, ConfigCommands.ScopeNames)
+
+  def complete(
+    words: List[String],
+    labels: => List[String],
+    efforts: => List[String],
+    classifiedLabels: => List[String],
+    scopes: => List[String],
+  ): List[String] = words match
     case _ :: Nil => SlashCommand.names
     case typed :: args =>
       SlashCommand.parse(typed).toOption.fold(Nil): (command, _) =>
         (command, args) match
           case (Cmd.Model, _ :: Nil) => labels
           case (Cmd.Effort, _ :: Nil) => efforts
-          case (Cmd.ClassifiedModel, _ :: Nil) => "none" +: labels
+          case (Cmd.ClassifiedModel, _ :: Nil) => "none" +: classifiedLabels
           case (Cmd.Mode, _ :: Nil) => Mode.values.toList.map(_.label)
           case (Cmd.Perms, _ :: Nil) => List("revoke")
           case (Cmd.Monitors, _ :: Nil) => List("stop")
           case (Cmd.Config, _ :: Nil) => "show" :: ConfigCommands.Setting.values.toList.map(_.key)
           case (Cmd.Config, key :: _ :: Nil) => ConfigCommands.Setting.named(key).fold(Nil)(_.choices)
-          case (Cmd.Config, key :: _ :: _ :: Nil) if ConfigCommands.Setting.named(key).isDefined =>
-            ConfigCommands.ScopeNames
+          case (Cmd.Config, key :: _ :: _ :: Nil) if ConfigCommands.Setting.named(key).isDefined => scopes
           case _ => Nil
     case Nil => Nil

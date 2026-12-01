@@ -52,23 +52,29 @@ class MainSuite extends munit.FunSuite:
     val environment =
       (Map("ATC_INTERNAL_ARG_COUNT" -> values.length.toString) ++
         values.zipWithIndex.map((value, index) => s"ATC_INTERNAL_ARG_$index" -> s"x$value")).get
-    assertEquals(LauncherEnvironment.arguments(List("ignored"), environment), values)
-    assertEquals(LauncherEnvironment.arguments(List("direct"), _ => None), List("direct"))
+    assertEquals(LauncherEnvironment.arguments(List("ignored"), environment, enabled = true), values)
+    assertEquals(LauncherEnvironment.arguments(List("direct"), _ => None, enabled = true), List("direct"))
+    assertEquals(LauncherEnvironment.arguments(List("kept"), environment, enabled = false), List("kept"))
     intercept[IllegalArgumentException](
-      LauncherEnvironment.arguments(Nil, Map("ATC_INTERNAL_ARG_COUNT" -> "1").get)
+      LauncherEnvironment.arguments(Nil, Map("ATC_INTERNAL_ARG_COUNT" -> "1").get, enabled = true)
     )
     intercept[IllegalArgumentException](
       LauncherEnvironment.arguments(
         Nil,
         Map("ATC_INTERNAL_ARG_COUNT" -> "1", "ATC_INTERNAL_ARG_0" -> "missing-sentinel").get,
+        enabled = true,
       )
     )
     assert(LauncherEnvironment.isInternal("atc_Internal_Arg_0"))
 
     val cwd = TestEnv.tempDir("atc-launch-cwd").toAbsolutePath.nn.normalize.nn
     assertEquals(
-      LauncherEnvironment.workingDirectory(Map("ATC_INTERNAL_LAUNCH_CWD" -> cwd.toString).get),
+      LauncherEnvironment.workingDirectory(Map("ATC_INTERNAL_LAUNCH_CWD" -> cwd.toString).get, enabled = true),
       cwd,
+    )
+    assertEquals(
+      LauncherEnvironment.workingDirectory(Map("ATC_INTERNAL_LAUNCH_CWD" -> cwd.toString).get, enabled = false),
+      Paths.get("").toAbsolutePath.normalize,
     )
 
   test("Windows-friendly path syntax expands home and validates paths before running"):

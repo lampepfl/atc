@@ -70,11 +70,13 @@ private[atc] object WindowsExecutable:
 
   private def candidates(base: Path, extensions: List[String]): List[Path] =
     val name = Option(base.getFileName).fold("")(_.toString)
-    val exact = List(base)
-    val lower = name.toLowerCase(Locale.ROOT)
-    val hasKnownExtension = extensions.exists(ext => lower.endsWith(ext.toLowerCase(Locale.ROOT)))
-    if hasKnownExtension then exact
-    else extensions.map(extension => base.resolveSibling(name + extension).nn) ++ exact
+    if name.isEmpty then Nil
+    else
+      val exact = List(base)
+      val lower = name.toLowerCase(Locale.ROOT)
+      val hasKnownExtension = extensions.exists(ext => lower.endsWith(ext.toLowerCase(Locale.ROOT)))
+      if hasKnownExtension then exact
+      else extensions.map(extension => base.resolveSibling(name + extension).nn) ++ exact
 
   private def validate(path: Path, argv: List[String], command: String): List[String] =
     val resolved = path.toString :: argv.tail

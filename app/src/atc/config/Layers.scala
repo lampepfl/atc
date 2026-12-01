@@ -160,6 +160,10 @@ final case class Configuration(
   /** The environment variables that hold provider credentials, which commands must not inherit. */
   def keyVariables: Set[String] = settings.providers.values.flatMap(KeyBindings.variables).toSet
 
+  /** All credential environment variables to strip from spawned commands and CLI subprocesses:
+    * configured provider variables, bound key names, and all known preset/SDK default key vars. */
+  def hiddenEnvironmentVariables: Set[String] = keyVariables ++ keys.names ++ KeyBindings.KnownSecretVariables
+
   /** Every configured model, resolved, with its provider's key. */
   def catalog: ModelCatalog = ModelCatalog.from(settings, keys)
 
@@ -230,6 +234,7 @@ object Configuration:
     val everything = merged(layers)
     val granted = merged(granting)
     narrowing.foreach(requireOwnProviders(_, granted))
+    preserveDisabledWebSearch(everything, granted)
     // Non-policy settings from every layer, policy settings from the granting ones.
     val effective = ujson.Obj.from(
       everything.value.iterator.filterNot((k, _) => PolicyKeys.contains(k)) ++
@@ -264,6 +269,22 @@ object Configuration:
         refuse(s"providers.$name.$key", "a project config may set only a provider's models and enabled")
       for fields <- provider.objOpt; on <- fields.get("enabled") if on != ujson.False do
         refuse(s"providers.$name.enabled", "a project config may turn a provider off, not on")
+
+  /** Keep an explicit `"webSearch": false` from a granting layer when a narrowing layer
+    * redefines the same model entry without setting `"webSearch"`, so an untrusted project
+    * config cannot silently re-inherit a global `"webSearch": true` onto that model. */
+  private def preserveDisabledWebSearch(everything: ujson.Obj, granted: ujson.Obj): Unit =
+    for
+      grantedProviders <- granted.value.get("providers").flatMap(_.objOpt)
+      allProviders <- everything.value.get("providers").flatMap(_.objOpt)
+      (providerName, grantedProvider) <- grantedProviders
+      grantedModels <- grantedProvider.objOpt.flatMap(_.get("models")).flatMap(_.objOpt)
+      allModels <- allProviders.get(providerName).flatMap(_.objOpt).flatMap(_.get("models")).flatMap(_.objOpt)
+      (alias, grantedModel) <- grantedModels
+      if grantedModel.objOpt.flatMap(_.get("webSearch")).contains(ujson.False)
+      mergedModel <- allModels.get(alias).flatMap(_.objOpt)
+      if !mergedModel.contains("webSearch")
+    do mergedModel("webSearch") = ujson.False
 
   /** Apply one narrowing layer to the settings it defines. Every field moves
     * towards "stricter" or stays put, so this can never widen the policy. */

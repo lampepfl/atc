@@ -2,7 +2,7 @@ package atc.perms
 
 import atc.platform.PlatformPath
 
-import java.nio.file.Path
+import java.nio.file.{Files, LinkOption, Path}
 import java.util.LinkedHashMap
 import java.util.Map as JMap
 import java.util.concurrent.atomic.AtomicLong
@@ -199,11 +199,50 @@ final class Policy(
     else
       if current.locked then
         throw SecurityException(s"Access denied: '$shown' is locked to ${current.access.label} by the configuration")
-      decide(FileRequest(p, access, current, reason), s"${access.label} on '$shown'") {
+      val alsoChanges = widenedSubpaths(parentId, p, access)
+      decide(FileRequest(p, access, current, reason, alsoChanges), s"${access.label} on '$shown'") {
         base.synchronized:
           if !base.fileGrants.contains(p -> access) then base.fileGrants ::= (p -> access)
       }
       openScope(parent, fileGrants = List(p -> access))
+
+  /** Configured unlocked rules strictly beneath `p` whose effective access would be raised to
+    * `access` if a grant on `p` is approved, formatted as `label (from -> to)`. */
+  private def widenedSubpaths(parentId: ScopeId, p: Path, access: Access): List[String] =
+    if Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS) then Nil
+    else
+      val isDir = Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)
+      val exactTargets = mutable.LinkedHashSet[Path]()
+      val patternEntries = mutable.LinkedHashSet[String]()
+      val entries = mutable.LinkedHashSet[String]()
+      def strictestAccess(raw: String, fallback: Access): Access =
+        rules.filter(_.pattern.raw == raw).flatMap(_.access).minOption.getOrElse(fallback)
+      rules.foreach: rule =>
+        rule.access.filter(_ < access).foreach: ruleAccess =>
+          if !rule.locked then
+            rule.pattern.descendantUnder(p, isDir).foreach:
+              case PathPattern.Descendant.Exact(target) =>
+                if exactTargets.add(target) then
+                  val sub = effective(parentId, target)
+                  if !sub.locked && sub.access < access then
+                    val label = PlatformPath.portable(p.relativize(target).nn)
+                    entries += s"$label (${sub.access.label} -> ${access.label})"
+              case PathPattern.Descendant.Anchored(root, raw) =>
+                if patternEntries.add(raw) && !effective(parentId, root).locked &&
+                  !rules.exists(r => r.locked && r.pattern.raw == raw)
+                then
+                  val from = strictestAccess(raw, ruleAccess)
+                  entries += s"$raw (${from.label} -> ${access.label})"
+              case PathPattern.Descendant.Component(_, Some(literal)) =>
+                val sample = p.resolve(literal).nn
+                val sub = effective(parentId, sample)
+                if !sub.locked && sub.access < access then
+                  entries += s"$literal (${sub.access.label} -> ${access.label})"
+              case PathPattern.Descendant.Component(raw, None) =>
+                if patternEntries.add(raw) && !rules.exists(r => r.locked && r.pattern.raw == raw) then
+                  val from = strictestAccess(raw, ruleAccess)
+                  entries += s"$raw (${from.label} -> ${access.label})"
+      entries.toList
 
   // ── commands ──────────────────────────────────────────────────────
 
@@ -251,7 +290,10 @@ final class Policy(
     if !mode.allowsExec then
       throw SecurityException(s"Access denied: the sandbox is in ${mode.label} mode; commands cannot be run")
     refuseDeniedEnv(commands)
-    refuseDenied("command", commands, denyCommands, GlobMatcher.matchesCommand)
+    val checkedCommands = commands.flatMap: cmd =>
+      val bare = GlobMatcher.stripLeadingAssignments(cmd)
+      if bare.nonEmpty && bare != cmd then List(cmd, bare) else List(cmd)
+    refuseDenied("command", checkedCommands.distinct, denyCommands, GlobMatcher.matchesCommand)
     // A pattern counts as held when its own spelling is permitted, which does not make
     // it a subset: `./run.sh` is held under `*.sh` yet would also permit `./run.sh -x`.
     // The scope therefore holds only the patterns the user approved.

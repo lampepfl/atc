@@ -8,6 +8,7 @@ enum Access(val label: String):
   case Read extends Access("read")
   case Write extends Access("write")
 
+  def <(that: Access): Boolean = ordinal < that.ordinal
   def >=(that: Access): Boolean = ordinal >= that.ordinal
   def min(that: Access): Access = if ordinal <= that.ordinal then this else that
   def max(that: Access): Access = if ordinal >= that.ordinal then this else that

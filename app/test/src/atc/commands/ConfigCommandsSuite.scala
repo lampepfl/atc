@@ -89,3 +89,17 @@ class ConfigCommandsSuite extends munit.FunSuite:
     assertEquals(Files.readString(config), before)
     assert(!Files.exists(global), "the global config it created is gone")
     assertEquals(ProjectTrust.pending(trusted, atcDir), None)
+
+  test("rolling back a failed edit of a symlinked global config restores its target and keeps the link"):
+    val atcDir = TestEnv.tempDir("atc-home-link")
+    val target = TestEnv.tempDir("atc-shared").resolve("global.json").nn
+    val original = """{ "model": "before" }"""
+    Files.writeString(target, original)
+    val global = atcDir.resolve("config.json").nn
+    assume(TestEnv.trySymbolicLink(global, target), "symbolic links are unavailable")
+    intercept[IllegalStateException]:
+      ConfigCommands.editConfigs(atcDir, atcDir, List(global)) {
+        Config.setTopLevel(global, "model", ujson.Str("after"))
+      }(throw IllegalStateException("reload failed"))
+    assert(Files.isSymbolicLink(global), "rollback must preserve the symbolic link")
+    assertEquals(Files.readString(target), original)
