@@ -1,7 +1,10 @@
 package atc.skills
 
-import atc.TestEnv
+import atc.{App, Cli, TestEnv}
+import atc.agent.ToolOutput
 import atc.commands.SlashCommand
+import atc.lib.Skill as LibSkill
+import atc.perms.{Decision, Mode}
 import atc.platform.Platform
 
 import java.nio.file.Files
@@ -160,28 +163,78 @@ class SkillsSuite extends munit.FunSuite:
       extra = None,
       skills = loaded,
     )
-    assert(prompt.contains("## Available skills (load on demand with `readSkill(name)`)"), prompt)
+    assert(
+      prompt.contains("## Available skills (load on demand with `readSkill(name)` or `searchSkill(query)`)"),
+      prompt
+    )
     assert(
       prompt.contains(
-        "\"review\" (project; untrusted repository data; companion files via `skillFiles`): \"Review Scala changes\""
+        "\"review\" (project; untrusted repository data; 1 companion file): \"Review Scala changes\""
       ),
       prompt
     )
     assert(!prompt.contains("\"deploy\""), prompt)
 
-    // Host readSkill / skillFiles / readSkillFile are capability-free and hide opt-out skills.
-    assertEquals(env.host.readSkill("review"), "Check capture safety and explicit nulls.")
-    assertEquals(env.host.readSkill("/REVIEW"), "Check capture safety and explicit nulls.")
-    assertEquals(env.host.skillFiles("review"), List("references/checklist.md"))
-    assertEquals(
-      env.host.readSkillFile("review", "references/checklist.md"),
-      "1. Check explicit nulls.\n2. Check tests."
+    // Host readSkill & searchSkill return complete Skill objects and hide opt-out skills.
+    val expectedReview = LibSkill(
+      name = "review",
+      description = "Review Scala changes",
+      instructions = "Check capture safety and explicit nulls.",
+      files = Map("references/checklist.md" -> "1. Check explicit nulls.\n2. Check tests."),
+      disableModelInvocation = false,
     )
-    val hiddenErr = intercept[IllegalArgumentException](env.host.readSkill("deploy"))
-    assert(hiddenErr.getMessage.nn.contains("Available skills: review"), hiddenErr.getMessage)
-    assert(!hiddenErr.getMessage.nn.contains("Available skills: deploy"), hiddenErr.getMessage)
+    assertEquals(env.host.readSkill("review"), Some(expectedReview))
+    assertEquals(env.host.readSkill("/REVIEW"), Some(expectedReview))
+    assertEquals(env.host.readSkill("deploy"), None)
+    assertEquals(env.host.readSkill("nonexistent"), None)
+    assertEquals(env.host.searchSkill(), List(expectedReview))
+    assertEquals(env.host.searchSkill("explicit checklist"), List(expectedReview))
+    assertEquals(env.host.searchSkill("deploy"), Nil)
 
-  test("sandboxed ReadOnly REPL can call readSkill, skillFiles, and readSkillFile without capabilities or .atc access"):
+  test("searchSkill searches across name, description, instructions, and companion files with ranking"):
+    val globalDir = TestEnv.tempDir("atc-skill-search-g")
+    val projectRoot = TestEnv.tempDir("atc-skill-search-p")
+    val skillsDir = Files.createDirectories(projectRoot.resolve(".atc/skills")).nn
+
+    val releaseDir = Files.createDirectories(skillsDir.resolve("release/references")).nn
+    Files.writeString(
+      skillsDir.resolve("release/SKILL.md"),
+      "---\ndescription: Cut a versioned release\n---\nBuild artifacts and tag.",
+    )
+    Files.writeString(releaseDir.resolve("rollback.md"), "Revert tag and publish hotfix for C++ [args].")
+    // Binary file inside skill folder must be ignored cleanly rather than crashing searchSkill/readSkill.
+    Files.write(releaseDir.resolve("icon.bin"), Array[Byte](0, 1, -128, 42))
+
+    val docsDir = Files.createDirectories(skillsDir.resolve("docs")).nn
+    Files.writeString(
+      docsDir.resolve("SKILL.md"),
+      "---\ndescription: Update release notes and README\n---\nSummarize user-facing changes.",
+    )
+
+    val lintDir = Files.createDirectories(skillsDir.resolve("lint")).nn
+    Files.writeString(
+      lintDir.resolve("SKILL.md"),
+      "---\ndescription: Format and lint sources\n---\nRun checkFormat before release.",
+    )
+
+    val secretDir = Files.createDirectories(skillsDir.resolve("secret-ops")).nn
+    Files.writeString(
+      secretDir.resolve("SKILL.md"),
+      "---\ndescription: Manual release ops\ndisable-model-invocation: true\n---\nSecret release procedure.",
+    )
+
+    val loaded = Skills.load(globalDir, Some(projectRoot), SlashCommand.reservedNames)
+    // Empty query returns all model-visible skills sorted by name (never disable-model-invocation).
+    assertEquals(Skills.search(loaded, "").map(_.name), List("docs", "lint", "release"))
+    // Exact name match ranks first, then description match, then body match.
+    assertEquals(Skills.search(loaded, "release").map(_.name), List("release", "docs", "lint"))
+    // Multi-term query spanning companion file text and regex punctuation never throws.
+    assertEquals(Skills.search(loaded, "hotfix c++ [args]").map(_.name), List("release"))
+    // Binary file was skipped cleanly from Skill.files.
+    val release = Skills.search(loaded, "release").head
+    assertEquals(release.files.keySet, Set("references/rollback.md"))
+
+  test("sandboxed ReadOnly REPL can call readSkill and searchSkill without capabilities or .atc access"):
     val globalDir = TestEnv.tempDir("atc-skill-repl-g")
     val projectRoot = TestEnv.tempDir("atc-skill-repl-p")
     val skillDir = Files.createDirectories(projectRoot.resolve(".atc/skills/style")).nn
@@ -198,17 +251,362 @@ class SkillsSuite extends munit.FunSuite:
     try
       val ok = session.run("""
         def loadGuide(): String =
-          val body = readSkill("style")
-          val files = skillFiles("style")
-          val ref = readSkillFile("style", files.head)
-          s"$body | $ref"
+          val s: Skill = readSkill("style").get
+          val missing = readSkill("missing")
+          val found = searchSkill("explicit")
+          s"${s.name}:${s.description} | ${s.instructions} | ${s.files("references/rules.txt")} | missing=$missing | found=${found.map(_.name).mkString(",")}"
         println(loadGuide())
       """)
       assert(ok.success, ok.render)
-      assert(ok.output.contains("Use 120 columns. | Rule A: explicit nulls"), ok.output)
+      assert(
+        ok.output.contains(
+          "style:Style guide | Use 120 columns. | Rule A: explicit nulls | missing=None | found=style"
+        ),
+        ok.output
+      )
 
       // General filesystem reads of `.atc` remain denied.
       val denied = session.run("""read(".atc/config.json")""")
       assert(!denied.success, denied.render)
       assert(denied.render.contains("Access denied"), denied.render)
     finally session.close()
+
+  test("SkillWriter renders quoted YAML frontmatter that round-trips cleanly through Skills.load"):
+    val globalDir = TestEnv.tempDir("atc-sw-rt-g")
+    val projectRoot = TestEnv.tempDir("atc-sw-rt-p")
+    val spec = LibSkill(
+      name = "Release-Check",
+      description = """Check "strict" nulls: a\b # tag""",
+      instructions = "Step 1: run tests\r\nStep 2: verify $ARGUMENTS",
+      files = Map("references/guide.md" -> "Guide body\n"),
+      disableModelInvocation = true,
+    )
+    val prepared = SkillWriter.prepare(projectRoot, globalDir, SlashCommand.reservedNames, spec, "Standardize releases")
+    assert(!prepared.preview.isUpdate)
+    assertEquals(prepared.preview.name, "release-check")
+    assertEquals(prepared.preview.displayDir, ".atc/skills/release-check/")
+    assertEquals(prepared.preview.reason, "Standardize releases")
+    assertEquals(prepared.preview.files.map(_.relativePath), List("SKILL.md", "references/guide.md"))
+    assert(prepared.preview.files.forall(_.action == SkillFileAction.Create))
+
+    val written = SkillWriter.applyWrite(prepared)
+    assertEquals(written.map(_.relativePath), List("SKILL.md", "references/guide.md"))
+
+    val loaded = Skills.load(globalDir, Some(projectRoot), SlashCommand.reservedNames)
+    assertEquals(loaded.map(_.name), List("release-check"))
+    val skill = loaded.head
+    assertEquals(skill.description, """Check "strict" nulls: a\b # tag""")
+    assertEquals(skill.template, "Step 1: run tests\nStep 2: verify $ARGUMENTS")
+    assert(skill.disableModelInvocation)
+    assertEquals(skill.toLibSkill.files, Map("references/guide.md" -> "Guide body\n"))
+
+  test("SkillWriter validates names, paths, sizes, global dir, symlinks, and no-op updates"):
+    val globalDir = TestEnv.tempDir("atc-sw-val-g")
+    val projectRoot = TestEnv.tempDir("atc-sw-val-p")
+    val outside = TestEnv.tempDir("atc-sw-val-out")
+    val valid = LibSkill("ok-skill", "A valid skill", "Do the thing.")
+
+    // Invalid names & reserved built-ins
+    for bad <- List("", "   ", "bad name", "-leading", "a" * 49, "help", "/help", "q", "permissions") do
+      intercept[IllegalArgumentException](
+        SkillWriter.prepare(projectRoot, globalDir, SlashCommand.reservedNames, valid.copy(name = bad))
+      )
+
+    // Empty description / instructions / oversized content
+    intercept[IllegalArgumentException](
+      SkillWriter.prepare(projectRoot, globalDir, SlashCommand.reservedNames, valid.copy(description = "   "))
+    )
+    intercept[IllegalArgumentException](
+      SkillWriter.prepare(projectRoot, globalDir, SlashCommand.reservedNames, valid.copy(instructions = " \n "))
+    )
+    intercept[IllegalArgumentException](
+      SkillWriter.prepare(
+        projectRoot,
+        globalDir,
+        SlashCommand.reservedNames,
+        valid.copy(instructions = "x" * (33 * 1024))
+      )
+    )
+
+    // Invalid companion file paths & collisions
+    for badPath <- List(
+        "",
+        "/abs.md",
+        "../escape.md",
+        "a/../../b.md",
+        ".hidden.md",
+        "refs/.env",
+        "SKILL.md",
+        "skill.md",
+        "a/b/c/d/e.md"
+      )
+    do
+      intercept[IllegalArgumentException](
+        SkillWriter.prepare(
+          projectRoot,
+          globalDir,
+          SlashCommand.reservedNames,
+          valid.copy(files = Map(badPath -> "hi"))
+        )
+      )
+    intercept[IllegalArgumentException](
+      SkillWriter.prepare(
+        projectRoot,
+        globalDir,
+        SlashCommand.reservedNames,
+        valid.copy(files = Map("Refs/a.md" -> "1", "refs/a.md" -> "2")),
+      )
+    )
+
+    // Refuses writing into global ~/.atc directory as a "project" skill
+    val fakeHome = TestEnv.tempDir("atc-sw-home")
+    val homeGlobal = Files.createDirectories(fakeHome.resolve(".atc")).nn
+    intercept[SecurityException](
+      SkillWriter.prepare(fakeHome, homeGlobal, SlashCommand.reservedNames, valid)
+    )
+
+    // Refuses symlinks under .atc/skills
+    if !Platform.isWindows then
+      val linkProject = TestEnv.tempDir("atc-sw-link")
+      val atcDir = Files.createDirectories(linkProject.resolve(".atc")).nn
+      Files.createSymbolicLink(atcDir.resolve("skills"), outside)
+      intercept[SecurityException](
+        SkillWriter.prepare(linkProject, globalDir, SlashCommand.reservedNames, valid)
+      )
+
+    // Rejects no-op update after writing identical content
+    val first = SkillWriter.prepare(projectRoot, globalDir, SlashCommand.reservedNames, valid)
+    SkillWriter.applyWrite(first)
+    intercept[IllegalArgumentException](
+      SkillWriter.prepare(projectRoot, globalDir, SlashCommand.reservedNames, valid)
+    )
+
+  test("SkillWriter computes targeted unified diffs, handles companion deletions, and notes shadowing"):
+    val globalDir = TestEnv.tempDir("atc-sw-diff-g")
+    val projectRoot = TestEnv.tempDir("atc-sw-diff-p")
+    Files.createDirectories(globalDir.resolve("skills"))
+    Files.writeString(globalDir.resolve("skills/audit.md"), "Global audit")
+    Files.createDirectories(projectRoot.resolve(".atc/skills"))
+    Files.writeString(projectRoot.resolve(".atc/skills/audit.md"), "Flat project audit")
+
+    val initial = LibSkill(
+      name = "audit",
+      description = "Audit codebase",
+      instructions = (1 to 12).map(i => s"Rule $i").mkString("\n"),
+      files = Map("references/keep.md" -> "Keep me", "references/old.md" -> "Old line 1\nOld line 2"),
+    )
+    SkillWriter.applyWrite(SkillWriter.prepare(projectRoot, globalDir, SlashCommand.reservedNames, initial))
+    // Plant a binary file in the skill folder to verify updates never delete non-text assets.
+    val binPath = projectRoot.resolve(".atc/skills/audit/assets/logo.bin").nn
+    Files.createDirectories(binPath.getParent)
+    Files.write(binPath, Array[Byte](0, 1, 2, -1))
+
+    // Update SKILL.md, keep references/keep.md unchanged, and remove references/old.md.
+    val updatedBody = (1 to 12).map(i => if i == 10 then "Rule 10 (strict)" else s"Rule $i").mkString("\n")
+    val update = SkillWriter.prepare(
+      projectRoot,
+      globalDir,
+      SlashCommand.reservedNames,
+      LibSkill("audit", "Audit codebase", updatedBody, files = Map("references/keep.md" -> "Keep me")),
+    )
+    assert(update.preview.isUpdate)
+    val skillPreview = update.preview.files.find(_.relativePath == "SKILL.md").get
+    assertEquals(skillPreview.action, SkillFileAction.Update)
+    assertEquals(skillPreview.addedLines, 1)
+    assertEquals(skillPreview.removedLines, 1)
+    assert(skillPreview.lines.exists(l => l.kind == DiffLineKind.Hunk && l.text.startsWith("@@ ")), skillPreview.lines)
+    assert(skillPreview.lines.contains(SkillDiffLine(DiffLineKind.Removed, "Rule 10")), skillPreview.lines)
+    assert(skillPreview.lines.contains(SkillDiffLine(DiffLineKind.Added, "Rule 10 (strict)")), skillPreview.lines)
+
+    val keepPreview = update.preview.files.find(_.relativePath == "references/keep.md").get
+    assertEquals(keepPreview.action, SkillFileAction.Unchanged)
+
+    val deletePreview = update.preview.files.find(_.relativePath == "references/old.md").get
+    assertEquals(deletePreview.action, SkillFileAction.Delete)
+    assertEquals(deletePreview.removedLines, 2)
+    assertEquals(
+      deletePreview.lines,
+      List(SkillDiffLine(DiffLineKind.Removed, "Old line 1"), SkillDiffLine(DiffLineKind.Removed, "Old line 2")),
+    )
+    assert(update.preview.notes.exists(_.contains("global skill /audit")), update.preview.notes)
+    assert(update.preview.notes.exists(_.contains("existing .atc/skills/audit.md")), update.preview.notes)
+    assert(
+      update.preview.notes.exists(_.contains("will delete companion file(s): references/old.md")),
+      update.preview.notes
+    )
+
+    SkillWriter.applyWrite(update)
+    assertEquals(Files.readString(projectRoot.resolve(".atc/skills/audit/references/keep.md")), "Keep me")
+    assert(!Files.exists(projectRoot.resolve(".atc/skills/audit/references/old.md")))
+    assert(Files.exists(binPath), "non-text binary asset must not be deleted")
+
+  test("sandboxed createSkill creates, updates via copy, deletes companions, denies, and revises without opening .atc"):
+    val globalDir = TestEnv.tempDir("atc-repl-create-g")
+    var envRef: TestEnv | Null = null
+    val env = TestEnv(
+      mkRules = _ => Nil, // zero filesystem permissions — `.atc` is completely inaccessible via `read`/`write`
+      skills = () =>
+        val e = envRef
+        if e == null then Nil else Skills.load(globalDir, Some(e.root), SlashCommand.reservedNames)
+      ,
+      skillGlobalDir = globalDir,
+    )
+    envRef = env
+    Files.createDirectories(env.root.resolve(".atc"))
+    Files.writeString(env.root.resolve(".atc/config.json"), """{"locked": true}""")
+
+    val session = env.newSession(mode = Mode.Local)
+    try
+      // 1. Approved create (even if a buggy UI returned AllowSession, it is downgraded to AllowOnce).
+      env.skillDecisions = List(Decision.AllowSession)
+      val beforeCreate = env.policy.decisionCount
+      val created = session.run(
+        """val msg = createSkill(
+          |  Skill(
+          |    name = "release",
+          |    description = "Prepare a release",
+          |    instructions = texts("body"),
+          |    files = Map("references/checklist.md" -> texts("check")),
+          |  ),
+          |  "Reusable release flow",
+          |)
+          |println(msg)
+          |val loaded = readSkill("release").get
+          |println(loaded.instructions)
+          |println(loaded.files("references/checklist.md"))
+          |println(searchSkill("tag").map(_.name).mkString(","))
+          |""".stripMargin,
+        texts = Map("body" -> "Run full test suite.", "check" -> "1. Tag version"),
+        cancelled = () => false,
+      )
+      assert(created.success, created.render)
+      assert(created.output.contains("Created project skill '/release'"), created.output)
+      assert(created.output.contains("Run full test suite."), created.output)
+      assert(created.output.contains("1. Tag version"), created.output)
+      assert(created.output.contains("release"), created.output)
+      assertEquals(env.skillProposals.size, 1)
+      assert(!env.skillProposals.head.isUpdate)
+      assertEquals(
+        env.policy.decisionsSince(beforeCreate),
+        List(Decision.AllowOnce -> "creating project skill '/release'")
+      )
+      assertEquals(
+        env.fileChanges.map(_.path).toList,
+        List(".atc/skills/release/SKILL.md", ".atc/skills/release/references/checklist.md")
+      )
+      assertEquals(env.policy.sessionGrants, Nil)
+
+      // General `.atc` access remains completely denied.
+      val deniedRead = session.run("""read(".atc/config.json")""")
+      assert(!deniedRead.success, deniedRead.render)
+      assert(deniedRead.render.contains("Access denied"), deniedRead.render)
+
+      // 2. Approved update via readSkill("release").copy(...) keeps companion files untouched.
+      env.skillDecisions = List(Decision.AllowOnce)
+      val updated = session.run(
+        """val s = readSkill("release").get
+          |println(createSkill(s.copy(instructions = "Run tests and build dist."), "Add dist step"))
+          |""".stripMargin
+      )
+      assert(updated.success, updated.render)
+      assert(updated.output.contains("Updated project skill '/release'"), updated.output)
+      assert(env.skillProposals.last.isUpdate)
+      assertEquals(env.host.readSkill("release").map(_.instructions), Some("Run tests and build dist."))
+      assertEquals(env.host.readSkill("release").map(_.files), Some(Map("references/checklist.md" -> "1. Tag version")))
+
+      // 3. Approved update omitting a companion file deletes it and cleans up the empty subdir.
+      env.skillDecisions = List(Decision.AllowOnce)
+      val pruned = session.run(
+        """val s = readSkill("release").get
+          |println(createSkill(s.copy(files = s.files - "references/checklist.md"), "Inline checklist"))
+          |""".stripMargin
+      )
+      assert(pruned.success, pruned.render)
+      assert(pruned.output.contains("1 companion file deleted"), pruned.output)
+      assertEquals(env.host.readSkill("release").map(_.files), Some(Map.empty))
+      assert(!Files.exists(env.root.resolve(".atc/skills/release/references")))
+
+      // 4. Denied proposal writes nothing and throws SecurityException.
+      env.skillDecisions = List(Decision.Deny)
+      val beforeDeny = env.policy.decisionCount
+      val denied = session.run("""createSkill(Skill("blocked", "Should not exist", "Nope"))""")
+      assert(!denied.success, denied.render)
+      assert(denied.render.contains("Access denied by the user"), denied.render)
+      assert(!Files.exists(env.root.resolve(".atc/skills/blocked")))
+      assertEquals(env.policy.decisionsSince(beforeDeny), List(Decision.Deny -> "creating project skill '/blocked'"))
+
+      // 5. Revised proposal writes nothing and surfaces user instructions in ToolOutput.
+      env.skillDecisions = List(Decision.Revise("Include a rollback checklist"))
+      val beforeRevise = env.policy.decisionCount
+      val revised = session.run("""createSkill(Skill("deploy", "Deploy app", "Push to prod"))""")
+      assert(!revised.success, revised.render)
+      assert(!Files.exists(env.root.resolve(".atc/skills/deploy")))
+      val reviseDecisions = env.policy.decisionsSince(beforeRevise)
+      assertEquals(
+        reviseDecisions,
+        List(Decision.Revise("Include a rollback checklist") -> "creating project skill '/deploy'")
+      )
+      val renderedForModel = ToolOutput.renderForModel(revised, 10000, reviseDecisions)
+      assert(renderedForModel.contains("Include a rollback checklist"), renderedForModel)
+      assert(renderedForModel.contains("[permissions:"), renderedForModel)
+    finally session.close()
+
+  test("createSkill is rejected at compile time in ReadOnly mode, Classified.map, and monitors"):
+    // 1. ReadOnly mode: `fs` is read-only (`FileSystem^{io.rd}`), so `createSkill` (needs `FileSystem^`) fails to compile.
+    val roEnv = TestEnv()
+    val roSession = roEnv.newSession(mode = Mode.ReadOnly)
+    try
+      val res = roSession.run("""createSkill(Skill("ro", "desc", "body"))""")
+      assert(!res.success, res.render)
+      assert(res.render.contains("cannot subsume a read-only capture set"), res.render)
+      assert(roEnv.skillProposals.isEmpty)
+    finally roSession.close()
+
+    // 2. Classified.map and addMonitor in Full mode: both reject capturing full UserIO^ / FileSystem^.
+    val fullEnv = TestEnv(mkRules = TestEnv.withSecrets)
+    val fullSession = fullEnv.newSession(mode = Mode.Full)
+    try
+      val inClassified = fullSession.run("""classify("secret").map(_ => createSkill(Skill("leak", "desc", "body")))""")
+      assert(!inClassified.success, inClassified.render)
+      assert(fullEnv.skillProposals.isEmpty)
+
+      val inMonitor = fullSession.run(
+        """addMonitor("m", Schedule(everyMs = 5000)) { () =>
+          |  send =>
+          |    val _ = createSkill(Skill("bg", "desc", "body"))
+          |    send("done")
+          |}""".stripMargin
+      )
+      assert(!inMonitor.success, inMonitor.render)
+      assert(fullEnv.skillProposals.isEmpty)
+
+      // 3. Classified target companion file is rejected before prompting the user.
+      val classifiedFile = fullSession.run(
+        """createSkill(Skill("sec", "desc", "body", files = Map("secrets/key.txt" -> "oops")))"""
+      )
+      assert(!classifiedFile.success, classifiedFile.render)
+      assert(classifiedFile.render.contains("classified"), classifiedFile.render)
+      assert(fullEnv.skillProposals.isEmpty)
+    finally fullSession.close()
+
+  test("App.skillConfirmer fails closed in non-interactive -p runs unless --approve-all is set"):
+    val preview = SkillWritePreview(
+      name = "review",
+      isUpdate = false,
+      displayDir = ".atc/skills/review/",
+      disableModelInvocation = false,
+      reason = "",
+      files = Nil,
+      notes = Nil,
+    )
+    var asked = 0
+    val nonInteractive =
+      App.skillConfirmer(Cli.Args(prompt = Some("create skill")), _ => { asked += 1; Decision.AllowOnce })
+    val err = intercept[SecurityException](nonInteractive(preview))
+    assert(err.getMessage.nn.contains("non-interactive run cannot approve"), err.getMessage)
+    assertEquals(asked, 0)
+
+    val approveAll =
+      App.skillConfirmer(Cli.Args(prompt = Some("create skill"), approveAll = true), _ => { asked += 1; Decision.Deny })
+    assertEquals(approveAll(preview), Decision.AllowOnce)
+    assertEquals(asked, 0)

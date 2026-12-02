@@ -1,6 +1,7 @@
 package atc.ui
 
 import atc.perms.{Decision, PermissionRequest}
+import atc.skills.{DiffLineKind, SkillFileAction, SkillWritePreview}
 
 import java.util.Locale
 import scala.annotation.tailrec
@@ -90,6 +91,105 @@ private[ui] final class Dialogs(screen: Screen, alerts: Alerts, status: StatusLi
         screen.frame(write(Under + label + "\n"))
       case _ => ()
     decision
+
+  /** Approval prompt for creating or updating a project skill, displaying its metadata and
+    * full content or colored unified diff preview. Never offers session-wide approval; when
+    * the preview exceeds the terminal height, warns and opens with cursor on Deny. */
+  def confirmSkill(preview: SkillWritePreview): Decision =
+    val choices = List(Menus.ApproveSkill, Menus.DenyLabel, Menus.ReviseLabel)
+    val heading =
+      if preview.isUpdate then s"Update project skill: /${preview.name}"
+      else s"Create project skill: /${preview.name}"
+    val scrolled = screen.frame:
+      write(Indent + styled(s"${g.warn} ${PermissionRequest.visible(heading)}", Yellow, Bold) + "\n")
+      val changedFiles = preview.files.filterNot(_.action == SkillFileAction.Unchanged)
+      val fileSummary = changedFiles
+        .map: f =>
+          f.action match
+            case SkillFileAction.Create => s"${f.relativePath} (+${f.addedLines})"
+            case SkillFileAction.Update => s"${f.relativePath} (+${f.addedLines} -${f.removedLines})"
+            case SkillFileAction.Delete => s"${f.relativePath} (deleted -${f.removedLines})"
+            case SkillFileAction.Unchanged => f.relativePath
+        .mkString(", ")
+      val invocation =
+        if preview.disableModelInvocation then s"manual /${preview.name} only (disable-model-invocation)"
+        else s"manual /${preview.name} & model catalog"
+      val metaFields =
+        Option.when(preview.reason.nonEmpty)("reason" -> PermissionRequest.visible(preview.reason)).toList ++
+          List(
+            "location" -> PermissionRequest.visible(preview.displayDir),
+            "invocation" -> invocation,
+            "files" -> PermissionRequest.visible(fileSummary),
+          ) ++ preview.notes.map(n => "note" -> PermissionRequest.visible(n))
+      val labelWidth = metaFields.map(_._1.length).maxOption.getOrElse(0) + 1
+      val metaRows = metaFields.flatMap: (label, value) =>
+        stylePermissionDetail(s"${(label + ":").padTo(labelWidth, ' ')} $value")
+      metaRows.foreach(line => write(Under + line + "\n"))
+
+      var totalRows = metaRows.size
+      changedFiles.foreach: file =>
+        val (badge, headerColor) = file.action match
+          case SkillFileAction.Create => (s"new file, +${file.addedLines}", Cyan)
+          case SkillFileAction.Update => (s"diff, +${file.addedLines} -${file.removedLines}", Cyan)
+          case SkillFileAction.Delete => (s"deleted, -${file.removedLines}", Red)
+          case SkillFileAction.Unchanged => ("unchanged", Dim)
+        val headerText = s"${g.rule * 2} ${PermissionRequest.visible(file.relativePath)} ($badge)"
+        val headerRows = TextLayout.wrap(styled(headerText, headerColor, Bold), width - 5, Under.length)
+        headerRows.foreach(row => write(Under + row + "\n"))
+        totalRows += headerRows.size
+
+        file.lines.foreach: diffLine =>
+          val visibleText = PermissionRequest.visible(diffLine.text)
+          val wrapped = styleSkillDiffLine(diffLine.kind, visibleText)
+          wrapped.foreach(row => write(Under + row + "\n"))
+          totalRows += wrapped.size
+
+      val tooTall = !plain && 1 + totalRows + choices.size + 2 > screen.height
+      if tooTall then
+        val warning = s"${g.warn} $totalRows rows: the first are above this window. Scroll up and read them all."
+        write(Under + styled(warning, Yellow, Bold) + "\n")
+      tooTall
+
+    @tailrec def choose(initial: Int): Option[Decision] =
+      menu(choices, escape = "deny", initial) match
+        case Some(Menus.ApproveSkill) => Some(Decision.AllowOnce)
+        case Some(Menus.ReviseLabel) =>
+          note("Describe what to change. Nothing will be written yet.")
+          freeText(Under + styled("instructions> ", Cyan)) match
+            case Some(text) => Some(Decision.Revise(text))
+            case None => choose(choices.indexOf(Menus.ReviseLabel))
+        case Some(_) => Some(Decision.Deny)
+        case None => None
+
+    val chosen =
+      if !plain then choose(if scrolled then choices.indexOf(Menus.DenyLabel) else 0)
+      else
+        val reply = freeText(styled("Approve? [y]es / [n]o / type instructions: ", Yellow))
+        Some(Menus.skillReply(reply))
+    val decision = chosen.getOrElse(Decision.Deny)
+    decision match
+      case Decision.Revise(_) => screen.frame(write(Under + styled(s"${g.arrow} sent to the agent", Cyan) + "\n"))
+      case _ if plain || chosen.isEmpty =>
+        val label = decision match
+          case Decision.AllowOnce => styled(s"${g.arrow} approved", Green)
+          case _ => styled(s"${g.arrow} denied", Red)
+        screen.frame(write(Under + label + "\n"))
+      case _ => ()
+    decision
+
+  /** Style and wrap one line of a skill content/diff preview: green `+ ` for additions,
+    * red `- ` for removals, dim cyan for hunk headers, and dim for context lines. */
+  private def styleSkillDiffLine(kind: DiffLineKind, visibleText: String): List[String] =
+    val (prefix, colorCodes) = kind match
+      case DiffLineKind.Hunk => ("", Seq(Cyan, Dim))
+      case DiffLineKind.Added => ("+ ", Seq(Green))
+      case DiffLineKind.Removed => ("- ", Seq(Red))
+      case DiffLineKind.Context => ("  ", Seq(Dim))
+    val maxCols = math.max(10, width - 5 - prefix.length)
+    val chunks = TextLayout.wrap(visibleText, maxCols, Under.length + prefix.length)
+    chunks.zipWithIndex.map: (chunk, idx) =>
+      val lead = if idx == 0 then prefix else " " * prefix.length
+      styled(lead + chunk, colorCodes*)
 
   /** A yes/no question from the app itself (setup, not the agent): a menu when there is a
     * terminal, a `[y/N]` line otherwise, where only `y` or `yes` means yes. Cancelling means no. */

@@ -1,6 +1,8 @@
 package atc.host
 
 import atc.lib.Todo
+import atc.perms.Decision
+import atc.skills.SkillWritePreview
 
 // Host dependencies supplied by App or test implementations.
 
@@ -55,3 +57,6 @@ trait HostUi:
   def showTodos(items: List[Todo]): Unit
   /** Set the terminal tab title for the session; an empty string restores the default title. */
   def setTitle(title: String): Unit
+  /** Ask the user to approve creating or updating a project skill, showing its full content
+    * or diff preview. Never supports session-wide approval (`AllowOnce`, `Deny`, or `Revise`). */
+  def confirmSkill(preview: SkillWritePreview): Decision = Decision.Deny

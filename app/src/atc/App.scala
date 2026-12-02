@@ -8,7 +8,7 @@ import atc.lib.Todo
 import atc.llm.{CancelledException, ChatGPTAuth, ChatModel, TokenUsage}
 import atc.perms.*
 import atc.platform.PlatformPath
-import atc.skills.{Skill, Skills}
+import atc.skills.{Skill, SkillWritePreview, Skills}
 import atc.ui.{Notifier, Tui}
 
 import java.nio.file.Path
@@ -96,18 +96,22 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
         ))
       agent.recordUsage(Agent.ClassifiedChat, reply.usage)
       reply.text
+  private val confirmSkillProposal: SkillWritePreview => Decision =
+    App.skillConfirmer(args, preview => withClockPaused(tui.confirmSkill(preview)))
+
   private val hostUi: HostUi = new HostUi:
     // A `-p` run has nobody to ask, and its stdin may be a pipe whose data is not an answer.
     def askUser(question: String, options: List[String], multiple: Boolean): Option[String] =
       if args.prompt.isDefined then None else withClockPaused(tui.askUser(question, options, multiple))
     def showTodos(items: List[Todo]): Unit = tui.showTodos(items)
     def setTitle(title: String): Unit = tui.nameTab(title)
+    override def confirmSkill(preview: SkillWritePreview): Decision = confirmSkillProposal(preview)
+  /** Project root used for discovering and writing `.atc/skills`. */
+  private def projectSkillsRoot: Path = Skills.projectRoot(cwd, Config.globalDir)
+
   /** Discover global (`~/.atc/skills`) and project (`.atc/skills`) skills dynamically. */
   def loadSkills(): List[Skill] =
-    val projectRoot = Config.projectRoot(cwd)
-      .filterNot(r => Config.samePath(r.resolve(".atc").nn, Config.globalDir))
-      .orElse(Some(cwd))
-    Skills.load(Config.globalDir, projectRoot, SlashCommand.reservedNames)
+    Skills.load(Config.globalDir, Some(projectSkillsRoot), SlashCommand.reservedNames)
 
   /** Listings hide what git ignores unless the config turns that off. */
   private val gitIgnore: GitIgnore = if config.respectGitignore then GitIgnore(cwd, policy) else GitIgnore.Disabled
@@ -121,6 +125,9 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
       gitIgnore,
       () => models.configuration.hiddenEnvironmentVariables,
       () => loadSkills(),
+      () => Some(projectSkillsRoot),
+      Config.globalDir,
+      SlashCommand.reservedNames,
     )
 
   // ── agent ─────────────────────────────────────────────────────────
@@ -400,3 +407,20 @@ object App:
           s"non-interactive run cannot ask for permission ($asked); configure a standing grant or use --approve-all in a trusted setup"
         )
     else request => interactive(request)
+
+  /** Non-interactive gating for project skill creation/updates: fail closed unless
+    * `--approve-all` is explicitly passed in a trusted scripted setup, and never
+    * return a session-wide grant. */
+  private[atc] def skillConfirmer(
+    args: Cli.Args,
+    interactive: SkillWritePreview => Decision,
+  ): SkillWritePreview => Decision =
+    if args.approveAll then _ => Decision.AllowOnce
+    else if args.prompt.isDefined then
+      preview =>
+        val verb = if preview.isUpdate then "updating" else "creating"
+        throw SecurityException(
+          s"non-interactive run cannot approve $verb project skill '/${preview.name}' (${preview.displayDir}); " +
+            "run interactively or use --approve-all in a trusted setup"
+        )
+    else interactive

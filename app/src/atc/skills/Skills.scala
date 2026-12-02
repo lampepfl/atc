@@ -4,6 +4,8 @@ import atc.{Debug, TextFiles}
 import atc.config.Config
 import atc.platform.{OwnerOnlyFiles, PlatformPath}
 
+import java.nio.ByteBuffer
+import java.nio.charset.{CharacterCodingException, CodingErrorAction}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, LinkOption, Path}
 import java.util.Locale
@@ -58,19 +60,40 @@ final case class Skill(
     case None => throw IllegalArgumentException(s"Skill '$name' has no companion files.")
     case Some(skillDir) => Skills.readResource(name, skillDir, source, relativePath)
 
+  /** Convert this discovered skill into the agent-facing [[atc.lib.Skill]] value,
+    * eagerly loading all readable UTF-8 text companion files inside its directory. */
+  def toLibSkill: atc.lib.Skill =
+    val loadedFiles = dir.map(Skills.readTextResources(_, source)).getOrElse(Map.empty)
+    atc.lib.Skill(
+      name = name,
+      description = description,
+      instructions = template,
+      files = loadedFiles,
+      disableModelInvocation = disableModelInvocation,
+    )
+
 object Skill:
   val ArgsPlaceholder = "$ARGUMENTS"
   enum Source:
     case Global, Project
 
 object Skills:
-  private val SkillFileName = "SKILL.md"
-  private val NameRe = "^[a-z0-9][a-z0-9_-]{0,47}$".r
-  private val MaxFileBytes = 32 * 1024
+  private[skills] val SkillFileName = "SKILL.md"
+  private[skills] val NameRe = "^[a-z0-9][a-z0-9_-]{0,47}$".r
+  private[skills] val MaxFileBytes = 32 * 1024
   private val MaxSkills = 100
-  private val MaxDescriptionChars = 72
-  private val MaxResourceDepth = 4
-  private val MaxResourceFiles = 50
+  private[skills] val MaxDescriptionChars = 72
+  private[skills] val MaxResourceDepth = 4
+  private[skills] val MaxResourceFiles = 50
+  private val MaxTotalResourceBytes = 512 * 1024
+
+  /** Resolve the project root used for discovering and writing `.atc/skills`:
+    * prefers the enclosing project config root when distinct from `globalDir`,
+    * falling back to `cwd`. */
+  def projectRoot(cwd: Path, globalDir: Path = Config.globalDir): Path =
+    Config.projectRoot(cwd)
+      .filterNot(r => Config.samePath(r.resolve(".atc").nn, globalDir))
+      .getOrElse(cwd)
 
   private[skills] final case class Frontmatter(
     description: Option[String],
@@ -164,6 +187,72 @@ object Skills:
         Debug.trace(e)
         None
 
+  /** Search model-invocable skills by case-insensitive whitespace-separated keywords
+    * across name, description, instructions, and companion files. Empty/blank queries
+    * return all model-invocable skills sorted by name. */
+  def search(skills: List[Skill], query: String): List[atc.lib.Skill] =
+    val visible = skills.filter(_.modelInvocable)
+    val normalized = query.trim.toLowerCase(Locale.ROOT)
+    if normalized.isEmpty then visible.sortBy(_.name).map(_.toLibSkill)
+    else
+      val terms = normalized.split("\\s+").toList.filter(_.nonEmpty)
+      visible
+        .flatMap: skill =>
+          val lib = skill.toLibSkill
+          val nameLower = lib.name.toLowerCase(Locale.ROOT)
+          val descLower = lib.description.toLowerCase(Locale.ROOT)
+          val bodyLower = lib.instructions.toLowerCase(Locale.ROOT)
+          val filesLower = lib.files.map((p, c) => p.toLowerCase(Locale.ROOT) -> c.toLowerCase(Locale.ROOT))
+          val matchesAll = terms.forall: t =>
+            nameLower.contains(t) || descLower.contains(t) || bodyLower.contains(t) ||
+              filesLower.exists((p, c) => p.contains(t) || c.contains(t))
+          if !matchesAll then None
+          else
+            val rank =
+              if nameLower == normalized then 0
+              else if terms.forall(nameLower.contains) then 1
+              else if terms.forall(t => nameLower.contains(t) || descLower.contains(t)) then 2
+              else 3
+            Some((rank, lib.name, lib))
+        .sortBy((rank, name, _) => (rank, name))
+        .map(_._3)
+
+  /** Load all readable UTF-8 text companion files under `skillDir` (skipping binary,
+    * unreadable, or oversized files) up to [[MaxTotalResourceBytes]]. */
+  private[skills] def readTextResources(skillDir: Path, source: Skill.Source): Map[String, String] =
+    val names = listResources(skillDir, source)
+    if names.isEmpty then Map.empty
+    else
+      val canonicalDir = PlatformPath.canonical(skillDir)
+      val out = mutable.LinkedHashMap[String, String]()
+      var totalBytes = 0
+      names.foreach: rel =>
+        if totalBytes < MaxTotalResourceBytes then
+          try
+            val resolved = canonicalDir.resolve(rel).nn
+            val canonical = PlatformPath.canonical(resolved)
+            val allowed = source == Skill.Source.Global || PlatformPath.within(canonical, canonicalDir)
+            if allowed && Files.isRegularFile(canonical) &&
+              OwnerOnlyFiles.foreignOwner(resolved).isEmpty &&
+              OwnerOnlyFiles.foreignOwner(canonical).isEmpty
+            then
+              val bytes = Using.resource(Files.newInputStream(canonical).nn)(_.readNBytes(MaxFileBytes + 1).nn)
+              if bytes.length <= MaxFileBytes && totalBytes + bytes.length <= MaxTotalResourceBytes then
+                val decoder = UTF_8.newDecoder().nn
+                  .onMalformedInput(CodingErrorAction.REPORT).nn
+                  .onUnmappableCharacter(CodingErrorAction.REPORT).nn
+                val decoded =
+                  try
+                    Some(
+                      TextFiles.stripBom(decoder.decode(ByteBuffer.wrap(bytes)).toString)
+                    ).filter(!_.contains('\u0000'))
+                  catch case _: CharacterCodingException => None
+                decoded.foreach: text =>
+                  out.update(rel, text)
+                  totalBytes += bytes.length
+          catch case NonFatal(e) => Debug.trace(e)
+      out.toMap
+
   private[skills] def listResources(skillDir: Path, source: Skill.Source): List[String] =
     if !Files.isDirectory(skillDir) || OwnerOnlyFiles.foreignOwner(skillDir).nonEmpty then Nil
     else
@@ -240,10 +329,7 @@ object Skills:
         def field(names: String*): Option[String] = header.collectFirst {
           case line if names.exists(n => line.trim.toLowerCase(Locale.ROOT).startsWith(n + ":")) =>
             val colon = line.indexOf(':')
-            val raw = line.substring(colon + 1).trim
-            if raw.length >= 2 && ((raw.head == '"' && raw.last == '"') || (raw.head == '\'' && raw.last == '\''))
-            then raw.drop(1).dropRight(1).trim
-            else raw
+            unquoteYamlScalar(line.substring(colon + 1).trim)
         }
         val description = field("description").map(cleanDescription).filter(_.nonEmpty)
         val disableModel =
@@ -260,6 +346,30 @@ object Skills:
       .getOrElse("skill")
     val cleaned = cleanDescription(candidate)
     if cleaned.nonEmpty then cleaned else "skill"
+
+  private def unquoteYamlScalar(raw: String): String =
+    if raw.length >= 2 && raw.head == '"' && raw.last == '"' then
+      val inner = raw.substring(1, raw.length - 1)
+      val out = StringBuilder(inner.length)
+      var i = 0
+      while i < inner.length do
+        val c = inner.charAt(i)
+        if c == '\\' && i + 1 < inner.length then
+          inner.charAt(i + 1) match
+            case '"' => out.append('"')
+            case '\\' => out.append('\\')
+            case 'n' => out.append('\n')
+            case 'r' => out.append('\r')
+            case 't' => out.append('\t')
+            case other => out.append('\\').append(other)
+          i += 2
+        else
+          out.append(c)
+          i += 1
+      out.toString.trim
+    else if raw.length >= 2 && raw.head == '\'' && raw.last == '\'' then
+      raw.substring(1, raw.length - 1).replace("''", "'").trim
+    else raw
 
   private def cleanDescription(value: String): String =
     val oneLine = value.replaceAll("\\s+", " ").trim

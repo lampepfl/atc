@@ -2,6 +2,7 @@ package atc.ui
 
 import atc.TestEnv
 import atc.perms.{Decision, ExecRequest}
+import atc.skills.{DiffLineKind, SkillDiffLine, SkillFileAction, SkillFilePreview, SkillWritePreview}
 
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream, InputStream}
 import java.nio.charset.StandardCharsets.UTF_8
@@ -104,3 +105,84 @@ class DialogsSuite extends munit.FunSuite:
     assert(raw.contains(Ansi.styled("reason:    ", Ansi.Dim)), raw)
     assert(raw.contains(Ansi.styled("npm *", Ansi.Yellow)), raw)
     assert(raw.contains(Ansi.styled("note:      ", Ansi.Yellow, Ansi.Bold)), raw)
+
+  test("plain skill approval replies never accept session-wide approval"):
+    for answer <- List("y", "YES", " yes ") do
+      assertEquals(Menus.skillReply(Some(answer)), Decision.AllowOnce)
+    for answer <- List(None, Some(""), Some("  "), Some("n"), Some("NO")) do
+      assertEquals(Menus.skillReply(answer), Decision.Deny)
+    for answer <- List("s", "session", "add a rollback step") do
+      assertEquals(Menus.skillReply(Some(answer)), Decision.Revise(answer))
+
+  test("skill approval dialog renders colored diffs, omits AllowSession, and supports Approve/Deny/Revise"):
+    val preview = SkillWritePreview(
+      name = "review",
+      isUpdate = true,
+      displayDir = ".atc/skills/review/",
+      disableModelInvocation = false,
+      reason = "Tighten checklist",
+      files = List(
+        SkillFilePreview(
+          relativePath = "SKILL.md",
+          action = SkillFileAction.Update,
+          addedLines = 1,
+          removedLines = 1,
+          lines = List(
+            SkillDiffLine(DiffLineKind.Hunk, "@@ -4,3 +4,3 @@"),
+            SkillDiffLine(DiffLineKind.Context, "Step 1: check types"),
+            SkillDiffLine(DiffLineKind.Removed, "Step 2: skip tests"),
+            SkillDiffLine(DiffLineKind.Added, "Step 2: run tests\u001b[31m"),
+          ),
+        ),
+        SkillFilePreview(
+          relativePath = "references/old.md",
+          action = SkillFileAction.Delete,
+          addedLines = 0,
+          removedLines = 1,
+          lines = List(SkillDiffLine(DiffLineKind.Removed, "obsolete note")),
+        ),
+      ),
+      notes = List("a global skill /review in ~/.atc/skills currently takes precedence"),
+    )
+    // Press '1' to approve -> AllowOnce.
+    val (approveDialog, out) = dialogsReading(paced(500L -> "1"), width = 100, plain = false)
+    assertEquals(approveDialog.confirmSkill(preview), Decision.AllowOnce)
+    val raw = out.toString(UTF_8)
+    val plainText = written(out)
+    assert(plainText.contains("Update project skill: /review"), plainText)
+    assert(!plainText.contains(Menus.AllowSession), plainText)
+    assert(raw.contains(Ansi.styled("- Step 2: skip tests", Ansi.Red)), raw)
+    assert(raw.contains(Ansi.styled("+ Step 2: run tests\\u001b[31m", Ansi.Green)), raw)
+    assert(raw.contains(Ansi.styled("── references/old.md (deleted, -1)", Ansi.Red, Ansi.Bold)), raw)
+    assert(raw.contains(Ansi.styled("- obsolete note", Ansi.Red)), raw)
+    assert(raw.contains(Ansi.styled("note:       ", Ansi.Yellow, Ansi.Bold)), raw)
+
+    // Press '2' to deny -> Deny.
+    val (denyDialog, _) = dialogsReading(paced(500L -> "2"), width = 100, plain = false)
+    assertEquals(denyDialog.confirmSkill(preview), Decision.Deny)
+
+    // Press '3' then type revision instructions -> Revise.
+    val (reviseDialog, _) = dialogsReading(paced(500L -> "3", 200L -> "keep it shorter\r"), width = 100, plain = false)
+    assertEquals(reviseDialog.confirmSkill(preview), Decision.Revise("keep it shorter"))
+
+  test("skill approval dialog too tall for the window warns and opens cursor on Deny"):
+    val tallPreview = SkillWritePreview(
+      name = "big",
+      isUpdate = false,
+      displayDir = ".atc/skills/big/",
+      disableModelInvocation = false,
+      reason = "",
+      files = List(
+        SkillFilePreview(
+          relativePath = "SKILL.md",
+          action = SkillFileAction.Create,
+          addedLines = 40,
+          removedLines = 0,
+          lines = (1 to 40).map(i => SkillDiffLine(DiffLineKind.Added, s"Instruction line $i")).toList,
+        )
+      ),
+      notes = Nil,
+    )
+    val (d, out) = dialogsReading(paced(500L -> "\r"), width = 80, plain = false)
+    assertEquals(d.confirmSkill(tallPreview), Decision.Deny)
+    assert(written(out).contains("the first are above this window"), written(out))
