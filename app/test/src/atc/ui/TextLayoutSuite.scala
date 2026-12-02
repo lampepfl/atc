@@ -35,3 +35,21 @@ class TextLayoutSuite extends munit.FunSuite:
       assert(lines.forall(_.startsWith("  ")))
       assert(lines.mkString(" ").contains("/long-command [argument]"))
     assert(TextLayout.fields(rows, 40)(1).startsWith("    Read"))
+
+  test("wrapping carries active ANSI styling across embedded newlines"):
+    val input = Ansi.styled("line one\nline two", Ansi.Cyan)
+    val lines = TextLayout.wrap(input, 40)
+    assertEquals(lines.map(plain), List("line one", "line two"))
+    assert(lines.forall(_.contains("\u001b[36m")), lines.toString)
+
+  test("hanging layout aligns wrapped values beneath their field prefix"):
+    val summary =
+      "Commands: git status, git diff, git log, cargo test, mill app.test\n" +
+        "  classified patterns: **/.env, **/*.pem, **/*.key, **/*.p12, **/.aws/**"
+    val lines = TextLayout.hanging(summary, 46)
+    assert(lines.forall(l => Screen.displayWidth(l) < 46), lines)
+    assert(lines.head.startsWith("Commands: "))
+    assert(lines(1).startsWith(" " * "Commands: ".length), lines)
+    val classifiedIdx = lines.indexWhere(_.startsWith("  classified patterns:"))
+    assert(classifiedIdx >= 0, lines)
+    assert(lines(classifiedIdx + 1).startsWith("    "), lines)

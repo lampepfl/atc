@@ -16,6 +16,9 @@ trait AgentUI:
   def toolEnd(result: ExecutionResult, millis: Long): Unit
   def status(text: String): Unit
   def warn(text: String): Unit
+  /** Routine informational notice (e.g. healthy automatic compaction). Defaults to [[warn]]
+    * for minimal/recording implementations while interactive UIs render it without a warning icon. */
+  def info(text: String): Unit = warn(text)
   /** Notify that queued mid-turn steering input entered the conversation at a tool boundary. */
   def inputAccepted(text: String): Unit = ()
   /** Notify that a background monitor message was appended to the conversation. */

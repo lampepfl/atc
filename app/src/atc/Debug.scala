@@ -33,7 +33,9 @@ object Debug:
         text.fold(problem)(path => s"$path: $problem")
       case _ => text.getOrElse(Option(error.getClass.getSimpleName).getOrElse("Throwable"))
 
-  val enabled: Boolean = ProcessEnvironment.contains("ATC_DEBUG")
+  private val DisabledValues = Set("", "0", "false", "no", "off")
+  val enabled: Boolean =
+    ProcessEnvironment.get("ATC_DEBUG").exists(v => !DisabledValues.contains(v.trim.toLowerCase(java.util.Locale.ROOT)))
   /** The process's own stderr: the REPL redirects `System.err` while it evaluates, and
     * a line logged then from another thread would land in its output, where a setup
     * round interprets "error" as a compilation failure. */

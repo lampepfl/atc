@@ -64,6 +64,7 @@ final class OpenAIChatModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
     history.foreach:
       case Msg.User(text) => b.addUserMessage(text)
       case Msg.Continuation(text) => b.addUserMessage(text)
+      case Msg.Monitor(text) => b.addUserMessage(text)
       case Msg.Assistant(text, calls, native) =>
         replay[ChatCompletionAssistantMessageParam](native) match
           case Some(turn) => b.addMessage(turn)

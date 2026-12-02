@@ -1,6 +1,6 @@
 package atc.llm
 
-import atc.{Debug, TextFiles}
+import atc.{Debug, TextFiles, Threads}
 import atc.config.Config
 import atc.platform.{OwnerOnlyFiles, PlatformPath}
 
@@ -13,8 +13,15 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path, StandardOpenOption}
 import java.security.{MessageDigest, SecureRandom}
 import java.time.Duration
-import java.util.Base64
-import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, ExecutionException, TimeUnit, TimeoutException}
+import java.util.{Base64, Locale}
+import java.util.concurrent.{
+  CompletableFuture,
+  ConcurrentHashMap,
+  ExecutionException,
+  Executors,
+  TimeUnit,
+  TimeoutException
+}
 import scala.util.Using
 import scala.util.control.NonFatal
 
@@ -137,13 +144,25 @@ final class ChatGPTAuth(file: Path, issuer: String = ChatGPTAuth.Issuer, ports: 
     state: String,
   ) extends AutoCloseable:
     private val done = CompletableFuture[SignIn]()
+    private val expectedState = state.getBytes(UTF_8)
+    private val port = server.getAddress.nn.getPort
+    private val allowedHosts = Set(s"localhost:$port", s"127.0.0.1:$port", s"[::1]:$port")
+    private val executor = Executors.newFixedThreadPool(2, Threads.daemon("atc-oauth")(_)).nn
     @volatile private var received = false
 
+    server.setExecutor(executor)
     server.createContext("/auth/callback", respond(_))
     server.start()
 
     /** Whether the browser reached the callback (the code exchange may still run). */
     def callbackReceived: Boolean = received
+
+    /** Whether the sign-in has completed (successfully or with a terminal error). */
+    def isDone: Boolean = done.isDone
+
+    /** Defensive completion handle that finishes when this sign-in finishes, without allowing
+      * callers to mutate the underlying future. */
+    def completion: CompletableFuture[SignIn] = done.copy().nn
 
     /** The tokens, once the sign-in is complete; waits up to `timeout`. */
     def await(timeout: Duration): Option[Either[String, SignIn]] =
@@ -160,24 +179,42 @@ final class ChatGPTAuth(file: Path, issuer: String = ChatGPTAuth.Issuer, ports: 
         case i => trimmed.substring(i + 1)
       accept(parameters(query))
 
-    def close(): Unit = server.stop(0)
+    def close(): Unit =
+      try server.stop(0)
+      finally
+        executor.shutdownNow()
+        ()
 
     private def respond(call: HttpExchange): Unit =
       try
-        val rawQuery = Option(call.getRequestURI).flatMap(u => Option(u.getRawQuery)).getOrElse("")
-        val (status, page) = accept(parameters(rawQuery)) match
-          case Right(_) => 200 -> htmlPage("Signed in to ChatGPT", "You can close this tab and return to atc.")
-          case Left(why) => 400 -> htmlPage("Sign-in failed", why)
+        val headers = call.getResponseHeaders.nn
+        headers.add("Cache-Control", "no-store")
+        headers.add("Pragma", "no-cache")
+        headers.add("Referrer-Policy", "no-referrer")
+        headers.add("X-Frame-Options", "DENY")
+        headers.add("Content-Security-Policy", "default-src 'none'")
+        val method = Option(call.getRequestMethod).getOrElse("")
+        val path = Option(call.getRequestURI).flatMap(u => Option(u.getPath)).getOrElse("")
+        val host = Option(call.getRequestHeaders.nn.getFirst("Host")).map(_.trim.toLowerCase(Locale.ROOT)).getOrElse("")
+        val (status, page) =
+          if method != "GET" then 405 -> htmlPage("Method not allowed", "Only GET requests are accepted.")
+          else if path != "/auth/callback" then 404 -> htmlPage("Not found", "Invalid callback path.")
+          else if !allowedHosts.contains(host) then 403 -> htmlPage("Forbidden", "Invalid Host header.")
+          else
+            val rawQuery = Option(call.getRequestURI).flatMap(u => Option(u.getRawQuery)).getOrElse("")
+            accept(parameters(rawQuery)) match
+              case Right(_) => 200 -> htmlPage("Signed in to ChatGPT", "You can close this tab and return to atc.")
+              case Left(why) => 400 -> htmlPage("Sign-in failed", why)
         val bytes = page.getBytes(UTF_8)
-        call.getResponseHeaders.nn.add("Content-Type", "text/html; charset=utf-8")
+        headers.add("Content-Type", "text/html; charset=utf-8")
         call.sendResponseHeaders(status, bytes.length.toLong)
         call.getResponseBody.nn.write(bytes)
       finally call.close()
 
     private def accept(params: Map[String, String]): Either[String, SignIn] = synchronized:
-      if done.isDone then await(Duration.ZERO).get
-      else if !params.get("state").contains(state) then
-        Left("The sign-in does not belong to this attempt (state mismatch)")
+      val validState = params.get("state").exists(s => MessageDigest.isEqual(s.getBytes(UTF_8), expectedState))
+      if !validState then Left("The sign-in does not belong to this attempt (state mismatch)")
+      else if done.isDone then await(Duration.ZERO).get
       else
         received = true
         val outcome = params.get("error") match

@@ -42,11 +42,16 @@ enum Msg:
     * hit its output limit. Kept distinct from real user input for prediction,
     * context-cut boundaries and transcript accounting. */
   case Continuation(text: String)
+  /** Background monitor message delivered as a user-role turn. Kept distinct
+    * from [[User]] so untrusted monitor data never fuses with user steering,
+    * feeds next-input prediction as `User:`, or forms a user-exchange boundary. */
+  case Monitor(text: String)
 
-  /** The text of a user-role message (`User` or `Continuation`), or `None` for assistant and tool messages. */
+  /** The text of a user-role message (`User`, `Continuation`, or `Monitor`), or `None` for assistant/tool messages. */
   def userText: Option[String] = this match
     case Msg.User(text) => Some(text)
     case Msg.Continuation(text) => Some(text)
+    case Msg.Monitor(text) => Some(text)
     case _ => None
 
 final case class TokenUsage(input: Long = 0, output: Long = 0, cacheRead: Long = 0):
@@ -95,7 +100,11 @@ final case class Completion(
   usage: TokenUsage,
   stopReason: String,
   stop: CompletionStop,
-)
+  /** Single-request context input tokens for calibration when `usage.input` aggregates multiple
+    * internal rounds (such as multi-search or multi-tool CLI turns). `None` uses `usage.input`. */
+  contextInput: Option[Long] = None,
+):
+  def calibrationInput: Long = contextInput.getOrElse(usage.input)
 
 type SystemPrompt = String
 

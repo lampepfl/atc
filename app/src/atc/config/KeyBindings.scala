@@ -59,6 +59,19 @@ object KeyBindings:
     case EnvRef(name) => Some(name.nn)
     case _ => None
 
+  /** Known provider API key and SDK default credential environment variables stripped from
+    * child processes and third-party CLI transports regardless of which providers are configured. */
+  val KnownSecretVariables: Set[String] =
+    ProviderPreset.all.flatMap(_.keyVariable).toSet ++ Set(
+      "ANTHROPIC_API_KEY",
+      "ANTHROPIC_AUTH_TOKEN",
+      "OPENAI_API_KEY",
+      "AZURE_OPENAI_KEY",
+      "OPENAI_ADMIN_KEY",
+      "OPENAI_WEBHOOK_SECRET",
+      "OPENAI_CUSTOM_HEADERS",
+    )
+
   /** The environment variables a provider's credentials may come from: the `${VAR}`s of
     * its key and headers, its `keyEnv`, and, for the default endpoint, the secrets its SDK
     * reads from the environment. The adapters let the SDK read them whenever no key resolves

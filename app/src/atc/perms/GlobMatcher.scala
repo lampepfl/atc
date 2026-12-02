@@ -53,10 +53,10 @@ object GlobMatcher:
     * `ls -la` and `"git status"` permits `git status --short`, while `"git diff*"` also permits
     * `git difftool`. */
   def matchesCommand(commandLine: String, pattern: String): Boolean =
-    matchesWhole(
-      normalizeCommand(commandLine.trim, isPattern = false),
-      normalizeCommand(pattern.trim, isPattern = true)
-    )
+    val normPattern = normalizeCommand(pattern.trim, isPattern = true)
+    matchesWhole(normalizeCommand(commandLine.trim, isPattern = false), normPattern) ||
+    (Platform.isWindows &&
+      matchesWhole(normalizeCommand(commandLine.trim, isPattern = false, stripSuffix = false), normPattern))
 
   /** [[matchesCommand]] for an allow pattern. A line and a pattern that both begin with
     * `NAME=value` match in two parts: the assignment against the pattern's assignment, then the
@@ -65,10 +65,10 @@ object GlobMatcher:
     * `PATH="x npm y" make`. Deny patterns keep matching the whole line, so one whose `*` spans the
     * value and the command (`FOO=*curl*`) still refuses `FOO=1 curl x`. */
   def permitsCommand(commandLine: String, pattern: String): Boolean =
-    permitsNormalized(
-      normalizeCommand(commandLine.trim, isPattern = false),
-      normalizeCommand(pattern.trim, isPattern = true),
-    )
+    val normPattern = normalizeCommand(pattern.trim, isPattern = true)
+    permitsNormalized(normalizeCommand(commandLine.trim, isPattern = false), normPattern) ||
+    (Platform.isWindows &&
+      permitsNormalized(normalizeCommand(commandLine.trim, isPattern = false, stripSuffix = false), normPattern))
 
   private def permitsNormalized(command: String, p: String): Boolean =
     (assignmentEnd(command, allowWildcardName = true), assignmentEnd(p, allowWildcardName = true)) match
@@ -120,7 +120,7 @@ object GlobMatcher:
     * `\` separates like `/` and the standard executable and script suffixes are details, so a
     * deny on `git push*` cannot be bypassed as `GIT.EXE push`. Explicit paths stay explicit and
     * must still be granted as such. The case of the program word is [[programWord]]'s matter. */
-  private def normalizeCommand(value: String, isPattern: Boolean): String =
+  private def normalizeCommand(value: String, isPattern: Boolean, stripSuffix: Boolean = true): String =
     if !Platform.isWindows then value
     else
       assignmentEnd(value, allowWildcardName = isPattern) match
@@ -131,8 +131,8 @@ object GlobMatcher:
           val assignment = value.substring(0, equals).toUpperCase(Locale.ROOT) + value.substring(equals, end)
           val restStart = skipSpaces(value, end)
           if restStart >= value.length then assignment
-          else assignment + " " + normalizeCommand(value.substring(restStart), isPattern)
-        case None => normalizeProgram(value)
+          else assignment + " " + normalizeCommand(value.substring(restStart), isPattern, stripSuffix)
+        case None => normalizeProgram(value, stripSuffix)
 
   /** Whether a command line or pattern begins with a `NAME=` word: how a variable a command
     * runs with is matched. */
@@ -147,6 +147,16 @@ object GlobMatcher:
     val trimmed = value.trim
     assignmentEnd(trimmed, allowWildcardName = true).map(_ => trimmed.substring(0, trimmed.indexOf('=')))
 
+  /** Strip any leading `NAME=value ` assignments from a command pattern, returning the command part. */
+  private[atc] def stripLeadingAssignments(value: String): String =
+    var current = value.trim
+    var next = assignmentEnd(current, allowWildcardName = true)
+    while next.isDefined do
+      val restStart = skipSpaces(current, next.get)
+      current = if restStart >= current.length then "" else current.substring(restStart)
+      next = assignmentEnd(current, allowWildcardName = true)
+    current
+
   /** Where a leading `NAME=value` word ends (at the space after it, or the end): the
     * value as `CommandLine.assignment` renders it, plain or in `"..."` with `\` escapes.
     * A program word never has that shape; the command parser refuses it. */
@@ -156,11 +166,11 @@ object GlobMatcher:
     if equals <= 0 || !nameRe.matches(value.substring(0, equals)) then None
     else Some(wordEnd(value, equals + 1))
 
-  private def normalizeProgram(value: String): String =
+  private def normalizeProgram(value: String, stripSuffix: Boolean): String =
     val boundary = wordEnd(value, 0)
     val command = value.substring(0, boundary).replace('\\', '/')
     val suffix = value.substring(boundary)
-    val plainName = !command.exists(c => c == '/' || c == '*' || c == '?')
+    val plainName = stripSuffix && !command.exists(c => c == '/' || c == '*' || c == '?')
     val executableSuffix =
       if !plainName then None
       else
@@ -171,16 +181,16 @@ object GlobMatcher:
 
   /** Normalize a concrete host or host pattern without resolving DNS names. Exact numeric literals
     * are canonicalized (including octal/hex IPv4 spellings and IPv6 zone IDs); globs keep their
-    * shape. Both policy patterns and request hosts pass through this, so an exact `::1` rule also
-    * covers `[0:0:0:0:0:0:0:1]` and `[::1%lo0]`. */
+    * shape with surrounding brackets stripped. Both policy patterns and request hosts pass through
+    * this, so an exact `::1` rule also covers `[0:0:0:0:0:0:0:1]` and `[::1%lo0]`. */
   def normalizeHost(value: String): String =
     val normalized = value.trim.stripSuffix(".").toLowerCase(Locale.ROOT)
-    if normalized.contains('*') then normalized
+    val (bare, bracketed) =
+      if normalized.startsWith("[") && normalized.endsWith("]") then
+        (normalized.substring(1, normalized.length - 1), true)
+      else (normalized, false)
+    if bare.contains('*') then bare
     else
-      val (bare, bracketed) =
-        if normalized.startsWith("[") && normalized.endsWith("]") then
-          (normalized.substring(1, normalized.length - 1), true)
-        else (normalized, false)
       val ipv6Candidate = bare.indexOf('%') match
         case -1 => bare
         case zone => bare.substring(0, zone)
@@ -235,6 +245,37 @@ object GlobMatcher:
       part.toLongOption.filter(_ <= 0xffffffffL)
     else None
 
-  /** Host matching: normalized plain glob on the host name (case-insensitive). */
+  /** RFC 5952 compressed form of an uncompressed 8-group IPv6 literal (`fe80:0:0:0:0:0:0:1` -> `fe80::1`). */
+  private def compressIpv6(expanded: String): String =
+    val groups = expanded.split(":", -1)
+    if groups.length != 8 then expanded
+    else
+      var bestStart = -1
+      var bestLen = 1
+      var i = 0
+      while i < 8 do
+        if groups(i) == "0" then
+          var j = i
+          while j < 8 && groups(j) == "0" do j += 1
+          if j - i > bestLen then
+            bestStart = i
+            bestLen = j - i
+          i = j
+        else i += 1
+      if bestStart < 0 then expanded
+      else
+        val left = groups.slice(0, bestStart).mkString(":")
+        val right = groups.slice(bestStart + bestLen, 8).mkString(":")
+        s"$left::$right"
+
+  /** Host matching: normalized plain glob on the host name (case-insensitive), matching both
+    * expanded and RFC 5952 compressed IPv6 spellings (and IPv4-mapped IPv6 forms) against wildcards. */
   def matchesHost(host: String, pattern: String): Boolean =
-    matches(normalizeHost(host), normalizeHost(pattern))
+    val normHost = normalizeHost(host)
+    val normPattern = normalizeHost(pattern)
+    if matches(normHost, normPattern) then true
+    else if !normPattern.contains('*') then false
+    else if normHost.contains(':') then matches(compressIpv6(normHost), normPattern)
+    else if (host.contains(':') || normPattern.contains(':')) && literalIpAddress(normHost).isDefined then
+      matches(s"::ffff:$normHost", normPattern) || matches(s"0:0:0:0:0:ffff:$normHost", normPattern)
+    else false

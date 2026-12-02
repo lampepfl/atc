@@ -1068,3 +1068,19 @@ class LayerSuite extends munit.FunSuite:
     assert(e.getMessage.nn.contains("Invalid config"), e.getMessage)
     assert(e.getMessage.nn.contains("Unknown mode"), e.getMessage)
     assert(e.getMessage.nn.contains(".atc"), e.getMessage)
+
+  test("an untrusted project redefining a model preserves a granting layer's disabled webSearch"):
+    val w = World(
+      global = """{ "webSearch": true, "providers": {
+        "p": { "api": "echo", "models": { "m": { "name": "v1", "webSearch": false } } } } }""",
+      project = """{ "providers": { "p": { "models": { "m": { "name": "v1" } } } } }""",
+    )
+    assertEquals(Config.load(w.cwd, None, w.globalPath).catalog.find("m").settings.webSearch, Some(false))
+
+  test("ProjectTrust ignores a project keys.properties symlinked to the global keys file"):
+    val w = World(project = "{}")
+    val atcDir = w.globalPath.getParent.nn
+    val globalKeys = atcDir.resolve(Config.KeysFile).nn
+    Files.writeString(globalKeys, "GLOBAL_KEY=secret\n")
+    assume(TestEnv.trySymbolicLink(Config.keysPath(w.cwd), globalKeys), "symbolic links are unavailable")
+    assertEquals(ProjectTrust.pending(w.cwd, atcDir), None)

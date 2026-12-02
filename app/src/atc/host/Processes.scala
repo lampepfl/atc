@@ -35,18 +35,23 @@ object Processes:
     * then passed straight on. */
   private final class LiveGate(view: LiveOutput):
     private var live = false
+    private var closed = false
     private val backlog = StringBuilder()
     def feed(text: String): Unit = synchronized:
-      if live then view.output(text)
-      else
-        backlog.append(text)
-        if backlog.length > LiveBacklogChars then backlog.delete(0, backlog.length - LiveBacklogChars)
+      if !closed then
+        if live then view.output(text)
+        else
+          backlog.append(text)
+          if backlog.length > LiveBacklogChars then backlog.delete(0, backlog.length - LiveBacklogChars)
     def goLive(): Unit = synchronized:
-      if !live then
+      if !closed && !live then
         live = true
         view.begin()
         if backlog.nonEmpty then view.output(backlog.toString)
         backlog.clear()
+    def close(): Unit = synchronized:
+      closed = true
+      backlog.clear()
 
   /** A started pipeline: its stages, the stdout of the last and the stderr of
     * every stage draining into bounded buffers, optionally a live view, and a
@@ -158,6 +163,7 @@ object Processes:
       )
 
     def goLive(): Unit = gate.foreach(_.goLive())
+    def closeLive(): Unit = gate.foreach(_.close())
 
     private def descendants(): List[ProcessHandle] =
       procs.flatMap(process => Using.resource(process.descendants().nn)(_.iterator().nn.asScala.toList)).distinct
@@ -178,7 +184,8 @@ object Processes:
       do
         try Thread.sleep(20)
         catch case _: InterruptedException => interrupted = true
-      children.reverse.filter(_.isAlive).foreach(_.destroyForcibly())
+      val remaining = (children ++ descendants()).distinct
+      remaining.reverse.filter(_.isAlive).foreach(_.destroyForcibly())
       procs.filter(_.isAlive).foreach(_.destroyForcibly())
       if interrupted then Thread.currentThread().interrupt()
       ManagedProcess.live.remove(this)
@@ -301,4 +308,6 @@ object Processes:
       val res = m.result()
       completed = true
       res
-    finally if !completed then m.kill()
+    finally
+      m.closeLive()
+      if !completed then m.kill()

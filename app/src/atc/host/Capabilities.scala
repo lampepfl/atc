@@ -163,12 +163,17 @@ final class FileEntryImpl(fs: FileSystemImpl, at: Path) extends FileEntry:
           index += 1
           consumed += 1
 
-      if continue && lineChars > 0 then emit()
+      if continue && !truncated && lineChars > 0 then emit()
       truncated
 
   /** Open this file for streaming reads; checked like `read`. The caller must
     * close the returned stream. */
   private[host] def openRead(): InputStream = Files.newInputStream(readable("read", "readClassified()")).nn
+
+  /** Verify write access (and non-classified status) before read-modify-write edits. */
+  private[host] def requireWritable(operation: String): Unit =
+    host.requireWritable(scope, canonicalPath, operation, "readClassified() and writeClassified()")
+    ()
 
   /** Stream `in` into this file; checked like `writeBytes`. When source and
     * target are two names for the same inode, all permission checks still run

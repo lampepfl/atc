@@ -81,7 +81,7 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
   @volatile var completions: List[String] => List[String] = _ => Nil
   private val commandCompleter: Completer = (_, line, candidates) =>
     val words = line.words.asScala.toList
-    if words.headOption.exists(_.startsWith("/")) then
+    if mainPrompt && words.headOption.exists(_.startsWith("/")) then
       completions(words.take(line.wordIndex + 1)).foreach(c => candidates.add(Candidate(Ansi.sanitize(c))))
 
   /** `readBlock` is reading: Enter continues until an empty line. */
@@ -213,7 +213,7 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
 
     /** Backspace after a placeholder removes all of it: a part would stand for nothing. */
     override protected def backwardDeleteChar(): Boolean =
-      pasted.endingAt(buf.toString, buf.cursor) match
+      pasted.endingWith(buf.substring(0, buf.cursor).nn) match
         case Some(placeholder) => buf.backspace(placeholder.length); true
         case None => super.backwardDeleteChar()
 
@@ -302,11 +302,12 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
     // arrive), and a Shift+Enter / Alt+Enter the terminal reports as such
     // inserts one directly. Bound in every mode: piped input uses it too.
     if keyMap != null then
-      val newline: Widget = () => { reader.getBuffer.write("\n"); true }
+      val newline: Widget = () =>
+        if !secretMode then reader.getBuffer.write("\n")
+        true
       val enter: Widget = () =>
         val buf = reader.getBuffer
-        if !secretMode && buf.length > 0 && buf.atChar(buf.length - 1) == '\\' then
-          buf.cursor(buf.length)
+        if !secretMode && buf.cursor > 0 && buf.cursor == buf.length && buf.atChar(buf.length - 1) == '\\' then
           buf.backspace()
           buf.write("\n")
           // VS Code's Shift+Enter (as Claude Code's terminal setup binds it)
@@ -344,6 +345,7 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
         reader.getWidgets.put(
           LineReader.CLEAR_SCREEN,
           (() =>
+            screen.resized()
             terminal.writer().write(screen.beforeClear)
             clear.apply()
           ): Widget,
@@ -395,9 +397,15 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
       alerts.reportFocus(false)
 
   private def withoutHistory[T](body: => T): T =
+    // JLine's DISABLE_HISTORY only suppresses History.add(); Up/Down/Ctrl-R still browse the
+    // attached history unless we swap in an empty throwaway history for the duration of the read.
+    val saved = reader.getHistory
+    reader.setHistory(DefaultHistory())
     reader.setVariable(LineReader.DISABLE_HISTORY, true)
     try body
-    finally reader.setVariable(LineReader.DISABLE_HISTORY, false)
+    finally
+      reader.setVariable(LineReader.DISABLE_HISTORY, false)
+      reader.setHistory(saved)
 
   /** Run `body` under the reader's lock while it reads, where JLine's own redisplay cannot
     * interleave with it; false, without running it, when it is not reading. */
@@ -419,7 +427,7 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
   def expandPastes(line: String): String = pasted.expand(line)
 
   /** Write `line` above the prompt while it reads, keeping the user's input; false when it is not reading. */
-  def printAbove(line: String): Boolean = reader.isReading && { reader.printAbove(line); true }
+  def printAbove(line: String): Boolean = whileReading(reader.printAbove(line))
 
   /** Redraw the prompt (new ghost text), under the reader's lock and only while it is reading. */
   def redisplay(): Unit =

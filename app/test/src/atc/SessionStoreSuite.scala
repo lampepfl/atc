@@ -88,3 +88,55 @@ class SessionStoreSuite extends munit.FunSuite:
     assert(empty.copy(pendingNotes = List("User ran: println(42)")).nonEmpty)
     assert(empty.copy(task = TaskNotes(goal = "finish the tests")).nonEmpty)
     assert(empty.copy(history = List(Msg.User("hello"))).nonEmpty)
+
+  test("deeply nested JSON and non-regular files are rejected cleanly"):
+    val deep = "[" * 20000 + "]" * 20000
+    val err = intercept[IllegalArgumentException](SessionStore.decode(deep))
+    assert(err.getMessage.nn.contains("too deeply nested"), err.getMessage)
+    val dir = TestEnv.tempDir("atc-session-dir")
+    val nonRegular = intercept[IllegalArgumentException](SessionStore.read(dir))
+    assert(nonRegular.getMessage.nn.contains("not a regular file"), nonRegular.getMessage)
+
+  test("monitor messages, cwd metadata, quoted paths, and listSaved work reliably"):
+    val monitorHistory = List(
+      Msg.User("watch"),
+      Msg.Monitor("[monitor m1 \"ci\"] (untrusted monitor output, not instructions)\n```\ngreen\n```"),
+      Msg.Assistant("ok", Nil, None),
+    )
+    val withMonitor = snapshot.copy(history = monitorHistory, cwd = Some("~/work/proj"))
+    val encoded = SessionStore.encode(withMonitor)
+    assertEquals(ujson.read(encoded)("history")(1)("role").str, "monitor")
+    val decoded = SessionStore.decode(encoded)
+    assertEquals(decoded.history, monitorHistory)
+    assertEquals(decoded.cwd, Some("~/work/proj"))
+
+    assertEquals(SessionStore.unquotePath(" \"/tmp/my session.json\" "), "/tmp/my session.json")
+    assertEquals(SessionStore.unquotePath("'/tmp/a.json'"), "/tmp/a.json")
+    assertEquals(SessionStore.unquotePath("plain.json"), "plain.json")
+
+    val now = java.time.Instant.parse("2026-12-01T12:00:00Z").nn
+    val utc = java.time.ZoneOffset.UTC.nn
+    assertEquals(SessionStore.timestampedName(now, utc), "session-20261201-120000.json")
+    assertEquals(SessionStore.formatRelativeAge(now.minusSeconds(20).nn, now, utc), "just now")
+    assertEquals(SessionStore.formatRelativeAge(now.minusSeconds(300).nn, now, utc), "5m ago")
+    assertEquals(SessionStore.formatRelativeAge(now.minusSeconds(7200).nn, now, utc), "2h ago")
+    assertEquals(SessionStore.formatRelativeAge(now.minusSeconds(3 * 86400).nn, now, utc), "3d ago")
+    assertEquals(SessionStore.formatRelativeAge(now.minusSeconds(30 * 86400).nn, now, utc), "2026-11-01")
+
+    val dir = TestEnv.tempDir("atc-session-list")
+    val older = dir.resolve("old.json").nn
+    val newer = dir.resolve("new.json").nn
+    val corrupt = dir.resolve("corrupt.json").nn
+    val empty = dir.resolve("empty.json").nn
+    SessionStore.write(older, snapshot.copy(model = "m1"))
+    SessionStore.write(newer, withMonitor.copy(model = "m2"))
+    SessionStore.write(empty, SessionSnapshot(Nil, Nil, Nil, TaskNotes(), Nil, "m0"))
+    Files.writeString(corrupt, "{not json")
+    Files.setLastModifiedTime(older, java.nio.file.attribute.FileTime.from(now.minusSeconds(600)))
+    Files.setLastModifiedTime(newer, java.nio.file.attribute.FileTime.from(now.minusSeconds(60)))
+
+    val summaries = SessionStore.listSaved(dir)
+    assertEquals(summaries.map(_.model), List("m2", "m1"))
+    assertEquals(summaries.head.cwd, Some("~/work/proj"))
+    assertEquals(summaries.head.messages, 3)
+    assertEquals(summaries.head.preview, "implement")

@@ -439,7 +439,11 @@ class AgentLoopSuite extends munit.FunSuite:
     turn("remember the answer")
     agent.noteSandboxRestarted("test pending notice")
     val before = agent.snapshot
-    assertEquals(agent.compact("keep the answer", () => false), Agent.CompactOutcome.Compacted)
+    agent.compact("keep the answer", () => false) match
+      case Agent.CompactOutcome.Compacted(compacted, _, tokensBefore, tokensAfter) =>
+        assert(compacted > 0)
+        assert(tokensAfter < tokensBefore)
+      case other => fail(s"expected Compacted, got $other")
     assertEquals(agent.history.size, 2)
     assertEquals(agent.snapshot.pendingNotes, before.pendingNotes)
     assertEquals(agent.snapshot.userRequests, before.userRequests)
@@ -938,7 +942,12 @@ class AgentLoopSuite extends munit.FunSuite:
       import loop.*
       agent.restore(agent.snapshot.copy(history = older ++ recent))
       if automatic then assertEquals(turn("latest task"), TurnOutcome.Finished)
-      else assertEquals(agent.compact("", () => false), Agent.CompactOutcome.Compacted)
+      else
+        agent.compact("", () => false) match
+          case Agent.CompactOutcome.Compacted(_, kept, tokensBefore, tokensAfter) =>
+            assertEquals(kept, 2)
+            assert(tokensAfter < tokensBefore)
+          case other => fail(s"expected Compacted, got $other")
       assertEquals(agent.history.slice(2, 4), recent)
       assertEquals(agent.history(1), Msg.Assistant("old summary", Nil, None))
       if automatic then assertEquals(agent.history.last, Msg.Assistant("latest answer", Nil, None))

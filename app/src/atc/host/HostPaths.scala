@@ -20,6 +20,9 @@ private[host] trait HostPaths:
     * policy evaluation, including symlinks and dangling write targets. */
   private[atc] def canonical(path: String): Path = PlatformPath.canonical(absolute(path))
 
+  /** Resolve `path` relative to `base` (such as a command's `workingDir`) and canonicalize it. */
+  private[host] def canonicalFrom(base: Path, path: String): Path = PlatformPath.canonical(absolute(path, base))
+
   /** The path a `FileEntry` names: canonical, except that a final link stays itself under its
     * canonical parent, so that `delete` removes the link and not its target. */
   private[host] def entryPath(path: String): Path =
@@ -30,7 +33,7 @@ private[host] trait HostPaths:
       PlatformPath.canonical(parent).resolve(name).nn
     else PlatformPath.canonical(lexical)
 
-  private def absolute(path: String): Path =
+  private def absolute(path: String, base: Path = cwd): Path =
     val raw = PlatformPath.parse(path)
     // Canonicalizing a UNC path contacts its server (DNS, SMB) before any permission check,
     // so even a read-only file system inside `Classified.map` could reach the network.
@@ -38,7 +41,7 @@ private[host] trait HostPaths:
       throw IllegalArgumentException(
         s"UNC path ${ScalaSource.stringLiteral(path)} is not supported outside the working directory's share"
       )
-    if raw.isAbsolute then raw else cwd.resolve(raw).nn
+    if raw.isAbsolute then raw else base.resolve(raw).nn
 
   /** `operation` carries its own preposition, so that it reads as a phrase in
     * front of the path (`read '/x'`, `running a command in '/x'`). */

@@ -173,13 +173,13 @@ private[host] trait HostProcesses:
     requireReadable(scopeOf(fs), dir, "running a command in", "a working directory outside it")
     dir
 
-  private def inputRedirect(path: String, fs: FileSystem): Path =
-    val input = canonical(path)
+  private def inputRedirect(path: String, dir: Path, fs: FileSystem): Path =
+    val input = canonicalFrom(dir, path)
     requireReadable(scopeOf(fs), input, "feeding a command from", "an unclassified file")
     input
 
-  private def outputRedirect(path: String, fs: FileSystem): Path =
-    val target = canonical(path)
+  private def outputRedirect(path: String, dir: Path, fs: FileSystem): Path =
+    val target = canonicalFrom(dir, path)
     requireWritable(scopeOf(fs), target, "redirecting a command's output to", "an unclassified file")
     ensureParent(target)
     target
@@ -191,8 +191,7 @@ private[host] trait HostProcesses:
   ): List[ProcessBuilder] =
     val keys = keyVariables()
     pipeline.stages.map: stage =>
-      val argv = WindowsExecutable.resolve(stage.argv, dir)
-      val builder = ProcessBuilder(argv.asJava).directory(dir.toFile).nn
+      val builder = ProcessBuilder(Nil.asJava).directory(dir.toFile).nn
       val environment = builder.environment().nn
       // The Windows wrapper may carry the original command line (including a prompt)
       // in these variables, and the key variables hold ATC's credentials. They belong
@@ -206,6 +205,8 @@ private[host] trait HostProcesses:
       if Platform.isWindows then environment.keySet().nn.removeIf(name => env.keys.exists(_.equalsIgnoreCase(name)))
       environment.putAll(env.asJava)
       HostProcesses.refuseImplicitBareRepositories(environment)
+      val argv = WindowsExecutable.resolve(stage.argv, dir, environment.asScala)
+      builder.command(argv.asJava)
       if stage.mergeErr then builder.redirectErrorStream(true)
       builder
 
@@ -225,8 +226,8 @@ private[host] trait HostProcesses:
     authorizeCommands(pipeline, scopeOf(ex), variables)
 
     val dir = commandDirectory(options.workingDir, fs)
-    val stdinFile = pipeline.stdinFile.map(inputRedirect(_, fs))
-    val stdoutFile = pipeline.stdoutFile.map(outputRedirect(_, fs))
+    val stdinFile = pipeline.stdinFile.map(inputRedirect(_, dir, fs))
+    val stdoutFile = pipeline.stdoutFile.map(outputRedirect(_, dir, fs))
     val pbs = processBuilders(pipeline, dir, env)
     stdinFile.foreach(path => pbs.head.redirectInput(path.toFile))
     stdoutFile.foreach: path =>
@@ -276,6 +277,7 @@ private[host] trait HostProcesses:
     val announced = CountDownLatch(1)
     val port = output
     val started = spawned.synchronized:
+      policy.requireScopeOpen(scopeOf(ex))
       checkProcessRoom() // a parallel task may have spawned one while `prepare` ran
       val id = nextProcessId + 1
       val managed = Processes.ManagedProcess.start(
@@ -376,6 +378,11 @@ private[host] trait HostProcesses:
     reapProcesses()
     if spawned.isEmpty then "no process is running"
     else spawned.values.map(process => s"p${process.id}  ${process.commandLine}").mkString("\n")
+
+  /** Live process IDs (`p1`, `p2`, ...), for `/kill` Tab completion. */
+  private[atc] def runningProcessIds: List[String] = spawned.synchronized:
+    reapProcesses()
+    spawned.keys.map(id => s"p$id").toList
 
   def execOutput(command: String)(using Exec, FileSystem): String = execOutput(command, Nil, ExecOptions())
 

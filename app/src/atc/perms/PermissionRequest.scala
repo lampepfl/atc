@@ -74,10 +74,19 @@ object PermissionRequest:
         if Character.isBmpCodePoint(cp) then out.append(cp.toChar)
         else out.append(Character.highSurrogate(cp)).append(Character.lowSurrogate(cp))
 
-final case class FileRequest(path: Path, access: Access, current: Perm, reason: String) extends PermissionRequest:
+final case class FileRequest(
+  path: Path,
+  access: Access,
+  current: Perm,
+  reason: String,
+  alsoChanges: List[String] = Nil,
+) extends PermissionRequest:
   def title: String = s"File access: ${access.label}"
   protected def fields: List[(String, String)] =
-    List("path" -> PlatformPath.portable(path), "current" -> current.describe)
+    List("path" -> PlatformPath.portable(path), "current" -> current.describe) ++
+      Option.when(alsoChanges.nonEmpty)(
+        "note" -> s"approving this also changes configured access under this path: ${alsoChanges.mkString(", ")}"
+      )
 
 final case class ExecRequest(
   commands: List[String],

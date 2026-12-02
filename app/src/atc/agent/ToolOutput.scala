@@ -61,18 +61,24 @@ object ToolOutput:
     // Hints key on diagnostics, which only a failed run carries. A successful run's
     // output is data the model asked for, and a file that quotes a compiler message
     // (this project's own docs do) must not earn the hint for that message.
-    val hinted =
-      if result.success then base else hints.find(_.applies(base)).fold(base)(h => s"$base\nHint: ${h.text}")
+    val diagHint = if result.success then None else hints.find(_.applies(base)).map(_.text)
     val bounded =
-      if hinted.length <= maxChars then hinted
+      if base.length <= maxChars then base
       else
         val tailMax = maxChars / 3
         val headMax = maxChars - tailMax
-        val head = TextFiles.takeChars(hinted, headMax)
-        val tail = TextFiles.takeRightChars(hinted, tailMax)
-        s"$head\n... [${hinted.length - head.length - tail.length} characters omitted] ...\n$tail"
-    val withCodeHint = codeHint(code).fold(bounded)(h => s"$bounded\nHint: $h")
-    if decisions.isEmpty then withCodeHint else s"$withCodeHint\n${decisionNote(decisions)}"
+        val head = TextFiles.takeChars(base, headMax)
+        val tail = TextFiles.takeRightChars(base, tailMax)
+        s"$head\n... [${base.length - head.length - tail.length} characters omitted] ...\n$tail"
+    val trailingHints = diagHint.toList ++ codeHint(code).toList
+    val trailingDecision = Option.when(decisions.nonEmpty)(decisionNote(decisions))
+    val metadata = trailingHints.map(h => s"Hint: $h") ++ trailingDecision.toList
+    if metadata.isEmpty then bounded
+    else
+      // Frame untrusted execution output inside a dynamic backtick fence whenever host-authored
+      // hints or `[permissions: ...]` notes follow, so program output cannot forge them.
+      val fence = AgentMessages.fenceFor(bounded)
+      s"$fence\n$bounded\n$fence\n${metadata.mkString("\n")}"
 
   /** Warn when an escaped quote would be written literally from a plain triple-quoted string. */
   private def codeHint(code: String): Option[String] =
@@ -104,13 +110,15 @@ object ToolOutput:
     * later call must ask again); the user allowed read on '/x' for the rest of
     * this session (no request needed from now on)]`. */
   private def decisionNote(decisions: List[(Decision, String)]): String =
+    def singleLine(s: String): String = s.replaceAll("[\\r\\n\\t]+", " ").trim
     val parts = decisions.map:
-      case (Decision.AllowOnce, what) => s"the user allowed $what once (this call only; a later call must ask again)"
+      case (Decision.AllowOnce, what) =>
+        s"the user allowed ${singleLine(what)} once (this call only; a later call must ask again)"
       case (Decision.AllowSession, what) =>
-        s"the user allowed $what for the rest of this session (no request needed from now on)"
+        s"the user allowed ${singleLine(what)} for the rest of this session (no request needed from now on)"
       case (Decision.Deny, what) =>
-        s"the user denied $what (this request was not approved; do not repeat it unchanged or infer a permanent ban on every item)"
+        s"the user denied ${singleLine(what)} (this request was not approved; do not repeat it unchanged or infer a permanent ban on every item)"
       case (Decision.Revise(instructions), what) =>
-        s"the user requested changes to $what (no permission granted). User instructions: ${ujson.write(instructions)}. " +
+        s"the user requested changes to ${singleLine(what)} (no permission granted). User instructions: ${ujson.write(instructions)}. " +
           "Revise the plan to follow these instructions and request only the permissions still needed; this is not a blanket denial"
     s"[permissions: ${parts.mkString("; ")}]"

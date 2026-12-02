@@ -1072,3 +1072,39 @@ class AntigravitySuite extends munit.FunSuite:
     ))
     assertEquals(completion(h, duplicated).text, "fresh-after-dup")
     assertEquals(h.launches.size, 4)
+
+  test("MCP server rejects Origin and non-loopback Host headers"):
+    val statuses = AtomicReference[(Int, Int)]()
+    val h = Harness(
+      spec,
+      cli =>
+        cli.handshake()
+        cli.nextPrompt()
+        val url = cli.mcpUrl.get
+        val auth = cli.mcpAuth.get
+        val client = okhttp3.OkHttpClient()
+        val body =
+          okhttp3.RequestBody.create(
+            """{"jsonrpc":"2.0","id":1,"method":"ping"}""",
+            okhttp3.MediaType.get("application/json")
+          )
+        val withOrigin = okhttp3.Request.Builder()
+          .url(url)
+          .header("Authorization", auth)
+          .header("Origin", "https://evil.example")
+          .post(body)
+          .build()
+        val originCode = scala.util.Using.resource(client.newCall(withOrigin).execute())(_.code)
+        val wrongHost = okhttp3.Request.Builder()
+          .url(url)
+          .header("Authorization", auth)
+          .header("Host", "evil.example")
+          .post(body)
+          .build()
+        val hostCode = scala.util.Using.resource(client.newCall(wrongHost).execute())(_.code)
+        statuses.set((originCode, hostCode))
+        cli.answer("ok")
+      ,
+    )
+    assertEquals(completion(h, List(Msg.User("ping"))).text, "ok")
+    assertEquals(statuses.get(), (403, 403))

@@ -1,7 +1,7 @@
 package atc.commands
 
 import atc.{App, Debug}
-import atc.config.{Config, ModelConfig, ModelSpec, ObjectText}
+import atc.config.{Config, ModelCatalog, ModelConfig, ModelSpec, ObjectText}
 import atc.llm.ChatModel
 
 import java.nio.file.Files
@@ -14,42 +14,62 @@ import scala.util.control.NonFatal
 final class ModelCommands(app: App):
   import app.{agent, models, tui}
 
+  /** The granting layers' catalog: a project config's model aliases or display
+    * names must not steer `/classifiedmodel` toward an untrusted model. */
+  private def classifiedCatalog: ModelCatalog =
+    models.configuration.granting.catalog(ChatModel.listModels, models.lists)
+
+  /** Model labels offered for `/classifiedmodel` Tab completion. */
+  def classifiedLabels: List[String] = classifiedCatalog.labels
+
   /** One line per model: its `provider/alias` name, its display name when it has one,
     * and the role it plays now. `width` aligns the display names of a whole list. */
-  private def row(spec: ModelSpec, width: Int): String =
+  private def row(spec: ModelSpec, width: Int, showModelId: Boolean = false): String =
     val marks = List(
       Option.when(agent.model.ref == spec.ref)("agent"),
       Option.when(agent.classifiedModel.exists(_.ref == spec.ref))("classified"),
     ).flatten
     val role = if marks.isEmpty then "" else s"  [${marks.mkString(", ")}]"
-    spec.displayName.fold(spec.ref)(n => s"${spec.ref.padTo(width, ' ')}  $n") + role
+    val detail =
+      spec.displayName match
+        case Some(name) if showModelId && name != spec.modelId => Some(s"$name (${spec.modelId})")
+        case Some(name) => Some(name)
+        case None if showModelId && spec.modelId != spec.alias => Some(spec.modelId)
+        case None => None
+    detail.fold(spec.ref)(n => s"${spec.ref.padTo(width, ' ')}  $n") + role
 
-  private def rows(all: List[ModelSpec]): List[String] =
+  private def rows(all: List[ModelSpec], showModelId: Boolean = false): List[String] =
     val width = all.map(_.ref.length).maxOption.getOrElse(0)
-    all.map(row(_, width))
+    all.map(row(_, width, showModelId))
 
   /** `/models`. */
   def show(): Unit = rows(models.catalog.models).foreach(r => tui.println("  " + r))
 
-  /** Pick a model from the list, after the `none` row when there is one: `Some(None)`
+  /** Pick a model from `catalog`, after the `none` row when there is one: `Some(None)`
     * when that was chosen. The menu opens on the model `inUse` (the `none` row when there
     * is none). Without a menu (plain mode) the list is printed instead, so the user can
     * name one with `/model <ref>`. */
-  private def pick(title: String, none: Option[String], inUse: Option[String]): Option[Option[ModelSpec]] =
-    val all = models.catalog.models
-    val listed = rows(all)
+  private def pick(
+    catalog: ModelCatalog,
+    title: String,
+    none: Option[String],
+    inUse: Option[String],
+    showModelId: Boolean = false,
+  ): Option[Option[ModelSpec]] =
+    val all = catalog.models
+    val listed = rows(all, showModelId)
     val initial = inUse.map(ref => all.indexWhere(_.ref == ref)).filter(_ >= 0).fold(0)(_ + none.size)
     tui.choose(title, none.toList ++ listed, initial) match
       case Some(chosen) if none.contains(chosen) => Some(None)
       case Some(chosen) => all.zip(listed).collectFirst { case (m, r) if r == chosen => Some(m) }
       case None =>
-        if !tui.menusAvailable then show()
+        if !tui.menusAvailable then rows(all, showModelId).foreach(r => tui.println("  " + r))
         None
 
   /** `/model`: pick from the list, or switch to the named one. The model starts
     * with its configured effort, and a saved `effort` is removed. */
   def switchModel(arg: String): Unit =
-    choose(arg, "model", models.describe(agent.model), Some(agent.model.ref)): spec =>
+    choose(models.catalog, arg, "model", models.describe(agent.model), Some(agent.model.ref)): spec =>
       val model = models.client(spec)
       model.effort = model.defaultEffort
       agent.model = model
@@ -60,7 +80,8 @@ final class ModelCommands(app: App):
       tui.success(s"model -> ${models.describe(model)}" + saved)
 
   /** `/classifiedmodel`: the trusted isolated model used by `classifiedChat`. `none` (or
-    * `off`), also the picker's first row, unsets it. */
+    * `off`), also the picker's first row, unsets it. Choices always come from the granting
+    * layers (never project-redefined aliases or display names). */
   def switchClassified(arg: String): Unit =
     val current = agent.classifiedModel.map(models.describe).getOrElse("(none)")
     def disable(): Unit =
@@ -73,28 +94,49 @@ final class ModelCommands(app: App):
       (if agent.classifiedModel.isEmpty then "  [classified]" else "")
     if Set("off", "none").contains(arg.trim.toLowerCase(Locale.ROOT)) then disable()
     else
-      choose(arg, "classified model", current, agent.classifiedModel.map(_.ref), Some(noneRow), disable): spec =>
+      val granted = classifiedCatalog
+      choose(
+        granted,
+        arg,
+        "classified model",
+        current,
+        agent.classifiedModel.map(_.ref),
+        Some(noneRow),
+        disable,
+        showModelId = true,
+      ): spec =>
         val m = models.client(spec)
         agent.classifiedModel = Some(m)
-        val saved = remember("classifiedModel", Some(ujson.Str(models.catalog.label(spec))))
-        tui.success(s"classified model -> ${models.describe(m)}" + saved)
+        // Only persist into `.atc/config.json` when the project config does not redefine this
+        // `provider/alias` to a different model id (otherwise saving + retrusting would endorse
+        // the project's shadowing for the next run).
+        val matchesMerged =
+          Try(models.catalog.find(spec.ref)).toOption.exists(s => s.ref == spec.ref && s.modelId == spec.modelId)
+        val saved =
+          if matchesMerged then remember("classifiedModel", Some(ujson.Str(spec.ref)))
+          else " (this session only; the project config redefines this alias)"
+        val idNote =
+          if spec.displayName.exists(_ != spec.modelId) then s" (model id ${spec.modelId})" else ""
+        tui.success(s"classified model -> ${models.describe(m)}$idNote" + saved)
 
   /** Shared by the two switches: an argument names a model, no argument opens
     * the picker (with a `none` row that runs `disable`, when given); the current
     * one is reported when nothing is chosen. */
   private def choose(
+    catalog: ModelCatalog,
     arg: String,
     what: String,
     current: String,
     inUse: Option[String],
     none: Option[String] = None,
     disable: () => Unit = () => (),
+    showModelId: Boolean = false,
   )(use: ModelSpec => Unit): Unit =
     if arg.nonEmpty then
-      try use(models.catalog.find(arg))
+      try use(catalog.find(arg))
       catch case e: IllegalArgumentException => tui.error(Debug.message(e))
     else
-      pick(s"Choose the $what", none, inUse) match
+      pick(catalog, s"Choose the $what", none, inUse, showModelId) match
         case Some(Some(spec)) => use(spec)
         case Some(None) => disable()
         case None => tui.info(s"$what: $current")
@@ -131,24 +173,31 @@ final class ModelCommands(app: App):
       settings.model.flatMap(spec).map(_ -> "the config's model") ++
       settings.classifiedModel.flatMap(spec).map(_ -> "the config's classified model")
 
-  /** Load the configuration again. A model in use that the change renamed (a
-    * listed model now an entry) moves to its new name. */
+  /** Load the configuration again. A model in use whose transport changed is
+    * replaced with a fresh client, and one that the change renamed (a listed
+    * model now an entry) moves to its new name. */
   def reload(): Unit =
     models.reload()
     val next = models.catalog
-    def moved(m: ChatModel): ChatModel =
-      if Try(next.find(m.ref)).isSuccess then m
-      else
-        val provider = m.ref.takeWhile(_ != '/')
-        next.configured.find(s => s.provider == provider && s.modelId == m.modelId).fold(m): spec =>
-          val renamed = models.client(spec)
-          renamed.effort = m.effort.filter(renamed.efforts.contains).orElse(renamed.effort)
-          renamed
-    val agentModel = moved(agent.model)
+    val granted = classifiedCatalog
+    def moved(m: ChatModel, catalog: ModelCatalog): ChatModel =
+      Try(catalog.find(m.ref)).toOption match
+        case Some(spec) =>
+          val fresh = models.client(spec)
+          if fresh ne m then
+            fresh.effort = m.effort.filter(fresh.efforts.contains).orElse(fresh.effort)
+          fresh
+        case None =>
+          val provider = m.ref.takeWhile(_ != '/')
+          catalog.configured.find(s => s.provider == provider && s.modelId == m.modelId).fold(m): spec =>
+            val renamed = models.client(spec)
+            renamed.effort = m.effort.filter(renamed.efforts.contains).orElse(renamed.effort)
+            renamed
+    val agentModel = moved(agent.model, next)
     if agentModel ne agent.model then
       agent.model = agentModel
       models.rememberLast(agentModel.ref)
-    agent.classifiedModel = agent.classifiedModel.map(moved)
+    agent.classifiedModel = agent.classifiedModel.map(moved(_, granted))
     next.refresh()
     app.updateStatus()
 

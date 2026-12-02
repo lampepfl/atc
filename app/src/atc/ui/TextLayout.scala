@@ -9,7 +9,7 @@ private[ui] object TextLayout:
     * `origin`, after a gutter or indent, and the terminal's tab stops count from column 0. */
   def wrap(text: String, columns: Int, origin: Int = 0): List[String] =
     val room = columns.max(2)
-    text.split("\n", -1).toList.flatMap: line =>
+    Screen.splitLinesCarrying(text).flatMap: line =>
       if Screen.displayWidth(line, origin) <= room then List(line)
       else
         val lines = List.newBuilder[String]
@@ -52,3 +52,35 @@ private[ui] object TextLayout:
         val continuation = " " * (labelWidth + 4)
         wrap(value, valueWidth, origin = labelWidth + 4).zipWithIndex
           .map((line, index) => (if index == 0 then prefix else continuation) + line)
+
+  /** Wrap a multi-line text block while preserving leading indentation and aligning wrapped
+    * continuations of `Label: value` rows beneath their values. */
+  def hanging(text: String, columns: Int): List[String] =
+    val room = (columns - 1).max(20)
+    text.split("\n", -1).toList.flatMap: line =>
+      val hang = hangingIndent(line, room)
+      if hang <= 0 || Screen.displayWidth(line) <= room then wrap(line, room)
+      else
+        val prefix = line.substring(0, hang)
+        val body = line.substring(hang)
+        val bodyWidth = (room - hang).max(20)
+        val continuation = " " * hang
+        wrap(body, bodyWidth, origin = hang).zipWithIndex.map: (wrapped, index) =>
+          (if index == 0 then prefix else continuation) + wrapped
+
+  private def hangingIndent(line: String, room: Int): Int =
+    val leading = line.takeWhile(_ == ' ').length
+    val maxHang = (room / 3).max(4)
+    val colon = line.indexOf(':', leading)
+    val labelHang =
+      if colon > leading then
+        var valueStart = colon + 1
+        while valueStart < line.length && line.charAt(valueStart) == ' ' do valueStart += 1
+        val label = line.substring(leading, colon)
+        if valueStart < line.length && valueStart > colon + 1 && !label.contains('(') && valueStart <= maxHang then
+          valueStart
+        else 0
+      else 0
+    if labelHang > 0 then labelHang
+    else if leading >= 2 then (leading + 2).min(maxHang)
+    else 0

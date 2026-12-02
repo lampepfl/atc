@@ -1,5 +1,7 @@
 package atc.commands
 
+import atc.skills.Skill
+
 /** The slash-command table: what `/help` prints, what Tab offers, and how a
   * typed line resolves (names, aliases, arguments). */
 class SlashCommandSuite extends munit.FunSuite:
@@ -52,3 +54,61 @@ class SlashCommandSuite extends munit.FunSuite:
   test("parse reports an unknown command by what was typed"):
     assertEquals(parse("/bogus 1 2"), Left("/bogus"))
     assertEquals(parse("/helpme"), Left("/helpme"))
+
+  test("helpSections groups every command with aliases and appends skills"):
+    val skills = List(Skill("review", "Review diff", "check $ARGUMENTS", Skill.Source.Project))
+    val sections = SlashCommand.helpSections(skills)
+    assertEquals(sections.last._1, "Skills")
+    assertEquals(sections.last._2, List("/review [args]" -> "Review diff (project)"))
+    val builtInRows = sections.dropRight(1).flatMap(_._2)
+    assertEquals(builtInRows.size, SlashCommand.values.length)
+    assert(builtInRows.exists(_._1 == "/quit (/exit, /q)"), builtInRows.toString)
+    assert(builtInRows.exists(_._1 == "/help (/h, /?)"), builtInRows.toString)
+
+  test("rich completions offer skills, grant indices, process/monitor IDs, and output IDs"):
+    def complete(words: String*) = Commands.complete(
+      words.toList,
+      labels = List("gpt"),
+      efforts = List("high"),
+      classifiedLabels = List("local"),
+      scopes = List("session"),
+      skillNames = List("/review"),
+      grantTargets = List("all", "1", "2"),
+      processIds = List("all", "p1"),
+      monitorIds = List("all", "m2"),
+      outputIds = List("last", "3", "2"),
+    )
+    assert(complete("/rev").contains("/review"))
+    assertEquals(complete("/perms", "revoke", ""), List("all", "1", "2"))
+    assertEquals(complete("/permissions", "REVOKE", "1"), List("all", "1", "2"))
+    assertEquals(complete("/kill", ""), List("all", "p1"))
+    assertEquals(complete("/monitors", "stop", ""), List("all", "m2"))
+    assertEquals(complete("/output", ""), List("last", "3", "2"))
+
+  test("StatusCommands.formatUsage includes cache hit percentage and SessionCommands.formatEntry formats picker rows"):
+    assertEquals(
+      StatusCommands.formatUsage(atc.llm.TokenUsage(input = 1000, output = 200, cacheRead = 750)),
+      "input 1,000 (cached 750, 75%), output 200",
+    )
+    assertEquals(
+      StatusCommands.formatUsage(atc.llm.TokenUsage(input = 100, output = 50, cacheRead = 0)),
+      "input 100, output 50",
+    )
+    val now = java.time.Instant.parse("2026-12-01T12:00:00Z").nn
+    val summary = atc.agent.SessionStore.Summary(
+      path = java.nio.file.Path.of("a.json").nn,
+      savedAt = now.minusSeconds(120).nn,
+      cwd = Some("~/work/atc"),
+      model = "openai/gpt-5",
+      messages = 6,
+      goal = "Polish UX and add JSON output",
+      lastRequest = "",
+    )
+    assertEquals(
+      SessionCommands.formatEntry(summary, isCurrentDirectory = true, now = now),
+      "[this directory] 2m ago · 6 msgs · openai/gpt-5 · Polish UX and add JSON output",
+    )
+    assertEquals(
+      SessionCommands.formatEntry(summary, isCurrentDirectory = false, now = now),
+      "[atc] 2m ago · 6 msgs · openai/gpt-5 · Polish UX and add JSON output",
+    )

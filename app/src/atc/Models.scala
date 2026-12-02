@@ -24,7 +24,8 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
   var catalog: ModelCatalog = start.catalog(ChatModel.listModels, lists)
   /** Latest merged configuration after `/providers` or `/config` reloads. */
   var configuration: Configuration = start
-  private val clients = mutable.Map[String, ChatModel]()
+  private val clients = mutable.Map[String, (ModelSpec, ChatModel)]()
+  private val extraClients = mutable.ListBuffer[ChatModel]()
   /** In-memory narrowing layer for session-scoped `/config` overrides. */
   private var session = Map.empty[String, ujson.Value]
 
@@ -34,15 +35,31 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
   /** True when `-m` or config `model` explicitly selected the initial model; false on fallback. */
   var initialNamed: Boolean = false
 
-  /** Cached model client for `spec`, instantiated once per session. */
+  /** Whether two specs share the same transport and non-display settings (so a cached client can be reused). */
+  private def sameTransport(a: ModelSpec, b: ModelSpec): Boolean =
+    a.api == b.api && a.modelId == b.modelId && a.baseUrl == b.baseUrl && a.apiKey == b.apiKey &&
+      a.headers == b.headers && a.reasoningStyle == b.reasoningStyle &&
+      a.settings.copy(webSearch = None, displayName = None) == b.settings.copy(webSearch = None, displayName = None)
+
+  private def createClient(spec: ModelSpec): ChatModel =
+    val model = ChatModel.create(spec)
+    if !networkMode then model.useWebSearch(false)
+    model
+
+  /** Cached model client for `spec`, instantiated once per session. When a granting
+    * lookup (such as `classified`) asks for a spec whose transport differs from a
+    * project-overridden client cached under the same ref, it gets an isolated client. */
   def client(spec: ModelSpec): ChatModel =
-    clients.getOrElseUpdate(
-      spec.ref, {
-        val model = ChatModel.create(spec)
-        if !networkMode then model.useWebSearch(false)
+    clients.get(spec.ref) match
+      case Some((cachedSpec, _)) if !sameTransport(cachedSpec, spec) =>
+        val isolated = createClient(spec)
+        extraClients += isolated
+        isolated
+      case Some((_, existing)) => existing
+      case None =>
+        val model = createClient(spec)
+        clients.update(spec.ref, (spec, model))
         model
-      }
-    )
 
   /** Propagate sandbox mode changes so read-only and local modes disable provider web search. */
   def useMode(mode: Mode): Unit =
@@ -71,6 +88,7 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
     // "401" does not say which variable to set.
     for
       provider <- start.settings.providers.get(catalog.find(model.ref).provider)
+      if start.keys.apiKey(provider).isEmpty
       variable <- provider.key.flatMap(KeyBindings.envRefName).orElse(provider.keyEnv)
       if start.keys.get(variable).isEmpty
     do
@@ -113,7 +131,8 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
         throw IllegalArgumentException(
           s"the project config changes it from ${own.ref} (${own.modelId}) to ${spec.ref} (${spec.modelId})"
         )
-      spec
+      // Return the granting layer's spec so a project config cannot alter settings (e.g. webSearch).
+      own
     configured(setting, start.settings.classifiedModel, warn, if pinned then granted else catalog.find)
 
   /** The file whose value of `setting` is in force, for warnings. */
@@ -140,11 +159,21 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
       if session.isEmpty then files
       else Configuration.combine(files.layers :+ ConfigLayer.session(ujson.Obj.from(session)), files.keys)
     catalog = configuration.catalog(ChatModel.listModels, lists)
+    // Evict cached clients whose underlying transport or model definition changed (e.g. URL, key, headers, modelId).
+    // `webSearch` and `displayName` changes are handled in place by `applyWebSearch()` and `describe()`.
+    val stale = clients.collect:
+      case (ref, (cachedSpec, existing))
+          if findSpec(ref).exists(updated => !sameTransport(cachedSpec, updated)) =>
+        ref -> existing
+    stale.foreach: (ref, existing) =>
+      clients.remove(ref)
+      try existing.close()
+      catch case NonFatal(_) => ()
     applyWebSearch()
 
   private def applyWebSearch(): Unit =
     val default = configuration.settings.webSearch.getOrElse(false)
-    clients.values.foreach: client =>
+    clients.values.foreach: (_, client) =>
       client.useWebSearch(
         networkMode && catalog.configured.find(_.ref == client.ref).fold(default)(_.settings.webSearch.contains(true))
       )
@@ -163,10 +192,9 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
   /** Remember a model choice for the next start ([[Models.rememberLast]]). */
   def rememberLast(ref: String): Unit = Models.rememberLast(atcDir, ref)
 
-  def close(): Unit =
-    clients.values.foreach: model =>
-      try model.close()
-      catch case NonFatal(error) => Debug.trace(error)
+  def close(): Unit = (clients.valuesIterator.map(_._2) ++ extraClients.iterator).foreach: model =>
+    try model.close()
+    catch case NonFatal(error) => Debug.trace(error)
 
 object Models:
   /** For display only: references and provider requests use the configured

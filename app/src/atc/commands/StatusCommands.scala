@@ -16,7 +16,9 @@ final class StatusCommands(app: App):
     val grants = policy.sessionGrants
     def list(): Unit =
       if grants.isEmpty then tui.info("No session grants.")
-      else grants.zipWithIndex.foreach((grant, index) => tui.println(s"  ${index + 1}. ${grant.describe}"))
+      else
+        tui.println("Session grants (use /perms revoke <number|all>):")
+        grants.zipWithIndex.foreach((grant, index) => tui.println(s"  ${index + 1}. ${grant.describe}"))
     def revoke(grant: SessionGrant): Unit =
       app.predictor.invalidate()
       policy.revoke(grant)
@@ -24,9 +26,10 @@ final class StatusCommands(app: App):
       tui.success(s"Revoked ${grant.describe} for future operations.")
     SlashCommand.words(arg) match
       case Nil =>
-        tui.println(policy.summary)
+        tui.showIndented(policy.summary)
         list()
-        if grants.nonEmpty then tui.info("Use /perms revoke to remove a session grant; /kill stops existing processes.")
+        if grants.nonEmpty then
+          tui.info("Revoking a grant applies to future operations; /kill stops running processes.")
       case sub :: target :: Nil if sub.equalsIgnoreCase("revoke") && target.equalsIgnoreCase("all") =>
         if grants.isEmpty then list() else grants.foreach(revoke)
       case sub :: number :: Nil if sub.equalsIgnoreCase("revoke") =>
@@ -42,23 +45,30 @@ final class StatusCommands(app: App):
 
   /** `/cost`: token usage in total and, when there is more than one purpose, by purpose. */
   def showCost(): Unit =
-    def show(u: TokenUsage): String =
-      val cache = if u.cacheRead > 0 then s" (cached ${Format.grouped(u.cacheRead)})" else ""
-      s"input ${Format.grouped(u.input)}$cache, output ${Format.grouped(u.output)}"
     val by = agent.usageByPurpose
     val total = by.foldLeft(TokenUsage())((acc, entry) => acc + entry._2)
     val totalSum = total.input + total.output
     val summary =
-      if totalSum >= 1000 then s"${Format.count(totalSum)} total (${show(total)})"
-      else show(total)
+      if totalSum >= 1000 then s"${Format.count(totalSum)} total (${StatusCommands.formatUsage(total)})"
+      else StatusCommands.formatUsage(total)
     tui.println(s"Tokens: $summary; tool calls: ${Format.grouped(agent.toolCalls)}")
     if by.size > 1 then
       val pad = by.map(_._1.length).max.max(12)
       by.foreach: (purpose, u) =>
-        tui.println(s"  ${purpose.padTo(pad, ' ')}  ${show(u)}")
-    val context = agent.contextUsage
-    val window = context.window.fold(" (no contextWindow configured for this model)")(_ => "")
-    tui.println(s"${Format.contextUsage(context.tokens, context.window)} estimated for the next request$window")
+        tui.println(s"  ${purpose.padTo(pad, ' ')}  ${StatusCommands.formatUsage(u)}")
+    val breakdown = agent.contextBreakdown
+    val window = breakdown.window.fold(" (no contextWindow configured for this model)")(_ => "")
+    val split =
+      s" (system + tools ~${Format.count(breakdown.fixedTokens)}, history ~${Format.count(breakdown.historyTokens)})"
+    tui.println(
+      s"${Format.contextUsage(breakdown.tokens, breakdown.window)} estimated for the next request$split$window"
+    )
+    for
+      _ <- breakdown.window
+      reserve <- breakdown.outputReserve
+    do
+      val thresholdPct = math.round(agent.config.autoCompactThreshold * 100)
+      tui.info(s"Auto-compact at $thresholdPct% of context window; output reserve ~${Format.count(reserve)} tokens.")
 
   /** `/output [id|last] [line]`: list the retained tool results, or show one from a line on. */
   def output(arg: String): Unit =
@@ -77,7 +87,11 @@ final class StatusCommands(app: App):
   /** `/task`: the agent's task notes. */
   def showTask(): Unit =
     val notes = app.host.currentTaskNotes
-    if notes == TaskNotes() then tui.info("No task notes yet.")
+    if notes == TaskNotes() then
+      val todoCount = app.host.currentTodos.size
+      if todoCount > 0 then
+        tui.info(s"No task notes yet (${Format.plural(todoCount, "TODO item")} tracked — run /todos to view).")
+      else tui.info("No task notes yet.")
     else
       if notes.goal.nonEmpty then tui.println(s"Goal: ${notes.goal}")
       val lists =
@@ -85,3 +99,15 @@ final class StatusCommands(app: App):
       lists.filter(_._2.nonEmpty).foreach: (label, values) =>
         tui.println(s"$label:")
         values.foreach(value => tui.println(s"  - $value"))
+
+object StatusCommands:
+  /** Format token usage including cache hit rate when cached prompt tokens were read. */
+  private[commands] def formatUsage(u: TokenUsage): String =
+    val cache =
+      if u.cacheRead <= 0 then ""
+      else
+        val pct =
+          if u.input > 0 then s", ${math.min(100L, math.round(u.cacheRead.toDouble * 100.0 / u.input))}%"
+          else ""
+        s" (cached ${Format.grouped(u.cacheRead)}$pct)"
+    s"input ${Format.grouped(u.input)}$cache, output ${Format.grouped(u.output)}"

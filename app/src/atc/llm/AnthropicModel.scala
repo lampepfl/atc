@@ -52,15 +52,19 @@ final class AnthropicModel(spec: ModelSpec) extends SpecModel(spec, AnthropicMod
 
   override def close(): Unit = connections.close()
 
-  /** `base` with the provider's headers on every request, model lists included. */
+  /** `base` with the provider's headers and redirects disabled on every request, model lists included. */
   private def withHeaders(base: HttpClient): HttpClient =
     def headed(request: HttpRequest): HttpRequest =
       val b = request.toBuilder()
       Providers.headers(spec).foreach((name, value) => b.replaceHeaders(name, value))
       b.build()
+    def noRedirects(options: RequestOptions): RequestOptions =
+      options.toBuilder().followRedirects(false).build()
     new HttpClient:
-      def execute(request: HttpRequest, options: RequestOptions) = base.execute(headed(request), options)
-      def executeAsync(request: HttpRequest, options: RequestOptions) = base.executeAsync(headed(request), options)
+      def execute(request: HttpRequest, options: RequestOptions) =
+        base.execute(headed(request), noRedirects(options))
+      def executeAsync(request: HttpRequest, options: RequestOptions) =
+        base.executeAsync(headed(request), noRedirects(options))
       def close(): Unit = base.close()
 
   private def functionTool(t: ToolSpec): Tool =
@@ -104,6 +108,7 @@ final class AnthropicModel(spec: ModelSpec) extends SpecModel(spec, AnthropicMod
       msg match
         case Msg.User(text) => addUserText(text, mark)
         case Msg.Continuation(text) => addUserText(text, mark)
+        case Msg.Monitor(text) => addUserText(text, mark)
         case Msg.Assistant(text, calls, native) =>
           replay[MessageParam](native) match
             case Some(turn) => b.addMessage(turn)
@@ -137,7 +142,10 @@ final class AnthropicModel(spec: ModelSpec) extends SpecModel(spec, AnthropicMod
       block.text().toScala.foreach(t => text.append(t.text()))
       block.toolUse().toScala.foreach: tu =>
         val json =
-          try ujson.write(SdkJson.fromJava(tu._input().convert(classOf[java.util.Map[String, AnyRef]])))
+          try
+            Option(tu._input().convert(classOf[java.util.Map[String, AnyRef]]))
+              .map(m => ujson.write(SdkJson.fromJava(m)))
+              .getOrElse("{}")
           catch case NonFatal(_) => "{}"
         calls += ToolCall(tu.id(), tu.name(), json)
     val stop = m.stopReason().toScala.map(_.toString).getOrElse("end_turn").toLowerCase(Locale.ROOT)
@@ -157,6 +165,7 @@ final class AnthropicModel(spec: ModelSpec) extends SpecModel(spec, AnthropicMod
   ): Completion =
     withWebSearchFallback(tools, sink): sink =>
       val acc = MessageAccumulator.create()
+      val streamed = StringBuilder()
       val stream = streamingClient.async().messages().createStreaming(params(system, history, tools))
       ModelRequest.awaitStream(() => stream.close()) {
         stream.subscribe { ev =>
@@ -167,16 +176,24 @@ final class AnthropicModel(spec: ModelSpec) extends SpecModel(spec, AnthropicMod
             if block.serverToolUse().isPresent then sink.note("web search")
             else if block.text().isPresent then sink.note("") // a new text block
           ev.contentBlockDelta().toScala.foreach: d =>
-            d.delta().text().toScala.foreach(t => sink.text(t.text()))
-            d.delta().thinking().toScala.foreach(t => sink.thinking(t.thinking()))
+            d.delta().text().toScala.map(_.text()).filter(_.nonEmpty).foreach: chunk =>
+              streamed.append(chunk)
+              sink.text(chunk)
+            d.delta().thinking().toScala.map(_.thinking()).filter(_.nonEmpty).foreach(sink.thinking)
         }.onCompleteFuture()
       }
-      val m = acc.message()
-      Debug.log {
-        val blocks = m.content().asScala.map(_.toString.takeWhile(_ != '{'))
-        s"anthropic stop=${m.stopReason().toScala} blocks=${blocks.mkString(",")}"
-      }
-      extract(m)
+      val message =
+        try Some(acc.message())
+        catch case _: IllegalStateException => None
+      message match
+        case None =>
+          Completion(streamed.toString, Nil, None, TokenUsage(), "stream_incomplete", CompletionStop.Incomplete)
+        case Some(m) =>
+          Debug.log {
+            val blocks = m.content().asScala.map(_.toString.takeWhile(_ != '{'))
+            s"anthropic stop=${m.stopReason().toScala} blocks=${blocks.mkString(",")}"
+          }
+          extract(m)
 
   /** Thinking and effort as the model is configured (adaptive thinking unless
     * `"thinking": false`, `output_config.effort` from the current [[effort]]). */

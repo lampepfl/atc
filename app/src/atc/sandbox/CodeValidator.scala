@@ -140,8 +140,9 @@ object CodeValidator:
     ),
     Forbidden(
       "scala-runtime",
-      (raw"scala\.(?:\{[^}]*\b)?runtime\b|\bLazyVals\b|" +
-        raw"(?<![\w.])runtime\.(?:[A-Z]|coverage\b|function\b|java8\b|stdLibPatches\b)").r,
+      (raw"scala\.(?:\{[^}]*\b)?runtime\b|\bLazyVals\b|\bInvoker\b|\bNonLocalReturnControl\b|" +
+        raw"\b(?:import|export)\s+(?:scala\.)?runtime\b|" +
+        raw"(?<![\w.])runtime\.(?:[A-Z*_{]|coverage\b|function\b|java8\b|stdLibPatches\b)").r,
       "scala.runtime is the compiler's support code and may not be used in agent code"
     ),
     Forbidden("sys-thread", raw"\bnew\s+Thread\b".r, "Creating threads is forbidden"),
@@ -319,7 +320,7 @@ object CodeValidator:
     ImportAliases(hits.result(), fatal.result())
 
   /** Offsets of `type Alias[...] = RHS` declarations whose top-level RHS (outside `[...]`
-    * type arguments, across parens and lines) names a fatal type. */
+    * type arguments, across parens, type lambdas, match types, and lines) names a fatal type. */
   private def fatalTypeAliasOffsets(code: String): List[Int] =
     val hits = List.newBuilder[Int]
     val len = code.length
@@ -329,16 +330,25 @@ object CodeValidator:
         (code.charAt(k) == ' ' || code.charAt(k) == '\t' || code.charAt(k) == '\n' || code.charAt(k) == '\r')
       do k += 1
       k
+    def lineIndent(pos: Int): Int =
+      var s = pos
+      while s > 0 && code.charAt(s - 1) != '\n' do s -= 1
+      var ind = 0
+      while s < len && (code.charAt(s) == ' ' || code.charAt(s) == '\t') do
+        ind += (if code.charAt(s) == '\t' then 8 else 1)
+        s += 1
+      ind
     var i = 0
     while i < len do
       if isIdentStart(code.charAt(i)) then
         val start = i
         while i < len && isIdentChar(code.charAt(i)) do i += 1
         if keywordAt(code, start, "type") then
+          val declIndent = lineIndent(start)
           var k = skipWs(i)
-          if k < len && isIdentStart(code.charAt(k)) then
-            while k < len && isIdentChar(code.charAt(k)) do k += 1
-            k = skipWs(k)
+          val nameEnd = CatchArms.readTypeIdentEnd(code, k)
+          if nameEnd > k then
+            k = skipWs(nameEnd)
             if k < len && code.charAt(k) == '[' then
               val close = CatchArms.matchingBracket(code, k)
               if close > k then k = skipWs(close + 1)
@@ -347,49 +357,88 @@ object CodeValidator:
               val rhsStart = k
               var brackets = 0
               var parens = 0
+              var braces = 0
+              var inMatch = false
               var stop = false
               while k < len && !stop do
-                code.charAt(k) match
-                  case '[' => brackets += 1; k += 1
-                  case ']' => brackets = math.max(0, brackets - 1); k += 1
-                  case '(' => parens += 1; k += 1
-                  case ')' => parens = math.max(0, parens - 1); k += 1
-                  case ';' | '{' | '}' if brackets == 0 && parens == 0 => stop = true
-                  case '\n' if brackets == 0 && parens == 0 =>
-                    var before = k - 1
-                    while before >= rhsStart &&
-                      (code.charAt(before) == ' ' || code.charAt(before) == '\t' || code.charAt(before) == '\r')
-                    do before -= 1
-                    var after = k + 1
-                    while after < len && (code.charAt(after) == ' ' || code.charAt(after) == '\t') do after += 1
-                    val continues =
+                val ch = code.charAt(k)
+                if ch == '[' then { brackets += 1; k += 1 }
+                else if ch == ']' then { brackets = math.max(0, brackets - 1); k += 1 }
+                else if ch == '(' then { parens += 1; k += 1 }
+                else if ch == ')' then { parens = math.max(0, parens - 1); k += 1 }
+                else if ch == '{' then
+                  if inMatch || braces > 0 then { braces += 1; k += 1 }
+                  else stop = true
+                else if ch == '}' then
+                  if braces > 0 then { braces -= 1; k += 1 }
+                  else stop = true
+                else if ch == ';' && brackets == 0 && parens == 0 && braces == 0 then stop = true
+                else if isIdentStart(ch) && brackets == 0 && parens == 0 && keywordAt(code, k, "match") then
+                  inMatch = true
+                  k += "match".length
+                else if ch == '\n' && brackets == 0 && parens == 0 && braces == 0 then
+                  var before = k - 1
+                  while before >= rhsStart &&
+                    (code.charAt(before) == ' ' || code.charAt(before) == '\t' || code.charAt(before) == '\r')
+                  do before -= 1
+                  var after = k + 1
+                  while after < len && (code.charAt(after) == ' ' || code.charAt(after) == '\t') do after += 1
+                  val endsWithLambda =
+                    before >= rhsStart + 2 && code.charAt(before) == '>' && code.charAt(before - 1) == '>' &&
+                      code.charAt(before - 2) == '='
+                  val endsWithMatch =
+                    before >= rhsStart + 4 && keywordAt(code, before - 4, "match")
+                  val matchContinues =
+                    if !inMatch then false
+                    else
+                      var tok = k + 1
+                      var ind = 0
+                      var scanning = true
+                      while tok < len && scanning do
+                        code.charAt(tok) match
+                          case ' ' => ind += 1; tok += 1
+                          case '\t' => ind += 8; tok += 1
+                          case '\r' => tok += 1
+                          case '\n' => ind = 0; tok += 1
+                          case _ => scanning = false
+                      tok < len && (ind > declIndent || keywordAt(code, tok, "case"))
+                  val continues =
+                    endsWithLambda || endsWithMatch || matchContinues ||
                       (before >= rhsStart &&
                         (code.charAt(before) == '|' || code.charAt(before) == '&' || code.charAt(before) == '.')) ||
-                        (after < len &&
-                          (code.charAt(after) == '|' || code.charAt(after) == '&' || code.charAt(after) == '.'))
-                    if !continues then stop = true
-                    k += 1
-                  case _ => k += 1
+                      (after < len &&
+                        (code.charAt(after) == '|' || code.charAt(after) == '&' || code.charAt(after) == '.'))
+                  if !continues then stop = true
+                  k += 1
+                else k += 1
               val rhs = code.substring(rhsStart, k)
               if CatchArms.topLevelTypeNames(rhs).exists(FatalTypeNameSet.contains) then hits += start
       else i += 1
     hits.result()
 
   private val dotWhitespace = raw"\s*\.\s*".r
+  private val importOrExport = raw"\b(?:import|export)\b".r
   private def squeezeDots(line: String): String = dotWhitespace.replaceAllIn(line, ".")
 
-  /** Join physical lines connected by member-access dots so `java.\n io` is
-    * seen as `java.io`. Returns `(line, startIndex)`. */
+  /** Join physical lines connected by member-access dots or multiline `{ ... }` import/export
+    * clauses so `java.\n io` and `import scala.{\n runtime\n}` are seen on one logical line.
+    * Returns `(line, startIndex)`. */
   private def logicalLines(strippedLines: Array[String]): List[(String, Int)] =
+    def braceDelta(s: String): Int = s.count(_ == '{') - s.count(_ == '}')
     val result = List.newBuilder[(String, Int)]
     var i = 0
     while i < strippedLines.length do
       val start = i
       val sb = StringBuilder(strippedLines(i))
+      var importBraces =
+        if importOrExport.findFirstIn(strippedLines(i)).isDefined then braceDelta(strippedLines(i)).max(0) else 0
       while i + 1 < strippedLines.length &&
-        (sb.toString.trim.endsWith(".") || strippedLines(i + 1).trim.startsWith("."))
+        (importBraces > 0 || sb.toString.trim.endsWith(".") || strippedLines(i + 1).trim.startsWith("."))
       do
-        sb.append(' ').append(strippedLines(i + 1))
+        val next = strippedLines(i + 1)
+        sb.append(' ').append(next)
+        if importBraces > 0 || importOrExport.findFirstIn(next).isDefined then
+          importBraces = (importBraces + braceDelta(next)).max(0)
         i += 1
       result += ((squeezeDots(sb.toString), start))
       i += 1
@@ -397,8 +446,13 @@ object CodeValidator:
 
   /** The violations in `code`. Safe mode resolves an import alias before admitting an API, so
     * aliases are allowed there; without it this check is the remaining barrier, and an alias
-    * must not hide a forbidden API. */
-  def validate(code: String, safeMode: Boolean = false): List[Violation] =
+    * must not hide a forbidden API. `extraAbstractTypes` carries abstract type member names
+    * declared in earlier REPL rounds of the same session. */
+  def validate(
+    code: String,
+    safeMode: Boolean = false,
+    extraAbstractTypes: Set[String] = Set.empty,
+  ): List[Violation] =
     // Backticks may quote ordinary identifiers (`Runtime.`rootIO``,
     // `java.`io``) without changing what they resolve to. Blank them so the
     // dotted-token normalization and forbidden patterns see the real name while
@@ -424,9 +478,14 @@ object CodeValidator:
       Violation(id, description, idx + 1, originalLines.lift(idx).getOrElse("").trim)
     val catches = CatchArms.scan(stripped)
     // Every typed catch arm's ascriptions are checked uniformly (single-line, multi-line,
-    // parenthesized, union, and `|` alternatives) via `CatchArms`.
+    // parenthesized, union, and `|` alternatives) via `CatchArms`. Structural/refinement
+    // types (`case _: {}`) erase to Object and catch fatal throwables just like `Any`.
     val fatalArms = catches.typedArms.collect:
-      case (offset, typed) if CatchArms.topLevelTypeNames(typed).exists(FatalCatchTypeSet.contains) =>
+      case (offset, typed)
+          if typed.contains('{') || {
+            val names = CatchArms.topLevelTypeNames(typed)
+            names.isEmpty || names.exists(FatalCatchTypeSet.contains)
+          } =>
         at("catch-fatal", CatchFatalDescription, offset)
     val catchIssues = catches.catchAlls.map(at("catch-all", CatchAllDescription, _)) ++
       catches.extractors.map(at("catch-extractor", CatchExtractorDescription, _)) ++ fatalArms ++
@@ -436,7 +495,7 @@ object CodeValidator:
     val importAliases =
       aliases.fatal.map(at("import-fatal-alias", FatalImportAliasDescription, _)) ++
         (if safeMode then Nil else aliases.all.map(at("import-alias", ImportAliasDescription, _)))
-    val abstractTypes = CatchArms.abstractTypeNames(stripped)
+    val abstractTypes = extraAbstractTypes ++ CatchArms.abstractTypeNames(stripped)
     val abstractTypeCatches =
       if abstractTypes.isEmpty then Nil
       else

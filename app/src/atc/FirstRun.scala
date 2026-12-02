@@ -8,6 +8,7 @@ import java.net.{URI, URISyntaxException}
 import java.nio.file.Path
 import java.time.Duration
 import java.util.Locale
+import java.util.concurrent.CompletableFuture
 import scala.annotation.tailrec
 import scala.util.Using
 import scala.util.control.NonFatal
@@ -23,6 +24,8 @@ object FirstRun:
     def choose(title: String, options: List[String]): Option[String]
     /** Read a masked secret without echo; returns `None` if empty or cancelled. */
     def askSecret(question: String): Option[String]
+    /** Read a masked secret while waking automatically when `done` completes in the background. */
+    def askSecretOrWait(question: String, done: CompletableFuture[?]): Option[String] = askSecret(question)
     /** Read a plain text line (such as a base URL); returns `None` if empty or cancelled. */
     def askText(question: String): Option[String]
     def info(text: String): Unit
@@ -216,15 +219,22 @@ object FirstRun:
             false
 
   @tailrec private def awaitSignIn(ui: Ui, login: ChatGPTAuth#Login): Boolean =
-    val pasted = ui.askSecret(
-      "Press Enter once the browser says you are signed in (or paste the address it ended on if that page did not load)"
+    val pasted = ui.askSecretOrWait(
+      "Waiting for browser sign-in to complete (or paste the callback URL if localhost did not load)",
+      login.completion,
     )
     // The browser's callback may still be exchanging its code for tokens.
-    val waited = if pasted.isEmpty && login.callbackReceived then Duration.ofSeconds(30) else Duration.ZERO
+    val waited =
+      if pasted.isEmpty && (login.callbackReceived || login.isDone) then Duration.ofSeconds(30) else Duration.ZERO
     pasted.map(login.paste).orElse(login.await(waited)) match
       case Some(Right(tokens)) =>
         ui.info(s"Signed in to ChatGPT${tokens.email.fold("")(e => s" as $e")}.")
         true
+      case Some(Left(why)) if pasted.isDefined && !login.isDone =>
+        ui.error(s"Could not use that address: $why")
+        ui.choose("Keep waiting for the browser or paste again?", List(KeepWaitingLabel, CancelLabel)) match
+          case Some(KeepWaitingLabel) => awaitSignIn(ui, login)
+          case _ => false
       case Some(Left(why)) =>
         ui.error(s"The sign-in failed: $why")
         false

@@ -179,7 +179,8 @@ private[ui] final class KeyReader(
                 // ch.toChar alone would truncate a non-BMP code point; UTF-16 units
                 // (a reader that delivers surrogates) pass through reassembled.
                 case ch if ch > 0xffff => typeAhead.synchronized(typeAhead.append(String(Character.toChars(ch))))
-                case ch if ch >= 32 || ch == '\t' => typeAhead.synchronized(typeAhead.append(ch.toChar))
+                case ch if (ch >= 32 && ch != 127 && (ch < 0x80 || ch > 0x9f)) || ch == '\t' =>
+                  typeAhead.synchronized(typeAhead.append(ch.toChar))
                 case _ => ()
           // A paste reports its text once, at its end, not with every byte; a pause
           // in the input still reports it, which also keeps the footer's clock going.

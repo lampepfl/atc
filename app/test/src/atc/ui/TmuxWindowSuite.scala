@@ -59,3 +59,8 @@ class TmuxWindowSuite extends munit.FunSuite:
     assertEquals(TmuxWindow.current(_ => None), None)
     assertEquals(TmuxWindow.current(Map("TMUX" -> "/tmp/tmux-1000/default,1,0").get), None)
     assertEquals(TmuxWindow.current(Map("TMUX" -> "", "TMUX_PANE" -> "%1").get), None)
+
+  test("tmux format expressions are stripped from window titles"):
+    val (tmux, sent) = window(naming = Some("1"))
+    tmux.rename("atc · #(id) #{pane_id}")
+    assertEquals(sent.toList, List("rename-window -t %3 -- atc · (id) {pane_id}"))

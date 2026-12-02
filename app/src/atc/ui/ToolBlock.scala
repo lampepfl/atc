@@ -44,14 +44,17 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
     * holds the title and code; a pop-up or Ctrl-O leaves them above it, and the region
     * then shows only the output after `shownFrom` lines. */
   private var compact = false
+  private var inlineOutput = false
   private var region: Option[screen.LiveRegion] = None
   private var headed = false
   private var shownFrom = 0L
 
   def isOpen: Boolean = open
 
-  /** Open a code block titled `title` for `code` and the `texts` its call sent. */
-  def start(code: String, title: String, texts: List[(String, String)]): Unit =
+  /** Open a code block titled `title` for `code` and the `texts` its call sent.
+    * When `inlineOutput` is true (e.g. user `/run`), compact summaries keep bounded
+    * output and result lines visible instead of collapsing them behind `/output`. */
+  def start(code: String, title: String, texts: List[(String, String)], inlineOutput: Boolean = false): Unit =
     this.title = Ansi.sanitize(title)
     currentCode = code
     currentTexts = texts
@@ -61,6 +64,7 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
     wrappedWidth = -1
     open = true
     outputStarted = false
+    this.inlineOutput = inlineOutput
     printed.clear()
     liveCaptured.clear()
     liveTruncated = false
@@ -207,22 +211,44 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
     rows(codeMax, tailMax)
 
   /** The finished block: the title with the code's first line, the files changed and
-    * the verdict, each cut to one row by the region. */
+    * the verdict, each cut to one row by the region. Blocks with `inlineOutput` (such as
+    * `/run`) also render bounded output and result lines directly in the compact summary. */
   private def summaryRows(r: ExecutionResult, millis: Long, id: Int): List[String] =
     val first = Ansi.sanitize(currentCode).linesIterator.map(_.trim).find(_.nonEmpty).getOrElse("")
     val more = if currentCode.trim.linesIterator.size > 1 then s" ${g.ellipsis}" else ""
     val head = Option.when(headed)(titleRow(title) + "  " + styled(first + more, Dim))
+    val inlineRows = if inlineOutput then inlineOutputRows(r, id) else Nil
     val start = verdict(r.success, millis)
     val link = outputLink(id)
     val detail =
-      if r.success then
+      if inlineRows.nonEmpty then ""
+      else if r.success then
         val lines = output.lineCount
         if lines > 0 then styled(s" ${g.dot} ${Format.plural(lines, "line")} of output", Dim) else ""
       else
         ToolBlock.firstProblem(r, printed.toString).map(Ansi.sanitize).fold(""): problem =>
           val used = Screen.displayWidth(start) + Screen.displayWidth(link) + 3
           styled(s" ${g.dot} ", Red) + styled(screen.fit(problem, used), Red)
-    head.toList ++ compactChangeRows(fileChanges.toList) :+ (start + detail + link)
+    head.toList ++ inlineRows ++ compactChangeRows(fileChanges.toList) :+ (start + detail + link)
+
+  /** Bounded output/result lines shown inline in compact mode for user `/run` blocks. */
+  private def inlineOutputRows(r: ExecutionResult, id: Int): List[String] =
+    val streamed = if output.lineCount == 0 then Nil else output.text.linesIterator.toList
+    val droppedBeforeTail = (output.lineCount - streamed.size).max(0L)
+    val body = List(Option(r.output).filter(_.nonEmpty), r.error).flatten.mkString("\n")
+    val extra = ToolBlock.withoutPrinted(body, printed.toString).linesIterator.map(Ansi.sanitize).toList
+    val bar = if r.success then Dim else Red
+    val rendered =
+      streamed.map(line => gutter(Dim) + screen.fit(line, GutterWidth)) ++
+        extra.map: line =>
+          val fitted = screen.fit(line, GutterWidth)
+          gutter(bar) + (if r.success then styled(fitted, Dim) else fitted)
+    if rendered.isEmpty then Nil
+    else if rendered.size <= ToolBlock.InlineOutputRows && droppedBeforeTail == 0 then rendered
+    else
+      val shown = rendered.take(ToolBlock.InlineOutputRows)
+      val hidden = droppedBeforeTail + (rendered.size - shown.size)
+      shown :+ (gutter(Dim) + styled(s"${g.ellipsis} ${Format.plural(hidden, "more line")} ${g.dot} /output $id", Dim))
 
   /** The start of the verdict row: `└ ok 12 ms` or `└ failed 12 ms`. */
   private def verdict(success: Boolean, millis: Long): String =
@@ -308,6 +334,7 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
   private def resetState(): Unit =
     open = false
     compact = false
+    inlineOutput = false
     printed.clear()
     liveCaptured.clear()
     liveTruncated = false
@@ -462,6 +489,8 @@ private[ui] object ToolBlock:
   private val OutputTailRows = 10
   /** Maximum inline diff lines shown in a compact summary before truncating to `/output`. */
   private val CompactDiffRows = 8
+  /** Maximum output/result lines shown inline in compact mode for user `/run` calls. */
+  private val InlineOutputRows = 12
   /** Lines of a retained call that one `/output` page shows. */
   val RetainedPage = 200
 

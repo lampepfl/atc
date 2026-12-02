@@ -48,13 +48,16 @@ final class SandboxRepl(config: Config, policy: => Policy, host: => Host, tui: T
 
   /** Drop a session still starting in the background: a daemon thread closes it once it
     * is ready, so a mode switch does not wait for a compiler it no longer needs. */
+  private def discardTask(task: FutureTask[ReplSession]): Unit =
+    val discard = Threads.daemon("atc-sandbox-discard"): () =>
+      try task.get().close()
+      catch case NonFatal(_) => ()
+    discard.start()
+
   private def discardWarming(): Unit =
     warming.foreach: task =>
       warming = None
-      val discard = Threads.daemon("atc-sandbox-discard"): () =>
-        try task.get().close()
-        catch case NonFatal(_) => ()
-      discard.start()
+      discardTask(task)
 
   /** The live session: the one warming in the background once it is ready (the status
     * line says so only if the wait is real), else one started here and now. */
@@ -64,7 +67,11 @@ final class SandboxRepl(config: Config, policy: => Policy, host: => Host, tui: T
         warming = None
         if !task.isDone then tui.status(s"starting sandbox (${policy.mode.label} mode)")
         try task.get()
-        catch case e: ExecutionException => throw Option(e.getCause).getOrElse(e)
+        catch
+          case e: ExecutionException => throw Option(e.getCause).getOrElse(e)
+          case _: InterruptedException =>
+            discardTask(task)
+            throw CancelledException()
       case None =>
         tui.status(s"starting sandbox (${policy.mode.label} mode)")
         start()
@@ -79,9 +86,9 @@ final class SandboxRepl(config: Config, policy: => Policy, host: => Host, tui: T
     * either. Returns `false`, with `failure` reported, when that fails. */
   def replace(failure: String): Boolean =
     try
+      close()
       host.killProcesses()
       host.stopMonitors()
-      close()
       warm()
       true
     catch

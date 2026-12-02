@@ -1,13 +1,14 @@
 package atc
 
-import atc.agent.{Agent, AgentEnvironment, InputPredictor, TurnOutcome}
+import atc.agent.{Agent, AgentEnvironment, AgentUI, InputPredictor, TurnOutcome}
 import atc.commands.{Commands, SlashCommand}
-import atc.config.{Config, Configuration}
+import atc.config.{Config, Configuration, ProjectConventions}
 import atc.host.{FileChange, Host, HostLlm, HostOutput, HostUi}
 import atc.lib.Todo
-import atc.llm.{CancelledException, ChatGPTAuth, ChatModel}
+import atc.llm.{CancelledException, ChatGPTAuth, ChatModel, TokenUsage}
 import atc.perms.*
 import atc.platform.PlatformPath
+import atc.skills.{Skill, Skills}
 import atc.ui.{Notifier, Tui}
 
 import java.nio.file.Path
@@ -18,8 +19,9 @@ import scala.util.control.NonFatal
   * host, sandbox, agent loop and terminal UI together, then runs either one
   * non-interactive turn (`-p`) or the interactive loop. [[Commands]] runs the
   * slash commands. */
-final class App(args: Cli.Args, val tui: Tui):
+final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None):
   val cwd: Path = args.cwd
+  private val agentUi: AgentUI = json.getOrElse(tui)
 
   /** Every configuration layer in force (global ← project ← `-c`), after the
     * first-run offers of [[Setup.load]] (which may end the program instead). */
@@ -28,9 +30,9 @@ final class App(args: Cli.Args, val tui: Tui):
   val config: Config = configuration.settings
 
   val models: Models = Models(args, configuration, Config.globalDir)
-  private val initialModel: ChatModel = models.initial(tui.warn)
+  private val initialModel: ChatModel = models.initial(agentUi.warn)
   private val initialClassified: Option[ChatModel] = models.classified(message =>
-    tui.warn(s"$message. Classified data is not sent to any model until /classifiedmodel chooses one.")
+    agentUi.warn(s"$message. Classified data is not sent to any model until /classifiedmodel chooses one.")
   )
 
   val sandbox: SandboxRepl = SandboxRepl(config, policy, host, tui)
@@ -56,21 +58,27 @@ final class App(args: Cli.Args, val tui: Tui):
   private def withClockPaused[T](body: => T): T = sandbox.withClockPaused(body)
 
   private val output: HostOutput = new HostOutput:
-    override def fileChanged(change: FileChange): Unit = tui.fileChanged(change)
+    override def fileChanged(change: FileChange): Unit =
+      json.fold(tui.fileChanged(change))(_.fileChanged(change))
     def print(agentText: String, userText: String): Unit =
       sandbox.session.foreach(_.printStream.print(agentText)) // into the tool result, in order with REPL output
-      tui.agentPrint(agentText, userText)
-    override def commandRunning(commandLine: String): Unit = tui.commandRunning(commandLine)
-    override def commandOutput(text: String): Unit = tui.commandOutput(text)
+      if json.isEmpty then tui.agentPrint(agentText, userText)
+    override def commandRunning(commandLine: String): Unit =
+      json.fold(tui.commandRunning(commandLine))(_.status(s"running $commandLine"))
+    override def commandOutput(text: String): Unit =
+      if json.isEmpty then tui.commandOutput(text)
     override def whileCommandRuns[T](body: => T): T = withClockPaused(body)
     override def processStarted(id: Int, commandLine: String): Unit =
-      tui.processEvent(s"$$ $commandLine  [p$id started]")
-    override def processInput(id: Int, text: String): Unit = tui.processEvent(s"p$id > ${text.stripSuffix("\n")}")
-    override def processExited(id: Int, exitCode: Int): Unit = tui.processEvent(s"[p$id exited $exitCode]")
+      if json.isEmpty then tui.processEvent(s"$$ $commandLine  [p$id started]")
+    override def processInput(id: Int, text: String): Unit =
+      if json.isEmpty then tui.processEvent(s"p$id > ${text.stripSuffix("\n")}")
+    override def processExited(id: Int, exitCode: Int): Unit =
+      if json.isEmpty then tui.processEvent(s"[p$id exited $exitCode]")
     override def monitorMessage(id: Int, name: String, text: String): Unit =
       agent.monitorMessage(id, name, text)
       if !monitorsHeld then tui.wake()
-    override def monitorEvent(id: Int, text: String): Unit = tui.processEvent(s"[m$id $text]")
+    override def monitorEvent(id: Int, text: String): Unit =
+      if json.isEmpty then tui.processEvent(s"[m$id $text]")
     override def backgroundChanged(processes: Int, monitors: Int): Unit = tui.backgroundChanged(processes, monitors)
   private val llm: HostLlm = new HostLlm:
     def chat(message: String): String =
@@ -94,21 +102,42 @@ final class App(args: Cli.Args, val tui: Tui):
       if args.prompt.isDefined then None else withClockPaused(tui.askUser(question, options, multiple))
     def showTodos(items: List[Todo]): Unit = tui.showTodos(items)
     def setTitle(title: String): Unit = tui.nameTab(title)
+  /** Discover global (`~/.atc/skills`) and project (`.atc/skills`) skills dynamically. */
+  def loadSkills(): List[Skill] =
+    val projectRoot = Config.projectRoot(cwd)
+      .filterNot(r => Config.samePath(r.resolve(".atc").nn, Config.globalDir))
+      .orElse(Some(cwd))
+    Skills.load(Config.globalDir, projectRoot, SlashCommand.reservedNames)
+
   /** Listings hide what git ignores unless the config turns that off. */
   private val gitIgnore: GitIgnore = if config.respectGitignore then GitIgnore(cwd, policy) else GitIgnore.Disabled
-  val host: Host = Host(policy, cwd, output, llm, hostUi, gitIgnore, () => models.configuration.keyVariables)
+  val host: Host =
+    Host(
+      policy,
+      cwd,
+      output,
+      llm,
+      hostUi,
+      gitIgnore,
+      () => models.configuration.hiddenEnvironmentVariables,
+      () => loadSkills(),
+    )
 
   // ── agent ─────────────────────────────────────────────────────────
+
+  private val conventions: List[(String, String)] = ProjectConventions.load(cwd, policy)
 
   val agent: Agent = Agent(
     config,
     AgentEnvironment.current(cwd, userPresent = args.prompt.isEmpty),
     policy,
-    tui,
+    agentUi,
     initialModel,
     initialClassified,
     config.instructions,
     () => (host.currentTaskNotes, host.currentTodos),
+    projectConventions = conventions,
+    skills = () => loadSkills(),
   )
   // A line typed while the agent works is a correction for it. A slash command is not one:
   // sent on, `/mode read` would reach the model as text and change nothing.
@@ -168,26 +197,32 @@ final class App(args: Cli.Args, val tui: Tui):
   def run(): Int =
     updateStatus()
     tui.completions = commands.complete
-    tui.commandList = SlashCommand.table
+    tui.commandList = commands.commandTable
     try
-      // A directory no config covers is unreachable; say so rather than leave the
-      // agent to find out through repeated denials.
-      if !policy.effective(ScopeId.Base, PlatformPath.canonical(cwd)).canRead then
-        tui.info(
-          s"No configuration grants access to ${PlatformPath.display(cwd)}, so the agent has to ask for every file. " +
-            "Run `atc --init` to give this project a config, or add a rule to ~/.atc/config.json."
-        )
       args.prompt match
         case Some(p) =>
+          json.foreach(_.start(Main.Version, agent.model.ref, policy.mode.label, PlatformPath.display(cwd)))
+          // A directory no config covers is unreachable; say so rather than leave the
+          // agent to find out through repeated denials.
+          if !policy.effective(ScopeId.Base, PlatformPath.canonical(cwd)).canRead then
+            agentUi.info(
+              s"No configuration grants access to ${PlatformPath.display(cwd)}, so the agent has to ask for every file. " +
+                "Run `atc --init` to give this project a config, or add a rule to ~/.atc/config.json."
+            )
           tui.askToContinue = false // nobody to ask: the tool budget is a hard stop here
           // A scripted run has no banner, and without a provider set up the model is one of
           // those that need no key, such as a signed-in Claude Code or Antigravity CLI: say which one answers.
           if !models.initialNamed then
-            tui.info(s"Using ${models.describe(agent.model)}: no model was named with -m or in a config.")
+            agentUi.info(s"Using ${models.describe(agent.model)}: no model was named with -m or in a config.")
           sandbox.warm()
           // Report a failed turn through the process exit code so scripts can detect it.
           runTurn(p).exitCode
         case None =>
+          if !policy.effective(ScopeId.Base, PlatformPath.canonical(cwd)).canRead then
+            tui.info(
+              s"No configuration grants access to ${PlatformPath.display(cwd)}, so the agent has to ask for every file. " +
+                "Run `atc --init` to give this project a config, or add a rule to ~/.atc/config.json."
+            )
           banner()
           models.catalog.refresh()
           if tui.menusAvailable then commands.sessionCommands.offerResume()
@@ -197,23 +232,48 @@ final class App(args: Cli.Args, val tui: Tui):
           0
     finally
       cleanup(predictor.invalidate())
+      cleanup(sandbox.close())
       cleanup(host.killProcesses())
       cleanup(host.stopMonitors())
-      cleanup(sandbox.close())
       cleanup(models.close())
       cleanup(ChatGPTAuth.closeDefault())
 
   private def banner(): Unit =
+    import Tui.{BannerRow, BannerTone}
+    val modeTone = policy.mode match
+      case Mode.ReadOnly => BannerTone.Safe
+      case Mode.Local => BannerTone.Accent
+      case Mode.Full => BannerTone.Caution
+    val discoveredSkills = loadSkills()
+    val skillsSummary =
+      if discoveredSkills.isEmpty then ""
+      else
+        val shown = discoveredSkills.take(8).map(_.slashName).mkString(", ")
+        val extra = if discoveredSkills.size > 8 then s" (+${discoveredSkills.size - 8} more)" else ""
+        shown + extra
     tui.banner(
-      s"atc ${Main.Version}",
+      "ATC",
+      Main.Version,
+      "Agent with Tracked Capabilities",
       List(
-        "model" -> models.describe(agent.model),
-        "mode" -> policy.mode.describe,
-        "directory" -> PlatformPath.display(cwd),
-      ) ++ agent.classifiedModel.map(model => "classified model" -> models.describe(model))
-        ++ Option.when(args.approveAll)("permissions" -> "every request approved without asking (--approve-all)"),
-      List("/help commands", "Shift-Tab mode", "Ctrl-C interrupt", "Ctrl-O details", "Ctrl-D quit")
-        ++ Option.when(predictor.enabled)("Tab or → accept a suggestion"),
+        BannerRow("model", models.describe(agent.model), BannerTone.Accent),
+        BannerRow("mode", policy.mode.label, modeTone, s": ${policy.mode.description}"),
+        BannerRow("directory", PlatformPath.display(cwd)),
+      ) ++ Option.when(conventions.nonEmpty)(
+        BannerRow("conventions", conventions.map(_._1).mkString(", "))
+      ) ++ Option.when(skillsSummary.nonEmpty)(
+        BannerRow("skills", skillsSummary)
+      ) ++ agent.classifiedModel.map(model => BannerRow("classified model", models.describe(model), BannerTone.Caution))
+        ++ Option.when(args.approveAll)(
+          BannerRow("permissions", "every request approved without asking (--approve-all)", BannerTone.Warning)
+        ),
+      List(
+        "/help" -> "commands",
+        "Shift-Tab" -> "mode",
+        "Ctrl-C" -> "interrupt",
+        "Ctrl-O" -> "details",
+        "Ctrl-D" -> "quit",
+      ) ++ Option.when(predictor.enabled)("Tab or →" -> "accept a suggestion"),
     )
 
   /** Run one turn and retain its outcome for the terminal summary and scripted exit code. */
@@ -231,21 +291,34 @@ final class App(args: Cli.Args, val tui: Tui):
         outcome = TurnOutcome.Interrupted
         outcome
       case NonFatal(e) =>
-        tui.error(Debug.describe(e))
+        val described = Debug.describe(e)
+        json.fold(tui.error(described))(_.error(described))
         Debug.trace(e)
         TurnOutcome.Failed
     finally
-      val tokens = (agent.usage.input + agent.usage.output) - (usageBefore.input + usageBefore.output)
+      val seconds = (System.nanoTime() - started) / 1e9
+      val calls = agent.toolCalls - callsBefore
+      val deltaUsage = TokenUsage(
+        agent.usage.input - usageBefore.input,
+        agent.usage.output - usageBefore.output,
+        agent.usage.cacheRead - usageBefore.cacheRead,
+      )
+      val tokens = deltaUsage.input + deltaUsage.output
       val context = agent.contextUsage
-      tui.endTurn(Some(Tui.TurnStats(
-        (System.nanoTime() - started) / 1e9,
-        agent.toolCalls - callsBefore,
-        tokens,
-        context.tokens,
-        context.window,
-        outcome,
-      )))
-      predictor.start()
+      json match
+        case Some(reporter) =>
+          tui.endTurn(None)
+          reporter.result(outcome, seconds, calls, deltaUsage, context)
+        case None =>
+          tui.endTurn(Some(Tui.TurnStats(
+            seconds,
+            calls,
+            tokens,
+            context.tokens,
+            context.window,
+            outcome,
+          )))
+      if outcome == TurnOutcome.Finished && !pendingInput then predictor.start()
 
   /** Set when a turn does not finish (the user stops it, for one) and by Ctrl-C at the
     * prompt: monitor messages then wait for the user's next message instead of starting turns
@@ -272,7 +345,15 @@ final class App(args: Cli.Args, val tui: Tui):
         case Some(line) if line.trim.isEmpty => ()
         // Typed out of habit; not listed in /help.
         case Some(line) if App.QuitWords.contains(line.trim.toLowerCase(Locale.ROOT)) => running = false
-        case Some(line) if SlashCommand.isCommandLine(line) => running = commands.run(line.trim)
+        case Some(line) if SlashCommand.isCommandLine(line) =>
+          commands.run(line.trim) match
+            case Commands.Action.Continue =>
+              tui.commandList = commands.commandTable
+            case Commands.Action.Quit =>
+              running = false
+            case Commands.Action.SendPrompt(expanded) =>
+              monitorsHeld = false
+              afterTurn(runTurn(expanded))
         case Some(line) =>
           monitorsHeld = false
           afterTurn(runTurn(line))
@@ -288,6 +369,7 @@ final class App(args: Cli.Args, val tui: Tui):
     if outcome == TurnOutcome.Interrupted then
       val queued = agent.takeQueuedInput()
       if queued.nonEmpty then tui.draft(queued.mkString("\n"))
+    tui.commandList = commands.commandTable
     if tui.menusAvailable then commands.sessionCommands.checkpoint()
 
   /** The input prompt names the mode unless it is the full one. */

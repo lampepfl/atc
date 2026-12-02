@@ -49,8 +49,15 @@ final class AntigravityModel(
     case Results(results: List[ToolResult])
 
   private var session: Option[Session] = None
+  private var closed = false
 
-  override def close(): Unit = end(synchronized(session))
+  override def close(): Unit =
+    val current = synchronized:
+      closed = true
+      val existing = session
+      session = None
+      existing
+    current.foreach(_.cli.close())
 
   private def end(ending: Option[Session]): Unit =
     val toClose = synchronized:
@@ -67,14 +74,21 @@ final class AntigravityModel(
   ): Completion =
     if cancelled() then throw CancelledException()
     val setup = Setup(system, tools, effort, webSearch)
-    val continued = synchronized(session.filter(_.setup == setup).flatMap(s => continuation(s, history).map(s -> _)))
+    val continued = synchronized:
+      if closed then throw IllegalStateException("AntigravityModel has been closed")
+      session.filter(_.setup == setup).flatMap(s => continuation(s, history).map(s -> _))
     val (active, input) = continued.getOrElse:
       Debug.log(s"$ref: new Antigravity session for ${history.size} messages")
       end(synchronized(session))
       val (cli, sessionId) = start(system, tools, thinking = true)
       val started = Session(cli, sessionId, setup)
       // Published first, so that `close` or the next session ends it if interrupted below.
-      synchronized { session = Some(started) }
+      val reject = synchronized:
+        if closed then true
+        else { session = Some(started); false }
+      if reject then
+        cli.close()
+        throw IllegalStateException("AntigravityModel has been closed")
       started -> Input.Prompt(Providers.transcript(history))
     val guard = Providers.CancelGuard(() => end(Some(active)))
     var completed = false
@@ -84,7 +98,8 @@ final class AntigravityModel(
           case Input.Prompt(text) => active.cli.prompt(active.sessionId, text)
           case Input.Results(results) => results.foreach(active.cli.answer)
         val turn = Turn(Turns.incrementAndGet())
-        val result = read(active.cli, sink, cancelled, Some(NativeTurn(providerKey, ref, turn)))
+        val cumulativeUsage = input.isInstanceOf[Input.Results]
+        val result = read(active.cli, sink, cancelled, Some(NativeTurn(providerKey, ref, turn)), cumulativeUsage)
         synchronized:
           active.seen = history
           active.reply = Some(turn)
@@ -114,15 +129,26 @@ final class AntigravityModel(
         case _ => None
 
   /** Read one response: until an MCP tool call arrives, or until the ACP prompt turn ends. */
-  private def read(cli: AntigravityCli, sink: StreamSink, cancelled: () => Boolean, native: Option[NativeTurn])
-    : Completion =
+  private def read(
+    cli: AntigravityCli,
+    sink: StreamSink,
+    cancelled: () => Boolean,
+    native: Option[NativeTurn],
+    cumulativeUsage: Boolean = false,
+  ): Completion =
     val text = StringBuilder()
     var thought = 0
     var inText = false
 
-    def done(calls: List[ToolCall], usage: TokenUsage, reason: String, stop: CompletionStop): Completion =
+    def done(
+      calls: List[ToolCall],
+      usage: TokenUsage,
+      reason: String,
+      stop: CompletionStop,
+      contextInput: Option[Long] = None,
+    ): Completion =
       Debug.log(s"$ref: stop=$reason calls=${calls.size} thinking chars=$thought")
-      Completion(text.toString, calls, native, usage, reason, stop)
+      Completion(text.toString, calls, native, usage, reason, stop, contextInput)
 
     @tailrec
     def loop(): Completion =
@@ -151,7 +177,8 @@ final class AntigravityModel(
         case AntigravityCli.Event.ToolCallEvent(call) =>
           done(List(call), TokenUsage(), "tool_use", CompletionStop.Complete)
         case AntigravityCli.Event.TurnFinished(stop, usage) =>
-          done(Nil, usage, stop, stopOf(stop))
+          // After tool calls, ACP reports cumulative turn input tokens rather than a single request's context size.
+          done(Nil, usage, stop, stopOf(stop), contextInput = Option.when(cumulativeUsage)(0L))
         case AntigravityCli.Event.TurnError(code, message) =>
           if AntigravityCli.isAuthError(code, message) then throw IOException(AntigravityCli.AuthErrorMessage)
           else throw IOException(s"Antigravity: $message")

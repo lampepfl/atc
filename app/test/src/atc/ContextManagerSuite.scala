@@ -168,3 +168,18 @@ class ContextManagerSuite extends munit.FunSuite:
     val budget = recent.map(ContextManager.estimateTokens).sum
     assertEquals(ContextManager.splitForCompaction(older ++ recent, budget), (older, recent))
     assertEquals(ContextManager.splitForCompaction(older ++ recent, budget - 1), (older ++ recent, Nil))
+
+  test(
+    "contextBreakdown splits fixed prompt overhead from history, counts monitor messages, and reports output reserve"
+  ):
+    val manager = ContextManager()
+    val model = ModelContext("m", "p", "p/m", contextWindow = Some(100000), maxOutputTokens = Some(8192))
+    val history = List(user("abcd"), Msg.Monitor("abcdefgh"), assistant("done"))
+    val breakdown = manager.contextBreakdown(fixedTokens = 500, history = history, model = model)
+    assertEquals(breakdown.fixedTokens, 500L)
+    assertEquals(breakdown.historyTokens, breakdown.tokens - breakdown.fixedTokens)
+    assertEquals(breakdown.window, Some(100000))
+    assertEquals(breakdown.outputReserve, Some(12500L))
+    val largerOutput = model.copy(maxOutputTokens = Some(20000))
+    assertEquals(manager.contextBreakdown(500, history, largerOutput).outputReserve, Some(20000L))
+    assertEquals(ContextManager.estimateTokens(Msg.Monitor("abcdefgh")), 6L)

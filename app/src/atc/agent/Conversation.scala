@@ -8,11 +8,11 @@ import atc.llm.{Msg, ToolResult}
 private[agent] final class Conversation:
   import Conversation.*
 
-  private var messages: List[Msg] = Nil
+  private var messages: Vector[Msg] = Vector.empty
   private var pendingNotes: List[String] = Nil
   private var requests = Vector.empty[String]
 
-  def history: List[Msg] = messages
+  def history: List[Msg] = messages.toList
 
   /** The first user request of the conversation and up to [[RecentRequests]] recent ones. */
   def userRequests: List[String] = requests.toList
@@ -32,7 +32,7 @@ private[agent] final class Conversation:
     pendingNotes = Nil
     if message.nonEmpty then
       messages.lastOption match
-        case Some(_: Msg.ToolResults | _: Msg.Continuation) =>
+        case Some(_: Msg.ToolResults | _: Msg.Continuation | _: Msg.User | _: Msg.Monitor) =>
           append(Msg.Assistant(AgentMessages.pausedForUpdate, Nil, None))
           append(Msg.User(message))
         case _ => append(Msg.User(message))
@@ -42,46 +42,49 @@ private[agent] final class Conversation:
   /** Add a user correction only after pending tool calls have matching results. */
   def steer(input: String): Unit =
     remember(input)
-    add(input, AgentMessages.pausedForUpdate)
-
-  /** Add a monitor's message as [[steer]] adds a correction, without taking it for a request
-    * of the user's. */
-  def deliver(message: String): Unit = add(message, AgentMessages.pausedForMonitor)
-
-  /** `pause` closes an exchange that the input interrupts. */
-  private def add(input: String, pause: String): Unit =
     messages.lastOption match
       case Some(Msg.User(text)) =>
         messages = messages.init :+ Msg.User(List(text, input).filter(_.nonEmpty).mkString("\n\n"))
-      case Some(_: Msg.ToolResults | _: Msg.Continuation) =>
-        append(Msg.Assistant(pause, Nil, None))
+      case Some(_: Msg.ToolResults | _: Msg.Continuation | _: Msg.Monitor) =>
+        append(Msg.Assistant(AgentMessages.pausedForUpdate, Nil, None))
         append(Msg.User(input))
       case _ => append(Msg.User(input))
 
+  /** Deliver a monitor's message as a distinct [[Msg.Monitor]] turn so untrusted monitor
+    * output never fuses into a real [[Msg.User]] message or feeds next-input prediction. */
+  def deliver(message: String): Unit =
+    messages.lastOption match
+      case Some(Msg.Monitor(prev)) =>
+        messages = messages.init :+ Msg.Monitor(List(prev, message).filter(_.nonEmpty).mkString("\n\n"))
+      case Some(_: Msg.ToolResults | _: Msg.Continuation | _: Msg.User) =>
+        append(Msg.Assistant(AgentMessages.pausedForMonitor, Nil, None))
+        append(Msg.Monitor(message))
+      case _ => append(Msg.Monitor(message))
+
   /** Replace only what the model will see after context fitting. */
-  def useHistory(history: List[Msg]): Unit = messages = history
+  def useHistory(history: List[Msg]): Unit = messages = history.toVector
 
   def clear(): Unit =
-    messages = Nil
+    messages = Vector.empty
     pendingNotes = Nil
     requests = Vector.empty
 
   def restore(history: List[Msg], queued: List[String], inputs: List[String]): Unit =
-    messages = history
+    messages = history.toVector
     pendingNotes = queued
     requests = inputs.toVector
 
   /** Close whichever protocol edge a failed or cancelled round left open, since providers
     * reject consecutive user messages and tool requests without matching results. Pending
-    * tool requests each get an error result holding `marker`; a trailing user message or
-    * continuation gets `marker` as an assistant message. A history that already ends with
-    * an assistant message or tool results needs no repair, and another assistant message
-    * would be invalid. */
+    * tool requests each get an error result holding `marker`; a trailing user message,
+    * monitor message, or continuation gets `marker` as an assistant message. A history that
+    * already ends with an assistant message or tool results needs no repair, and another
+    * assistant message would be invalid. */
   def repairAfter(marker: String): Unit =
     messages.lastOption match
       case Some(Msg.Assistant(_, calls, _)) if calls.nonEmpty =>
         append(Msg.ToolResults(calls.map(call => ToolResult(call.id, marker, isError = true))))
-      case Some(Msg.User(_) | Msg.Continuation(_)) =>
+      case Some(Msg.User(_) | Msg.Continuation(_) | Msg.Monitor(_)) =>
         append(Msg.Assistant(marker, Nil, None))
       case _ => ()
 

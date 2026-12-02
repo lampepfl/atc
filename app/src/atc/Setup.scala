@@ -7,6 +7,7 @@ import atc.platform.{Platform, PlatformPath}
 import atc.ui.Tui
 
 import java.nio.file.{Files, LinkOption, Path}
+import java.util.concurrent.CompletableFuture
 
 /** Pre-session bootstrap: first-run provider setup, starter project configuration,
   * and untrusted project grant confirmation. */
@@ -178,6 +179,8 @@ object Setup:
   def firstRunUi(tui: Tui): FirstRun.Ui = new FirstRun.Ui:
     def choose(title: String, options: List[String]): Option[String] = tui.choose(title, options)
     def askSecret(question: String): Option[String] = tui.askSecret(question)
+    override def askSecretOrWait(question: String, done: CompletableFuture[?]): Option[String] =
+      tui.askSecretOrWait(question, done)
     def askText(question: String): Option[String] = tui.askText(question)
     def info(text: String): Unit = tui.info(text)
     def error(text: String): Unit = tui.error(text)

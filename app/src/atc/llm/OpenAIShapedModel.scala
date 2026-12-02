@@ -59,7 +59,10 @@ private[llm] abstract class OpenAIShapedModel(spec: ModelSpec) extends SpecModel
   protected def requestEffort(thinking: Boolean): Option[String] =
     if thinking then effort
     else if effortRejected || settings.thinking.isDefined then None
-    else Providers.lowestEffort(modelId, effort.isDefined)
+    else
+      settings.efforts match
+        case Some(supported) => ModelConfig.ReasoningEfforts.find(supported.contains)
+        case None => Providers.lowestEffort(modelId, effort.isDefined)
 
   /** `thinking: {"type": "enabled"|"disabled"}`, the switch of the
     * OpenAI-compatible vendors that have one (DeepSeek, GLM, Kimi, MiniMax).

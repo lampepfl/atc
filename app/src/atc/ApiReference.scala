@@ -11,7 +11,7 @@ object ApiReference:
     Resources.text("/atc/Interface.scala.txt").getOrElse("(API reference unavailable)")
 
   /** Complete API source with internal [[KeepWhole]] directives stripped. */
-  lazy val full: String = bundled.split("\n", -1).filterNot(isMarker).mkString("\n")
+  lazy val full: String = TextFiles.splitLines(bundled).lines.filterNot(isMarker).mkString("\n")
 
   lazy val compact: String = compact(bundled)
 
@@ -79,7 +79,20 @@ object ApiReference:
       val trimmed = line.trim
       val indent = indentOf(line)
       def skipBody(): Unit =
-        while i + 1 < lines.length && lines(i + 1).trim.nonEmpty && indentOf(lines(i + 1)) > indent do i += 1
+        var next = i + 1
+        var going = true
+        while going && next < lines.length do
+          if lines(next).trim.nonEmpty then
+            if indentOf(lines(next)) > indent then
+              i = next
+              next += 1
+            else going = false
+          else
+            val afterBlank = lines.indexWhere(_.trim.nonEmpty, next + 1)
+            if afterBlank >= 0 && indentOf(lines(afterBlank)) > indent then
+              i = afterBlank
+              next = afterBlank + 1
+            else going = false
       if trimmed.startsWith("package ") || trimmed.startsWith("import ") || trimmed.startsWith("@") ||
         trimmed.matches("object \\w+")
       then ()
@@ -118,7 +131,7 @@ object ApiReference:
     * annotations, imports and empty companion objects. The header on reading capture types and
     * the section dividers stay. */
   def compact(source: String): String =
-    strip(source.split("\n", -1).toVector, cutDocs = true).mkString("\n").trim + "\n"
+    strip(TextFiles.splitLines(source).lines.toVector, cutDocs = true).mkString("\n").trim + "\n"
 
   /** A declaration in the source: its line, name and the type it belongs to ("" at the top). */
   private final case class Declared(line: Int, name: String, owner: String, isType: Boolean)
@@ -172,20 +185,23 @@ object ApiReference:
     * doc comment, and a type with its members; `Type.member` selects one type's member. For an
     * unknown name, returns similar names that contain it or that it contains. */
   def help(source: String, query: String): String =
-    val lines = source.split("\n", -1).toVector
+    val lines = TextFiles.splitLines(source).lines.toVector
     val all = declarations(lines)
     val trimmed = query.trim
     val (owner, name) = trimmed.lastIndexOf('.') match
       case -1 => (None, trimmed)
       case dot => (Some(trimmed.take(dot)), trimmed.drop(dot + 1))
-    val found = all.filter(d => d.name == name && owner.forall(_ == d.owner))
+    val found = if name.isEmpty then Vector.empty else all.filter(d => d.name == name && owner.forall(_ == d.owner))
     if found.isEmpty then
       val q = name.toLowerCase(Locale.ROOT)
-      val similar = all.map(_.name).distinct
-        .filter: n =>
-          val lower = n.toLowerCase(Locale.ROOT)
-          lower.contains(q) || n.length >= 3 && q.contains(lower)
-        .sorted
+      val similar =
+        if q.isEmpty then Vector.empty
+        else
+          all.map(_.name).distinct
+            .filter: n =>
+              val lower = n.toLowerCase(Locale.ROOT)
+              lower.contains(q) || n.length >= 3 && q.contains(lower)
+            .sorted
       if similar.isEmpty then s"No API name `$query`."
       else s"No API name `$query`; similar names: ${similar.take(12).mkString(", ")}."
     else

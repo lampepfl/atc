@@ -97,6 +97,9 @@ final class ConfigCommands(app: App):
           case None => available.headOption
         target.foreach(apply(setting, value, _))
 
+  /** Scope names available in this working directory (omitting `project` when no project config is active). */
+  def availableScopeNames: List[String] = available.map(_.name)
+
   /** Where a setting can be kept: this session, the project config in force (when
     * there is one) and the global config. */
   private def available: List[Scope] =
@@ -113,6 +116,7 @@ final class ConfigCommands(app: App):
       editConfigs(app.cwd, Config.globalDir, scope.path.toList)(write()):
         models.setForSession(setting.key, value)
         app.useSettings(models.configuration.settings)
+        app.updateStatus()
         val shown = setting.current(models.configuration.settings)
         val where = scope.path.fold(" (this session only)")(saved(models.configuration, app.cwd, setting.key, _))
         tui.success(s"${setting.key} -> $shown$where")
@@ -131,8 +135,7 @@ object ConfigCommands:
   /** The note on a value of `key` saved to `path`, naming a config file that comes after it in
     * `configuration`, sets the key too and so wins over it at the next start. */
   private[commands] def saved(configuration: Configuration, cwd: Path, key: String, path: Path): String =
-    val target = normalized(path)
-    val later = configuration.layers.dropWhile(!_.path.exists(normalized(_) == target)).drop(1)
+    val later = configuration.layers.dropWhile(!_.path.exists(Config.samePath(_, path))).drop(1)
       .filter(l => l.origin != Origin.Session && l.defines(key)).flatMap(_.path).lastOption
     s" (saved to ${display(cwd, path)}" +
       later.fold("")(p => s"; ${display(cwd, p)} also sets $key and wins at the next start") + ")"
@@ -156,7 +159,11 @@ object ConfigCommands:
       val candidates = abs :: Option(abs.getParent).toList
       candidates.find(PlatformPath.isLink).foreach: link =>
         throw IllegalArgumentException(s"$link is a symbolic link; atc does not write a project config through it")
-    val originals = uniqueFiles.filter(Files.exists(_)).map(p => p -> Files.readAllBytes(p).nn)
+    // Resolve symlinks (permitted for the user's global config) so rollback restores
+    // the link target in place rather than overwriting the symbolic link itself.
+    val originals = uniqueFiles.filter(Files.exists(_)).map: p =>
+      val target = p.toRealPath().nn
+      target -> Files.readAllBytes(target).nn
     val created =
       if uniqueFiles.exists(normalized(_) == global) && !Files.exists(global) then Config.ensureGlobal(global) else Nil
     val project = Config.projectRoot(cwd).map(Config.projectPath)

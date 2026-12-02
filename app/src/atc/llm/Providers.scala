@@ -78,6 +78,7 @@ private[atc] object Providers:
     val entries = earlier.flatMap:
       case Msg.User(text) => List(s"[user]\n$text")
       case Msg.Continuation(text) => List(s"[user]\n$text")
+      case Msg.Monitor(text) => List(s"[monitor]\n$text")
       case Msg.Assistant(text, calls, _) =>
         Option.when(text.nonEmpty)(s"[assistant]\n$text").toList ++
           calls.map(c => s"[tool call ${c.name}, id ${c.id}]\n${c.arguments}")
@@ -94,8 +95,10 @@ private[atc] object Providers:
     * on first use and released idempotently on [[close]]. */
   private[llm] final class LazyClient[A](open: () => A, shutdown: A => Unit) extends AutoCloseable:
     private var opened: Option[A] = None
+    private var closed = false
 
     def get(): A = synchronized:
+      if closed then throw IllegalStateException("Client has been closed")
       opened.getOrElse:
         val created = open()
         opened = Some(created)
@@ -103,6 +106,7 @@ private[atc] object Providers:
 
     def close(): Unit =
       val current = synchronized:
+        closed = true
         val existing = opened
         opened = None
         existing
@@ -110,6 +114,7 @@ private[atc] object Providers:
 
   def httpClient(connect: Duration, read: Duration, write: Duration, request: Duration): okhttp3.OkHttpClient =
     okhttp3.OkHttpClient.Builder().retryOnConnectionFailure(false)
+      .followRedirects(false).followSslRedirects(false)
       .connectTimeout(connect).readTimeout(read).writeTimeout(write).callTimeout(request).build()
 
   /** Release an OkHttp client's dispatcher executor, connection pool, and optional cache. */

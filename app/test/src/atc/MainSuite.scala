@@ -52,23 +52,29 @@ class MainSuite extends munit.FunSuite:
     val environment =
       (Map("ATC_INTERNAL_ARG_COUNT" -> values.length.toString) ++
         values.zipWithIndex.map((value, index) => s"ATC_INTERNAL_ARG_$index" -> s"x$value")).get
-    assertEquals(LauncherEnvironment.arguments(List("ignored"), environment), values)
-    assertEquals(LauncherEnvironment.arguments(List("direct"), _ => None), List("direct"))
+    assertEquals(LauncherEnvironment.arguments(List("ignored"), environment, enabled = true), values)
+    assertEquals(LauncherEnvironment.arguments(List("direct"), _ => None, enabled = true), List("direct"))
+    assertEquals(LauncherEnvironment.arguments(List("kept"), environment, enabled = false), List("kept"))
     intercept[IllegalArgumentException](
-      LauncherEnvironment.arguments(Nil, Map("ATC_INTERNAL_ARG_COUNT" -> "1").get)
+      LauncherEnvironment.arguments(Nil, Map("ATC_INTERNAL_ARG_COUNT" -> "1").get, enabled = true)
     )
     intercept[IllegalArgumentException](
       LauncherEnvironment.arguments(
         Nil,
         Map("ATC_INTERNAL_ARG_COUNT" -> "1", "ATC_INTERNAL_ARG_0" -> "missing-sentinel").get,
+        enabled = true,
       )
     )
     assert(LauncherEnvironment.isInternal("atc_Internal_Arg_0"))
 
     val cwd = TestEnv.tempDir("atc-launch-cwd").toAbsolutePath.nn.normalize.nn
     assertEquals(
-      LauncherEnvironment.workingDirectory(Map("ATC_INTERNAL_LAUNCH_CWD" -> cwd.toString).get),
+      LauncherEnvironment.workingDirectory(Map("ATC_INTERNAL_LAUNCH_CWD" -> cwd.toString).get, enabled = true),
       cwd,
+    )
+    assertEquals(
+      LauncherEnvironment.workingDirectory(Map("ATC_INTERNAL_LAUNCH_CWD" -> cwd.toString).get, enabled = false),
+      Paths.get("").toAbsolutePath.normalize,
     )
 
   test("Windows-friendly path syntax expands home and validates paths before running"):
@@ -109,3 +115,23 @@ class MainSuite extends munit.FunSuite:
     val normal = App.permissionPrompter(Cli.Args(), interactive)
     assertEquals(normal.ask(request), Decision.AllowOnce)
     assertEquals(asked, 1)
+
+  test("supports --flag=value syntax and validates --output json"):
+    val parsed = parse("--model=gpt", "--mode=readonly", "--output=json", "--prompt=a=b")
+    assertEquals(parsed.model, Some("gpt"))
+    assertEquals(parsed.mode, Some(Mode.ReadOnly))
+    assertEquals(parsed.output, Cli.OutputFormat.Json)
+    assert(parsed.outputJson)
+    assertEquals(parsed.prompt, Some("a=b"))
+
+    val cwd = TestEnv.tempDir("atc-main-json")
+    Cli.validate(Cli.Args(cwd = cwd, prompt = Some("hi"), output = Cli.OutputFormat.Json))
+    val requiresPrompt = intercept[IllegalArgumentException](
+      Cli.validate(Cli.Args(cwd = cwd, output = Cli.OutputFormat.Json))
+    )
+    assert(requiresPrompt.getMessage.nn.contains("requires -p"), requiresPrompt.getMessage)
+    // --help skips the -p requirement even when --output json is present.
+    Cli.validate(Cli.Args(cwd = cwd, output = Cli.OutputFormat.Json, help = true))
+
+    val badFmt = intercept[IllegalArgumentException](parse("--output", "yaml"))
+    assert(badFmt.getMessage.nn.contains("Unknown output format"), badFmt.getMessage)

@@ -53,10 +53,11 @@ class SandboxSuite extends munit.FunSuite, ReplAssertions:
       assertOk(run("1 + 1"))
     finally warmed.close()
 
-  test("help prints an API name's whole documentation to the agent"):
+  test("help returns an API name's whole documentation without requiring capabilities"):
     env.clearOutput()
-    assertOk(run("""help("replaceExact")"""))
-    assert(env.agentOut.toString.contains("Missing or ambiguous text throws before writing."), env.agentOut.toString)
+    val res = assertOk(run("""def lookup(): String = help("replaceExact"); lookup()"""))
+    assert(res.output.contains("Missing or ambiguous text throws before writing."), res.output)
+    assertEquals(env.agentOut.toString, "")
 
   test("file effects go through the real host"):
     assertOk(run("""write("a.txt", "content")"""))
@@ -319,3 +320,17 @@ class SandboxSuite extends munit.FunSuite, ReplAssertions:
     for attack <- attacks do
       val r = assertFails(run(attack), "catch-type-param")
       assert(!r.output.contains("SWALLOWED"), r.output)
+
+  test("scala.runtime.coverage is hidden from the sandbox classloader"):
+    assert(!Sandbox.isShared("scala.runtime.coverage.Invoker"))
+    intercept[ClassNotFoundException](Sandbox.newLoader().loadClass("scala.runtime.coverage.Invoker"))
+
+  test("an abstract type defined in an earlier REPL snippet cannot be caught in a later one"):
+    val session = env.newSession()
+    try
+      assertOk(session.run("trait Holder { type E }"))
+      assertFails(
+        session.run("val h: Holder = new Holder { type E = RuntimeException }\ntry println(1) catch case _: h.E => ()"),
+        "catch-type-param",
+      )
+    finally session.close()

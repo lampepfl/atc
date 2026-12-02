@@ -982,3 +982,21 @@ class HostSuite extends munit.FunSuite:
     write("self.txt", "data")
     move("self.txt", "./self.txt")
     assertEquals(read("self.txt"), "data")
+
+  test("exec redirections resolve relative to ExecOptions.workingDir"):
+    env.dir("redir-sub")
+    val res = exec(s"$echoCommand from-sub > out.txt", Nil, atc.lib.ExecOptions(workingDir = "redir-sub"))
+    assertEquals(res.exitCode, 0, res.stderr)
+    assert(!Files.exists(root.resolve("out.txt")), "must not write to host cwd")
+    assertEquals(read("redir-sub/out.txt").trim, "from-sub")
+
+  test("scanLines does not emit a mid-line truncated fragment as a complete match"):
+    val tiny = TestEnv(
+      root => List(FileRule(PathPattern(".", root), Some(Access.Write), None)),
+      prefix = "atc-host-trunc",
+    )
+    Files.writeString(tiny.root.resolve("cut.txt"), "ok\nabcdefghijklmnopqrstuvwxyz\n")
+    val found =
+      tiny.host.search(".", "abc", "*.txt", atc.lib.SearchOptions(maxMatches = 10, maxCharsPerFile = 10))(using tiny.fs)
+    assert(found.limited, "file exceeding maxCharsPerFile should report limited")
+    assertEquals(found.matches, Nil, "truncated partial line must not be emitted as a complete match")
