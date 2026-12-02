@@ -2,7 +2,7 @@ package atc
 
 import atc.agent.{Agent, AgentEnvironment, AgentUI, InputPredictor, TurnOutcome}
 import atc.commands.{Commands, SlashCommand}
-import atc.config.{Config, Configuration, ProjectConventions}
+import atc.config.{Config, Configuration, ProjectConventions, ProjectRules}
 import atc.host.{FileChange, Host, HostLlm, HostOutput, HostUi}
 import atc.lib.Todo
 import atc.llm.{CancelledException, ChatGPTAuth, ChatModel, TokenUsage}
@@ -48,7 +48,7 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
       configuration.fileRules(cwd),
       config.commands,
       config.hosts,
-      App.permissionPrompter(args, request => withClockPaused(tui.askPermission(request))),
+      App.permissionPrompter(args, askPermission),
       config.denyCommands,
       config.denyHosts,
       configuration.environmentRules,
@@ -56,6 +56,16 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
     )
   policy.mode = args.mode.orElse(config.mode.map(Mode.parse)).getOrElse(Mode.Full)
   models.useMode(policy.mode)
+
+  private def askPermission(request: PermissionRequest): Decision =
+    App.askAndPersist(
+      request,
+      req => ProjectRules.plan(cwd, req).map(plan => ProjectRules.displayTarget(cwd, plan.config)),
+      (req, target) => withClockPaused(tui.askPermission(req, target)),
+      req => ProjectRules.save(cwd, req),
+      tui.info,
+      tui.error,
+    )
 
   // ── host (the sandbox API implementation) and its ports ───────────
 
@@ -416,6 +426,29 @@ object App:
           s"non-interactive run cannot ask for permission ($asked); configure a standing grant or use --approve-all in a trusted setup"
         )
     else request => interactive(request)
+
+  /** Prompt interactively, offering to save to the project config when `planTarget` finds a
+    * writable target. If persisting fails after the user selects `AllowAlways`, report the
+    * error and downgrade to `AllowSession` so the model is not told the grant was saved. */
+  private[atc] def askAndPersist(
+    request: PermissionRequest,
+    planTarget: PermissionRequest => Option[String],
+    ask: (PermissionRequest, Option[String]) => Decision,
+    save: PermissionRequest => String,
+    info: String => Unit,
+    error: String => Unit,
+  ): Decision =
+    val target = planTarget(request)
+    val decision = ask(request, target)
+    if decision == Decision.AllowAlways then
+      try
+        info(save(request))
+        Decision.AllowAlways
+      catch
+        case NonFatal(e) =>
+          error(s"The grant holds for this session but could not be saved: ${Debug.message(e)}")
+          Decision.AllowSession
+    else decision
 
   /** Non-interactive gating for project skill creation/updates: fail closed unless
     * `--approve-all` is explicitly passed in a trusted scripted setup, and never

@@ -218,6 +218,10 @@ object ProjectTrust:
   /** Trust the grants `pending` describes, and not a later version of the files. */
   def trust(pending: Pending, atcDir: Path): Unit = record(pending.root, pending.grants, atcDir)
 
+  /** Trust the exact `config` and `keys` for `root` without re-reading from disk. */
+  private[config] def trust(root: Path, config: ujson.Obj, keys: Map[String, String], atcDir: Path): Unit =
+    if !Config.samePath(root.resolve(".atc").nn, atcDir) then record(root, of(config, keys), atcDir)
+
   /** Write the starter project config in `dir` ([[Config.initProject]]) and trust it, since ATC
     * wrote what it grants. A key file that `dir` already had and the user has not trusted keeps
     * the project waiting for the prompt that shows its bindings. Returns the paths written. */
@@ -304,7 +308,7 @@ object ProjectTrust:
       ConfigLayer.parse(Files.readString(config).nn, config.toString)
     else ujson.Obj()
 
-  private def readKeys(root: Path, atcDir: Path): Map[String, String] =
+  private[config] def readKeys(root: Path, atcDir: Path): Map[String, String] =
     val keyFile = Config.keysPath(root)
     val global = atcDir.resolve("keys.properties").nn
     if Files.isRegularFile(keyFile) && !Config.samePath(keyFile, global) then KeyBindings.read(keyFile)

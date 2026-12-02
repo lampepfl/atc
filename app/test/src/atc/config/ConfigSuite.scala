@@ -648,6 +648,32 @@ class ConfigSuite extends munit.FunSuite:
     assertEquals(out, "{\n  \"model\": \"a\",\n  \"model\": \"c\"\n}\n")
     assertEquals(ujson.read(out)("model").str, "c") // the effective value actually changed
 
+  test("withAppended adds entries after the last one, keeps hand-formatted layout, and aligns multi-line objects"):
+    val text = "{\n  \"hosts\": [\n    \"a.org\",\n\n    \"b.org\"\n  ]\n}\n"
+    assertEquals(
+      ObjectText.withAppended(text, "hosts", List(ujson.Str("c.org"))),
+      "{\n  \"hosts\": [\n    \"a.org\",\n\n    \"b.org\", \"c.org\"\n  ]\n}\n",
+    )
+    val filesText = "{\r\n  \"files\": [\r\n    { \"path\": \".\", \"access\": \"write\" }\r\n  ]\r\n}\r\n"
+    assertEquals(
+      ObjectText.withAppended(filesText, "files", List(ujson.Obj("path" -> "./src", "access" -> "write"))),
+      "{\r\n  \"files\": [\r\n    { \"path\": \".\", \"access\": \"write\" },\r\n    { \"path\": \"./src\", \"access\": \"write\" }\r\n  ]\r\n}\r\n",
+    )
+    assertEquals(
+      ObjectText.withAppended("""{ "files": [{ "path": "." }] }""", "files", List(ujson.Obj("path" -> "./src"))),
+      """{ "files": [{ "path": "." }, { "path": "./src" }] }""",
+    )
+    assertEquals(
+      ObjectText.withAppended("""{ "hosts": [   ] }""", "hosts", List(ujson.Str("x"))),
+      """{ "hosts": ["x"] }""",
+    )
+    assertEquals(
+      ObjectText.withAppended("""{ "a": 1 }""", "files", List(ujson.Obj("path" -> "./src"))),
+      """{ "files": [{ "path": "./src" }], "a": 1 }""",
+    )
+    intercept[IllegalArgumentException](ObjectText.withAppended("""{ "hosts": "x" }""", "hosts", List(ujson.Str("y"))))
+    intercept[IllegalArgumentException](ObjectText.withAppended("[1, 2]", "hosts", List(ujson.Str("y"))))
+
   // ── project detection, key files, init ──────────────────────────
 
   test("a .atc holding only keys.properties still marks a project root"):

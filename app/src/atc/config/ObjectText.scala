@@ -54,6 +54,43 @@ object ObjectText:
             val afterComma = if obj.separator == " " && !text.startsWith(" ", obj.open + 1) then " " else ""
             text.substring(0, obj.open + 1) + s"${obj.separator}$entry,$afterComma" + text.substring(obj.open + 1)
 
+  /** `text` (a JSON object) with `values` appended to its top-level array `key`: scalar
+    * entries join the last element's line so hand-formatted command/host lists keep their
+    * layout, while object entries appended to a multi-line array align on new lines like
+    * the existing rules. A missing `key` is added as a one-line array after the first of
+    * `after` that is present. */
+  def withAppended(
+    text: String,
+    key: String,
+    values: List[ujson.Value],
+    after: List[String] = Nil,
+    where: String = "config"
+  ): String =
+    val parsed = ConfigLayer.parse(text, where)
+    if values.isEmpty then text
+    else
+      scan(text).members.findLast(_.key == key) match
+        case None => withAppended(withTopLevel(text, key, ujson.Arr(), after, where), key, values, after, where)
+        case Some(m) =>
+          if !parsed.value.get(key).exists(_.arrOpt.isDefined) then
+            throw IllegalArgumentException(s"Config $where: \"$key\" is not a list")
+          val close = m.valueEnd - 1 // the closing bracket
+          val last = text.lastIndexWhere(!_.isWhitespace, close - 1)
+          if last == m.valueStart then
+            val entries = values.map(oneLine).mkString(", ")
+            text.substring(0, m.valueStart + 1) + entries + text.substring(close)
+          else
+            val multiLine = TextFiles.firstLineEnding(text.substring(m.valueStart, close)).isDefined
+            if multiLine && values.forall(_.isInstanceOf[ujson.Obj]) then
+              val lineStart = TextFiles.lastLineEnding(text.substring(0, last)).fold(0)(e => e.index + e.text.length)
+              val indent = text.substring(lineStart, last).takeWhile(c => c == ' ' || c == '\t')
+              val sep = s",${TextFiles.lineEnding(text)}$indent"
+              val entries = values.map(oneLine).mkString(sep)
+              text.substring(0, last + 1) + sep + entries + text.substring(last + 1)
+            else
+              val entries = values.map(oneLine).mkString(", ")
+              text.substring(0, last + 1) + ", " + entries + text.substring(last + 1)
+
   /** `text` (a JSON object) with the member at `path` set to `value`, or removed
     * when `value` is `None`. A removal drops every duplicate of the member, since
     * an earlier one would otherwise take effect. Objects missing on the way are

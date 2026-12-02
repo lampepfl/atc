@@ -46,9 +46,9 @@ private[host] trait HostSkills:
     val preview = prepared.preview
     val verb = if preview.isUpdate then "updating" else "creating"
     val what = s"$verb project skill '/${preview.name}'"
-    // Skill writes are always one-shot approvals: never treat or record a session-wide grant.
+    // Skill writes are always one-shot approvals: never treat or record a standing grant.
     val decision = ui.confirmSkill(preview) match
-      case Decision.AllowSession => Decision.AllowOnce
+      case Decision.AllowSession | Decision.AllowAlways => Decision.AllowOnce
       case other => other
     policy.recordDecision(decision, what)
 
@@ -84,6 +84,6 @@ private[host] trait HostSkills:
         throw SecurityException(s"Access denied by the user: $what")
       case Decision.Revise(_) =>
         throw SecurityException(s"Skill proposal not approved: $what. The user supplied instructions to revise it.")
-      case Decision.AllowSession =>
+      case Decision.AllowSession | Decision.AllowAlways =>
         // Unreachable after normalization above.
         throw SecurityException(s"Access denied: $what")

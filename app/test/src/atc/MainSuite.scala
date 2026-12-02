@@ -116,6 +116,39 @@ class MainSuite extends munit.FunSuite:
     assertEquals(normal.ask(request), Decision.AllowOnce)
     assertEquals(asked, 1)
 
+  test("askAndPersist saves on AllowAlways and downgrades to AllowSession if saving fails"):
+    val request = ExecRequest(List("npm test"), "run tests")
+    val infos = scala.collection.mutable.ListBuffer[String]()
+    val errors = scala.collection.mutable.ListBuffer[String]()
+
+    val saved = App.askAndPersist(
+      request,
+      _ => Some(".atc/config.json"),
+      (_, target) =>
+        assertEquals(target, Some(".atc/config.json"))
+        Decision.AllowAlways
+      ,
+      _ => "saved to .atc/config.json",
+      infos += _,
+      errors += _,
+    )
+    assertEquals(saved, Decision.AllowAlways)
+    assertEquals(infos.toList, List("saved to .atc/config.json"))
+    assertEquals(errors.toList, Nil)
+
+    infos.clear()
+    val failed = App.askAndPersist(
+      request,
+      _ => Some(".atc/config.json"),
+      (_, _) => Decision.AllowAlways,
+      _ => throw IllegalArgumentException("disk full"),
+      infos += _,
+      errors += _,
+    )
+    assertEquals(failed, Decision.AllowSession)
+    assertEquals(infos.toList, Nil)
+    assert(errors.exists(_.contains("could not be saved: disk full")), errors.toString)
+
   test("supports --flag=value syntax and validates --output json"):
     val parsed = parse("--model=gpt", "--mode=readonly", "--output=json", "--prompt=a=b")
     assertEquals(parsed.model, Some("gpt"))

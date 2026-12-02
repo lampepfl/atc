@@ -501,8 +501,10 @@ class SkillsSuite extends munit.FunSuite:
       assert(!deniedRead.success, deniedRead.render)
       assert(deniedRead.render.contains("Access denied"), deniedRead.render)
 
-      // 2. Approved update via readSkill("release").copy(...) keeps companion files untouched.
-      env.skillDecisions = List(Decision.AllowOnce)
+      // 2. Approved update via readSkill("release").copy(...) keeps companion files untouched
+      //    (AllowAlways is also downgraded to AllowOnce for skill writes).
+      env.skillDecisions = List(Decision.AllowAlways)
+      val beforeUpdate = env.policy.decisionCount
       val updated = session.run(
         """val s = readSkill("release").get
           |println(createSkill(s.copy(instructions = "Run tests and build dist."), "Add dist step"))
@@ -511,6 +513,10 @@ class SkillsSuite extends munit.FunSuite:
       assert(updated.success, updated.render)
       assert(updated.output.contains("Updated project skill '/release'"), updated.output)
       assert(env.skillProposals.last.isUpdate)
+      assertEquals(
+        env.policy.decisionsSince(beforeUpdate),
+        List(Decision.AllowOnce -> "updating project skill '/release'"),
+      )
       assertEquals(env.host.readSkill("release").map(_.instructions), Some("Run tests and build dist."))
       assertEquals(env.host.readSkill("release").map(_.files), Some(Map("references/checklist.md" -> "1. Tag version")))
 
