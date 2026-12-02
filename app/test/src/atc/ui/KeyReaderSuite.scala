@@ -108,8 +108,9 @@ class KeyReaderSuite extends munit.FunSuite:
       await(submitted.contains("fresh"))
       send("cancel via esc")
       await(drafts.contains("cancel via esc"))
+      drafts.clear()
       send("\u001b")
-      Thread.sleep(80)
+      await(drafts.contains(""))
       send("after esc\r")
       await(submitted.contains("after esc"))
     finally
