@@ -183,11 +183,15 @@ class PromptReaderSuite extends munit.FunSuite:
     assert(e.getMessage.nn.contains("symbolic link"), e.getMessage)
     assertEquals(Files.readString(target), "do not append here")
 
-  private def commandRows =
-    List("/model [ref]" -> "choose a model", "/models" -> "list models", "/mode [name]" -> "change mode")
+  private def commandRows: List[Tui.CommandEntry] =
+    List(
+      Tui.CommandEntry("/model [ref]", "choose a model"),
+      Tui.CommandEntry("/models", "list models"),
+      Tui.CommandEntry("/mode [name]", "change mode"),
+    )
 
   /** What the main prompt returns for the keys `input`, with `rows` to list. */
-  private def typed(input: String, rows: List[(String, String)] = commandRows): String =
+  private def typed(input: String, rows: List[Tui.CommandEntry] = commandRows): String =
     val (prompt, terminal, _) = promptOn(input)
     prompt.commandList = rows
     try prompt.read("> ", "")
@@ -207,8 +211,33 @@ class PromptReaderSuite extends munit.FunSuite:
     assertEquals(typed("/model\t\r"), "/models")
 
   test("Tab fills in the only matching command with the space its arguments follow"):
-    assertEquals(typed("/e\t\r", commandRows :+ ("/effort [level]" -> "choose the effort")), "/effort ")
+    assertEquals(typed("/e\t\r", commandRows :+ Tui.CommandEntry("/effort [level]", "choose the effort")), "/effort ")
     assertEquals(typed("/models\tx\r"), "/modelsx")
+
+  test("typing an alias prefix suggests `usage (/alias)` and completes to that alias on Tab"):
+    val rows = commandRows ++ List(
+      Tui.CommandEntry("/effort [level]", "choose the effort"),
+      Tui.CommandEntry("/run [code]", "run Scala", List("/scala")),
+      Tui.CommandEntry("/quit", "save the session and exit", List("/exit", "/q")),
+    )
+    // `/ex` matches only `/exit` (not `/q`), shows `/quit (/exit)`, and completes to `/exit`.
+    assertEquals(PromptReader.matchingCommands("/ex", rows).map(_.usage), List("/quit (/exit)"))
+    val (prompt, terminal, out) = promptOn("/ex\t\r")
+    prompt.commandList = rows
+    try
+      assertEquals(prompt.read("> ", ""), "/exit")
+      assert(out.toString(UTF_8).contains("quit (/exit)"), out.toString(UTF_8).replace("\u001b", "ESC"))
+      assert(!out.toString(UTF_8).contains("/q)"), out.toString(UTF_8).replace("\u001b", "ESC"))
+    finally terminal.close()
+
+    // Argument-taking alias (`/scala` for `/run [code]`) gets a trailing space when it is the sole match.
+    assertEquals(typed("/sc\t\r", rows), "/scala ")
+    // Multiple matches mixing primary (`/effort`) and alias (`/exit`) cycle cleanly on Tab.
+    assertEquals(typed("/e\t\r", rows), "/effort")
+    assertEquals(typed("/e\t\t\r", rows), "/exit")
+    // Typing `/qu` matches the primary name `/quit`, keeping plain `/quit` without alias suffix.
+    assertEquals(PromptReader.matchingCommands("/qu", rows).map(_.usage), List("/quit"))
+    assertEquals(typed("/qu\t\r", rows), "/quit")
 
   test("an edit ends Tab's round: the list is the one for the new text"):
     // The space chooses `/models`; Tab then completes arguments, and there are none.
@@ -222,12 +251,12 @@ class PromptReaderSuite extends munit.FunSuite:
     assertEquals(typed("/mo\u001b[B \r"), "/mo ")
 
   test("matchingCommands: a single word starting with / lists the names it starts, case-insensitively"):
-    assertEquals(PromptReader.matchingCommands("/", commandRows), commandRows)
+    assertEquals(PromptReader.matchingCommands("/", commandRows).map(_.usage), commandRows.map(_.usage))
     assertEquals(
-      PromptReader.matchingCommands("/MODE", commandRows).map(_._1),
+      PromptReader.matchingCommands("/MODE", commandRows).map(_.usage),
       List("/model [ref]", "/models", "/mode [name]")
     )
-    assertEquals(PromptReader.matchingCommands("/models", commandRows).map(_._1), List("/models"))
+    assertEquals(PromptReader.matchingCommands("/models", commandRows).map(_.usage), List("/models"))
     assertEquals(PromptReader.matchingCommands("/x", commandRows), Nil)
     assertEquals(PromptReader.matchingCommands("/model ", commandRows), Nil) // arguments: Tab completion instead
     assertEquals(PromptReader.matchingCommands("/mo\nx", commandRows), Nil)
@@ -235,8 +264,9 @@ class PromptReaderSuite extends munit.FunSuite:
     assertEquals(PromptReader.matchingCommands("", commandRows), Nil)
 
   test("renderCommands: aligned rows cut to the width, scrolled to keep the selection in view"):
+    val pairs = commandRows.map(r => r.usage -> r.help)
     def plain(selected: Int, width: Int, height: Int) =
-      PromptReader.renderCommands(commandRows, selected, ">", width, height).toString.split("\n").toList
+      PromptReader.renderCommands(pairs, selected, ">", width, height).toString.split("\n").toList
     assertEquals(
       plain(0, 80, 5),
       List("> /model [ref]  choose a model", "  /models       list models", "  /mode [name]  change mode"),
@@ -244,3 +274,6 @@ class PromptReaderSuite extends munit.FunSuite:
     assertEquals(plain(2, 80, 2), List("  /models       list models", "> /mode [name]  change mode"))
     assertEquals(plain(0, 80, 2).head, "> /model [ref]  choose a model")
     assert(plain(1, 12, 5).forall(_.length <= 11))
+    val untrusted = List("/evil" -> "desc \u001b]52;c;aGk=\u0007\u202ehidden\nnext")
+    val sanitized = PromptReader.renderCommands(untrusted, 0, ">", 80, 5).toString
+    assert(!sanitized.contains("\u001b]52") && !sanitized.contains("\u202e") && !sanitized.contains("\n"), sanitized)

@@ -31,7 +31,7 @@ trait AtcScalaModule extends ScalaModule, ScalafmtModule:
   trait AtcTests extends ScalaTests, TestModule.Munit, ScalafmtModule:
     def mvnDeps = Seq(mvn"org.scalameta::munit:${Versions.munit}")
 
-/** The capability-safe API visible to agent code (`atc.lib.Interface`).
+/** The capability-safe API visible to agent code (`atc.lib.Interface` and its domain traits).
   * Compiled with capture checking; every agent-facing definition is
   * `@assumeSafe`. The app implements the interface; the sandbox shares these
   * classes with the app through a filtering class loader. */
@@ -39,8 +39,6 @@ object lib extends AtcScalaModule:
   def scalacOptions = super.scalacOptions() ++ Seq(
     "-language:experimental.captureChecking",
   )
-  /** The agent-facing API source; the app bundles it for the system prompt. */
-  def interfaceSource = Task.Source("src/atc/lib/Interface.scala")
 
 /** The agent application: TUI, LLM providers, permission policy, sandbox host. */
 object app extends AtcScalaModule:
@@ -65,11 +63,19 @@ object app extends AtcScalaModule:
     val cp = lib.runClasspath().map(_.path).filter(os.exists(_)).map(_.toString).mkString(java.io.File.pathSeparator)
     s"-Datc.lib.classpath=$cp"
   }
-  /** Bundle the agent-facing API source (for the system prompt) and the version
+  /** Bundle the `atc.lib` sources (for the directive-driven API reference) and the version
     * (for the banner and `--version`). The `--init` config template lives in
     * `app/resources/atc/config-template.json`. */
   def resources = Task {
-    os.copy(lib.interfaceSource().path, Task.dest / "atc" / "Interface.scala.txt", createFolders = true)
+    val apiDir = Task.dest / "atc" / "api"
+    os.makeDir.all(apiDir)
+    val srcRoot = lib.moduleDir / "src"
+    val relPaths = lib.allSourceFiles().map(_.path).sortBy(_.toString).map { p =>
+      val rel = p.subRelativeTo(srcRoot)
+      os.copy(p, apiDir / rel, createFolders = true)
+      rel.segments.mkString("/")
+    }
+    os.write(apiDir / "sources.txt", relPaths.mkString("\n"))
     os.write(Task.dest / "atc" / "version.txt", Versions.atc)
     super.resources() ++ Seq(PathRef(Task.dest))
   }

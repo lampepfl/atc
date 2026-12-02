@@ -78,23 +78,22 @@ final class ChatGPTAuth(file: Path, issuer: String = ChatGPTAuth.Issuer, ports: 
 
   private def signedIn(): SignIn = load().getOrElse(throw SignInNeeded("Not signed in to ChatGPT"))
 
-  /** The last conversation a request carried, and the account it was sent to. */
-  private var conversationAccount: Option[(String, String)] = None
+  /** The last conversation a request carried, and the account (`None` for personal) it was sent to. */
+  private var conversationAccount: Option[(String, Option[String])] = None
 
   /** Check that `t` may carry `conversation`: refused when the conversation was sent to another
-    * account, as after signing in to another workspace in another atc. Otherwise `conversation`
-    * now belongs to the account of `t`, when the sign-in names one. */
+    * account (including switching between a workspace and a personal account), as after signing in
+    * to another workspace in another atc. Otherwise `conversation` now belongs to `t`'s account. */
   def keepAccount(conversation: String, t: SignIn): Unit = synchronized:
-    (conversationAccount, t.accountId) match
-      case (Some((c, account)), Some(now)) if c == conversation && account != now => throw AccountChanged()
-      case (_, Some(now)) => conversationAccount = Some(conversation -> now)
-      case _ => ()
+    conversationAccount match
+      case Some((c, account)) if c == conversation && account != t.accountId => throw AccountChanged()
+      case _ => conversationAccount = Some(conversation -> t.accountId)
 
   /** Run `step` holding a JVM lock and an OS file lock on `<file>.lock`, preventing
     * both threads in this JVM and separate atc processes from reusing the same single-use refresh token. */
   private def locked[T](step: => T): T =
     val path = file.toAbsolutePath.nn.resolveSibling(s"${file.getFileName}.lock").nn
-    Option(path.getParent).foreach(Files.createDirectories(_))
+    Option(path.getParent).foreach(OwnerOnlyFiles.createDirectories)
     val key = PlatformPath.canonical(path)
     val jvmLock = JvmLocks.computeIfAbsent(key, _ => new AnyRef).nn
     jvmLock.synchronized:
@@ -149,6 +148,7 @@ final class ChatGPTAuth(file: Path, issuer: String = ChatGPTAuth.Issuer, ports: 
     private val allowedHosts = Set(s"localhost:$port", s"127.0.0.1:$port", s"[::1]:$port")
     private val executor = Executors.newFixedThreadPool(2, Threads.daemon("atc-oauth")(_)).nn
     @volatile private var received = false
+    private var result: Option[Either[String, SignIn]] = None
 
     server.setExecutor(executor)
     server.createContext("/auth/callback", respond(_))
@@ -177,7 +177,7 @@ final class ChatGPTAuth(file: Path, issuer: String = ChatGPTAuth.Issuer, ports: 
       val query = trimmed.indexOf('?') match
         case -1 => trimmed
         case i => trimmed.substring(i + 1)
-      accept(parameters(query))
+      accept(parameters(query), fromCallback = false)
 
     def close(): Unit =
       try server.stop(0)
@@ -202,7 +202,7 @@ final class ChatGPTAuth(file: Path, issuer: String = ChatGPTAuth.Issuer, ports: 
           else if !allowedHosts.contains(host) then 403 -> htmlPage("Forbidden", "Invalid Host header.")
           else
             val rawQuery = Option(call.getRequestURI).flatMap(u => Option(u.getRawQuery)).getOrElse("")
-            accept(parameters(rawQuery)) match
+            accept(parameters(rawQuery), fromCallback = true) match
               case Right(_) => 200 -> htmlPage("Signed in to ChatGPT", "You can close this tab and return to atc.")
               case Left(why) => 400 -> htmlPage("Sign-in failed", why)
         val bytes = page.getBytes(UTF_8)
@@ -211,22 +211,30 @@ final class ChatGPTAuth(file: Path, issuer: String = ChatGPTAuth.Issuer, ports: 
         call.getResponseBody.nn.write(bytes)
       finally call.close()
 
-    private def accept(params: Map[String, String]): Either[String, SignIn] = synchronized:
+    private def accept(params: Map[String, String], fromCallback: Boolean): Either[String, SignIn] = synchronized:
       val validState = params.get("state").exists(s => MessageDigest.isEqual(s.getBytes(UTF_8), expectedState))
       if !validState then Left("The sign-in does not belong to this attempt (state mismatch)")
-      else if done.isDone then await(Duration.ZERO).get
       else
-        received = true
-        val outcome = params.get("error") match
-          case Some(error) => Left(params.get("error_description").fold(error)(d => s"$error: $d"))
-          case None =>
-            params.get("code").filter(_.nonEmpty) match
-              case None => Left("The callback carried no authorization code")
-              case Some(code) =>
-                try Right(commit(tokens(exchange(code), None)))
-                catch case NonFatal(e) => Left(Debug.message(e))
-        outcome.fold(why => done.completeExceptionally(RuntimeException(why)), done.complete)
-        outcome
+        result.getOrElse:
+          val outcome = params.get("error") match
+            case Some(error) => Left(params.get("error_description").fold(error)(d => s"$error: $d"))
+            case None =>
+              params.get("code").filter(_.nonEmpty) match
+                case None => Left("The callback carried no authorization code")
+                case Some(code) =>
+                  try Right(commit(tokens(exchange(code), None)))
+                  catch case NonFatal(e) => Left(Debug.message(e))
+          outcome match
+            case Right(signIn) =>
+              received = true
+              result = Some(outcome)
+              done.complete(signIn)
+            case Left(why) if fromCallback =>
+              received = true
+              result = Some(outcome)
+              done.completeExceptionally(RuntimeException(why))
+            case Left(_) => () // A truncated manual paste leaves `done` open so the user can retry.
+          outcome
 
     private def exchange(code: String): ujson.Value =
       val body = List(

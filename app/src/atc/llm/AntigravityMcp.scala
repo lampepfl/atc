@@ -21,7 +21,7 @@ import scala.util.control.NonFatal
 /** Minimal Streamable HTTP MCP server bound to loopback (`127.0.0.1:0`) with Bearer-token
   * authentication. Serves ATC's tools to the local `agy acp` process and blocks each
   * `tools/call` until ATC's agent loop supplies the corresponding [[ToolResult]]. */
-private[llm] final class AntigravityMcp private (
+private[atc] final class AntigravityMcp private (
   server: HttpServer,
   executor: ExecutorService,
   val endpoint: AntigravityMcp.Endpoint,
@@ -34,7 +34,7 @@ private[llm] final class AntigravityMcp private (
     executor.shutdownNow()
     ()
 
-private[llm] object AntigravityMcp:
+private[atc] object AntigravityMcp:
   private val McpVersion = "2025-11-25"
   private val MaxBodyBytes = 16 * 1024 * 1024
   private val Random = SecureRandom()
@@ -53,7 +53,7 @@ private[llm] object AntigravityMcp:
     val ipv4Loopback = InetAddress.getByAddress(Array[Byte](127, 0, 0, 1)).nn
     val server = HttpServer.create(InetSocketAddress(ipv4Loopback, 0), 0).nn
     val executor = ThreadPoolExecutor(
-      1,
+      16,
       16,
       60L,
       TimeUnit.SECONDS,

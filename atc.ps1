@@ -70,6 +70,9 @@ function Get-LatestRelease([int]$TimeoutSec = 0) {
   } catch {
     $response = $_.Exception.Response
     $status = if ($response) { [int]$response.StatusCode } else { 0 }
+    if ($status -eq 401) {
+      throw "GitHub API returned 401 Unauthorized for $ReleaseApiUrl. Check or unset GITHUB_TOKEN."
+    }
     if ($status -eq 403) {
       throw "GitHub API returned 403 Forbidden for $ReleaseApiUrl. You may be rate limited; set GITHUB_TOKEN to raise the rate limit."
     }
@@ -210,8 +213,12 @@ function Test-Terminal {
 function Test-StartupCheck([string[]]$Arguments) {
   if ($env:ATC_CHECK_UPDATES -eq '0' -or -not (Test-Terminal)) { return $false }
   for ($i = 0; $i -lt $Arguments.Count; $i++) {
-    if ($Arguments[$i] -cin '-p', '--prompt', '-h', '--help', '-v', '--version', '--init', '--init-global') { return $false }
-    if ($Arguments[$i] -cin '-c', '--config', '-C', '--cwd', '-m', '--model', '--mode') { $i++ }
+    $arg = $Arguments[$i]
+    if ($arg -cin '-p', '--prompt', '-h', '--help', '-v', '--version', '--init', '--init-global' -or $arg.StartsWith('--prompt=')) { return $false }
+    if ($arg -cin '-c', '--config', '-C', '--cwd', '-m', '--model', '--mode', '--output') {
+      if ($i + 1 -ge $Arguments.Count) { return $false }
+      $i++
+    }
   }
   $true
 }
@@ -343,7 +350,7 @@ function Split-HeapOptions([string[]]$Arguments) {
     if ($expectValue) {
       $expectValue = $false
       $atc.Add($arg)
-    } elseif ($arg -cin '-c', '--config', '-C', '--cwd', '-m', '--model', '-p', '--prompt', '--mode') {
+    } elseif ($arg -cin '-c', '--config', '-C', '--cwd', '-m', '--model', '-p', '--prompt', '--mode', '--output') {
       $expectValue = $true
       $atc.Add($arg)
     } elseif ($arg -cmatch '^-Xm[sx]') {
@@ -506,19 +513,40 @@ function Invoke-Main([string[]]$Arguments) {
   $command = if ($Arguments.Count -gt 0) { $Arguments[0] } else { '' }
   $rest = [string[]]@($Arguments | Select-Object -Skip 1)
   switch -CaseSensitive ($command) {
-    'setup' { Invoke-Setup }
-    'update' { Install-Release (Get-LatestRelease) }
+    'setup' {
+      if ($rest.Count -gt 0) { throw 'setup does not accept additional arguments.' }
+      Invoke-Setup
+    }
+    'update' {
+      if ($rest.Count -gt 0) { throw 'update does not accept additional arguments.' }
+      Install-Release (Get-LatestRelease)
+    }
     'self' {
-      $subcommand = if ($rest.Count -gt 0) { $rest[0] } else { '' }
+      $subcommand = if ($rest.Count -gt 0) { $rest[0] } else { 'help' }
+      $subRest = [string[]]@($rest | Select-Object -Skip 1)
       switch -CaseSensitive ($subcommand) {
-        'update' { Invoke-SelfUpdate }
-        'uninstall' { Invoke-Uninstall }
-        default { Show-Help }
+        'help' { Show-Help }
+        '-h' { Show-Help }
+        '--help' { Show-Help }
+        'update' {
+          if ($subRest.Count -gt 0) { throw 'self update does not accept additional arguments.' }
+          Invoke-SelfUpdate
+        }
+        'uninstall' {
+          if ($subRest.Count -gt 0) { throw 'self uninstall does not accept additional arguments.' }
+          Invoke-Uninstall
+        }
+        default { throw "Unknown self command: $subcommand (try 'atc help')" }
       }
     }
     'help' { Show-Help }
+    '-h' { Show-Help }
+    '--help' { Show-Help }
     'run' { Invoke-Run $rest }
-    default { Invoke-Run $Arguments }
+    default {
+      if ($command -eq '' -or $command.StartsWith('-')) { Invoke-Run $Arguments }
+      else { throw "Unknown command: $command (try 'atc help')" }
+    }
   }
 }
 

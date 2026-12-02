@@ -178,7 +178,7 @@ final class Agent(
     respectGitignore: Boolean,
     compactReference: Boolean,
     tools: List[ToolSpec],
-    skills: List[(String, String, Skill.Source, Boolean)],
+    skills: List[(String, String, Skill.Source, Int)],
   )
   @volatile private var cachedPrompt: Option[(PromptKey, SystemPrompt, Long)] = None
 
@@ -191,7 +191,7 @@ final class Agent(
       config.respectGitignore,
       config.apiReference.equalsIgnoreCase("compact"),
       tools,
-      modelSkills.map(s => (s.name, s.description, s.source, s.resourceFiles.nonEmpty)),
+      modelSkills.map(s => (s.name, s.description, s.source, s.resourceFiles.size)),
     )
     cachedPrompt match
       case Some((k, p, tokens)) if k == key => (p, tokens)
@@ -285,14 +285,14 @@ final class Agent(
     if result.stop != CompletionStop.Complete || result.toolCalls.nonEmpty || result.text.trim.isEmpty then
       throw IllegalStateException("the model did not produce a complete summary")
     val replacement = ContextCompaction.replacement(result.text.trim, retained)
+    // Mid-turn, the current exchange itself may have been summarized: the request must
+    // still end with a user-role message asking the model to carry on from the summary.
+    val continuation =
+      if inTurn && recent.isEmpty then List(Msg.Continuation(AgentMessages.compactionContinuation)) else Nil
     val olderSize = size(older)
-    val replacementSize = size(replacement)
+    val replacementSize = size(replacement ++ continuation)
     if replacementSize >= olderSize then Agent.CompactOutcome.SummaryNotSmaller
     else
-      // Mid-turn, the current exchange itself may have been summarized: the request must
-      // still end with a user-role message asking the model to carry on from the summary.
-      val continuation =
-        if inTurn && recent.isEmpty then List(Msg.Continuation(AgentMessages.compactionContinuation)) else Nil
       val tokensBefore = contextUsage.tokens
       conversation.useHistory(replacement ++ recent ++ continuation)
       val tokensAfter = contextUsage.tokens
@@ -336,7 +336,8 @@ final class Agent(
         case Done(result) => result
       try loop()
       catch
-        case _: CancelledException =>
+        case _: CancelledException | _: InterruptedException =>
+          Thread.interrupted()
           conversation.repairAfter(AgentMessages.interrupted)
           interrupted()
           TurnOutcome.Interrupted
@@ -474,7 +475,11 @@ final class Agent(
             case e: CancelledException =>
               failure = Some(e)
               ToolResult(call.id, AgentMessages.cancelledBeforeExecution, isError = true)
-            case NonFatal(e) =>
+            case _: InterruptedException =>
+              Thread.interrupted()
+              failure = Some(CancelledException())
+              ToolResult(call.id, AgentMessages.cancelledBeforeExecution, isError = true)
+            case e @ (_: Exception | _: Error) =>
               failure = Some(e)
               ToolResult(call.id, AgentMessages.toolCallFailed(e), isError = true)
       conversation.append(Msg.ToolResults(results))

@@ -202,6 +202,8 @@ private[host] trait HostNetwork:
     httpPost(url, body, JsonContentType, noHeaders)
   def httpPost(url: String, body: String, contentType: String)(using Network): String =
     httpPost(url, body, contentType, noHeaders)
+  def httpPost(url: String, body: String, headers: Map[String, String])(using Network): String =
+    httpPost(url, body, JsonContentType, headers)
   def httpPost(url: String, body: String, contentType: String, headers: Map[String, String])(using
     net: Network
   ): String =
@@ -223,6 +225,8 @@ private[host] trait HostNetwork:
     httpRequest(method, url, "", noHeaders)
   def httpRequest(method: String, url: String, body: String)(using Network): HttpResponse =
     httpRequest(method, url, body, noHeaders)
+  def httpRequest(method: String, url: String, headers: Map[String, String])(using Network): HttpResponse =
+    httpRequest(method, url, "", headers)
   def httpRequest(method: String, url: String, body: String, headers: Map[String, String])(using
     net: Network
   ): HttpResponse =
@@ -252,6 +256,17 @@ private[host] trait HostNetwork:
     Network
   ): Classified[String] =
     httpPostClassified(url, body, contentType, noHeaders, noSecrets)
+  def httpPostClassified(url: String, body: Classified[String], headers: Map[String, String])(using
+    Network
+  ): Classified[String] =
+    httpPostClassified(url, body, JsonContentType, headers, noSecrets)
+  def httpPostClassified(
+    url: String,
+    body: Classified[String],
+    contentType: String,
+    headers: Map[String, String],
+  )(using Network): Classified[String] =
+    httpPostClassified(url, body, contentType, headers, noSecrets)
   def httpPostClassified(
     url: String,
     body: Classified[String],

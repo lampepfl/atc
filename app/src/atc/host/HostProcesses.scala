@@ -29,6 +29,12 @@ private[host] trait HostProcesses:
   def requestExec[T](commands: Iterable[String], reason: String)(op: Exec ?=> T)(using user: UserIO, parent: Exec): T =
     inScope(policy.requestExec(scopeOf(parent), commands.toList, reason))(id => op(using ExecImpl(id, envOf(parent))))
 
+  def requestExec[T](commands: Iterable[String], env: Map[String, String])(op: Exec ?=> T)(using
+    UserIO,
+    Exec
+  ): T =
+    requestExec(commands, "", env)(op)
+
   def requestExec[T](commands: Iterable[String], reason: String, env: Map[String, String])(op: Exec ?=> T)(using
     user: UserIO,
     parent: Exec
@@ -88,6 +94,9 @@ private[host] trait HostProcesses:
 
   def exec(command: String)(using Exec, FileSystem): ProcessResult = exec(command, Nil, ExecOptions())
 
+  def exec(command: String, options: ExecOptions)(using Exec, FileSystem): ProcessResult =
+    exec(command, Nil, options)
+
   def exec(command: String, args: Seq[String])(using Exec, FileSystem): ProcessResult =
     exec(command, args, ExecOptions())
 
@@ -96,7 +105,12 @@ private[host] trait HostProcesses:
 
   /** A command line ready to start: parsed, authorized, and represented as one
     * `ProcessBuilder` per pipeline stage. Shared by `exec` and `spawn`. */
-  private final case class Prepared(pbs: List[ProcessBuilder], stageLines: List[String], line: String)
+  private final case class Prepared(
+    pbs: List[ProcessBuilder],
+    stageLines: List[String],
+    line: String,
+    rawLine: String,
+  )
 
   private def withArgs(command: String, args: Seq[String]): CommandLine.Pipeline =
     val pipeline = CommandLine.parsePipeline(command)
@@ -234,19 +248,19 @@ private[host] trait HostProcesses:
       val file = path.toFile
       pbs.last.redirectOutput(if pipeline.append then Redirect.appendTo(file) else Redirect.to(file))
     // The user sees the variables once, in front; they apply to every stage.
-    Prepared(pbs, pipeline.stages.map(_.line), (assignments :+ pipeline.line).mkString(" "))
+    Prepared(pbs, pipeline.stages.map(_.line), (assignments :+ pipeline.line).mkString(" "), pipeline.line)
 
   def exec(command: String, args: Seq[String], options: ExecOptions)(using ex: Exec, fs: FileSystem): ProcessResult =
-    execPrepared(prepare(command, args, options, "exec"), options)._1
+    execPrepared(prepare(command, args, options, "exec"), options)
 
-  private def execPrepared(prepared: Prepared, options: ExecOptions): (ProcessResult, String) =
+  private def execPrepared(prepared: Prepared, options: ExecOptions): ProcessResult =
     if options.timeoutMs <= 0 then
       throw IllegalArgumentException(s"exec: timeoutMs must be positive (got ${options.timeoutMs})")
     val port = output
     val live = new Processes.LiveOutput:
       def begin(): Unit = port.commandRunning(prepared.line)
       def output(text: String): Unit = port.commandOutput(text)
-    val result = output.whileCommandRuns(
+    output.whileCommandRuns(
       Processes.run(
         prepared.pbs,
         prepared.stageLines,
@@ -256,7 +270,6 @@ private[host] trait HostProcesses:
         options.stdin
       )
     )
-    (result, prepared.line)
 
   // The registry is per host; ids are never reused within a session.
   private val spawned = mutable.LinkedHashMap[Int, ProcessImpl]()
@@ -386,21 +399,44 @@ private[host] trait HostProcesses:
 
   def execOutput(command: String)(using Exec, FileSystem): String = execOutput(command, Nil, ExecOptions())
 
+  def execOutput(command: String, options: ExecOptions)(using Exec, FileSystem): String =
+    execOutput(command, Nil, options)
+
   def execOutput(command: String, args: Seq[String])(using Exec, FileSystem): String =
     execOutput(command, args, ExecOptions())
 
   def execOutput(command: String, args: Seq[String], options: ExecOptions)(using Exec, FileSystem): String =
-    val pipeline = withArgs(command, args)
-    val (result, _) = execPrepared(prepare(command, args, options, "execOutput"), options)
+    val prepared = prepare(command, args, options, "execOutput")
+    val result = execPrepared(prepared, options)
     if result.exitCode != 0 then
       val error = result.stderr.trim
       val tail = if error.isEmpty then "" else s"; stderr: ${TextFiles.takeRightChars(error, Host.ExecErrorTailChars)}"
       throw RuntimeException(
-        s"'${pipeline.line}' exited with ${result.exitCode}$tail (use exec(...) to inspect a failure)"
+        s"'${prepared.rawLine}' exited with ${result.exitCode}$tail (use exec(...) to inspect a failure)"
       )
     result.stdout
 
 private[host] object HostProcesses:
+  private def hasBalancedGitQuotes(s: String): Boolean =
+    var inSingle = false
+    var inDouble = false
+    var escaped = false
+    var i = 0
+    while i < s.length do
+      val c = s.charAt(i)
+      if escaped then escaped = false
+      else if inSingle then
+        if c == '\'' then inSingle = false
+      else if inDouble then
+        if c == '\\' then escaped = true
+        else if c == '"' then inDouble = false
+      else
+        if c == '\\' then escaped = true
+        else if c == '\'' then inSingle = true
+        else if c == '"' then inDouble = true
+      i += 1
+    !inSingle && !inDouble && !escaped
+
   /** Git takes a directory laid out as a bare repository (`HEAD`, `objects`, `refs`) for one
     * and runs the programs its `config` names (`textconv`, `diff.external`), and the agent may
     * write such a directory wherever its rules let it write. `safe.bareRepository=explicit`
@@ -418,4 +454,7 @@ private[host] object HostProcesses:
     environment.put(s"GIT_CONFIG_VALUE_$count", "explicit")
     environment.put("GIT_CONFIG_COUNT", (count + 1).toString)
     Option(environment.get("GIT_CONFIG_PARAMETERS")).filter(_.trim.nonEmpty).foreach: parameters =>
-      environment.put("GIT_CONFIG_PARAMETERS", parameters + " 'safe.bareRepository=explicit'")
+      val updated =
+        if hasBalancedGitQuotes(parameters) then parameters + " 'safe.bareRepository=explicit'"
+        else "'safe.bareRepository=explicit'"
+      environment.put("GIT_CONFIG_PARAMETERS", updated)

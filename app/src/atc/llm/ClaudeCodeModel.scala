@@ -219,7 +219,7 @@ final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => ClaudeCli.P
             block <- content
           do
             SdkJson.strField(block, "type") match
-              case Some("text") => SdkJson.strField(block, "text").foreach(t => text.append(t))
+              case Some("text") => SdkJson.strField(block, "text").foreach(t => Providers.appendBlock(text, t))
               case Some("tool_use") =>
                 for
                   name <- SdkJson.strField(block, "name").filter(_.startsWith(ClaudeCli.ToolPrefix))

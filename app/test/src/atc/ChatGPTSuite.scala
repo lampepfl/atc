@@ -478,9 +478,20 @@ class ChatGPTSuite extends munit.FunSuite:
       try
         scala.util.Using.resource(auth.begin()): login =>
           val state = query(login.url)("state")
+          // A truncated paste with a valid state returns Left without closing `login`, so a retry succeeds.
+          assert(login.paste(s"state=$state").isLeft)
+          assert(!login.isDone)
           val account = login.paste(s"code=bare-code&state=$state")
           assertEquals(account.map(_.accountId), Right(Some("account-1")))
           assert(Files.exists(file))
+          // Switching between a workspace (`Some`) and a personal account (`None`) in either direction is refused.
+          val expMs = System.currentTimeMillis() + 3_600_000
+          auth.keepAccount("conv-a", SignIn("a", "r", Some("org-1"), expMs))
+          intercept[ChatGPTAuth.AccountChanged](auth.keepAccount("conv-a", SignIn("b", "r", None, expMs)))
+          auth.keepAccount("conv-b", SignIn("b", "r", None, expMs))
+          intercept[ChatGPTAuth.AccountChanged](
+            auth.keepAccount("conv-b", SignIn("a", "r", Some("org-1"), expMs))
+          )
       finally auth.close()
 
   test("callback server rejects non-GET, foreign Host, and invalid state even after completion"):

@@ -1,6 +1,7 @@
 package atc
 
-import java.nio.CharBuffer
+import java.nio.{ByteBuffer, CharBuffer}
+import java.nio.charset.{CharacterCodingException, CodingErrorAction}
 import java.nio.charset.StandardCharsets.UTF_8
 
 /** Small, platform-independent text conventions. Line splitting accepts LF, CRLF,
@@ -36,6 +37,14 @@ object TextFiles:
     val bytes = new Array[Byte](encoded.remaining)
     encoded.get(bytes)
     bytes
+
+  /** Decode `bytes` as strict UTF-8, returning `None` on malformed or unmappable byte sequences. */
+  def decodeStrictUtf8(bytes: Array[Byte]): Option[String] =
+    val decoder = UTF_8.newDecoder().nn
+      .onMalformedInput(CodingErrorAction.REPORT).nn
+      .onUnmappableCharacter(CodingErrorAction.REPORT).nn
+    try Some(decoder.decode(ByteBuffer.wrap(bytes)).toString)
+    catch case _: CharacterCodingException => None
 
   /** One line ending and its position in the containing string. */
   final case class LineEnding(index: Int, text: String)

@@ -14,9 +14,10 @@ class SlashCommandSuite extends munit.FunSuite:
     assertEquals(names.last, "/quit")
     assert(names.forall(_.startsWith("/")))
 
-  test("an alias that starts a name belongs to that command (Enter runs the prompt's selected name)"):
-    for command <- values; alias <- command.aliases; other <- values if other.name.startsWith(alias) do
-      assertEquals(other, command, alias)
+  test("an alias that starts a name or another alias belongs to that command (Enter runs the selected row)"):
+    for command <- values; alias <- command.aliases; other <- values do
+      if other.name.startsWith(alias) then assertEquals(other, command, alias)
+      for otherAlias <- other.aliases if otherAlias.startsWith(alias) do assertEquals(other, command, alias)
 
   test("parse resolves names and aliases case-insensitively and splits off the argument"):
     assertEquals(parse("/compact preserve paths"), Right((Compact, "preserve paths")))
@@ -43,6 +44,8 @@ class SlashCommandSuite extends munit.FunSuite:
   test("a command's arguments complete under its aliases and in any case"):
     def complete(words: String*) = Commands.complete(words.toList, List("a", "p/b"), List("low", "high"))
     assertEquals(complete("/mo"), names)
+    assert(complete("/ex").contains("/exit"))
+    assert(complete("/ap").contains("/api"))
     assertEquals(complete("/classified", ""), List("none", "a", "p/b"))
     assertEquals(complete("/MODEL", "p"), List("a", "p/b"))
     assertEquals(complete("/effort", ""), List("low", "high"))

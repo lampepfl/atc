@@ -6,9 +6,11 @@ import atc.llm.*
 import java.io.{BufferedReader, IOException, InputStream, InputStreamReader, OutputStream}
 import java.net.{HttpURLConnection, URI}
 import java.nio.charset.StandardCharsets.UTF_8
-import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, LinkedBlockingQueue, TimeUnit}
+import java.time.Duration
+import java.util.concurrent.{CompletableFuture, ConcurrentLinkedQueue, CountDownLatch, LinkedBlockingQueue, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import scala.jdk.CollectionConverters.*
+import scala.util.Using
 import scala.util.control.NonFatal
 
 /** The Antigravity adapter against a scripted CLI speaking ACP v1 over in-memory pipes and hitting
@@ -1108,3 +1110,47 @@ class AntigravitySuite extends munit.FunSuite:
     )
     assertEquals(completion(h, List(Msg.User("ping"))).text, "ok")
     assertEquals(statuses.get(), (403, 403))
+
+  test("AntigravityMcp serves concurrent ping requests immediately while a tools/call is blocked"):
+    val callEntered = CountDownLatch(1)
+    val releaseCall = CountDownLatch(1)
+    val server = AntigravityMcp.create(
+      tools,
+      _ =>
+        callEntered.countDown()
+        CompletableFuture.supplyAsync(() =>
+          releaseCall.await(5, TimeUnit.SECONDS)
+          ToolResult("c1", "ok", isError = false)
+        ),
+    )
+    server.start()
+    val client = okhttp3.OkHttpClient.Builder().callTimeout(Duration.ofSeconds(3)).build()
+    try
+      val endpoint = server.endpoint
+      val jsonType = okhttp3.MediaType.get("application/json")
+      val callReq = okhttp3.Request.Builder()
+        .url(endpoint.url)
+        .header("Authorization", s"Bearer ${endpoint.token}")
+        .post(
+          okhttp3.RequestBody.create(
+            """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_scala","arguments":{"code":"1"}}}""",
+            jsonType,
+          )
+        )
+        .build()
+      val callFuture = CompletableFuture.supplyAsync(() =>
+        Using.resource(client.newCall(callReq).execute())(_.code)
+      )
+      assert(callEntered.await(3, TimeUnit.SECONDS))
+      val pingReq = okhttp3.Request.Builder()
+        .url(endpoint.url)
+        .header("Authorization", s"Bearer ${endpoint.token}")
+        .post(okhttp3.RequestBody.create("""{"jsonrpc":"2.0","id":2,"method":"ping"}""", jsonType))
+        .build()
+      val pingCode = Using.resource(client.newCall(pingReq).execute())(_.code)
+      assertEquals(pingCode, 200)
+      releaseCall.countDown()
+      assertEquals(callFuture.get(3, TimeUnit.SECONDS), 200)
+    finally
+      Providers.closeOkHttp(client)
+      server.close()

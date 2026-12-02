@@ -1,6 +1,6 @@
 package atc.llm
 
-import atc.Threads
+import atc.{LauncherEnvironment, Threads}
 import atc.config.KeyBindings
 import atc.platform.WindowsExecutable
 
@@ -58,6 +58,7 @@ private[llm] object CliProcess:
         prepareDir(dir)
         val builder = ProcessBuilder().directory(dir.toFile)
         val env = builder.environment().nn
+        env.keySet().nn.removeIf(LauncherEnvironment.isInternal)
         (removedEnv ++ KeyBindings.KnownSecretVariables).foreach(env.remove)
         extraEnv.foreach((k, v) => env.put(k, v))
         // Windows would otherwise search ATC's working directory, the project, before PATH.

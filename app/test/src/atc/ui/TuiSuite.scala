@@ -58,6 +58,26 @@ class TuiSuite extends munit.FunSuite:
       )
     finally tui.close()
 
+  test("showScala syntax-highlights /interface code on color terminals and stays plain on dumb ones"):
+    val colorOut = ByteArrayOutputStream()
+    val history = TestEnv.tempDir("atc-tui").resolve("h").nn
+    val colorTui = Tui.onTerminal(TestTerminal(width = 160, output = colorOut), history)
+    try
+      colorTui.showScala(atc.ApiReference.full(atc.perms.Mode.Full))
+      val rendered = colorOut.toString(StandardCharsets.UTF_8)
+      assert(rendered.contains(Ansi.Esc + "["), "expected ANSI syntax highlighting")
+      assert(org.jline.utils.AttributedString.fromAnsi(rendered).nn.toString.contains("def exec("))
+    finally colorTui.close()
+
+    val plainOut = ByteArrayOutputStream()
+    val plainTui = scripted(plainOut, plainOut)
+    try
+      plainTui.showScala("/** doc */\ndef read(path: String): String\u001b[31m\n")
+      val plainRendered = plainOut.toString(StandardCharsets.UTF_8)
+      assert(!plainRendered.contains(Ansi.Esc), plainRendered)
+      assert(plainRendered.contains("def read(path: String): String[31m"), plainRendered)
+    finally plainTui.close()
+
   test("a scripted run writes the model's answer to standard output and the rest to standard error"):
     val (answer, rest) = (ByteArrayOutputStream(), ByteArrayOutputStream())
     val tui = scripted(answer, rest)
@@ -208,6 +228,17 @@ class TuiSuite extends munit.FunSuite:
       reference.append(chunk)
       assert(batched.text.length <= 1500)
       for n <- 1 to 10 do assertEquals(batched.tail(n), reference.tail(n))
+
+  test("TailBuffer: a single over-cap line ending in newline is retained without splitting surrogate pairs"):
+    val b = TailBuffer(10)
+    b.append("x" * 20 + "\n")
+    assertEquals(b.text, "x" * 9 + "\n")
+    assertEquals(b.tail(1), List("x" * 9))
+    val s = TailBuffer(10)
+    // Length 17 (> 15): minKeepStart = 7, which falls on the low surrogate of "\ud83d\ude00" at indices 6..7.
+    s.append("012345\ud83d\ude0089abcdefg")
+    assert(!Character.isLowSurrogate(s.text.charAt(0)))
+    assertEquals(s.text, "89abcdefg")
 
   // ── multi-line input (Continuation) ───────────────────────────────
 

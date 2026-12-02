@@ -230,3 +230,12 @@ class RenderSuite extends munit.FunSuite:
     // Table columns align styled links and italics cleanly.
     val table = "| Item | Link |\n|---|---|\n| *a* | [docs](https://a.b) |\n"
     assertEquals(plain(render(table)), "Item │ Link\n─────┼───────────────────\na    │ docs (https://a.b)\n")
+
+  test("horizontal rules split across chunks stay single rules, and wrapped H1 headings reset before newline"):
+    assertEquals(render("----", "----\n"), s"${D}${"─" * 40}${R}\n")
+    assertEquals(render("--- ", "not a rule\n"), "--- not a rule\n")
+    assertEquals(render("****", "bold****\n"), render("****bold****\n"))
+    assertEquals(render(" " * 18, "- deep bullet\n"), " " * 18 + "• deep bullet\n")
+    val m = MarkdownStream(glyphs, MarkdownStream.verbatim, () => 8)
+    val h1 = m.push("# Alpha Beta\n") + m.finish()
+    assertEquals(h1, s"${H1}Alpha$R\n$R${H1}Beta$R\n")

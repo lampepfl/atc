@@ -67,7 +67,6 @@ final case class PreparedSkillWrite(
   * and safely writes project skills under `<project>/.atc/skills/<name>/SKILL.md` plus companion
   * files. Never follows symbolic links or writes into the global `~/.atc` directory. */
 object SkillWriter:
-  private val MaxDescriptionInputChars = 300
   private val MaxReasonChars = 300
   private val DiffContextLines = 2
   private val MaxLcsCells = 250_000L
@@ -288,9 +287,9 @@ object SkillWriter:
     val cleaned = description.replaceAll("\\s+", " ").trim
     if cleaned.isEmpty then
       throw IllegalArgumentException("Skill description must not be empty.")
-    if cleaned.length > MaxDescriptionInputChars then
+    if cleaned.length > Skills.MaxDescriptionChars then
       throw IllegalArgumentException(
-        s"Skill description exceeds $MaxDescriptionInputChars characters (got ${cleaned.length}); keep it concise."
+        s"Skill description exceeds ${Skills.MaxDescriptionChars} characters (got ${cleaned.length}); keep it concise."
       )
 
   private def validateInstructions(instructions: String): Unit =
@@ -414,7 +413,11 @@ object SkillWriter:
       throw IllegalArgumentException(
         s"Existing skill file '$label' exceeds the ${Skills.MaxFileBytes / 1024} KiB size limit and cannot be overwritten safely."
       )
-    val raw = TextFiles.stripBom(String(bytes, UTF_8))
+    val decoded = TextFiles.decodeStrictUtf8(bytes).getOrElse:
+      throw IllegalArgumentException(
+        s"Existing skill file '$label' is not valid UTF-8 and cannot be overwritten safely."
+      )
+    val raw = TextFiles.stripBom(decoded)
     if raw.contains('\u0000') then
       throw IllegalArgumentException(s"Existing skill file '$label' appears to be binary and cannot be overwritten.")
     raw

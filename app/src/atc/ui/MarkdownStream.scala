@@ -202,10 +202,12 @@ class MarkdownStream(
         sgr(Dim) + glyphs.quote + " "
       case _ => ""
 
+  private def hasStyle: Boolean = bold || italic || strike || link || code || lineStyle.nonEmpty
+
   /** Close inline styles at the end of a line so mistakes stay local. */
   private def endLine(): String =
     val rest = endWord()
-    val close = if bold || italic || strike || link || code || lineStyle.nonEmpty then Reset else ""
+    val close = if hasStyle then Reset else ""
     bold = false; italic = false; strike = false; link = false; code = false; lineStyle = Nil
     prevChar = '\n'
     col = 0
@@ -244,7 +246,10 @@ class MarkdownStream(
     * this one. Spaces with no word after them end the line and are dropped. */
   private def endWord(): String =
     val wrap = wordCells > 0 && col > hangCells && col + spaces + wordCells > columns()
-    val lead = if wrap then "\n" + hang else if word.isEmpty then "" else " " * spaces
+    val lead =
+      if wrap then (if hasStyle then Reset else "") + "\n" + hang + (if hasStyle then current() else "")
+      else if word.isEmpty then ""
+      else " " * spaces
     col = (if wrap then hangCells else col + (if word.isEmpty then 0 else spaces)) + wordCells
     val text = lead + word
     word.clear()
@@ -556,8 +561,11 @@ object MarkdownStream:
     * marker once more characters arrive, in which case it is held back rather
     * than rendered. Fence lines (their language matters) and `|` lines (table
     * rows are laid out together) are always waited for in full. */
-  private val MarkerPrefix =
-    """^(?: {0,3}(?:#{0,6} ?|> ?|`{0,3}|-{0,3}|\*{0,3}|_{0,3})| *(?:[-*+] ?|\d{0,3}\.? ?))$""".r
+  private val MarkerPrefix = """^ {0,3}(?:#{0,6} ?|> ?|`{0,3}|-{0,3}|\*{0,3}|_{0,3})$""".r
+  private val ListPrefix = """^ *(?:[-*+] ?|\d{0,3}\.? ?)$""".r
   private val TableRow = """^ {0,3}\|.*$""".r
   private val WholeLine = """^ {0,3}(?:```|\|).*$""".r
-  def couldStillBeMarker(s: String): Boolean = (s.length < 16 && MarkerPrefix.matches(s)) || WholeLine.matches(s)
+  def couldStillBeMarker(s: String): Boolean = (s.length < 16 && MarkerPrefix.matches(s)) ||
+    (s.length < 256 && ListPrefix.matches(s)) ||
+    RuleRe.matches(s) ||
+    WholeLine.matches(s)

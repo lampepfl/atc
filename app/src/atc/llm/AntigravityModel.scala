@@ -166,7 +166,8 @@ final class AntigravityModel(
                 if !inText then
                   sink.note("") // a new text block
                   inText = true
-                text.append(t)
+                  Providers.appendBlock(text, t)
+                else text.append(t)
                 sink.text(t)
             case Some("tool_call")
                 if SdkJson.strField(update, "name").contains(AntigravityCli.WebSearchTool) =>

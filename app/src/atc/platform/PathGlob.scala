@@ -26,7 +26,7 @@ private[atc] object PathGlob:
           case ']' =>
             inClass = false
             result.append(']')
-          case '[' | '\\' =>
+          case '[' | '\\' | '&' =>
             result.append('\\').append(char)
           case _ =>
             result.append(char)

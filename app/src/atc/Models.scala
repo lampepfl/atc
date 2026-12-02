@@ -25,7 +25,7 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
   /** Latest merged configuration after `/providers` or `/config` reloads. */
   var configuration: Configuration = start
   private val clients = mutable.Map[String, (ModelSpec, ChatModel)]()
-  private val extraClients = mutable.ListBuffer[ChatModel]()
+  private val extraClients = mutable.ListBuffer[(ModelSpec, ChatModel)]()
   /** In-memory narrowing layer for session-scoped `/config` overrides. */
   private var session = Map.empty[String, ujson.Value]
 
@@ -52,9 +52,10 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
   def client(spec: ModelSpec): ChatModel =
     clients.get(spec.ref) match
       case Some((cachedSpec, _)) if !sameTransport(cachedSpec, spec) =>
-        val isolated = createClient(spec)
-        extraClients += isolated
-        isolated
+        extraClients.find((s, _) => s.ref == spec.ref && sameTransport(s, spec)).map(_._2).getOrElse:
+          val isolated = createClient(spec)
+          extraClients += (spec -> isolated)
+          isolated
       case Some((_, existing)) => existing
       case None =>
         val model = createClient(spec)
@@ -173,10 +174,11 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
 
   private def applyWebSearch(): Unit =
     val default = configuration.settings.webSearch.getOrElse(false)
-    clients.values.foreach: (_, client) =>
-      client.useWebSearch(
-        networkMode && catalog.configured.find(_.ref == client.ref).fold(default)(_.settings.webSearch.contains(true))
-      )
+    def desired(ref: String): Boolean =
+      networkMode && catalog.configured.find(_.ref == ref).fold(default)(_.settings.webSearch.contains(true))
+    clients.values.foreach((_, client) => client.useWebSearch(desired(client.ref)))
+    // Isolated clients (e.g. a granting-layer classifiedModel) keep their own spec's webSearch policy.
+    extraClients.foreach((spec, client) => client.useWebSearch(networkMode && spec.settings.webSearch.contains(true)))
 
   /** Set a top-level `key` for this session only and load the configuration
     * again. A value that leaves the configuration invalid is not kept. */
@@ -192,7 +194,7 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
   /** Remember a model choice for the next start ([[Models.rememberLast]]). */
   def rememberLast(ref: String): Unit = Models.rememberLast(atcDir, ref)
 
-  def close(): Unit = (clients.valuesIterator.map(_._2) ++ extraClients.iterator).foreach: model =>
+  def close(): Unit = (clients.valuesIterator.map(_._2) ++ extraClients.iterator.map(_._2)).foreach: model =>
     try model.close()
     catch case NonFatal(error) => Debug.trace(error)
 

@@ -180,6 +180,8 @@ class ToolBlockSuite extends munit.FunSuite:
   test("withoutPrinted handles prints at the start, at the end, and nothing else"):
     assertEquals(ToolBlock.withoutPrinted("hello\nval x: Int = 1", "hello\n"), "val x: Int = 1")
     assertEquals(ToolBlock.withoutPrinted("1 warning found\nhello", "hello\n"), "1 warning found")
+    assertEquals(ToolBlock.withoutPrinted("1 warning found\n1", "1\n"), "1 warning found")
+    assertEquals(ToolBlock.withoutPrinted("header\n    col1\n    col2", "header\n"), "    col1\n    col2")
     assertEquals(ToolBlock.withoutPrinted("hello", "hello\n"), "")
     assertEquals(ToolBlock.withoutPrinted("only echo", ""), "only echo")
 

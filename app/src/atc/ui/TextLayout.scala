@@ -59,11 +59,11 @@ private[ui] object TextLayout:
     val room = (columns - 1).max(20)
     text.split("\n", -1).toList.flatMap: line =>
       val hang = hangingIndent(line, room)
-      if hang <= 0 || Screen.displayWidth(line) <= room then wrap(line, room)
+      if hang <= 0 || room - hang < 12 || Screen.displayWidth(line) <= room then wrap(line, room)
       else
         val prefix = line.substring(0, hang)
         val body = line.substring(hang)
-        val bodyWidth = (room - hang).max(20)
+        val bodyWidth = room - hang
         val continuation = " " * hang
         wrap(body, bodyWidth, origin = hang).zipWithIndex.map: (wrapped, index) =>
           (if index == 0 then prefix else continuation) + wrapped

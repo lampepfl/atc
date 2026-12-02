@@ -610,3 +610,26 @@ class SkillsSuite extends munit.FunSuite:
       App.skillConfirmer(Cli.Args(prompt = Some("create skill"), approveAll = true), _ => { asked += 1; Decision.Deny })
     assertEquals(approveAll(preview), Decision.AllowOnce)
     assertEquals(asked, 0)
+
+  test("descriptions up to 300 chars round-trip without truncation, and non-UTF-8 existing files are refused"):
+    val globalDir = TestEnv.tempDir("atc-sw-desc-g")
+    val projectRoot = TestEnv.tempDir("atc-sw-desc-p")
+    val longDesc =
+      "Comprehensive migration checklist covering schema diffs, rollback plans, index concurrency, and smoke verification."
+    assert(longDesc.length > 72 && longDesc.length <= 300)
+    val initial = LibSkill("migrate", longDesc, "Check migrations")
+    SkillWriter.applyWrite(SkillWriter.prepare(projectRoot, globalDir, SlashCommand.reservedNames, initial))
+    val loaded = Skills.load(globalDir, Some(projectRoot), SlashCommand.reservedNames).head
+    assertEquals(loaded.description, longDesc)
+    assert(loaded.helpDescription.contains("… (project)"), loaded.helpDescription)
+    // Re-submitting `toLibSkill` unchanged is cleanly detected as a no-op rather than truncating `description`.
+    intercept[IllegalArgumentException](
+      SkillWriter.prepare(projectRoot, globalDir, SlashCommand.reservedNames, loaded.toLibSkill)
+    )
+    // Plant invalid UTF-8 bytes (without 0x00) in SKILL.md and ensure SkillWriter refuses to overwrite it.
+    val corruptDir = Files.createDirectories(projectRoot.resolve(".atc/skills/corrupt")).nn
+    Files.write(corruptDir.resolve("SKILL.md"), Array[Byte](0xff.toByte, 0xfe.toByte, 'a'.toByte))
+    val utf8Err = intercept[IllegalArgumentException](
+      SkillWriter.prepare(projectRoot, globalDir, SlashCommand.reservedNames, LibSkill("corrupt", "desc", "body"))
+    )
+    assert(utf8Err.getMessage.nn.contains("not valid UTF-8"), utf8Err.getMessage)

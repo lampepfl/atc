@@ -104,11 +104,10 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
           .foreach(depth => throw EOFError(-1, -1, "incomplete", "", depth, null))
       super.parse(line, cursor, context)
 
-  /** The slash commands as `/help` lists them (usage, description). While the
-    * main prompt holds a partial command name (`/`, `/mo`), the matching ones
-    * are listed under it with one selected: Tab fills in the next one each time
-    * it is pressed, ↑/↓ move the selection and Enter runs it. */
-  @volatile var commandList: List[(String, String)] = Nil
+  /** The slash commands and skills offered under the prompt while typing a `/` command:
+    * Tab cycles through matches (completing to the matched alias when matched via one),
+    * ↑/↓ move the selection, and Enter runs it. */
+  @volatile var commandList: List[Tui.CommandEntry] = Nil
   /** The main prompt is reading, not an answer, a secret or a block: it lists commands and shows ghost text. */
   private var mainPrompt = false
   /** Reading a secret (`readSecret`): disables `\`+Enter continuation so trailing backslashes stay literal. */
@@ -123,7 +122,7 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
   private var cycleBase: Option[String] = None
 
   /** The listed commands for the current buffer, and the selected index. */
-  private def listState(): (List[(String, String)], Int) =
+  private def listState(): (List[PromptReader.MatchedCommand], Int) =
     val buffer = reader.getBuffer.toString
     val edited = buffer != listedFor
     if edited then
@@ -131,13 +130,13 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
       recalled = false
       cycleBase = None
     val rows = if mainPrompt then PromptReader.matchingCommands(cycleBase.getOrElse(buffer), commandList) else Nil
-    if edited then selected = rows.indexWhere(row => PromptReader.names(row._1, buffer)).max(0)
+    if edited then selected = rows.indexWhere(row => PromptReader.matchesCompletion(row, buffer)).max(0)
     (if recalled then Nil else rows, selected)
 
-  /** The selected command's usage while the list is shown. */
-  private def selectedCommand(): Option[String] =
+  /** The selected command match while the list is shown. */
+  private def selectedCommand(): Option[PromptReader.MatchedCommand] =
     val (rows, index) = listState()
-    rows.lift(index).map(_._1)
+    rows.lift(index)
 
   /** Replace the buffer with `text`, as part of the selection made for the buffer it replaces. */
   private def fill(text: String): Unit =
@@ -151,7 +150,7 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
     val (rows, index) = listState()
     rows.nonEmpty && {
       selected = Math.floorMod(index + delta, rows.size)
-      if cycleBase.isDefined then fill(PromptReader.commandName(rows(selected)._1))
+      if cycleBase.isDefined then fill(rows(selected).completion)
       true
     }
 
@@ -167,18 +166,17 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
       case _ :: Nil if cycleBase.isEmpty => fillSelected(withSpace = true)
       case _ =>
         val buffer = reader.getBuffer.toString
-        val moves = cycleBase.isDefined || delta < 0 || PromptReader.names(rows(index)._1, buffer)
+        val moves = cycleBase.isDefined || delta < 0 || PromptReader.matchesCompletion(rows(index), buffer)
         if cycleBase.isEmpty then cycleBase = Some(buffer)
         if moves then selected = Math.floorMod(index + delta, rows.size)
-        fill(PromptReader.commandName(rows(selected)._1))
+        fill(rows(selected).completion)
         true
 
-  /** Replace the buffer with the selected command's name, plus a space when it takes arguments. */
+  /** Replace the buffer with the selected command or alias, plus a space when it takes arguments. */
   private def fillSelected(withSpace: Boolean): Boolean =
     selectedCommand() match
-      case Some(usage) =>
-        val name = PromptReader.commandName(usage)
-        fill(if withSpace && usage != name then name + " " else name)
+      case Some(cmd) =>
+        fill(if withSpace && cmd.takesArgs then cmd.completion + " " else cmd.completion)
         true
       case None => false
 
@@ -190,7 +188,13 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
     private val commandRows: java.util.function.Supplier[AttributedString] = () =>
       val (rows, index) = listState()
       val size = getTerminal.getSize
-      PromptReader.renderCommands(rows, index, screen.g.pointer, size.getColumns, (size.getRows / 2).max(3).min(12))
+      PromptReader.renderCommands(
+        rows.map(r => r.usage -> r.help),
+        index,
+        screen.g.pointer,
+        size.getColumns,
+        (size.getRows / 2).max(3).min(12),
+      )
     override protected def redisplay(flush: Boolean): Unit =
       if post == null || (post eq commandRows) then
         post = if !closing && listState()._1.nonEmpty then commandRows else null
@@ -446,20 +450,40 @@ private[ui] object PromptReader:
   /** How a placeholder for pasted text is drawn, to tell it from text that was typed. */
   private val PlaceholderStyle = AttributedStyle.DEFAULT.foreground(AttributedStyle.CYAN).nn
 
+  /** A command row matched for the current `/` prefix: `usage` as displayed in the popup
+    * (e.g. `/quit (/exit)` when matched via an alias), `help`, the `completion` token Tab
+    * or Enter fills in, and whether the command `takesArgs`. */
+  private[ui] final case class MatchedCommand(
+    usage: String,
+    help: String,
+    completion: String,
+    takesArgs: Boolean,
+  )
+
   /** The command a usage line names: `/model` for `/model [ref]`. */
   private[ui] def commandName(usage: String): String = usage.takeWhile(_ != ' ')
 
-  /** Whether `typed` is the name of the command with this usage line, in any case. */
-  private def names(usage: String, typed: String): Boolean = commandName(usage) == typed.toLowerCase(Locale.ROOT)
+  /** Whether `typed` matches `row`'s completion token in any case. */
+  private def matchesCompletion(row: MatchedCommand, typed: String): Boolean =
+    row.completion.equalsIgnoreCase(typed)
 
-  /** The rows of `commands` (usage, description) to list under a prompt holding
-    * `buffer`: those whose name starts with it, while it is a single word
-    * starting with `/`. */
-  private[ui] def matchingCommands(buffer: String, commands: List[(String, String)]): List[(String, String)] =
+  /** Matching rows of `commands` for a prompt holding `buffer` (a single word starting with `/`):
+    * commands whose primary name starts with `buffer` keep their plain `usage` and complete to
+    * the primary name; commands matched only through an alias display `usage (/alias)` and
+    * complete to that alias. */
+  private[ui] def matchingCommands(buffer: String, commands: List[Tui.CommandEntry]): List[MatchedCommand] =
     if !buffer.startsWith("/") || buffer.exists(_.isWhitespace) then Nil
     else
       val typed = buffer.toLowerCase(Locale.ROOT)
-      commands.filter(row => commandName(row._1).startsWith(typed))
+      commands.flatMap: cmd =>
+        val primary = commandName(cmd.usage)
+        val takesArgs = cmd.usage != primary
+        if primary.toLowerCase(Locale.ROOT).startsWith(typed) then
+          List(MatchedCommand(cmd.usage, cmd.help, primary, takesArgs))
+        else
+          cmd.aliases
+            .filter(_.toLowerCase(Locale.ROOT).startsWith(typed))
+            .map(alias => MatchedCommand(s"${cmd.usage} ($alias)", cmd.help, alias, takesArgs))
 
   /** At most `height` of `rows`, scrolled to show `selected`, in aligned columns
     * cut to `width`; the selected row is highlighted and marked with `marker`. */
@@ -470,11 +494,13 @@ private[ui] object PromptReader:
     width: Int,
     height: Int,
   ): AttributedString =
-    val first = (selected - height + 1).max(0).min((rows.size - height).max(0))
-    val usageWidth = rows.map(_._1.length).maxOption.getOrElse(0)
+    def clean(s: String): String = Ansi.sanitize(s).replace('\n', ' ').replace('\t', ' ')
+    val cleanRows = rows.map((u, h) => clean(u) -> clean(h))
+    val first = (selected - height + 1).max(0).min((cleanRows.size - height).max(0))
+    val usageWidth = cleanRows.map((u, _) => Screen.displayWidth(u)).maxOption.getOrElse(0)
     val markerWidth = Screen.displayWidth(marker)
     val text = AttributedStringBuilder()
-    rows.zipWithIndex.slice(first, first + height).foreach: (row, index) =>
+    cleanRows.zipWithIndex.slice(first, first + height).foreach: (row, index) =>
       val (usage, help) = row
       val chosen = index == selected
       val line = AttributedStringBuilder()
@@ -482,8 +508,9 @@ private[ui] object PromptReader:
         if chosen then marker + " " else " " * (markerWidth + 1),
         AttributedStyle.BOLD.foreground(AttributedStyle.CYAN)
       )
+      val paddedUsage = usage + (" " * (usageWidth - Screen.displayWidth(usage)).max(0))
       line.append(
-        usage.padTo(usageWidth, ' '),
+        paddedUsage,
         if chosen then AttributedStyle.BOLD.foreground(AttributedStyle.CYAN) else AttributedStyle.DEFAULT
       )
       line.append("  ")

@@ -2,7 +2,7 @@ package atc
 
 import atc.host.CommandLine
 import atc.perms.*
-import atc.platform.{Platform, PlatformPath}
+import atc.platform.{PathGlob, Platform, PlatformPath}
 
 import java.nio.file.{Files, Path}
 import scala.util.matching.Regex
@@ -568,3 +568,25 @@ class PolicySuite extends munit.FunSuite:
     seen = Nil
     noneRoot.closeScope(noneRoot.requestFile(ScopeId.Base, root, Access.Read, "read repo"))
     assertEquals(seen.last.alsoChanges, List("secrets (none -> read)"))
+
+  test("wildcard assignment patterns never authorize bare commands or cross '=' into values"):
+    val p = Policy(Nil, List("*LOG=*", "*=*", "git status"), Nil, _ => Decision.Deny)
+    assert(!p.commandAllowed(ScopeId.Base, "python3 -c 'import os' --LOG=1"))
+    assert(!p.commandAllowed(ScopeId.Base, "bash -c 'id' A=B"))
+    assert(p.commandAllowed(ScopeId.Base, "git status"))
+    assert(p.commandAllowed(ScopeId.Base, "RUST_LOG=debug git status"))
+    val fooOnly = Policy(Nil, List("FOO*=1", "git status"), Nil, _ => Decision.Deny)
+    assert(fooOnly.commandAllowed(ScopeId.Base, "FOO_BAR=1 git status"))
+    assert(!fooOnly.commandAllowed(ScopeId.Base, "FOO_BAR=/evil:=1 git status"))
+    assert(!fooOnly.commandAllowed(ScopeId.Base, "FOO=2 BAR=1 git status"))
+
+  test("matchesHost covers hex IPv4-mapped IPv6 globs, and PathGlob/PathPattern handle '&' and empty braces"):
+    assert(GlobMatcher.matchesHost("169.254.169.254", "::ffff:a9fe:*"))
+    assert(GlobMatcher.matchesHost("[::ffff:a9fe:a9fe]", "[::ffff:a9fe:*]"))
+    assert(GlobMatcher.matchesHost("10.0.0.1", "[::ffff:0a00:*]"))
+    assert(!GlobMatcher.matchesHost("10.1.0.1", "[::ffff:0a00:*]"))
+    assert(PathGlob.pattern("[a&b].txt").matcher("&.txt").matches())
+    assert(!PathGlob.pattern("[a&b].txt").matcher("c.txt").matches())
+    val bracePattern = PathPattern("src/{,sub}", root)
+    assert(bracePattern.matches(PlatformPath.canonical(root.resolve("src"))))
+    assert(bracePattern.matches(PlatformPath.canonical(root.resolve("src/file.txt"))))

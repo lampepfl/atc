@@ -51,7 +51,7 @@ final class SandboxRepl(config: Config, policy: => Policy, host: => Host, tui: T
   private def discardTask(task: FutureTask[ReplSession]): Unit =
     val discard = Threads.daemon("atc-sandbox-discard"): () =>
       try task.get().close()
-      catch case NonFatal(_) => ()
+      catch case _: InterruptedException | NonFatal(_) => ()
     discard.start()
 
   private def discardWarming(): Unit =
@@ -74,7 +74,8 @@ final class SandboxRepl(config: Config, policy: => Policy, host: => Host, tui: T
             throw CancelledException()
       case None =>
         tui.status(s"starting sandbox (${policy.mode.label} mode)")
-        start()
+        try start()
+        catch case _: InterruptedException => throw CancelledException()
     if tui.isInterrupted then
       created.close()
       throw CancelledException()

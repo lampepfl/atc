@@ -45,7 +45,10 @@ private[atc] object WindowsExecutable:
 
       val resolved = bases.iterator.flatMap(candidates(_, extensions)).find(Files.isRegularFile(_))
       resolved match
-        case None if explicit => argv // Let ProcessBuilder report the missing explicit path.
+        case None if explicit =>
+          // Do not hand a missing relative path to ProcessBuilder: Win32 CreateProcessW resolves
+          // relative program names against the parent JVM's OS CWD rather than `workingDir`.
+          throw IOException(s"Executable '$command' does not exist in '$workingDir'")
         case None =>
           throw IOException(
             s"Executable '$command' was not found on PATH; on Windows ATC does not search the working directory for bare commands (use .\\$command explicitly)"

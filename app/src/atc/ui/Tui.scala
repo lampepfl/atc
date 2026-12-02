@@ -68,8 +68,8 @@ final class Tui private (
   def completions_=(value: List[String] => List[String]): Unit = prompt.completions = value
 
   /** The commands listed under a prompt holding a partial command (see [[PromptReader.commandList]]). */
-  def commandList: List[(String, String)] = prompt.commandList
-  def commandList_=(value: List[(String, String)]): Unit = prompt.commandList = value
+  def commandList: List[Tui.CommandEntry] = prompt.commandList
+  def commandList_=(value: List[Tui.CommandEntry]): Unit = prompt.commandList = value
 
   // ── state ─────────────────────────────────────────────────────────
 
@@ -272,6 +272,13 @@ final class Tui private (
   /** A plain line supplied by the application. Config values, policy summaries
     * and paths may be repository-controlled, so terminal controls never pass. */
   def println(s: String = ""): Unit = renderedLine(Ansi.sanitize(s))
+
+  /** Print Scala source (such as `/interface`) with syntax highlighting when the
+    * terminal supports color; sanitizes input before highlighting. */
+  def showScala(code: String): Unit =
+    val clean = Ansi.sanitize(code.stripTrailing)
+    val lines = if screen.colors > 0 then Highlight.scala(clean) else clean.split("\n", -1).toList
+    renderedLine(lines.mkString("\n"))
   /** Print an indented line whose added and removed spans are colored green and red;
     * their `+ ` / `- ` prefixes stay visible on terminals without color. */
   def diffLine(spans: List[Tui.DiffSpan]): Unit =
@@ -565,7 +572,7 @@ final class Tui private (
           act()
         case None => open = false
 
-  private def chooseIndex(title: String, options: List[String], initial: Int = 0): Option[Int] =
+  def chooseIndex(title: String, options: List[String], initial: Int = 0): Option[Int] =
     if plain || options.isEmpty then None
     else
       popupBlock("question", title):
@@ -640,6 +647,11 @@ final class Tui private (
     * screen lock, which `flushTodos` holds: a change from a `parallel` task
     * while it draws must not be cleared unseen. */
   def showTodos(todos: List[Todo]): Unit = screen.synchronized { pendingTodos = Some(todos) }
+
+  /** Synchronize displayed TODO state after `/new` or `/resume` without printing a panel. */
+  def resetTodos(todos: List[Todo] = Nil): Unit = screen.synchronized:
+    pendingTodos = None
+    shownTodos = todos
 
   /** The list the panel last showed, to tell a status change from a new list. */
   private var shownTodos: List[Todo] = Nil
@@ -813,6 +825,10 @@ object Tui:
   def plainOn(out: OutputStream, historyFile: Path): Tui =
     new Tui(historyFile, openTerminal(nonInteractive = true, InputStream.nullInputStream().nn, out), None)
 
+  /** A TUI attached to a caller-supplied terminal (for UI tests with color support). */
+  private[ui] def onTerminal(terminal: Terminal, historyFile: Path): Tui =
+    new Tui(historyFile, terminal, None)
+
   /** A scripted `-p` run never needs console discovery or raw mode, and its terminal is its
     * standard error: standard output is kept for the answer ([[Screen.writeAnswer]]). Giving it
     * a known dumb UTF-8 terminal also avoids platform-specific null encodings
@@ -867,6 +883,9 @@ object Tui:
         case _: DiffSpan.Removed => style(text, Red)
         case _: DiffSpan.Plain => text
     "    " + line.mkString
+
+  /** One command offered by the `/` prompt popup: its `usage`, `help` text, and optional `aliases`. */
+  final case class CommandEntry(usage: String, help: String, aliases: List[String] = Nil)
 
   /** What a turn cost, for the summary line `endTurn` prints. */
   final case class TurnStats(

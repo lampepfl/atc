@@ -97,11 +97,12 @@ class OpenAIResponsesModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
   protected def send(params: ResponseCreateParams): Response = client.responses().create(params)
 
   private def messageText(r: Response): String =
-    r.output().asScala.filter(_.isMessage)
-      .flatMap(_.asMessage().content().asScala.flatMap(c =>
-        c.outputText().toScala.map(_.text()).orElse(c.refusal().toScala.map(_.refusal()))
-      ))
-      .mkString
+    Providers.joinBlocks:
+      for
+        item <- r.output().asScala if item.isMessage
+        part <- item.asMessage().content().asScala
+        t <- part.outputText().toScala.map(_.text()).orElse(part.refusal().toScala.map(_.refusal()))
+      yield t
 
   private def incompleteReason(r: Response): Option[String] =
     r.incompleteDetails().toScala.flatMap(_.reason().toScala).map(_.asString())

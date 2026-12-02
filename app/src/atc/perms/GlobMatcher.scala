@@ -71,16 +71,20 @@ object GlobMatcher:
       permitsNormalized(normalizeCommand(commandLine.trim, isPattern = false, stripSuffix = false), normPattern))
 
   private def permitsNormalized(command: String, p: String): Boolean =
-    (assignmentEnd(command, allowWildcardName = true), assignmentEnd(p, allowWildcardName = true)) match
+    def matchesPart(value: String, pat: String): Boolean =
+      if pat.contains('*') then matches(value, pat) else value == pat
+    def splitAssign(s: String, end: Int): (String, String) =
+      val eq = s.indexOf('=')
+      (s.substring(0, eq), s.substring(eq + 1, end))
+    (assignmentEnd(command, allowWildcardName = false), assignmentEnd(p, allowWildcardName = true)) match
       case (Some(commandEnd), Some(patternEnd)) =>
-        val assignment = command.substring(0, commandEnd)
-        val assignmentPattern = p.substring(0, patternEnd)
-        val assigns =
-          if assignmentPattern.contains('*') then matches(assignment, assignmentPattern)
-          else assignment == assignmentPattern
+        val (cmdName, cmdVal) = splitAssign(command, commandEnd)
+        val (patName, patVal) = splitAssign(p, patternEnd)
         val rest = p.substring(patternEnd).trim
-        assigns && (rest.isEmpty || permitsNormalized(command.substring(commandEnd).trim, rest))
-      case _ => matchesWhole(command, p)
+        matchesPart(cmdName, patName) && matchesPart(cmdVal, patVal) &&
+        (rest.isEmpty || permitsNormalized(command.substring(commandEnd).trim, rest))
+      case (None, None) => matchesWhole(command, p)
+      case _ => false
 
   private def matchesWhole(command: String, p: String): Boolean =
     val (from, until) = programWord(command)
@@ -268,6 +272,18 @@ object GlobMatcher:
         val right = groups.slice(bestStart + bestLen, 8).mkString(":")
         s"$left::$right"
 
+  /** RFC 4291 hex-group suffixes (`a9fe:a9fe`, `0a00:0001`) for a canonical dotted-quad IPv4 literal. */
+  private def ipv4MappedHexForms(dottedQuad: String): List[String] =
+    val octets = dottedQuad.split('.')
+    if octets.length != 4 then Nil
+    else
+      val nums = octets.flatMap(_.toIntOption).filter(n => n >= 0 && n <= 255)
+      if nums.length != 4 then Nil
+      else
+        val hi = (nums(0) << 8) | nums(1)
+        val lo = (nums(2) << 8) | nums(3)
+        List(f"$hi%x:$lo%x", f"$hi%04x:$lo%04x").distinct
+
   /** Host matching: normalized plain glob on the host name (case-insensitive), matching both
     * expanded and RFC 5952 compressed IPv6 spellings (and IPv4-mapped IPv6 forms) against wildcards. */
   def matchesHost(host: String, pattern: String): Boolean =
@@ -277,5 +293,7 @@ object GlobMatcher:
     else if !normPattern.contains('*') then false
     else if normHost.contains(':') then matches(compressIpv6(normHost), normPattern)
     else if (host.contains(':') || normPattern.contains(':')) && literalIpAddress(normHost).isDefined then
-      matches(s"::ffff:$normHost", normPattern) || matches(s"0:0:0:0:0:ffff:$normHost", normPattern)
+      (normHost :: ipv4MappedHexForms(normHost)).exists(s =>
+        matches(s"::ffff:$s", normPattern) || matches(s"0:0:0:0:0:ffff:$s", normPattern)
+      )
     else false

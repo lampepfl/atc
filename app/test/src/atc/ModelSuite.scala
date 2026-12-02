@@ -2,7 +2,10 @@ package atc
 
 import atc.config.{Config, ModelCatalog, ModelConfig, ModelSpec, ProjectTrust, ProviderConfig}
 import atc.llm.*
+import atc.perms.Mode
 import atc.platform.PlatformPath
+
+import java.nio.file.Files
 
 /** The model layer: stop-reason normalization, provider settings, the echo
   * model, adapter dispatch and the model catalog. */
@@ -462,3 +465,29 @@ class ModelSuite extends munit.FunSuite:
     // a stream cut before its finish chunk fails clearly instead of building a completion without choices
     val cut = intercept[IllegalStateException](feed(chunk("po", false, None), usageOnly(67)))
     assert(cut.getMessage.nn.contains("not yet received"), cut.getMessage)
+
+  test("Models.useMode updates webSearch on isolated extraClients without letting project overrides enable it"):
+    val dir = TestEnv.tempDir("atc-extra-clients")
+    val global = dir.resolve("global.json").nn
+    Files.writeString(
+      global,
+      """{ "webSearch": true, "providers": { "p": { "api": "openai", "url": "http://127.0.0.1:9", "key": "k",
+        |  "models": { "fast": { "name": "m1", "webSearch": true } } } } }""".stripMargin,
+    )
+    val configuration = Config.load(dir, None, global)
+    val models = Models(Cli.Args(cwd = dir), configuration, dir)
+    try
+      val baseSpec = models.catalog.find("fast")
+      val primary = models.client(baseSpec)
+      val isolatedOn = models.client(baseSpec.copy(settings = baseSpec.settings.copy(temperature = Some(0.1))))
+      val isolatedOff = models.client(
+        baseSpec.copy(settings = baseSpec.settings.copy(temperature = Some(0.2), webSearch = Some(false)))
+      )
+      assert(primary ne isolatedOn)
+      assert(primary ne isolatedOff)
+      assert(primary.webSearch && isolatedOn.webSearch && !isolatedOff.webSearch)
+      models.useMode(Mode.ReadOnly)
+      assert(!primary.webSearch && !isolatedOn.webSearch && !isolatedOff.webSearch)
+      models.useMode(Mode.Full)
+      assert(primary.webSearch && isolatedOn.webSearch && !isolatedOff.webSearch)
+    finally models.close()

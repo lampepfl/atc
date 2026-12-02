@@ -218,11 +218,12 @@ object GitIgnore:
         glob.charAt(j) match
           case '\\' if j + 1 < end =>
             val next = glob.charAt(j + 1)
-            if next == '\\' || next == '[' || next == ']' || next == '^' || next == '-' then out.append('\\')
+            if next == '\\' || next == '[' || next == ']' || next == '^' || next == '-' || next == '&' then
+              out.append('\\')
             out.append(next)
             j += 2
-          case '[' =>
-            out ++= "\\["
+          case '[' | '&' =>
+            out.append('\\').append(glob.charAt(j))
             j += 1
           case c =>
             out.append(c)

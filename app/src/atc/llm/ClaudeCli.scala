@@ -35,6 +35,7 @@ private[atc] final class ClaudeCli private (process: ClaudeCli.Process, tools: L
   /** Set under `replies` monitor once stdout ends so later control requests fail immediately
     * instead of waiting for the request timeout. */
   private var gone = false
+  private var desynced = false
   @volatile private var ended = false
 
   private def begin(): Unit = Threads.daemon("atc-claude-code")(() => readAll()).start()
@@ -84,7 +85,7 @@ private[atc] final class ClaudeCli private (process: ClaudeCli.Process, tools: L
   private def exited(): IOException =
     IOException(s"Claude Code exited${process.diagnostics().trim.linesIterator.toList.lastOption.fold("")(": " + _)}")
 
-  def isHealthy: Boolean = synchronized(!ended && !gone)
+  def isHealthy: Boolean = synchronized(!ended && !gone && !desynced)
 
   def close(): Unit =
     ended = true
@@ -166,8 +167,19 @@ private[atc] final class ClaudeCli private (process: ClaudeCli.Process, tools: L
             done.completeExceptionally(
               IOException(s"Claude Code: ${SdkJson.strField(response, "error").getOrElse("request failed")}")
             )
-      case Some("control_cancel_request") => ()
-      case _ => events.put(Event.Message(message))
+      case Some("control_cancel_request") =>
+        val requestId = SdkJson.strField(message, "request_id")
+        synchronized:
+          desynced = true
+          requestId.foreach(reqId => calls.filterInPlace((_, pending) => pending._1 != reqId))
+      case other =>
+        if other.contains("result") then
+          synchronized:
+            if calls.nonEmpty || results.nonEmpty then
+              desynced = true
+              calls.clear()
+              results.clear()
+        events.put(Event.Message(message))
 
   /** One JSON-RPC message for ATC's MCP server. Every message, notifications included, gets a response. */
   private def mcp(request: String, message: ujson.Value): Unit =
