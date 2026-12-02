@@ -6,6 +6,7 @@ import atc.lib.{Todo, TodoStatus}
 import atc.perms.*
 import atc.host.FileChange
 import atc.sandbox.ExecutionResult
+import atc.skills.SkillWritePreview
 
 import org.jline.reader.{EndOfFileException, UserInterruptException}
 import org.jline.terminal.{Terminal, TerminalBuilder}
@@ -586,6 +587,14 @@ final class Tui private (
     popupBlock("permission", summary):
       alerts.alert(s"Permission needed: $summary")
       statusLine.withOperation("waiting for permission")(dialogs.permission(req))
+
+  /** Ask the user to approve creating or updating a project skill, with full content/diff preview. */
+  def confirmSkill(preview: SkillWritePreview): Decision =
+    val verb = if preview.isUpdate then "Update" else "Create"
+    val summary = s"$verb project skill /${preview.name} (${preview.displayDir})"
+    popupBlock("permission", summary):
+      alerts.alert(s"Skill approval needed: $summary")
+      statusLine.withOperation("waiting for skill approval")(dialogs.confirmSkill(preview))
 
   /** A yes/no question from the app itself (see [[Dialogs.confirm]]). */
   def confirm(question: String): Boolean = popupBlock("question", question)(dialogs.confirm(question))

@@ -1,5 +1,6 @@
 package atc.host
 
+import atc.config.Config
 import atc.lib.*
 import atc.perms.{GitIgnore, Policy, ScopeId}
 import atc.skills.Skill
@@ -22,8 +23,14 @@ final class Host(
   private[host] val gitIgnore: GitIgnore = GitIgnore.Disabled,
   /** The environment variables holding provider keys, removed from every command's environment. */
   private[host] val keyVariables: () => Set[String] = () => Set.empty,
-  /** Discovered user/project skills exposed read-only via `readSkill` / `readSkillFile`. */
+  /** Discovered user/project skills exposed read-only via `readSkill` / `searchSkill`. */
   private[host] val skills: () => List[Skill] = () => Nil,
+  /** Project root where `createSkill` writes `.atc/skills/<name>/SKILL.md` (defaults to `cwd`). */
+  private[host] val skillProjectRoot: () => Option[Path] = () => None,
+  /** Global `~/.atc` directory; `createSkill` refuses to write into it as a project skill. */
+  private[host] val skillGlobalDir: Path = Config.globalDir,
+  /** Reserved built-in slash command names/aliases that project skills cannot shadow. */
+  private[host] val reservedSkillNames: Set[String] = Set.empty,
 ) extends Interface,
       Derivations,
       HostPaths,

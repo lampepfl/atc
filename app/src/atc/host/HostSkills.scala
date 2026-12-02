@@ -1,29 +1,89 @@
 package atc.host
 
-import atc.skills.Skill
+import atc.lib.{FileSystem, Skill as LibSkill, UserIO}
+import atc.perms.{Decision, ScopeId}
+import atc.skills.{SkillFileAction, SkillWriter, Skills}
 
 import java.util.Locale
 
-/** Host-mediated read-only access to discovered skills and their companion files,
-  * keeping `~/.atc` and `.atc` inaccessible to general sandbox file operations. */
+/** Host-mediated access to discovered skills (`readSkill`, `searchSkill`) and
+  * user-approved project skill creation/updates (`createSkill`), keeping `~/.atc`
+  * and `.atc` inaccessible to general sandbox file operations. */
 private[host] trait HostSkills:
   self: Host =>
 
-  private def resolveSkill(name: String): Skill =
+  def readSkill(name: String): Option[LibSkill] =
     val normalized = name.trim.toLowerCase(Locale.ROOT).stripPrefix("/")
-    val available = skills().filter(_.modelInvocable)
-    available.find(_.name == normalized).getOrElse:
-      if available.isEmpty then throw IllegalArgumentException(s"Unknown skill '$name' (no skills are available).")
-      else
-        throw IllegalArgumentException(
-          s"Unknown skill '$name'. Available skills: ${available.map(_.name).mkString(", ")}."
-        )
+    skills().filter(_.modelInvocable).find(_.name == normalized).map(_.toLibSkill)
 
-  def readSkill(name: String): String =
-    resolveSkill(name).template
+  def searchSkill(): List[LibSkill] =
+    searchSkill("")
 
-  def skillFiles(name: String): List[String] =
-    resolveSkill(name).resourceFiles
+  def searchSkill(query: String): List[LibSkill] =
+    Skills.search(skills(), query)
 
-  def readSkillFile(name: String, path: String): String =
-    resolveSkill(name).readResource(path)
+  def createSkill(skill: LibSkill)(using UserIO, FileSystem): String =
+    createSkill(skill, "")
+
+  def createSkill(skill: LibSkill, reason: String)(using user: UserIO, fs: FileSystem): String =
+    if Host.inMonitor then
+      throw SecurityException("Access denied: background monitors cannot create or update skills.")
+    if ClassifiedImpl.running then
+      throw SecurityException("Access denied: classified computations cannot create or update skills.")
+    if !policy.mode.allowsWrite then
+      throw SecurityException(
+        s"Access denied: the sandbox is in ${policy.mode.label} mode; project skills cannot be created or updated."
+      )
+    policy.requireScopeOpen(scopeOf(fs))
+
+    val prepared =
+      SkillWriter.prepare(skillProjectRoot().getOrElse(cwd), skillGlobalDir, reservedSkillNames, skill, reason)
+    prepared.writes.find(file => policy.effective(ScopeId.Base, file.target).classified).foreach: classifiedFile =>
+      throw SecurityException(
+        s"Access denied: refusing to modify classified file path '${classifiedFile.relativePath}' inside a project skill."
+      )
+
+    val preview = prepared.preview
+    val verb = if preview.isUpdate then "updating" else "creating"
+    val what = s"$verb project skill '/${preview.name}'"
+    // Skill writes are always one-shot approvals: never treat or record a session-wide grant.
+    val decision = ui.confirmSkill(preview) match
+      case Decision.AllowSession => Decision.AllowOnce
+      case other => other
+    policy.recordDecision(decision, what)
+
+    decision match
+      case Decision.AllowOnce =>
+        val beforeSnaps = prepared.writes.map(f => f.relativePath -> FileChange.snapshot(f.target)).toMap
+        val changed = SkillWriter.applyWrite(prepared)
+        changed.foreach: file =>
+          val before = beforeSnaps.getOrElse(file.relativePath, FileChange.Snapshot(false, Some("")))
+          val after = FileChange.snapshot(file.target)
+          val op = file.action match
+            case SkillFileAction.Delete => "deleted"
+            case SkillFileAction.Update => "updated"
+            case _ => "created"
+          FileChange.between(file.displayPath, op, before, after).foreach(output.fileChanged)
+        val past = if preview.isUpdate then "Updated" else "Created"
+        val writtenCompanions = changed.count(f => f.relativePath != "SKILL.md" && f.action != SkillFileAction.Delete)
+        val deletedCompanions = changed.count(_.action == SkillFileAction.Delete)
+        val detailParts =
+          Option.when(writtenCompanions > 0)(
+            if writtenCompanions == 1 then "1 companion file written" else s"$writtenCompanions companion files written"
+          ).toList ++
+            Option.when(deletedCompanions > 0)(
+              if deletedCompanions == 1 then "1 companion file deleted"
+              else s"$deletedCompanions companion files deleted"
+            ).toList
+        val extras = if detailParts.isEmpty then "" else s" (${detailParts.mkString(", ")})"
+        val visibility =
+          if preview.disableModelInvocation then s"Available manually via /${preview.name}."
+          else s"Available via /${preview.name} and readSkill(\"${preview.name}\")."
+        s"$past project skill '/${preview.name}' at ${preview.displayDir}SKILL.md$extras. $visibility"
+      case Decision.Deny =>
+        throw SecurityException(s"Access denied by the user: $what")
+      case Decision.Revise(_) =>
+        throw SecurityException(s"Skill proposal not approved: $what. The user supplied instructions to revise it.")
+      case Decision.AllowSession =>
+        // Unreachable after normalization above.
+        throw SecurityException(s"Access denied: $what")

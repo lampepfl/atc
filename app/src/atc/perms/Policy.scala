@@ -397,14 +397,20 @@ final class Policy(
     * the base scope. Returns normally when the caller may open its scope. */
   private def decide(request: PermissionRequest, what: String)(remember: => Unit): Unit =
     val decision = prompter.ask(request)
-    decisionLog.synchronized:
-      decisionLog += (decision -> what)
+    recordDecision(decision, what)
     decision match
       case Decision.Deny => throw SecurityException(s"Access denied by the user: $what")
       case Decision.Revise(_) =>
         throw SecurityException(s"Permission request not approved: $what. The user supplied instructions to revise it.")
       case Decision.AllowOnce => ()
       case Decision.AllowSession => remember
+
+  /** Record a user approval/denial/revision decision made by a host-mediated prompt
+    * (such as skill creation) so the model receives the same fenced decision summary
+    * and replanning signal as `request*` permission prompts. */
+  private[atc] def recordDecision(decision: Decision, what: String): Unit =
+    decisionLog.synchronized:
+      decisionLog += (decision -> what)
 
   /** Every decision the user made at a prompt, in order, with what it was
     * about as a phrase (`write on '/tmp/x'`, `commands npm *`). The agent

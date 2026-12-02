@@ -8,6 +8,7 @@ import java.util.Locale
 private[atc] object Menus:
   val AllowOnce = "Allow once"
   val AllowSession = "Allow for this session"
+  val ApproveSkill = "Approve and save"
   val DenyLabel = "Deny this request"
   val ReviseLabel = "Tell the agent what to change"
   val OtherLabel = "Write a different answer"
@@ -27,5 +28,14 @@ private[atc] object Menus:
       case Some(text) => text.toLowerCase(Locale.ROOT) match
           case "y" | "yes" => Decision.AllowOnce
           case "s" | "session" => Decision.AllowSession
+          case "n" | "no" => Decision.Deny
+          case _ => Decision.Revise(text)
+
+  /** Parse a plain-terminal skill approval reply: never accepts session-wide approval. */
+  private[ui] def skillReply(answer: Option[String]): Decision =
+    answer.map(_.trim).filter(_.nonEmpty) match
+      case None => Decision.Deny
+      case Some(text) => text.toLowerCase(Locale.ROOT) match
+          case "y" | "yes" => Decision.AllowOnce
           case "n" | "no" => Decision.Deny
           case _ => Decision.Revise(text)

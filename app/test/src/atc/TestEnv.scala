@@ -30,6 +30,8 @@ final class TestEnv(
   environmentRules: List[EnvironmentRule] = Nil,
   denyEnv: List[String] = Nil,
   skills: () => List[atc.skills.Skill] = () => Nil,
+  skillGlobalDir: Path = TestEnv.tempDir("atc-test-global"),
+  reservedSkillNames: Set[String] = atc.commands.SlashCommand.reservedNames,
 ):
   val root: Path = TestEnv.tempDir(prefix).toRealPath().nn
 
@@ -50,6 +52,9 @@ final class TestEnv(
   var shownTodos: List[Todo] = Nil
   /** The tab titles the agent set, in order. */
   val titles: ListBuffer[String] = ListBuffer()
+  /** Skill creation/update proposals shown to the user, and scripted decisions for them. */
+  val skillProposals: ListBuffer[atc.skills.SkillWritePreview] = ListBuffer()
+  var skillDecisions: List[Decision] = Nil
 
   @volatile var session: Option[ReplSession] = None
 
@@ -116,8 +121,25 @@ final class TestEnv(
         case Nil => None
     def showTodos(items: List[Todo]): Unit = shownTodos = items
     def setTitle(title: String): Unit = titles += title
+    override def confirmSkill(preview: atc.skills.SkillWritePreview): Decision =
+      skillProposals += preview
+      skillDecisions match
+        case d :: rest =>
+          skillDecisions = rest
+          d
+        case Nil => Decision.Deny
 
-  val host: Host = Host(policy, root, output, llm, ui, skills = skills)
+  val host: Host = Host(
+    policy,
+    root,
+    output,
+    llm,
+    ui,
+    skills = skills,
+    skillProjectRoot = () => Some(root),
+    skillGlobalDir = skillGlobalDir,
+    reservedSkillNames = reservedSkillNames,
+  )
 
   /** Root capabilities for calling the host directly from tests. */
   given io: IOCap = new IOCap()

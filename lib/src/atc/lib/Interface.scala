@@ -247,6 +247,18 @@ case class ExecOptions(workingDir: String = ".", timeoutMs: Long = 600_000L, std
 @assumeSafe
 object ExecOptions
 
+/** A reusable skill stored under `.atc/skills/<name>/SKILL.md`, with optional
+ *  companion `files` (relative paths such as `"references/guide.md"` -> text).
+ *  `readSkill` and `searchSkill` return skills visible to the model; `createSkill`
+ *  proposes creating or updating a project skill for the user to approve. Set
+ *  `disableModelInvocation` to restrict a created skill to manual `/<name>` runs. */
+@assumeSafe
+case class Skill(name: String, description: String, instructions: String,
+                 files: Map[String, String] = Map.empty,
+                 disableModelInvocation: Boolean = false)
+@assumeSafe
+object Skill
+
 @assumeSafe
 enum TodoStatus:
   case Pending, InProgress, Done
@@ -384,18 +396,25 @@ trait Interface:
 
   // ── Skills ──────────────────────────────────────────────────────
 
-  /** Load the full Markdown instructions of an available skill by name (as listed
-   *  in `Available skills` in the system prompt). Throws `IllegalArgumentException`
-   *  when no model-visible skill has that name. */
-  def readSkill(name: String): String
+  /** Load an available model-visible skill by name (description, instructions,
+   *  companion `files`, and options), without needing file-system access to `.atc`.
+   *  Returns `None` when no model-visible skill has that name. */
+  def readSkill(name: String): Option[Skill]
 
-  /** List companion resource files (relative paths) bundled inside a folder-based
-   *  skill directory (empty for flat single-file skills). */
-  def skillFiles(name: String): List[String]
+  /** Search available model-visible skills by case-insensitive keywords across
+   *  name, description, instructions, and companion files. No argument or an empty
+   *  query returns all available skills. */
+  def searchSkill(): List[Skill]
+  def searchSkill(query: String): List[Skill]
 
-  /** Read a companion resource file (such as `references/guide.md`) bundled inside
-   *  an available skill directory, without needing file-system access to `.atc`. */
-  def readSkillFile(name: String, path: String): String
+  /** Propose creating or updating a project skill under `.atc/skills/<name>/`.
+   *  Always shows the full content or diff to the user for explicit approval (never
+   *  session-wide and never granting general `.atc` access), throwing `SecurityException`
+   *  if denied or revised. To update an existing skill, load it with `readSkill(name)`
+   *  and pass a modified `.copy(...)` (omitting a key from `files` proposes deleting
+   *  that companion file); pass long Markdown bodies through `texts`. */
+  def createSkill(skill: Skill)(using UserIO^, FileSystem^): String
+  def createSkill(skill: Skill, reason: String)(using UserIO^, FileSystem^): String
 
   // ── Texts of this call ──────────────────────────────────────────
 
