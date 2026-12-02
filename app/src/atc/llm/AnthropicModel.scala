@@ -12,6 +12,7 @@ import com.anthropic.models.messages.*
 import com.anthropic.models.models.ModelListParams
 
 import java.util.Locale
+import scala.annotation.tailrec
 import scala.jdk.CollectionConverters.*
 import scala.jdk.OptionConverters.*
 import scala.util.Try
@@ -103,43 +104,48 @@ final class AnthropicModel(spec: ModelSpec) extends SpecModel(spec, AnthropicMod
     // Only a user-role block can carry the breakpoint, and a round resumed after a
     // server-side pause re-sends a history that ends with an assistant message.
     val last = AnthropicModel.cacheBreakpoint(history)
-    history.zipWithIndex.foreach: (msg, i) =>
-      val mark = i == last
-      msg match
-        case Msg.User(text) => addUserText(text, mark)
-        case Msg.Continuation(text) => addUserText(text, mark)
-        case Msg.Monitor(text) => addUserText(text, mark)
-        case Msg.Assistant(text, calls, native) =>
-          replay[MessageParam](native) match
-            case Some(turn) => b.addMessage(turn)
-            case None =>
-              val blocks = List.newBuilder[ContentBlockParam]
-              if text.nonEmpty then blocks += ContentBlockParam.ofText(text)
-              calls.foreach: c =>
-                val input = ToolUseBlockParam.Input.builder()
-                SdkJson.parseObject(c.arguments).value
-                  .foreach((k, v) => input.putAdditionalProperty(k, JsonValue.from(SdkJson.toJava(v))))
-                blocks += ContentBlockParam.ofToolUse(
-                  ToolUseBlockParam.builder().id(c.id).name(c.name).input(input.build()).build()
-                )
-              val content = blocks.result()
-              if content.nonEmpty then
-                b.addMessage(
-                  MessageParam.ofAssistantOfContentBlockParams(content.asJava)
-                )
-        case Msg.ToolResults(results) =>
-          val blocks = results.zipWithIndex.map: (r, j) =>
-            val block = ToolResultBlockParam.builder().toolUseId(r.callId).content(r.output).isError(r.isError)
-            if mark && j == results.length - 1 then block.cacheControl(cache)
-            ContentBlockParam.ofToolResult(block.build())
-          b.addUserMessageOfContentBlockParams(blocks.asJava)
+    def assistantBlocks(msg: Msg.Assistant): List[ContentBlockParam] =
+      replay[List[ContentBlockParam]](msg.native).getOrElse:
+        val out = List.newBuilder[ContentBlockParam]
+        if msg.text.nonEmpty then out += ContentBlockParam.ofText(msg.text)
+        msg.toolCalls.foreach: c =>
+          val input = ToolUseBlockParam.Input.builder()
+          SdkJson.parseObject(c.arguments).value
+            .foreach((k, v) => input.putAdditionalProperty(k, JsonValue.from(SdkJson.toJava(v))))
+          out += ContentBlockParam.ofToolUse(
+            ToolUseBlockParam.builder().id(c.id).name(c.name).input(input.build()).build()
+          )
+        out.result()
+    @tailrec
+    def append(remaining: List[(Msg, Int)]): Unit = remaining match
+      case Nil => ()
+      case (msg: (Msg.User | Msg.Continuation | Msg.Monitor), i) :: rest =>
+        msg.userText.foreach(addUserText(_, i == last))
+        append(rest)
+      case (Msg.ToolResults(results), i) :: rest =>
+        val mark = i == last
+        val blocks = results.zipWithIndex.map: (r, j) =>
+          val block = ToolResultBlockParam.builder().toolUseId(r.callId).content(r.output).isError(r.isError)
+          if mark && j == results.length - 1 then block.cacheControl(cache)
+          ContentBlockParam.ofToolResult(block.build())
+        b.addUserMessageOfContentBlockParams(blocks.asJava)
+        append(rest)
+      case (first: Msg.Assistant, _) :: rest =>
+        // Coalesce consecutive assistant turns (e.g. a server-paused `pause_turn` followed
+        // by its resumed turn) so roles strictly alternate between `user` and `assistant`.
+        val (more, after) = rest.span { case (_: Msg.Assistant, _) => true; case _ => false }
+        val content = (first :: more.collect { case (next: Msg.Assistant, _) => next }).flatMap(assistantBlocks)
+        val nonEmpty = if content.nonEmpty then content else List(ContentBlockParam.ofText("[paused]"))
+        b.addMessage(MessageParam.ofAssistantOfContentBlockParams(nonEmpty.asJava))
+        append(after)
+    append(history.zipWithIndex)
     b.build()
 
   private def extract(m: Message): Completion =
     val text = StringBuilder()
     val calls = List.newBuilder[ToolCall]
     m.content().asScala.foreach: block =>
-      block.text().toScala.foreach(t => text.append(t.text()))
+      block.text().toScala.foreach(t => Providers.appendBlock(text, t.text()))
       block.toolUse().toScala.foreach: tu =>
         val json =
           try
@@ -154,7 +160,8 @@ final class AnthropicModel(spec: ModelSpec) extends SpecModel(spec, AnthropicMod
     val paused = toolCalls.isEmpty &&
       lastBlock.exists(b => b.serverToolUse().isPresent || b.webSearchToolResult().isPresent)
     val status = CompletionStop.fromReason(stop, paused)
-    Completion(text.toString, toolCalls, Some(NativeTurn(providerKey, ref, m.toParam())), usageOf(m), stop, status)
+    val paramBlocks = m.content().asScala.map(_.toParam()).toList
+    Completion(text.toString, toolCalls, Some(NativeTurn(providerKey, ref, paramBlocks)), usageOf(m), stop, status)
 
   def complete(
     system: SystemPrompt,
@@ -218,7 +225,7 @@ final class AnthropicModel(spec: ModelSpec) extends SpecModel(spec, AnthropicMod
     if thinking then configuredThinking(b)
     else if settings.thinking.getOrElse(true) then b.thinking(ThinkingConfigDisabled.builder().build())
     val m = client.messages().create(b.build())
-    Reply(m.content().asScala.flatMap(_.text().toScala).map(_.text()).mkString, usageOf(m))
+    Reply(Providers.joinBlocks(m.content().asScala.flatMap(_.text().toScala).map(_.text())), usageOf(m))
 
   /** `GET /v1/models`, with the display name, input limit, effort levels and
     * whether adaptive thinking is supported (the only kind this adapter asks for).

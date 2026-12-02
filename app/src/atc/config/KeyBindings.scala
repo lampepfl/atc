@@ -107,7 +107,7 @@ object KeyBindings:
     require(!value.exists(c => c == '\n' || c == '\r'), "a key must be a single line")
     val line = s"$name=${value.replace("\\", "\\\\")}"
     if !Files.exists(path) then
-      Option(path.getParent).foreach(Files.createDirectories(_))
+      Option(path.getParent).foreach(OwnerOnlyFiles.createDirectories)
       val text = s"# API keys for the providers in config.json, one NAME=value per line.\n$line\n"
       OwnerOnlyFiles.create(path, TextFiles.strictUtf8(text))
     else

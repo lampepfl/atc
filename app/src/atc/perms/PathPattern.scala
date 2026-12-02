@@ -102,6 +102,10 @@ object PathPattern:
       requireValid(PlatformPath.validationError(prefix))
       val literal = Paths.get(PlatformPath.native(prefix)).nn
       val root = if literal.isAbsolute then literal else base.resolve(literal).nn
+      if PlatformPath.isUnc(root) && !PlatformPath.sameRoot(root, base.toAbsolutePath.nn) then
+        throw IllegalArgumentException(
+          s"invalid Windows path: network share '${root.getRoot}' is outside the base share"
+        )
       if rest.isEmpty then new PathPattern(pattern, Kind.Exact(PlatformPath.canonical(root)))
       else new PathPattern(pattern, Kind.Anchored(PlatformPath.canonical(root), globOrDescendantMatchers(rest)))
 
@@ -121,4 +125,6 @@ object PathPattern:
   /** Matchers for the glob and for everything below what it matches. The syntax is slash-based on
     * every platform; matching is case-insensitive where the file system is. */
   private def globOrDescendantMatchers(glob: String): List[Pattern] =
-    List(PathGlob.pattern(glob), PathGlob.pattern(s"$glob/**"))
+    val direct = PathGlob.pattern(glob)
+    if direct.matcher("").matches() then List(PathGlob.pattern("**"))
+    else List(direct, PathGlob.pattern(s"$glob/**"))

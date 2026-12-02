@@ -144,22 +144,24 @@ final class FileEntryImpl(fs: FileSystemImpl, at: Path) extends FileEntry:
           // Refilling past the budget is how a file ending on it is told from a cut one.
           read = reader.read(input)
           index = 0
+        else if afterCr && input(index) == '\n' then
+          afterCr = false
+          index += 1
+          consumed += 1
         else if consumed >= maxReadChars then truncated = true
         else
           val char = input(index)
-          if afterCr && char == '\n' then afterCr = false
+          afterCr = false
+          if char == '\r' then
+            emit()
+            afterCr = true
+          else if char == '\n' then emit()
           else
-            afterCr = false
-            if char == '\r' then
-              emit()
-              afterCr = true
-            else if char == '\n' then emit()
-            else
-              // Keep UTF-16 surrogate pairs whole when capping the prefix at `maxChars`.
-              if lineChars < maxChars.toLong &&
-                !(lineChars == maxChars.toLong - 1 && Character.isHighSurrogate(char))
-              then prefix.append(char)
-              lineChars += 1
+            // Keep UTF-16 surrogate pairs whole when capping the prefix at `maxChars`.
+            if lineChars < maxChars.toLong &&
+              !(lineChars == maxChars.toLong - 1 && Character.isHighSurrogate(char))
+            then prefix.append(char)
+            lineChars += 1
           index += 1
           consumed += 1
 

@@ -4,8 +4,6 @@ import atc.{Debug, TextFiles}
 import atc.config.Config
 import atc.platform.{OwnerOnlyFiles, PlatformPath}
 
-import java.nio.ByteBuffer
-import java.nio.charset.{CharacterCodingException, CodingErrorAction}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, LinkOption, Path}
 import java.util.Locale
@@ -37,10 +35,12 @@ final case class Skill(
   /** Usage line shown in `/help` and `/` completion. */
   val usage: String = if template.contains(Skill.ArgsPlaceholder) then s"/$name [args]" else s"/$name"
 
-  /** Description shown in `/help`, tagging repository-defined skills explicitly. */
-  val helpDescription: String = source match
-    case Skill.Source.Global => description
-    case Skill.Source.Project => s"$description (project)"
+  /** Description shown in `/help` and `/` completion, truncated and tagging repository skills. */
+  val helpDescription: String =
+    val short = Skills.truncateDescription(description, Skills.MaxHelpDescriptionChars)
+    source match
+      case Skill.Source.Global => short
+      case Skill.Source.Project => s"$short (project)"
 
   /** Expand the template with the user's argument string. */
   def expand(arg: String): String =
@@ -82,7 +82,8 @@ object Skills:
   private[skills] val NameRe = "^[a-z0-9][a-z0-9_-]{0,47}$".r
   private[skills] val MaxFileBytes = 32 * 1024
   private val MaxSkills = 100
-  private[skills] val MaxDescriptionChars = 72
+  private[skills] val MaxDescriptionChars = 300
+  private[skills] val MaxHelpDescriptionChars = 72
   private[skills] val MaxResourceDepth = 4
   private[skills] val MaxResourceFiles = 50
   private val MaxTotalResourceBytes = 512 * 1024
@@ -238,16 +239,7 @@ object Skills:
             then
               val bytes = Using.resource(Files.newInputStream(canonical).nn)(_.readNBytes(MaxFileBytes + 1).nn)
               if bytes.length <= MaxFileBytes && totalBytes + bytes.length <= MaxTotalResourceBytes then
-                val decoder = UTF_8.newDecoder().nn
-                  .onMalformedInput(CodingErrorAction.REPORT).nn
-                  .onUnmappableCharacter(CodingErrorAction.REPORT).nn
-                val decoded =
-                  try
-                    Some(
-                      TextFiles.stripBom(decoder.decode(ByteBuffer.wrap(bytes)).toString)
-                    ).filter(!_.contains('\u0000'))
-                  catch case _: CharacterCodingException => None
-                decoded.foreach: text =>
+                TextFiles.decodeStrictUtf8(bytes).map(TextFiles.stripBom).filter(!_.contains('\u0000')).foreach: text =>
                   out.update(rel, text)
                   totalBytes += bytes.length
           catch case NonFatal(e) => Debug.trace(e)
@@ -372,6 +364,8 @@ object Skills:
     else raw
 
   private def cleanDescription(value: String): String =
-    val oneLine = value.replaceAll("\\s+", " ").trim
-    if oneLine.length <= MaxDescriptionChars then oneLine
-    else TextFiles.takeChars(oneLine, MaxDescriptionChars - 1).trim + "…"
+    truncateDescription(value.replaceAll("\\s+", " ").trim, MaxDescriptionChars)
+
+  private[skills] def truncateDescription(oneLine: String, maxChars: Int): String =
+    if oneLine.length <= maxChars then oneLine
+    else TextFiles.takeChars(oneLine, maxChars - 1).trim + "…"

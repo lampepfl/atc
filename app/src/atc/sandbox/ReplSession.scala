@@ -211,12 +211,16 @@ object ReplSession:
   /** Wrap `System.err` in [[MonitorSilenced]], once. Under the evaluation lock it is the
     * process's own, not an evaluation's capture. */
   private def silenceMonitors(): Unit =
-    if outputLock.tryLock(OutputLockWaitMs, TimeUnit.MILLISECONDS) then
-      try
-        System.err match
-          case _: MonitorSilenced => ()
-          case err => System.setErr(MonitorSilenced(err.nn))
-      finally outputLock.unlock()
+    try
+      if outputLock.tryLock(OutputLockWaitMs, TimeUnit.MILLISECONDS) then
+        try
+          System.err match
+            case _: MonitorSilenced => ()
+            case err => System.setErr(MonitorSilenced(err.nn))
+        finally outputLock.unlock()
+    catch
+      case _: InterruptedException =>
+        Thread.currentThread().interrupt()
 
   /** The lock is JVM-wide (so is `System.out`): a new session cannot recover
     * from a stuck evaluation either, only a restart of the process can. */
@@ -333,13 +337,11 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
       // code the compiler cannot take, not end the program with a stack overflow.
       val parsed =
         try
-          CodeValidator.validate(code, config.safeMode, sessionAbstractTypes) match
-            case Nil =>
-              val stripped = CodeValidator.stripLiteralsAndComments(code).replace('`', ' ')
-              val declared = CatchArms.abstractTypeNames(stripped)
-              if declared.nonEmpty then sessionAbstractTypes ++= declared
+          CodeValidator.validateAndCollectAbstractTypes(code, config.safeMode, sessionAbstractTypes) match
+            case (Nil, declared) =>
+              if declared.size > sessionAbstractTypes.size then sessionAbstractTypes = declared
               Right(ParseResult(code.stripTrailing() + "\n")(using state))
-            case violations => Left(ExecutionResult.failed(CodeValidator.formatErrors(violations)))
+            case (violations, _) => Left(ExecutionResult.failed(CodeValidator.formatErrors(violations)))
         catch case _: StackOverflowError => Left(ExecutionResult.failed(TooDeeplyNestedMessage))
       parsed.fold(identity, runParsed)
 
@@ -424,6 +426,7 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
     )
 
   private def dispatchWithTimeout(res: ParseResult, limitMs: Long): ExecutionResult =
+    if stopRequested || closed then return ExecutionResult.failed(InterruptedMessage)
     val previousIndex = state.objectIndex
     val resultRef = AtomicReference[Evaluated]()
     val started = CountDownLatch(1)
@@ -434,27 +437,36 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
     )
     evalThread = worker
     worker.start()
+    if stopRequested || closed then worker.interrupt()
+    var callerInterrupted = false
+    def uninterruptibly[T](default: T)(op: => T): T =
+      try op
+      catch
+        case _: InterruptedException =>
+          callerInterrupted = true
+          interrupt()
+          default
     try
       // The timeout is execution time: it starts once the worker owns the output
       // stream (a stuck previous evaluation may hold it for up to OutputLockWaitMs,
       // after which the worker gives up and reports that instead), and does not
       // count time the host spends waiting for the user.
-      while worker.isAlive && !started.await(50, TimeUnit.MILLISECONDS) do ()
+      while worker.isAlive && !stopRequested && !uninterruptibly(false)(started.await(50, TimeUnit.MILLISECONDS)) do ()
       val start = System.nanoTime()
       var remaining = limitMs
       while worker.isAlive && remaining > 0 && !stopRequested do
-        worker.join(math.min(remaining, 200L))
+        uninterruptibly(())(worker.join(math.min(remaining, 200L)))
         // Paused time can exceed the elapsed time (a stuck earlier evaluation pauses the same
         // clock), and without a limit, Long.MaxValue minus a negative span would overflow.
         remaining = limitMs - (System.nanoTime() - start - clock.paused).max(0L) / 1_000_000L
       // A stop from the user has interrupted the worker already. It gets the grace a timeout
       // gives, then the call returns even when the worker is in host code that ignores it.
-      if stopRequested then worker.join(2000)
+      if stopRequested then uninterruptibly(())(worker.join(2000))
       if worker.isAlive then
         val timedOut = !stopRequested
         if timedOut then
           interrupt()
-          worker.join(2000)
+          uninterruptibly(())(worker.join(2000))
         val evaluated = resultRef.get()
         if evaluated != null then state = evaluated.state
         skipInvalidWrapper(previousIndex)
@@ -476,7 +488,9 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
             skipInvalidWrapper(previousIndex)
             ExecutionResult.failed(if stopRequested then InterruptedMessage else NoResultMessage)
           case evaluated => adopt(res, evaluated)
-    finally evalThread = null
+    finally
+      evalThread = null
+      if callerInterrupted then Thread.currentThread().interrupt()
 
   /** Run `run` with System.out/err captured; `onEnter` fires as soon as the
     * wait for the (process-wide) output stream is over, either way. */

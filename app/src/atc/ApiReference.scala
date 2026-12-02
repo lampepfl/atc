@@ -45,7 +45,6 @@ object ApiReference:
     name: String,
     owner: String,
     modes: Set[Mode],
-    explicitModes: Boolean,
     views: Set[View],
     shortDoc: Vector[String],
     fullDoc: Vector[String],
@@ -117,7 +116,6 @@ object ApiReference:
           if inMode.nonEmpty then (inMode, Option.empty[String], (m: Entry) => m.modes.contains(mode))
           else
             val required = Mode.values.filter(m => matches.exists(_.modes.contains(m))).map(_.label).mkString(" or ")
-            val label = ownerFilter.fold(target)(o => s"$o.$target")
             val notice = s"// Unavailable in ${mode.label} mode (requires $required mode)."
             (matches, Some(notice), (_: Entry) => true)
 
@@ -251,7 +249,6 @@ object ApiReference:
       if name.isEmpty || (symbol.contains('.') && owner.isEmpty) then
         throw IllegalArgumentException(s"$file:$startLine: invalid @api symbol '$symbol'")
       var modes: Set[Mode] = defaultModes
-      var explicitModes: Boolean = false
       var views: Set[View] = View.All
       var shortFirst: String = ""
       val shortCont = Vector.newBuilder[String]
@@ -281,7 +278,6 @@ object ApiReference:
           name = name,
           owner = owner,
           modes = modes,
-          explicitModes = explicitModes,
           views = views,
           shortDoc = if hasShort then normalizeProse(shortFirst, shortCont.result()) else Vector.empty,
           fullDoc = if hasFull then normalizeProse(fullFirst, fullCont.result()) else Vector.empty,
@@ -359,9 +355,7 @@ object ApiReference:
             textTarget = TextTarget.None
             val parsed = parseModes(file, lineNo, arg)
             currentEntry match
-              case Some(eb) =>
-                eb.modes = parsed
-                eb.explicitModes = true
+              case Some(eb) => eb.modes = parsed
               case None if inSectionHeader =>
                 currentSection.get.modes = parsed
               case None =>
@@ -509,10 +503,7 @@ object ApiReference:
               )
             case Some(target @ (pSecIdx, pEntryIdx)) =>
               val parent = topSections(pSecIdx).entries(pEntryIdx)
-              val effectiveModes =
-                if entry.explicitModes then entry.modes & parent.modes
-                else entry.modes & parent.modes
-              val resolved = entry.copy(modes = effectiveModes)
+              val resolved = entry.copy(modes = entry.modes & parent.modes)
               memberLists.update(target, memberLists.getOrElse(target, Vector.empty) :+ resolved)
 
     topSections.indices.toVector.map: sIdx =>

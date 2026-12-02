@@ -476,8 +476,8 @@ should_check_update() {
   update_terminal_available || return 1
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      -p|--prompt|-h|--help|-v|--version|--init|--init-global) return 1 ;;
-      -c|--config|-C|--cwd|-m|--model|--mode)
+      -p|--prompt|--prompt=*|-h|--help|-v|--version|--init|--init-global) return 1 ;;
+      -c|--config|-C|--cwd|-m|--model|--mode|--output)
         [[ $# -ge 2 ]] || return 1
         shift
         ;;
@@ -670,12 +670,13 @@ require_cached_jars() {
 # Developer mode: a checkout's local build in place of the release
 # ---------------------------------------------------------------------------
 
-# Whether a file the distribution is built from is newer than the built app jar. Tests are
-# not among those files.
+# Whether a file the distribution is built from is newer than build.stamp (or the built app jar).
+# Tests are not among those files.
 dev_build_stale() {
-  local dir="$1" app="$2"
-  [[ -n "$(find "$dir/build.mill" "$dir/app/src" "$dir/app/resources" "$dir/lib/src" "$dir/windows" \
-    -type f -newer "$app" 2>/dev/null | head -n1)" ]]
+  local dir="$1" app="$2" stamp="${2%/*}/build.stamp" ref="$2"
+  [[ -f "$stamp" ]] && ref="$stamp"
+  [[ -n "$(find "$dir/build.mill" "$dir/app/src" "$dir/app/resources" "$dir/lib/src" \
+    -type f -newer "$ref" 2>/dev/null | head -n1)" ]]
 }
 
 # The checkout a dev-marked cache came from; empty when the cache holds a release.
@@ -907,7 +908,7 @@ extract_jvm_options() {
   RUN_ARGS=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      -c|--config|-C|--cwd|-m|--model|-p|--prompt|--mode)
+      -c|--config|-C|--cwd|-m|--model|-p|--prompt|--mode|--output)
         RUN_ARGS+=("$1"); shift
         [[ $# -eq 0 ]] || { RUN_ARGS+=("$1"); shift; } ;;
       -Xmx*|-Xms*)

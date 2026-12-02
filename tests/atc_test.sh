@@ -152,11 +152,12 @@ interactive_update_check() (
 )
 assert_succeeds "interactive launch checks for updates" interactive_update_check
 assert_succeeds "working directory and model flags still check" interactive_update_check -C /work -m model
-assert_succeeds "option values are not mistaken for flags" interactive_update_check -m --version
-for flag in -p --prompt -h --help -v --version --init --init-global; do
+assert_succeeds "option values are not mistaken for flags" interactive_update_check -m --version --output text
+for flag in -p --prompt --prompt=hi -h --help -v --version --init --init-global; do
   assert_fails "startup skips $flag" interactive_update_check "$flag"
 done
 assert_fails "startup skips an incomplete option" interactive_update_check -C
+assert_fails "startup skips an incomplete --output" interactive_update_check --output
 
 echo "--- checkout launcher ---"
 

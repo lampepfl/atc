@@ -5,7 +5,7 @@ import atc.llm.*
 
 import java.io.{BufferedReader, IOException, InputStream, InputStreamReader, OutputStream}
 import java.nio.charset.StandardCharsets.UTF_8
-import java.util.concurrent.{ConcurrentLinkedQueue, LinkedBlockingQueue, TimeUnit}
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, LinkedBlockingQueue, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import scala.jdk.CollectionConverters.*
 
@@ -541,3 +541,79 @@ class ClaudeCodeSuite extends munit.FunSuite:
     )
     val c = completion(h, List(Msg.User("hi")))
     assertEquals(c.usage, TokenUsage(input = 160, output = 12, cacheRead = 40))
+
+  test("control_cancel_request marks the CLI session unhealthy and restarts on the next turn"):
+    val synced = CountDownLatch(1)
+    val h = Harness(
+      cli =>
+        cli.handshake()
+        cli.user()
+        cli.send(ujson.Obj(
+          "type" -> "stream_event",
+          "parent_tool_use_id" -> ujson.Null,
+          "event" -> ujson.Obj("type" -> "message_start"),
+        ))
+        cli.send(ujson.Obj(
+          "type" -> "assistant",
+          "parent_tool_use_id" -> ujson.Null,
+          "message" -> ujson.Obj(
+            "role" -> "assistant",
+            "content" -> ujson.Arr(ujson.Obj(
+              "type" -> "tool_use",
+              "id" -> "tu-1",
+              "name" -> "mcp__atc__run_scala",
+              "input" -> ujson.Obj("code" -> "1 + 1"),
+            )),
+          ),
+        ))
+        cli.send(ujson.Obj(
+          "type" -> "stream_event",
+          "parent_tool_use_id" -> ujson.Null,
+          "event" -> ujson.Obj(
+            "type" -> "message_delta",
+            "delta" -> ujson.Obj("stop_reason" -> "tool_use"),
+            "usage" -> ujson.Obj("input_tokens" -> 10, "output_tokens" -> 3),
+          ),
+        ))
+        cli.send(ujson.Obj(
+          "type" -> "stream_event",
+          "parent_tool_use_id" -> ujson.Null,
+          "event" -> ujson.Obj("type" -> "message_stop"),
+        ))
+        cli.send(ujson.Obj(
+          "type" -> "control_request",
+          "request_id" -> "cli-call-1",
+          "request" -> ujson.Obj(
+            "subtype" -> "mcp_message",
+            "server_name" -> "atc",
+            "message" -> ujson.Obj(
+              "jsonrpc" -> "2.0",
+              "id" -> 1,
+              "method" -> "tools/call",
+              "params" -> ujson.Obj(
+                "name" -> "run_scala",
+                "arguments" -> ujson.Obj("code" -> "1 + 1"),
+                "_meta" -> ujson.Obj("claudecode/toolUseId" -> "tu-1"),
+              ),
+            ),
+          ),
+        ))
+        cli.send(ujson.Obj("type" -> "control_cancel_request", "request_id" -> "cli-call-1"))
+        cli.mcp("ping", ujson.Obj())
+        synced.countDown()
+        cli.drain()
+      ,
+      cli =>
+        cli.handshake()
+        val replayed = cli.user()
+        assert(replayed.contains("[tool result, id tu-1]"), replayed)
+        cli.answer("recovered")
+      ,
+    )
+    val start = List(Msg.User("compute"))
+    val first = completion(h, start)
+    assertEquals(first.toolCalls.map(_.id), List("tu-1"))
+    assert(synced.await(3, TimeUnit.SECONDS))
+    val next = start :+ assistant(first) :+ Msg.ToolResults(List(ToolResult("tu-1", "2", isError = false)))
+    assertEquals(completion(h, next).text, "recovered")
+    assertEquals(h.launches.size, 2)

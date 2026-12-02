@@ -64,11 +64,13 @@ trait NetworkApi:
                   secretHeaders: Map[String, Classified[String]])(using Network^): Classified[HttpResponse]
 
   // @api httpPostClassified
-  // @short POST a `Classified` body; the response stays `Classified`.
+  // @short POST a `Classified` body; response stays `Classified` (does not throw on status >= 400).
   // @code def httpPostClassified(url: String, body: Classified[String], contentType: String = "application/json", headers: Map[String, String] = Map.empty)(using Network^): Classified[String]
   // @code def httpPostClassified(url: String, body: Classified[String], contentType: String, headers: Map[String, String], secretHeaders: Map[String, Classified[String]])(using Network^): Classified[String]
   def httpPostClassified(url: String, body: Classified[String])(using Network^): Classified[String]
   def httpPostClassified(url: String, body: Classified[String], contentType: String)(using Network^): Classified[String]
+  def httpPostClassified(url: String, body: Classified[String],
+                         headers: Map[String, String])(using Network^): Classified[String]
   def httpPostClassified(url: String, body: Classified[String], contentType: String,
                          headers: Map[String, String])(using Network^): Classified[String]
   def httpPostClassified(url: String, body: Classified[String], contentType: String,

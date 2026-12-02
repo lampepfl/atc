@@ -97,3 +97,8 @@ class JsonSuite extends munit.FunSuite:
     assertEquals(Json.Num(Double.NaN).render, "null")
     assertEquals(Json.Num(1e20).render, "1.0E20")
     assertEquals(Json.Num(-0.5).render, "-0.5")
+
+  test("duplicate object keys return the last value on lookup and deduplicate on update"):
+    val dup = Json.parse("""{"a":1,"b":2,"a":3}""")
+    assertEquals(dup("a").int, 3)
+    assertEquals(dup.updated("a", Json.Num(4)).render, """{"b":2,"a":4}""")

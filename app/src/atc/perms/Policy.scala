@@ -258,12 +258,13 @@ final class Policy(
     mode.allowsExec && commandDenied(commandLine).isEmpty && permits(commandPatterns(scope(scopeId)), commandLine)
 
   /** A line that sets a variable (`NAME=value command`) is permitted only by a pattern that
-    * names one too: `*` or `*.sh` permits commands, and would otherwise match any assignment
-    * in front of them. Deny patterns match without this restriction. */
+    * names one too (and an assignment pattern never authorizes a bare command): `*` or `*.sh`
+    * permits commands, and `*LOG=*` permits matching assignments on already-permitted commands.
+    * Deny patterns match without this restriction. */
   private def permits(patterns: List[String], commandLine: String): Boolean =
     val assigning = GlobMatcher.startsWithAssignment(commandLine)
     patterns.exists(p =>
-      (!assigning || GlobMatcher.startsWithAssignment(p)) && GlobMatcher.permitsCommand(commandLine, p)
+      (assigning == GlobMatcher.startsWithAssignment(p)) && GlobMatcher.permitsCommand(commandLine, p)
     )
 
   /** The `denyEnv` pattern refusing overrides of `variable`, if any. */

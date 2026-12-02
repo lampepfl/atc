@@ -61,6 +61,19 @@ private[atc] object Providers:
 
   private val WebSearchMarkers = List("web_search", "web search", "websearch", "web-search")
 
+  /** Append a distinct assistant text block to `sb`, inserting a blank-line separator
+    * when a non-empty block follows an earlier block without an intervening newline. */
+  def appendBlock(sb: StringBuilder, block: String): Unit =
+    if block.nonEmpty then
+      if sb.nonEmpty && sb.charAt(sb.length - 1) != '\n' && block.charAt(0) != '\n' then sb.append("\n\n")
+      sb.append(block)
+
+  /** Join distinct assistant text blocks with [[appendBlock]]. */
+  def joinBlocks(blocks: IterableOnce[String]): String =
+    val sb = StringBuilder()
+    blocks.iterator.foreach(appendBlock(sb, _))
+    sb.toString
+
   /** Ends a CLI session when a cancelled request closes it before it finished. */
   private[llm] final class CancelGuard(onCancel: () => Unit) extends AutoCloseable:
     @volatile var finished = false

@@ -12,8 +12,14 @@ private[ui] final class TailBuffer(cap: Int):
     newlines += text.count(_ == '\n')
     sb.append(text)
     if sb.length > cap + cap / 2 then
-      val nl = sb.indexOf("\n", sb.length - cap)
-      sb.delete(0, if nl >= 0 && nl < sb.length - 1 then nl + 1 else sb.length - cap)
+      val minKeepStart = sb.length - cap
+      val nl = sb.indexOf("\n", minKeepStart)
+      val cut =
+        if nl >= 0 && nl < sb.length - 1 then nl + 1
+        else if minKeepStart > 0 && minKeepStart < sb.length && Character.isLowSurrogate(sb.charAt(minKeepStart)) then
+          minKeepStart + 1
+        else minKeepStart
+      sb.delete(0, cut)
   /** Everything retained: the whole text while under the cap, then at least the lines of its last `cap` characters. */
   def text: String = sb.toString
   /** Lines ever appended (each `\n` ends one), plus an unfinished last line. */

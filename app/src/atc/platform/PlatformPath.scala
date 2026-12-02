@@ -43,7 +43,8 @@ private[atc] object PlatformPath:
         Platform.samePathName(left.getName(i).toString, right.getName(i).toString)
       )
 
-  private def sameRoot(left: Path, right: Path): Boolean =
+  /** Whether two paths share the same root/UNC share (case-insensitively on Windows/macOS). */
+  def sameRoot(left: Path, right: Path): Boolean =
     (Option(left.getRoot), Option(right.getRoot)) match
       case (Some(l), Some(r)) => Platform.samePathName(l.toString, r.toString)
       case (None, None) => true
@@ -112,7 +113,9 @@ private[atc] object PlatformPath:
     * callers can reject device namespaces before `java.nio` touches them. */
   def windowsValidationError(value: String): Option[String] =
     val normalized = value.replace('/', '\\')
-    if normalized.startsWith("\\\\.\\") || normalized.startsWith("\\\\?\\") || normalized.startsWith("\\??\\") then
+    if normalized == "\\\\." || normalized == "\\\\?" || normalized == "\\??" ||
+      normalized.startsWith("\\\\.\\") || normalized.startsWith("\\\\?\\") || normalized.startsWith("\\??\\")
+    then
       Some("Win32 device namespaces are not allowed")
     else if isDriveRelative(normalized) then Some(DriveRelativeError)
     else

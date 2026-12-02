@@ -43,11 +43,8 @@ enum Json:
   // @code def apply(key: String): Json
   // @code def apply(i: Int): Json
   def apply(key: String): Json = this match
-    case Obj(fields) =>
-      fields.find(_._1 == key) match
-        case Some((_, v)) => v
-        case None         => Null
-    case _ => Null
+    case Obj(fields) => fields.findLast(_._1 == key).fold(Null)(_._2)
+    case _           => Null
   def apply(i: Int): Json = this match
     case Arr(items) if i >= 0 && i < items.length => items(i)
     case _                                        => Null
@@ -105,8 +102,13 @@ enum Json:
   // @code def updated(key: String, value: Json): Json
   def updated(key: String, value: Json): Json = this match
     case Obj(fields) =>
-      if fields.exists(_._1 == key) then Obj(fields.map(f => if f._1 == key then (key, value) else f))
-      else Obj(fields :+ (key, value))
+      val last = fields.lastIndexWhere(_._1 == key)
+      if last < 0 then Obj(fields :+ (key, value))
+      else
+        Obj(fields.zipWithIndex.flatMap: (f, i) =>
+          if i == last then Some((key, value))
+          else if f._1 == key then None
+          else Some(f))
     case _ => expected("an object")
 
   // @api Json.removed

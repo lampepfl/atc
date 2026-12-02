@@ -187,9 +187,9 @@ try {
   Check 'uninstall removes the PATH entry and keeps the config' ($script:pathRemoved -and (Test-Path -LiteralPath (Join-Path $AtcHome 'config.json')))
 
   Write-Host 'Java options'
-  $split = Split-HeapOptions @('-C', 'dir', '-Xmx4g', '-p', '-Xmx1g', '-Xms512m', 'x')
+  $split = Split-HeapOptions @('-C', 'dir', '-Xmx4g', '-p', '-Xmx1g', '--output', '-Xms256m', '-Xms512m', 'x')
   Check 'heap flags go to Java, and an option''s value stays with ATC' (
-    ($split.Atc -join '|') -ceq '-C|dir|-p|-Xmx1g|x' -and ($split.Heap -join '|') -ceq '-Xmx4g|-Xms512m')
+    ($split.Atc -join '|') -ceq '-C|dir|-p|-Xmx1g|--output|-Xms256m|x' -and ($split.Heap -join '|') -ceq '-Xmx4g|-Xms512m')
   Check 'a malformed heap size fails' ((Get-Failure { Split-HeapOptions @('-Xmx4x') }) -like '*Invalid JVM heap size*')
   $env:ATC_JAVA_OPTS = ' -XX:+UseSerialGC  -Xmx3g '
   $options = (Get-JvmOptions 21 @('-Xmx4g')) -join ' '
@@ -259,6 +259,8 @@ exit /b 7
   Check 'arguments that are no command run ATC with all of them' ($script:ran -ceq '-C|dir with space|-Xmx4g')
   Invoke-Main ([string[]]@('run', '--version'))
   Check 'atc run drops the command' ($script:ran -ceq '--version')
+  Check 'unknown command fails instead of running ATC' ((Get-Failure { Invoke-Main ([string[]]@('bogus')) }) -like '*Unknown command: bogus*')
+  Check 'unknown self subcommand fails' ((Get-Failure { Invoke-Main ([string[]]@('self', 'bogus')) }) -like '*Unknown self command: bogus*')
   $help = & $wrapper help 6>&1 | Out-String
   Check 'atc help lists the commands' ($help -like '*atc self uninstall*')
 } finally {

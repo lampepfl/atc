@@ -229,6 +229,17 @@ class TuiSuite extends munit.FunSuite:
       assert(batched.text.length <= 1500)
       for n <- 1 to 10 do assertEquals(batched.tail(n), reference.tail(n))
 
+  test("TailBuffer: a single over-cap line ending in newline is retained without splitting surrogate pairs"):
+    val b = TailBuffer(10)
+    b.append("x" * 20 + "\n")
+    assertEquals(b.text, "x" * 9 + "\n")
+    assertEquals(b.tail(1), List("x" * 9))
+    val s = TailBuffer(10)
+    // Length 17 (> 15): minKeepStart = 7, which falls on the low surrogate of "\ud83d\ude00" at indices 6..7.
+    s.append("012345\ud83d\ude0089abcdefg")
+    assert(!Character.isLowSurrogate(s.text.charAt(0)))
+    assertEquals(s.text, "89abcdefg")
+
   // ── multi-line input (Continuation) ───────────────────────────────
 
   import Continuation.{pending, unclosed}

@@ -34,12 +34,12 @@ final response:
   │ grepRecursive("lib/src", "^\\s+update def", "*.scala")
   │   .foreach(m => println(s"${m.lineNumber}  ${m.line.trim}"))
   ├ output
-  │ 113  update def write(content: String): Unit
-  │ 114  update def writeBytes(content: Array[Byte]): Unit
-  │ 115  update def append(content: String): Unit
-  │ 117  update def delete(): Unit
-  │ 119  update def mkdir(): Unit
-  │ 130  update def writeClassified(content: Classified[String]): Unit
+  │ 127  update def write(content: String)(using FileSystem^): Unit
+  │ 133  update def writeBytes(content: Array[Byte])(using FileSystem^): Unit
+  │ 139  update def append(content: String)(using FileSystem^): Unit
+  │ 146  update def delete()(using FileSystem^): Unit
+  │ 153  update def mkdir()(using FileSystem^): Unit
+  │ 181  update def writeClassified(content: Classified[String])(using FileSystem^): Unit
   └ ok 121 ms
 
 ● Six of them: write, writeBytes, append, delete, mkdir and writeClassified. They are
@@ -156,10 +156,12 @@ switch.
 Scala in the sandbox, and prompts before performing any operation not granted by the
 policy. Use `/help` to list slash commands, Ctrl-C to interrupt a turn, and Ctrl-D to
 quit. Common CLI flags are `-m <alias>` to select a model, `--mode readonly|local|full` to
-choose a sandbox mode, and `-p "<request>"` to run a single non-interactive turn and exit:
+choose a sandbox mode, and `-p "<request>"` (optionally with `--output json` for JSONL
+events) to run a single non-interactive turn and exit:
 
 ```bash
 atc -p 'summarize the README'
+atc -p 'summarize the README' --output json
 ```
 
 ## Capabilities and ambient authority
@@ -391,8 +393,11 @@ classified model, provider web search, and project `.atc/keys.properties`) take 
 only after ATC displays them and you explicitly trust them; ATC re-prompts whenever those
 entries change. A project configuration owned by another user is ignored. Use `/config` to
 adjust non-policy settings (input prediction, notifications, web search, compaction, and
-API reference verbosity) for the current session or in either config file. Exact merge
-semantics are documented in
+API reference verbosity) for the current session or in either config file. Accessible
+unclassified `AGENTS.md` / `CLAUDE.md` files are loaded automatically as project
+conventions, and reusable Markdown skills under `~/.atc/skills/` and `.atc/skills/` can be
+invoked as `/<skill> [args]` or loaded on demand via `readSkill` / `searchSkill` (and
+proposed via `createSkill`). Exact merge semantics are documented in
 [doc/development.md](doc/development.md#configuration-semantics).
 
 ```json
@@ -566,9 +571,10 @@ The terminal tab (and the tmux window when running inside tmux) is titled
 <name>` or the agent's `setTitle` renames it for the session.
 
 In `-p` non-interactive mode, ATC never prompts: unpermitted operations fail immediately
-unless `--approve-all` is passed (intended only for trusted environments). The final
-answer is written to standard output while notices, tool blocks, and statistics go to
-standard error.
+unless `--approve-all` is passed (intended only for trusted environments). By default, the
+final answer is written to standard output while notices, tool blocks, and statistics go to
+standard error; with `--output json`, structured JSONL events (`start`, `tool_start`,
+`tool_end`, `delta`, `result`, …) are emitted to standard output instead.
 
 ## License
 

@@ -494,11 +494,13 @@ private[ui] object PromptReader:
     width: Int,
     height: Int,
   ): AttributedString =
-    val first = (selected - height + 1).max(0).min((rows.size - height).max(0))
-    val usageWidth = rows.map(_._1.length).maxOption.getOrElse(0)
+    def clean(s: String): String = Ansi.sanitize(s).replace('\n', ' ').replace('\t', ' ')
+    val cleanRows = rows.map((u, h) => clean(u) -> clean(h))
+    val first = (selected - height + 1).max(0).min((cleanRows.size - height).max(0))
+    val usageWidth = cleanRows.map((u, _) => Screen.displayWidth(u)).maxOption.getOrElse(0)
     val markerWidth = Screen.displayWidth(marker)
     val text = AttributedStringBuilder()
-    rows.zipWithIndex.slice(first, first + height).foreach: (row, index) =>
+    cleanRows.zipWithIndex.slice(first, first + height).foreach: (row, index) =>
       val (usage, help) = row
       val chosen = index == selected
       val line = AttributedStringBuilder()
@@ -506,8 +508,9 @@ private[ui] object PromptReader:
         if chosen then marker + " " else " " * (markerWidth + 1),
         AttributedStyle.BOLD.foreground(AttributedStyle.CYAN)
       )
+      val paddedUsage = usage + (" " * (usageWidth - Screen.displayWidth(usage)).max(0))
       line.append(
-        usage.padTo(usageWidth, ' '),
+        paddedUsage,
         if chosen then AttributedStyle.BOLD.foreground(AttributedStyle.CYAN) else AttributedStyle.DEFAULT
       )
       line.append("  ")

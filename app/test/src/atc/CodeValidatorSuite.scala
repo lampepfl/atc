@@ -667,3 +667,18 @@ class CodeValidatorSuite extends munit.FunSuite:
     assertRejected("type F[A] = A match\n  case _ => Throwable", "catch-fatal-alias")
     assertRejected("try f() catch case _: {} => ()", "catch-fatal")
     assertRejected("def g()[T](b: => Unit) = try b catch case _: T => ()", "catch-type-param")
+
+  test("reject parameterized identity aliases, abstract-backed aliases, structural aliases, and operator type headers"):
+    assertRejected("type Id[A] = A\ntry f() catch case _: Id[Throwable] => ()", "catch-type-param")
+    assertRejected("type Id[A] = A\ntype F = Id[Throwable]\ntry f() catch case _: F => ()", "catch-type-param")
+    assertRejected(
+      "def run[T](b: => Unit) = { type Alias = T; try b catch case _: Alias => () }",
+      "catch-type-param",
+    )
+    assertRejected("type Structural = {}\ntry f() catch case _: Structural => ()", "catch-type-param")
+    assertRejected("class +:[T] { def run(b: => Unit) = try b catch case _: T => () }", "catch-type-param")
+    assertRejected("trait ==[T] { def run(b: => Unit) = try b catch case _: T => () }", "catch-type-param")
+    assertRejected("def foo_:[T](b: => Unit) = try b catch case _: T => ()", "catch-type-param")
+    assertRejected("def foo_=[T](b: => Unit) = try b catch case _: T => ()", "catch-type-param")
+    // Benign parameterized container aliases remain allowed.
+    assertAllowed("type StrMap[A] = Map[String, A]\nval m: StrMap[Int] = Map.empty")

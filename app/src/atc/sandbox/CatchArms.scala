@@ -13,12 +13,15 @@ private[sandbox] object CatchArms:
   private[sandbox] inline def isOpChar(c: Char): Boolean = OperatorChars.indexOf(c) >= 0
   private val TypeSyntaxOps = Set("|", "&", "=>", "=>>", "<:", ">:", "=", "?")
 
-  /** End offset of an identifier or operator type name starting at `from`, or `from` if none. */
+  /** End offset of an identifier or operator type name starting at `from` (including mixed
+    * `ident_op` Scala identifiers such as `foo_:` and `foo_=`), or `from` if none. */
   private[sandbox] def readTypeIdentEnd(code: String, from: Int): Int =
     if from >= code.length then from
     else if isIdentStart(code.charAt(from)) then
       var k = from + 1
       while k < code.length && isIdentChar(code.charAt(k)) do k += 1
+      if k > from && code.charAt(k - 1) == '_' then
+        while k < code.length && isOpChar(code.charAt(k)) do k += 1
       k
     else if isOpChar(code.charAt(from)) then
       var k = from + 1
@@ -197,16 +200,7 @@ private[sandbox] object CatchArms:
           k += 1
         else if c == '\n' && depth == 0 then
           // The next line: a `case` is a further arm; blank lines and CR are skipped.
-          var tok = k + 1
-          var ind = 0
-          var scanning = true
-          while tok < len && scanning do
-            code.charAt(tok) match
-              case ' ' => ind += 1; tok += 1
-              case '\t' => ind += 8; tok += 1
-              case '\r' => tok += 1
-              case '\n' => ind = 0; tok += 1
-              case _ => scanning = false
+          val (tok, ind) = nextNonBlank(code, k + 1)
           if tok >= len then stop = true
           else if keywordAt(code, tok, "case") then () // a further arm; keep scanning
           else if keywordAt(code, tok, "finally") then stop = true
@@ -228,15 +222,7 @@ private[sandbox] object CatchArms:
             // `catch { h }` is a handler value as much as `catch h`: the arms must be right there.
             if keywordAt(code, skipWs(j + 1), "case") then scanBraced(j) else handlers += i
           else if !keywordAt(code, j, "case") then handlers += i
-          else
-            // the indent of the catch keyword's own line
-            var s = i
-            while s > 0 && code.charAt(s - 1) != '\n' do s -= 1
-            var ind = 0
-            while s < len && (code.charAt(s) == ' ' || code.charAt(s) == '\t') do
-              ind += (if code.charAt(s) == '\t' then 8 else 1)
-              s += 1
-            scanBraceless(j, ind)
+          else scanBraceless(j, lineIndent(code, i))
         i = end
       else i += 1
     Scan(hits.result(), extractors.result(), typedArms.result(), handlers.result())
@@ -307,13 +293,142 @@ private[sandbox] object CatchArms:
       i += 1
     if depth == 0 then i - 1 else -1
 
+  /** Column indent (tabs = 8) of the line containing `pos`. */
+  private def lineIndent(code: String, pos: Int): Int =
+    var s = pos
+    while s > 0 && code.charAt(s - 1) != '\n' do s -= 1
+    var ind = 0
+    while s < code.length && (code.charAt(s) == ' ' || code.charAt(s) == '\t') do
+      ind += (if code.charAt(s) == '\t' then 8 else 1)
+      s += 1
+    ind
+
+  /** Offset and column indent (tabs = 8) of the next non-whitespace token at or after `from`,
+    * resetting column count on blank lines. */
+  private def nextNonBlank(code: String, from: Int): (Int, Int) =
+    var tok = from
+    var ind = 0
+    var scanning = true
+    while tok < code.length && scanning do
+      code.charAt(tok) match
+        case ' ' =>
+          ind += 1
+          tok += 1
+        case '\t' =>
+          ind += 8
+          tok += 1
+        case '\r' => tok += 1
+        case '\n' =>
+          ind = 0
+          tok += 1
+        case _ => scanning = false
+    (tok, ind)
+
+  /** One concrete `type Name[...] = RHS` declaration extracted from `code`. */
+  private[sandbox] final case class TypeAlias(offset: Int, name: String, rhs: String)
+
+  /** Concrete `type Name[...] = RHS` declarations in `code` (spanning parens, type lambdas,
+    * match types, and continuation lines). */
+  private[sandbox] def typeAliases(code: String): List[TypeAlias] =
+    val hits = List.newBuilder[TypeAlias]
+    val len = code.length
+    var i = 0
+    while i < len do
+      if isIdentStart(code.charAt(i)) then
+        val start = i
+        while i < len && isIdentChar(code.charAt(i)) do i += 1
+        if keywordAt(code, start, "type") then
+          val declIndent = lineIndent(code, start)
+          var k = skipWsIn(code, i)
+          val nameEnd = readTypeIdentEnd(code, k)
+          if nameEnd > k then
+            val aliasName = code.substring(k, nameEnd).nn
+            k = skipWsIn(code, nameEnd)
+            if k < len && code.charAt(k) == '[' then
+              val close = matchingBracket(code, k)
+              if close > k then k = skipWsIn(code, close + 1)
+            if k < len && code.charAt(k) == '=' && (k + 1 >= len || code.charAt(k + 1) != '>') then
+              k = skipWsIn(code, k + 1)
+              val rhsStart = k
+              var brackets = 0
+              var parens = 0
+              var braces = 0
+              var inMatch = false
+              var stop = false
+              while k < len && !stop do
+                code.charAt(k) match
+                  case '[' =>
+                    brackets += 1
+                    k += 1
+                  case ']' =>
+                    brackets = math.max(0, brackets - 1)
+                    k += 1
+                  case '(' =>
+                    parens += 1
+                    k += 1
+                  case ')' =>
+                    parens = math.max(0, parens - 1)
+                    k += 1
+                  case '{' =>
+                    if inMatch || braces > 0 then
+                      braces += 1
+                      k += 1
+                    else stop = true
+                  case '}' =>
+                    if braces > 0 then
+                      braces -= 1
+                      k += 1
+                    else stop = true
+                  case ';' if brackets == 0 && parens == 0 && braces == 0 => stop = true
+                  case ch if isIdentStart(ch) && brackets == 0 && parens == 0 && keywordAt(code, k, "match") =>
+                    inMatch = true
+                    k += "match".length
+                  case '\n' if brackets == 0 && parens == 0 && braces == 0 =>
+                    var before = k - 1
+                    while before >= rhsStart &&
+                      (code.charAt(before) == ' ' || code.charAt(before) == '\t' || code.charAt(before) == '\r')
+                    do before -= 1
+                    var after = k + 1
+                    while after < len && (code.charAt(after) == ' ' || code.charAt(after) == '\t') do after += 1
+                    val endsWithLambda =
+                      before >= rhsStart + 2 && code.charAt(before) == '>' && code.charAt(before - 1) == '>' &&
+                        code.charAt(before - 2) == '='
+                    val endsWithMatch =
+                      before >= rhsStart + 4 && keywordAt(code, before - 4, "match")
+                    val matchContinues =
+                      if !inMatch then false
+                      else
+                        val (tok, ind) = nextNonBlank(code, k + 1)
+                        tok < len && (ind > declIndent || keywordAt(code, tok, "case"))
+                    val continues =
+                      endsWithLambda || endsWithMatch || matchContinues ||
+                        (before >= rhsStart &&
+                          (code.charAt(before) == '|' || code.charAt(before) == '&' || code.charAt(before) == '.')) ||
+                        (after < len &&
+                          (code.charAt(after) == '|' || code.charAt(after) == '&' || code.charAt(after) == '.'))
+                    if !continues then stop = true
+                    k += 1
+                  case _ => k += 1
+              hits += TypeAlias(start, aliasName, code.substring(rhsStart, k).nn)
+      else i += 1
+    hits.result()
+
   /** The names declared anywhere in `code` as a type parameter (including multiline,
     * nested-bound, operator-named, clause-interleaved, and Scala 3 polymorphic lambda `[T] =>`
-    * parameters, with variance and bounds stripped) or as an abstract type member (`type X`,
-    * `type X <: Foo`). A concrete alias (`type X = Foo`) is not one of them: `case _: X` then
-    * tests `Foo`, and `catch-fatal-alias` covers an alias of a fatal type. */
-  def abstractTypeNames(code: String): Set[String] =
+    * parameters, with variance and bounds stripped), as an abstract type member (`type X`,
+    * `type X <: Foo`), or as a concrete type alias (`type Id[A] = A`, `type Alias = T`,
+    * `type S = {}`) whose top-level RHS resolves to an abstract/parameter type or structural
+    * refinement. Closed transitively over `initial` (from earlier REPL rounds). */
+  def abstractTypeNames(code: String, initial: Set[String] = Set.empty): Set[String] =
+    abstractTypeNames(code, initial, typeAliases(code))
+
+  private[sandbox] def abstractTypeNames(
+    code: String,
+    initial: Set[String],
+    parsedAliases: List[TypeAlias],
+  ): Set[String] =
     val names = mutable.Set[String]()
+    names ++= initial
     val len = code.length
     var i = 0
     while i < len do
@@ -346,10 +461,10 @@ private[sandbox] object CatchArms:
               val isAlias = k < len && code.charAt(k) == '=' && (k + 1 >= len || code.charAt(k + 1) != '>')
               if !isAlias then names += typeName
           else
-            // Skip an operator declaration name right after `def` (e.g. `def +:[T]`, `def ==[T]`).
-            var scan =
-              if word == "def" && k < len && isOpChar(code.charAt(k)) then readTypeIdentEnd(code, k)
-              else k
+            // Skip the declaration name (including operator and `ident_op` names such as
+            // `class +:[T]`, `trait ==[T]`, `def foo_:[T]`, `def foo_=[T]`) before scanning `[T]`.
+            val nameEnd = if word != "extension" then readTypeIdentEnd(code, k) else k
+            var scan = if nameEnd > k then skipWsIn(code, nameEnd) else k
             // Scan ahead on the declaration header up to `=`, `{`, `:`, `extends`, or `;`,
             // skipping balanced `(...)` clauses so interleaved `[T]` clauses are captured too.
             var scanning = true
@@ -373,6 +488,16 @@ private[sandbox] object CatchArms:
               else if isIdentStart(ch) && keywordAt(code, scan, "extends") then scanning = false
               else scan += 1
       else i += 1
+    // Close concrete aliases whose top-level RHS names a type parameter, abstract type, or
+    // empty/structural refinement (`type Id[A] = A`, `type F = Id[Throwable]`, `type S = {}`).
+    val aliases = parsedAliases.map(a => a.name -> topLevelTypeNames(a.rhs))
+    var changed = true
+    while changed do
+      changed = false
+      for (aliasName, rhsNames) <- aliases if !names.contains(aliasName) do
+        if rhsNames.isEmpty || rhsNames.exists(names.contains) then
+          names += aliasName
+          changed = true
     names.toSet
 
   /** The top-level type names of a type ascription (excluding type arguments inside `[...]`
@@ -393,11 +518,11 @@ private[sandbox] object CatchArms:
         depth -= 1
         i += 1
       else if isIdentStart(c) then
-        val start = i
-        while i < ascription.length && isIdentChar(ascription.charAt(i)) do i += 1
-        val after = skipWsIn(ascription, i)
+        val end = readTypeIdentEnd(ascription, i)
+        val after = skipWsIn(ascription, end)
         val isQualifier = after < ascription.length && ascription.charAt(after) == '.'
-        if depth == 0 && !isQualifier then names += ascription.substring(start, i).nn
+        if depth == 0 && !isQualifier then names += ascription.substring(i, end).nn
+        i = end
       else if isOpChar(c) then
         val start = i
         while i < ascription.length && isOpChar(ascription.charAt(i)) do i += 1

@@ -105,15 +105,16 @@ requests are echoed. It needs no API key or network connection.
 |---|---|
 | `lib` | Agent-facing capability types, data types and `Interface`; compiled with capture checking |
 | `app` | Configuration, models, permissions, host operations, REPL and terminal |
-| `app` root package | `Main` and `Cli` parse the command line; `App` wires the parts together and runs the loop; `Setup` and `FirstRun` run the first start; `Models` holds the catalog and clients; `SandboxRepl` owns the REPL session |
+| `app` root package | `Main` and `Cli` parse the command line; `App` wires the parts together and runs the loop; `JsonReporter` emits `--output json` JSONL; `Setup` and `FirstRun` run the first start; `Models` holds the catalog and clients; `SandboxRepl` owns the REPL session |
 | `commands/` | `SlashCommand` is the table of commands; `Commands` parses, dispatches and completes them; `ModelCommands`, `ConfigCommands`, `ProvidersMenu`, `SessionCommands` and `StatusCommands` implement them |
 | `agent/` | Turn loop, completion decisions, history, context estimates, prompts and input prediction |
-| `config/` | Configuration layers, validation, project trust, key bindings, provider edits and the model catalog |
-| `host/` | File, process, network and user operations implementing `Interface` |
+| `config/` | Configuration layers, validation, project trust, project conventions (`AGENTS.md` / `CLAUDE.md`), key bindings, provider edits and the model catalog |
+| `host/` | File, process, network, skill and user operations implementing `Interface` |
 | `llm/` | Provider-neutral messages and provider adapters |
 | `perms/` | Policy, permission scopes, path patterns, modes and gitignore visibility |
 | `platform/` | OS behavior, path normalization and portable path globs |
 | `sandbox/` | Compiler setup, REPL evaluation, validation, class loading and interruption |
+| `skills/` | Discovery of `~/.atc/skills` and `.atc/skills`, `/<skill>` expansion, and user-approved `createSkill` writes (`SkillWriter`) |
 | `ui/` | JLine input, streaming output, Markdown and syntax highlighting |
 
 One turn follows this path:
@@ -1505,14 +1506,15 @@ the exchange in progress is itself summarized (nothing fits the retention budget
 model continues from the summary instead of being asked to complete an assistant message.
 
 Both manual and automatic compaction use `ContextManager.splitForCompaction` to retain the
-largest suffix of whole user exchanges within `contextWindow * compactKeepRatio`, divided
-by the current token calibration. The ratio defaults to `0.2`, accepts `[0, 1]`, and follows
-normal layer precedence. Estimates include native payloads replayable by the current model.
-Tool results and continuations cannot create cut boundaries. An oversized latest exchange
+largest suffix of whole user exchanges within
+`((inputAllowance / calibration) - fixedTokens) * compactKeepRatio` (where `inputAllowance`
+is the context window minus the output reserve). The ratio defaults to `0.2`, accepts `[0, 1]`,
+and follows normal layer precedence. Estimates include native payloads replayable by the current
+model. Tool results and continuations cannot create cut boundaries. An oversized latest exchange
 is summarized too; an unknown window or zero ratio retains no verbatim suffix. When all
 history fits, no summary request is made. The replacement summary precedes the untouched
-suffix, and must be smaller than the older prefix. This budget covers only retained history,
-not the summary or fixed prompt.
+suffix, and (together with any mid-turn continuation message) must be smaller than the older
+prefix.
 
 An automatic attempt that fails or produces no smaller summary warns once, leaves the
 request to ordinary trimming, and is not repeated until calibrated usage has grown by a tenth
@@ -1539,7 +1541,9 @@ Interactive terminal sessions save after every turn and again when the session e
 turn in progress. `SessionStore.autoSavePath` hashes the canonical working directory with
 SHA-256 to select a checkpoint under `~/.atc/sessions/`. This works with read-only project
 directories and keeps different working directories separate. Startup offers to resume that
-checkpoint; bare `/resume` opens it later. Empty sessions leave it unchanged, so declining
+checkpoint; bare `/resume` opens an interactive picker over saved sessions in
+`~/.atc/sessions/` (with this directory's checkpoint first, or restores it directly when
+menus are unavailable). Empty sessions leave it unchanged, so declining
 the startup offer and immediately quitting does not erase previous work; `/new` deletes it,
 so the next start does not offer the conversation the user discarded. Conversation
 messages, pending notes from `/run`, task notes or TODOs make a session non-empty. Scripted
@@ -1588,8 +1592,11 @@ Keep model-visible capture text unchanged; sanitize only at display boundaries. 
 uses a dumb UTF-8 terminal on standard error, and writes the model's own answer to standard
 output (`Screen.writeAnswer`), without bullets or indentation, so a script can take the answer
 alone. Notices, progress lines, tool blocks and the statistics go to standard error. The two
-streams share one line position, so a terminal that shows both looks as before. A run that
-took its model itself, because neither `-m` nor a config named one, says which.
+streams share one line position, so a terminal that shows both looks as before. With
+`--output json`, `JsonReporter` instead writes newline-delimited JSON events (`start`,
+`status`, `thinking`, `tool_start`, `file_changed`, `tool_end`, `delta`, `note`, `info`,
+`warn`, `error`, and `result`) to standard output while suppressing terminal tool/print output.
+A run that took its model itself, because neither `-m` nor a config named one, says which.
 
 `Continuation` handles open brackets, strings and comments for `/run`. Shift-Enter and
 backslash followed by Enter insert a newline. An empty line submits a code block; Ctrl-C
@@ -1634,8 +1641,9 @@ warns explicitly and opens with `Deny` preselected. After any dialog closes, the
 reader exits paste mode in case the dialog consumed the closing paste sequence.
 
 While the main prompt holds a single word starting with `/`, `PromptReader` lists the
-matching `SlashCommand.table` rows in JLine's `post` area under the buffer, with an exact
-name preselected. Tab goes through the list as a shell's menu completion does: the first Tab
+matching `Commands.commandTable` rows (built-in commands, their aliases when matched via an
+alias as `usage (/alias)`, and discovered skills) in JLine's `post` area under the buffer,
+with an exact name or alias preselected. Tab goes through the list as a shell's menu completion does: the first Tab
 fills in the selected name and each further one the next, around the list, and Shift-Tab goes
 back. The list stays the one for the text typed before the first Tab until another edit, and
 the names get no space, which would read as a choice made; typing one makes it. A first Tab
@@ -1873,9 +1881,11 @@ Tests use munit under `app/test/src/atc`. Extend the suite responsible for the b
   `BannerSuite`, `ScreenSuite`, `StatusLineSuite`, `TmuxWindowSuite`, `PromptReaderSuite`, `KeyReaderSuite`,
   `DialogsSuite`, `ListMenuSuite`, `ToolBlockSuite`, `ToolHistorySuite`, `RenderSuite`,
   `TextLayoutSuite`, `PastedTextSuite`, `AlertsSuite` and `NotifierSuite`.
-- `MainSuite`, `FirstRunSuite`, `commands.SlashCommandSuite`, `ApiReferenceSuite`, `JsonSuite`,
-  `DebugSuite`: command-line parsing, first-run setup, slash commands, the bundled API reference,
-  the agent-facing JSON type and error reporting.
+- `MainSuite`, `FirstRunSuite`, `JsonReporterSuite`, `ProjectConventionsSuite`,
+  `commands.SlashCommandSuite`, `skills.SkillsSuite`, `ApiReferenceSuite`, `JsonSuite`,
+  `DebugSuite`: command-line parsing, first-run setup, `--output json` JSONL reporting,
+  auto-loaded conventions, slash commands, skills, the bundled API reference, the
+  agent-facing JSON type and error reporting.
 
 `TestEnv` supplies a temporary root with a scripted permission prompter (`ScriptedPrompter`),
 recording host ports and the host's capabilities as givens; `TestEnv.tempDir` creates the

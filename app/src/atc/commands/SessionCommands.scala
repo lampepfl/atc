@@ -28,8 +28,10 @@ final class SessionCommands(app: App):
     if replaced then
       agent.clear()
       host.clearTodos()
+      tui.resetTodos()
       tui.clearOutputHistory()
       policy.resetSession()
+      app.resetMonitorsHeld()
     replaced
 
   /** Replace the REPL; the conversation is kept. `reason` tells the agent why
@@ -66,6 +68,7 @@ final class SessionCommands(app: App):
   def compact(instructions: String): Unit =
     predictor.invalidate()
     tui.beginTurn()
+    var finished = false
     try
       agent.compact(instructions, () => tui.isInterrupted) match
         case Agent.CompactOutcome.Compacted(compacted, kept, before, after) =>
@@ -74,6 +77,7 @@ final class SessionCommands(app: App):
           tui.info("Nothing to compact: the conversation fits the retention budget; history unchanged.")
         case Agent.CompactOutcome.SummaryNotSmaller =>
           tui.warn("The summary was no smaller than the history it would replace; history unchanged.")
+      finished = true
     catch
       case _: CancelledException =>
         restoreQueuedInput()
@@ -81,7 +85,7 @@ final class SessionCommands(app: App):
     finally
       tui.endTurn()
       app.updateStatus()
-      predictor.start()
+      if finished && !app.hasPendingInput then predictor.start()
 
   /** `/mode`: cycle (no argument) or set the sandbox mode. A new REPL starts
     * with only that mode's capabilities; its definitions are gone, the
@@ -183,8 +187,8 @@ final class SessionCommands(app: App):
         val ordered = forHere ++ others
         val now = Instant.now().nn
         val labels = ordered.map(s => SessionCommands.formatEntry(s, Config.samePath(s.path, autoSaveFile), now))
-        tui.choose("Resume a saved session", labels).flatMap(label => ordered.lift(labels.indexOf(label))).foreach:
-          selected => restore(SessionStore.read(selected.path))
+        tui.chooseIndex("Resume a saved session", labels).flatMap(ordered.lift).foreach: selected =>
+          restore(SessionStore.read(selected.path))
 
   private def sessionPath(value: String): Path =
     val path = PlatformPath.parse(value)
@@ -235,6 +239,7 @@ final class SessionCommands(app: App):
   private def restore(saved: SessionSnapshot): Unit =
     if startOver() then
       host.restoreTaskState(saved.task, saved.todos)
+      tui.resetTodos(saved.todos)
       agent.restore(saved)
       app.updateStatus()
       if saved.model != agent.model.ref then

@@ -274,3 +274,6 @@ class PromptReaderSuite extends munit.FunSuite:
     assertEquals(plain(2, 80, 2), List("  /models       list models", "> /mode [name]  change mode"))
     assertEquals(plain(0, 80, 2).head, "> /model [ref]  choose a model")
     assert(plain(1, 12, 5).forall(_.length <= 11))
+    val untrusted = List("/evil" -> "desc \u001b]52;c;aGk=\u0007\u202ehidden\nnext")
+    val sanitized = PromptReader.renderCommands(untrusted, 0, ">", 80, 5).toString
+    assert(!sanitized.contains("\u001b]52") && !sanitized.contains("\u202e") && !sanitized.contains("\n"), sanitized)

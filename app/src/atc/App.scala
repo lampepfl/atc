@@ -13,6 +13,7 @@ import atc.ui.{Notifier, Tui}
 
 import java.nio.file.Path
 import java.util.Locale
+import scala.collection.mutable
 import scala.util.control.NonFatal
 
 /** The running application: wires configuration, models, permission policy,
@@ -30,9 +31,12 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
   val config: Config = configuration.settings
 
   val models: Models = Models(args, configuration, Config.globalDir)
-  private val initialModel: ChatModel = models.initial(agentUi.warn)
+  private val startupWarnings = mutable.ListBuffer[String]()
+  private def startupWarn(msg: String): Unit =
+    if json.isDefined then startupWarnings += msg else tui.warn(msg)
+  private val initialModel: ChatModel = models.initial(startupWarn)
   private val initialClassified: Option[ChatModel] = models.classified(message =>
-    agentUi.warn(s"$message. Classified data is not sent to any model until /classifiedmodel chooses one.")
+    startupWarn(s"$message. Classified data is not sent to any model until /classifiedmodel chooses one.")
   )
 
   val sandbox: SandboxRepl = SandboxRepl(config, policy, host, tui)
@@ -208,7 +212,10 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
     try
       args.prompt match
         case Some(p) =>
-          json.foreach(_.start(Main.Version, agent.model.ref, policy.mode.label, PlatformPath.display(cwd)))
+          json.foreach: reporter =>
+            reporter.start(Main.Version, agent.model.ref, policy.mode.label, PlatformPath.display(cwd))
+            startupWarnings.foreach(reporter.warn)
+            startupWarnings.clear()
           // A directory no config covers is unreachable; say so rather than leave the
           // agent to find out through repeated denials.
           if !policy.effective(ScopeId.Base, PlatformPath.canonical(cwd)).canRead then
@@ -294,7 +301,8 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
       outcome = agent.turn(sandbox.ensure(), input, () => tui.isInterrupted)
       outcome
     catch
-      case _: CancelledException =>
+      case _: CancelledException | _: InterruptedException =>
+        Thread.interrupted()
         outcome = TurnOutcome.Interrupted
         outcome
       case NonFatal(e) =>
@@ -325,27 +333,28 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
             context.window,
             outcome,
           )))
-      if outcome == TurnOutcome.Finished && !pendingInput then predictor.start()
+      if outcome == TurnOutcome.Finished && !hasPendingInput then predictor.start()
 
   /** Set when a turn does not finish (the user stops it, for one) and by Ctrl-C at the
     * prompt: monitor messages then wait for the user's next message instead of starting turns
     * of their own, so Ctrl-C also stops a monitor that keeps the agent busy. */
   @volatile private var monitorsHeld = false
+  private[atc] def resetMonitorsHeld(): Unit = monitorsHeld = false
 
   /** Input that starts a turn without the user: corrections typed during the last one, and
     * monitor messages unless they are held. */
-  private def pendingInput: Boolean =
+  private[atc] def hasPendingInput: Boolean =
     agent.queuedInputCount > 0 || (!monitorsHeld && agent.monitorMessageCount > 0)
 
   private def interactive(): Unit =
-    tui.wakeWanted = () => pendingInput
+    tui.wakeWanted = () => hasPendingInput
     tui.onPromptInterrupt = () => monitorsHeld = true
     var running = true
     while running do
       // A monitor message ends the read (`tui.wake`), which keeps what the user typed.
-      val next = if pendingInput then Some("") else tui.readLine(prompt)
+      val next = if hasPendingInput then Some("") else tui.readLine(prompt)
       next match
-        case Some("") if pendingInput => afterTurn(runTurn(""))
+        case Some("") if hasPendingInput => afterTurn(runTurn(""))
         case None =>
           Debug.log("input closed, exiting")
           running = false

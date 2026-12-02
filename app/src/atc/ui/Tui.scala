@@ -572,7 +572,7 @@ final class Tui private (
           act()
         case None => open = false
 
-  private def chooseIndex(title: String, options: List[String], initial: Int = 0): Option[Int] =
+  def chooseIndex(title: String, options: List[String], initial: Int = 0): Option[Int] =
     if plain || options.isEmpty then None
     else
       popupBlock("question", title):
@@ -647,6 +647,11 @@ final class Tui private (
     * screen lock, which `flushTodos` holds: a change from a `parallel` task
     * while it draws must not be cleared unseen. */
   def showTodos(todos: List[Todo]): Unit = screen.synchronized { pendingTodos = Some(todos) }
+
+  /** Synchronize displayed TODO state after `/new` or `/resume` without printing a panel. */
+  def resetTodos(todos: List[Todo] = Nil): Unit = screen.synchronized:
+    pendingTodos = None
+    shownTodos = todos
 
   /** The list the panel last showed, to tell a status change from a new list. */
   private var shownTodos: List[Todo] = Nil

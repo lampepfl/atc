@@ -469,3 +469,48 @@ class ProviderRequestSuite extends munit.FunSuite:
         assertEquals(model.complete("s", List(Msg.User("hi")), someTool, StreamSink(_ => ()), () => false).text, "done")
         assertEquals(requests().map(_.body.contains("web_search_options")), List(false, true))
       finally model.close()
+
+  test("Anthropic and OpenAI adapters coalesce consecutive assistant messages and keep alternating roles"):
+    val anthropicReply = ujson.write(ujson.Obj(
+      "id" -> "m1",
+      "type" -> "message",
+      "role" -> "assistant",
+      "model" -> "m",
+      "content" -> ujson.Arr(ujson.Obj("type" -> "text", "text" -> "ok")),
+      "stop_reason" -> "end_turn",
+      "stop_sequence" -> ujson.Null,
+      "usage" -> ujson.Obj("input_tokens" -> 5, "output_tokens" -> 2),
+    ))
+    val anthropicStream = List(
+      s"event: message_start\ndata: {\"type\":\"message_start\",\"message\":$anthropicReply}\n\n",
+      "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    ).mkString
+    val history = List(
+      Msg.User("first"),
+      Msg.Assistant("", Nil, None), // empty paused turn after session restore / model switch
+      Msg.User("second"),
+      Msg.Assistant("searching...", Nil, None),
+      Msg.Assistant("calling tool", List(ToolCall("c1", "run_scala", """{"code":"1"}""")), None),
+      Msg.ToolResults(List(ToolResult("c1", "1", isError = false))),
+    )
+    withServer(_ => (200, "text/event-stream", anthropicStream)): (url, requests) =>
+      val model = ChatModel.create(endpoint("anthropic", url).copy(alias = "m", modelId = "m"))
+      try
+        model.complete("sys", history, someTool, StreamSink(_ => ()), () => false)
+        val roles = requests().last.json("messages").arr.map(_("role").str).toList
+        assertEquals(roles, List("user", "assistant", "user", "assistant", "user"))
+        assertEquals(requests().last.json("messages")(1)("content")(0)("text").str, "[paused]")
+        val merged = requests().last.json("messages")(3)("content").arr.toList
+        assertEquals(merged.map(_("type").str), List("text", "text", "tool_use"))
+      finally model.close()
+
+    withServer(_ => (200, "text/event-stream", streamedDone)): (url, requests) =>
+      val model = ChatModel.create(endpoint("openai", url).copy(alias = "m", modelId = "m"))
+      try
+        model.complete("sys", history.drop(2), someTool, StreamSink(_ => ()), () => false)
+        val roles = requests().last.json("messages").arr.map(_("role").str).toList
+        assertEquals(roles, List("system", "user", "assistant", "tool"))
+        val merged = requests().last.json("messages")(2)
+        assertEquals(merged("content").str, "searching...\n\ncalling tool")
+        assertEquals(merged("tool_calls").arr.size, 1)
+      finally model.close()

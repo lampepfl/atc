@@ -256,6 +256,10 @@ private[host] trait HostNetwork:
     Network
   ): Classified[String] =
     httpPostClassified(url, body, contentType, noHeaders, noSecrets)
+  def httpPostClassified(url: String, body: Classified[String], headers: Map[String, String])(using
+    Network
+  ): Classified[String] =
+    httpPostClassified(url, body, JsonContentType, headers, noSecrets)
   def httpPostClassified(
     url: String,
     body: Classified[String],

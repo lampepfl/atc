@@ -2,8 +2,8 @@ package atc.lib
 
 import language.experimental.captureChecking
 
-/** Parser and renderer behind [[Json]]; not part of the agent-visible API (the
-  * agent sees `Json.parse`/`render`/`pretty`), so it is not in `Interface.scala`. */
+/** Parser and renderer behind [[Json]]; internal to the library (`Json.parse`/`render`/`pretty`
+  * expose it to agent code), so it carries no `// @api` directives. */
 private[atc] object JsonCodec:
 
   def kind(j: Json): String = j match

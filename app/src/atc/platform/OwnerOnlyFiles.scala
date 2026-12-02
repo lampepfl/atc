@@ -74,7 +74,7 @@ private[atc] object OwnerOnlyFiles:
     val fileName = Option(normalized.getFileName).getOrElse(
       throw IOException(s"Cannot replace a path without a file name: $target")
     )
-    Files.createDirectories(dir)
+    if keepPermissions then Files.createDirectories(dir) else createDirectories(dir)
     val temp = dir.resolve(s".$fileName.${UUID.randomUUID()}.tmp").nn
     var moved = false
     try

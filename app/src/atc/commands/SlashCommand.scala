@@ -18,7 +18,7 @@ enum SlashCommand(val usage: String, val help: String, val aliases: String*):
   case Perms
       extends SlashCommand("/perms [revoke [number|all]]", "show permissions or revoke session grants", "/permissions")
   case Config extends SlashCommand("/config [show|setting value]", "change a setting, or show the configuration")
-  case Interface extends SlashCommand("/interface", "show the sandbox API reference", "/api")
+  case Interface extends SlashCommand("/interface [name]", "show the sandbox API reference", "/api")
   case Run extends SlashCommand("/run [code]", "run Scala; omit code for multiline input", "/scala")
   case New extends SlashCommand("/new", "clear conversation, task state, REPL and session grants")
   case Reset extends SlashCommand("/reset", "restart the REPL; keep the conversation")
@@ -63,9 +63,6 @@ object SlashCommand:
   /** All built-in command spellings (names and aliases, lowercase), so skills never shadow them. */
   val reservedNames: Set[String] =
     values.toList.flatMap(c => c.name :: c.aliases.toList).map(_.toLowerCase(Locale.ROOT)).toSet
-
-  /** Usage and description of each command, as the prompt's command list shows them. */
-  val table: List[(String, String)] = values.toList.map(command => command.usage -> command.help)
 
   /** Commands grouped by section for `/help`, showing aliases and any discovered skills. */
   def helpSections(skills: List[Skill] = Nil): List[(String, List[(String, String)])] =

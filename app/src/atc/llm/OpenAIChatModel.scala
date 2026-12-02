@@ -9,7 +9,7 @@ import com.openai.models.chat.completions.*
 import com.openai.models.completions.CompletionUsage
 
 import java.util.Locale
-import scala.annotation.nowarn
+import scala.annotation.{nowarn, tailrec}
 import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
 import scala.jdk.OptionConverters.*
@@ -61,26 +61,39 @@ final class OpenAIChatModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
     configure(b, thinking = true, fragment, effort)
     tools.foreach(t => b.addTool(functionTool(t)))
     if searches(tools) then b.webSearchOptions(ChatCompletionCreateParams.WebSearchOptions.builder().build())
-    history.foreach:
-      case Msg.User(text) => b.addUserMessage(text)
-      case Msg.Continuation(text) => b.addUserMessage(text)
-      case Msg.Monitor(text) => b.addUserMessage(text)
-      case Msg.Assistant(text, calls, native) =>
-        replay[ChatCompletionAssistantMessageParam](native) match
-          case Some(turn) => b.addMessage(turn)
+    @tailrec
+    def append(remaining: List[Msg]): Unit = remaining match
+      case Nil => ()
+      case (msg: (Msg.User | Msg.Continuation | Msg.Monitor)) :: rest =>
+        msg.userText.foreach(b.addUserMessage)
+        append(rest)
+      case Msg.ToolResults(results) :: rest =>
+        results.foreach: r =>
+          b.addMessage(ChatCompletionToolMessageParam.builder().toolCallId(r.callId).content(r.output).build())
+        append(rest)
+      case (first: Msg.Assistant) :: rest =>
+        replay[ChatCompletionAssistantMessageParam](first.native) match
+          case Some(turn) =>
+            b.addMessage(turn)
+            append(rest)
           case None =>
+            val (more, after) = rest.span:
+              case Msg.Assistant(_, _, n) => replay[ChatCompletionAssistantMessageParam](n).isEmpty
+              case _ => false
+            val batch = first :: more.collect { case next: Msg.Assistant => next }
+            val fullText = Providers.joinBlocks(batch.map(_.text))
+            val allCalls = batch.flatMap(_.toolCalls)
             val ab = ChatCompletionAssistantMessageParam.builder()
-            if text.nonEmpty then ab.content(text)
-            calls.foreach: c =>
+            if fullText.nonEmpty then ab.content(fullText)
+            allCalls.foreach: c =>
               val function =
                 ChatCompletionMessageFunctionToolCall.Function.builder().name(c.name).arguments(c.arguments).build()
               ab.addToolCall(ChatCompletionMessageFunctionToolCall.builder().id(c.id).function(function).build())
             // A resumed pause leaves an empty assistant turn behind; without its native
             // form (a restored session) there is nothing to send for it.
-            if text.nonEmpty || calls.nonEmpty then b.addMessage(ab.build())
-      case Msg.ToolResults(results) =>
-        results.foreach: r =>
-          b.addMessage(ChatCompletionToolMessageParam.builder().toolCallId(r.callId).content(r.output).build())
+            if fullText.nonEmpty || allCalls.nonEmpty then b.addMessage(ab.build())
+            append(after)
+    append(history)
     b.build()
 
   private def messageText(msg: Option[ChatCompletionMessage]): String =

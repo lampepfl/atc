@@ -244,9 +244,9 @@ final case class Config(
   webSearch: Option[Boolean] = None,
   /** Extra text appended to the system prompt (project conventions etc.). */
   instructions: Option[String] = None,
-  /** How much of the API documentation the system prompt holds: `compact` cuts most doc
-    * comments to their first sentence and leaves the rest to `help("name")`, which suits
-    * models with a small context window; `full` sends `Interface.scala` whole. */
+  /** How much of the API documentation the system prompt holds: `compact` renders `@short`
+    * descriptions (marking entries that also have `@full` with `…` for `help("name")`), which
+    * suits smaller context windows; `full` renders complete `@full` API documentation. */
   apiReference: String = "compact",
   /** After each turn, ask the agent model to guess the next request and offer
     * it as ghost text at the prompt (Tab / → accepts). One extra, small model
@@ -397,7 +397,7 @@ object Config:
   private def writeIfMissing(target: Path, content: String, ownerOnly: Boolean): Option[Path] =
     if Files.exists(target) then None
     else
-      Option(target.getParent).foreach(Files.createDirectories(_))
+      Option(target.toAbsolutePath.nn.normalize.nn.getParent).foreach(OwnerOnlyFiles.createDirectories)
       try
         if ownerOnly then OwnerOnlyFiles.create(target, TextFiles.strictUtf8(content))
         else Files.writeString(target, content, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)

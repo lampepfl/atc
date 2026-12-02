@@ -67,6 +67,15 @@ class SandboxSuite extends munit.FunSuite, ReplAssertions:
   test("convenience overloads match displayed default-parameter signatures"):
     assertOk(run("""requestFiles(".", reason = "read check") { exists("a.txt") }"""))
     assertOk(run("""exec("echo", options = ExecOptions(timeoutMs = 10000L)).exitCode"""))
+    assertOk(
+      run(
+        """def checkPost(url: String, secret: Classified[String])(using Network^): Classified[String] =
+          |  httpPostClassified(url, secret, headers = Map("X-Test" -> "1"))""".stripMargin
+      )
+    )
+    assertOk(run("""trait AbstractBox { type Hidden }"""))
+    val escaped = run("""def leak(b: AbstractBox)(op: => Unit) = { type A = b.Hidden; try op catch case _: A => () }""")
+    assert(!escaped.success && escaped.render.contains("catch-type-param"), escaped.render)
 
   test("file effects go through the real host"):
     assertOk(run("""write("a.txt", "content")"""))

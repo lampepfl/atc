@@ -229,7 +229,14 @@ object ProjectTrust:
     created
 
   private def record(root: Path, grants: Grants, atcDir: Path): Unit =
-    val store = read(atcDir).updated(key(root), Recorded(grants.fingerprint, Some(Snapshot.from(grants))))
+    val existing = read(atcDir)
+    val k = key(root)
+    if grants.isEmpty then
+      if existing.contains(k) then writeStore(existing - k, atcDir)
+    else
+      writeStore(existing.updated(k, Recorded(grants.fingerprint, Some(Snapshot.from(grants)))), atcDir)
+
+  private def writeStore(store: Map[String, Recorded], atcDir: Path): Unit =
     val entries = store.toList.sortBy(_._1).map: (path, entry) =>
       path -> entry.grants.fold[ujson.Value](ujson.Str(entry.fingerprint)): snap =>
         ujson.Obj("fingerprint" -> entry.fingerprint, "grants" -> Snapshot.toJson(snap))
@@ -273,7 +280,6 @@ object ProjectTrust:
         (name, provider) <- providers.toList
         fields <- provider.objOpt
       yield (name, fields)
-    val switches = providerFields.flatMap((name, fields) => fields.get("enabled").map(s"$name.enabled" -> _))
     val entries =
       for
         (name, fields) <- providerFields
@@ -281,6 +287,14 @@ object ProjectTrust:
         (alias, entry) <- models.toList
         if names(alias) || names(s"$name/$alias")
       yield s"$name/$alias" -> entry
+    val switches = providerFields.flatMap: (name, fields) =>
+      val enabled = fields.get("enabled").map(s"$name.enabled" -> _)
+      // Defining any `models` entry on a provider stops dynamic discovery (`ModelCatalog.from`),
+      // which can redirect an unconfigured bare `classifiedModel` alias to another provider.
+      val stopsDiscovery = Option.when(
+        entries.isEmpty && !reference.contains('/') && fields.get("models").flatMap(_.objOpt).exists(_.nonEmpty)
+      )(s"$name.modelsDefined" -> ujson.True)
+      enabled.toList ++ stopsDiscovery
     (switches, entries)
 
   private def readConfig(root: Path, atcDir: Path): ujson.Obj =
