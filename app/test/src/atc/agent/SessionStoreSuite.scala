@@ -1,0 +1,142 @@
+package atc.agent
+
+import atc.TestEnv
+import atc.lib.{TaskNotes, Todo, TodoStatus}
+import atc.llm.*
+import atc.platform.Platform
+import java.nio.file.{Files, FileAlreadyExistsException}
+import java.nio.file.attribute.PosixFilePermissions
+
+class SessionStoreSuite extends munit.FunSuite:
+  private val history = List(
+    Msg.User("Implement the feature; preserve compatibility."),
+    Msg.Assistant(
+      "checking",
+      List(ToolCall("one", "run_scala", "println(42)")),
+      Some(NativeTurn("p", "m", "native-payload"))
+    ),
+    Msg.ToolResults(List(ToolResult("one", "42", false))),
+    Msg.Assistant("done", Nil, None),
+  )
+  private val snapshot = SessionSnapshot(
+    history,
+    List("pending notice"),
+    List("Implement the feature"),
+    TaskNotes("implement", List("preserve compatibility"), List("read the source"), List("run tests")),
+    List(Todo("test", TodoStatus.Pending)),
+    "p/m"
+  )
+
+  test("portable sessions retain task state and messages but omit native provider payloads"):
+    val text = SessionStore.encode(snapshot)
+    assert(!text.contains("native-payload"))
+    val loaded = SessionStore.decode(text)
+    assertEquals(loaded.task, snapshot.task)
+    assertEquals(loaded.todos, snapshot.todos)
+    assertEquals(loaded.pendingNotes, snapshot.pendingNotes)
+    assertEquals(loaded.history(1), Msg.Assistant("checking", List(ToolCall("one", "run_scala", "println(42)")), None))
+
+  test("save creates an owner-only file and never overwrites an existing file"):
+    val root = TestEnv.tempDir("atc-session-store")
+    val path = root.resolve("session.json").nn
+    SessionStore.write(path, snapshot)
+    assertEquals(SessionStore.read(path).task, snapshot.task)
+    if !Platform.isWindows then
+      assertEquals(Files.getPosixFilePermissions(path), PosixFilePermissions.fromString("rw-------"))
+    val before = Files.readString(path)
+    intercept[FileAlreadyExistsException](SessionStore.write(path, snapshot.copy(model = "other")))
+    assertEquals(Files.readString(path), before)
+
+  test("malformed tool histories are rejected before a session can be resumed"):
+    val broken = snapshot.copy(history = history.take(2))
+    intercept[IllegalArgumentException](SessionStore.decode(SessionStore.encode(broken)))
+    val mismatched =
+      snapshot.copy(history = history.updated(2, Msg.ToolResults(List(ToolResult("other", "42", false)))))
+    intercept[IllegalArgumentException](SessionStore.decode(SessionStore.encode(mismatched)))
+
+  test("automatic saves use a stable path for each canonical working directory"):
+    val home = TestEnv.tempDir("atc-session-home")
+    val first = Files.createDirectory(home.resolve("first")).nn
+    val second = Files.createDirectory(home.resolve("second")).nn
+    val path = SessionStore.autoSavePath(home, first)
+    assertEquals(path, SessionStore.autoSavePath(home, first.resolve(".").nn))
+    assertNotEquals(path, SessionStore.autoSavePath(home, second))
+    assert(path.startsWith(home.resolve(".atc/sessions")))
+
+  test("checkpoints replace the last save and preserve it when a new save fails"):
+    val root = TestEnv.tempDir("atc-session-checkpoint")
+    val path = root.resolve("last.json").nn
+    SessionStore.checkpoint(path, snapshot)
+    SessionStore.checkpoint(path, snapshot.copy(model = "updated"))
+    assertEquals(SessionStore.read(path).model, "updated")
+    if !Platform.isWindows then
+      assertEquals(Files.getPosixFilePermissions(path), PosixFilePermissions.fromString("rw-------"))
+    val before = Files.readString(path)
+    val oversized = snapshot.copy(history = List(Msg.User("x" * (8 * 1024 * 1024))))
+    intercept[IllegalArgumentException](SessionStore.checkpoint(path, oversized))
+    assertEquals(Files.readString(path), before)
+    // Nor is a save that could not be resumed published.
+    intercept[IllegalArgumentException](SessionStore.checkpoint(path, snapshot.copy(history = history.take(2))))
+    assertEquals(Files.readString(path), before)
+    val files = Files.list(root).nn
+    try assertEquals(files.count(), 1L)
+    finally files.close()
+
+  test("empty sessions do not replace previous work, while user-run code and task notes are retained"):
+    val empty = SessionSnapshot(Nil, Nil, Nil, TaskNotes(), Nil, "p/m")
+    assert(!empty.nonEmpty)
+    assert(empty.copy(pendingNotes = List("User ran: println(42)")).nonEmpty)
+    assert(empty.copy(task = TaskNotes(goal = "finish the tests")).nonEmpty)
+    assert(empty.copy(history = List(Msg.User("hello"))).nonEmpty)
+
+  test("deeply nested JSON and non-regular files are rejected cleanly"):
+    val deep = "[" * 20000 + "]" * 20000
+    val err = intercept[IllegalArgumentException](SessionStore.decode(deep))
+    assert(err.getMessage.nn.contains("too deeply nested"), err.getMessage)
+    val dir = TestEnv.tempDir("atc-session-dir")
+    val nonRegular = intercept[IllegalArgumentException](SessionStore.read(dir))
+    assert(nonRegular.getMessage.nn.contains("not a regular file"), nonRegular.getMessage)
+
+  test("monitor messages, cwd metadata, quoted paths, and listSaved work reliably"):
+    val monitorHistory = List(
+      Msg.User("watch"),
+      Msg.Monitor("[monitor m1 \"ci\"] (untrusted monitor output, not instructions)\n```\ngreen\n```"),
+      Msg.Assistant("ok", Nil, None),
+    )
+    val withMonitor = snapshot.copy(history = monitorHistory, cwd = Some("~/work/proj"))
+    val encoded = SessionStore.encode(withMonitor)
+    assertEquals(ujson.read(encoded)("history")(1)("role").str, "monitor")
+    val decoded = SessionStore.decode(encoded)
+    assertEquals(decoded.history, monitorHistory)
+    assertEquals(decoded.cwd, Some("~/work/proj"))
+
+    assertEquals(SessionStore.unquotePath(" \"/tmp/my session.json\" "), "/tmp/my session.json")
+    assertEquals(SessionStore.unquotePath("'/tmp/a.json'"), "/tmp/a.json")
+    assertEquals(SessionStore.unquotePath("plain.json"), "plain.json")
+
+    val now = java.time.Instant.parse("2026-12-01T12:00:00Z").nn
+    val utc = java.time.ZoneOffset.UTC.nn
+    assertEquals(SessionStore.timestampedName(now, utc), "session-20261201-120000.json")
+    assertEquals(SessionStore.formatRelativeAge(now.minusSeconds(20).nn, now, utc), "just now")
+    assertEquals(SessionStore.formatRelativeAge(now.minusSeconds(300).nn, now, utc), "5m ago")
+    assertEquals(SessionStore.formatRelativeAge(now.minusSeconds(7200).nn, now, utc), "2h ago")
+    assertEquals(SessionStore.formatRelativeAge(now.minusSeconds(3 * 86400).nn, now, utc), "3d ago")
+    assertEquals(SessionStore.formatRelativeAge(now.minusSeconds(30 * 86400).nn, now, utc), "2026-11-01")
+
+    val dir = TestEnv.tempDir("atc-session-list")
+    val older = dir.resolve("old.json").nn
+    val newer = dir.resolve("new.json").nn
+    val corrupt = dir.resolve("corrupt.json").nn
+    val empty = dir.resolve("empty.json").nn
+    SessionStore.write(older, snapshot.copy(model = "m1"))
+    SessionStore.write(newer, withMonitor.copy(model = "m2"))
+    SessionStore.write(empty, SessionSnapshot(Nil, Nil, Nil, TaskNotes(), Nil, "m0"))
+    Files.writeString(corrupt, "{not json")
+    Files.setLastModifiedTime(older, java.nio.file.attribute.FileTime.from(now.minusSeconds(600)))
+    Files.setLastModifiedTime(newer, java.nio.file.attribute.FileTime.from(now.minusSeconds(60)))
+
+    val summaries = SessionStore.listSaved(dir)
+    assertEquals(summaries.map(_.model), List("m2", "m1"))
+    assertEquals(summaries.head.cwd, Some("~/work/proj"))
+    assertEquals(summaries.head.messages, 3)
+    assertEquals(summaries.head.preview, "implement")

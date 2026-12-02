@@ -16,8 +16,8 @@ compiler upgrades must pass the capability and sandbox suites.
 ```bash
 ./mill app.compile
 ./mill app.test
-./mill app.test.testOnly atc.ReplSessionSuite
-./mill app.test.testOnly atc.ReplSessionSuite -- '*timeout*'
+./mill app.test.testOnly atc.sandbox.ReplSessionSuite
+./mill app.test.testOnly atc.sandbox.ReplSessionSuite -- '*timeout*'
 ./mill __.checkFormat
 ./mill __.reformat
 ./mill dist
@@ -1854,46 +1854,47 @@ prompt and `/run` blocks add to it; answers and secrets typed into pop-ups stay 
 
 ## Testing and conventions
 
-Tests use munit under `app/test/src/atc`. Extend the suite responsible for the behavior:
+Tests use munit under `app/test/src/atc`, organized into subpackages mirroring `app/src/atc`.
+Extend the suite responsible for the behavior:
 
-- `CapabilitySuite`, `ModeSuite`, `SandboxSuite`, `ReplSessionSuite`, `CodeValidatorSuite`:
-  compiler boundaries, capability requirements, the class loader, REPL state and
-  interruption, and the code validator.
-- `ReplInterruptionSuite`: recovery after an interrupted evaluation.
-- `PolicySuite`, `PermissionSuite`, `HostSuite`, `ClassifiedSuite`, `GitIgnoreSuite`, `MonitorSuite`:
-  permission rules and host effects, including classified values, local HTTP requests, ignored paths
-  and background monitors.
-- `HostEditingSuite`: literal replacements, bounded reads and searches, file previews and
-  classified exclusions.
-- `ProcessesSuite`, `PlatformProcessSuite`, `TextFilesSuite`, `OwnerOnlyFilesSuite`: process
-  output, platform behavior and owner-only file writes.
-- `ConfigSuite`, `LayerSuite`, `ProviderEditsSuite`, `commands.ConfigCommandsSuite`: configuration
-  files, layers and project trust, key bindings, and the edits `/providers` and `/config` make.
-- `ModelSuite`, `ModelRequestSuite`, `ProviderRequestSuite`, `ProviderCancellationSuite`,
+- `sandbox/`: `CapabilitySuite`, `ModeSuite`, `SandboxSuite`, `ReplSessionSuite`,
+  `ReplInterruptionSuite`, `CodeValidatorSuite`: compiler boundaries, capability requirements,
+  the class loader, REPL state and interruption recovery, and the code validator.
+- `perms/`: `PolicySuite`, `PermissionSuite`, `GitIgnoreSuite`: permission rules, exec and
+  network enforcement, and ignored paths.
+- `host/`: `HostSuite`, `HostEditingSuite`, `ClassifiedSuite`, `MonitorSuite`, `ProcessesSuite`:
+  host effects, literal replacements, bounded reads and searches, classified values, background
+  monitors, and process output.
+- `platform/`: `PlatformProcessSuite`, `OwnerOnlyFilesSuite`: platform-specific process behavior
+  and owner-only file writes.
+- `config/`: `ConfigSuite`, `LayerSuite`, `ProviderEditsSuite`, `ProjectConventionsSuite`:
+  configuration files, layers and project trust, key bindings, `/providers` edits, and
+  auto-loaded conventions.
+- `llm/`: `ModelSuite`, `ModelRequestSuite`, `ProviderRequestSuite`, `ProviderCancellationSuite`,
   `ChatGPTSuite`, `ClaudeCodeSuite`, `AntigravitySuite`, `LlmJsonSuite`: the model catalog,
-  provider requests and cancellation, and each provider's adapter.
-- `AgentCoreLoopSuite`, `AgentLoopSuite`, `AgentSuite`, `CompletionPolicySuite`,
-  `ContextManagerSuite`, `AgentMessagesSuite`: loop decisions, transcript repair, context
-  fitting and compaction, with the real REPL where Scala runs and end to end with the echo model.
-- `ToolOutputSuite`, `PromptsSuite`, `InputPredictorSuite`, `SessionStoreSuite`: tool results, the
-  system prompt, input prediction and saved conversations.
-- The suites in `ui` test the terminal, each the class it is named after: `TuiSuite`,
-  `BannerSuite`, `ScreenSuite`, `StatusLineSuite`, `TmuxWindowSuite`, `PromptReaderSuite`, `KeyReaderSuite`,
-  `DialogsSuite`, `ListMenuSuite`, `ToolBlockSuite`, `ToolHistorySuite`, `RenderSuite`,
-  `TextLayoutSuite`, `PastedTextSuite`, `AlertsSuite` and `NotifierSuite`.
-- `MainSuite`, `FirstRunSuite`, `JsonReporterSuite`, `ProjectConventionsSuite`,
-  `commands.SlashCommandSuite`, `skills.SkillsSuite`, `ApiReferenceSuite`, `JsonSuite`,
-  `DebugSuite`: command-line parsing, first-run setup, `--output json` JSONL reporting,
-  auto-loaded conventions, slash commands, skills, the bundled API reference, the
-  agent-facing JSON type and error reporting.
+  provider requests and cancellation, SDK JSON conversion, and each provider's adapter.
+- `agent/`: `AgentCoreLoopSuite`, `AgentLoopSuite`, `AgentSuite`, `CompletionPolicySuite`,
+  `ContextManagerSuite`, `AgentMessagesSuite`, `ToolOutputSuite`, `PromptsSuite`,
+  `InputPredictorSuite`, `SessionStoreSuite`: loop decisions, transcript repair, context fitting
+  and compaction, tool results, the system prompt, input prediction, and saved conversations.
+- `commands/` and `skills/`: `SlashCommandSuite`, `ConfigCommandsSuite`, `SkillsSuite`: slash
+  commands, `/config` settings, and skills.
+- `ui/`: one suite per terminal component (`TuiSuite`, `BannerSuite`, `ScreenSuite`,
+  `StatusLineSuite`, `TmuxWindowSuite`, `PromptReaderSuite`, `KeyReaderSuite`, `DialogsSuite`,
+  `ListMenuSuite`, `ToolBlockSuite`, `ToolHistorySuite`, `RenderSuite`, `TextLayoutSuite`,
+  `PastedTextSuite`, `AlertsSuite`, `NotifierSuite`).
+- Top-level `atc`: `MainSuite`, `FirstRunSuite`, `JsonReporterSuite`, `ApiReferenceSuite`,
+  `JsonSuite`, `TextFilesSuite`, `DebugSuite`: command-line parsing, first-run setup,
+  `--output json` JSONL reporting, the bundled API reference, the agent-facing JSON type,
+  text-file decoding, and error reporting.
 
 `TestEnv` supplies a temporary root with a scripted permission prompter (`ScriptedPrompter`),
 recording host ports and the host's capabilities as givens; `TestEnv.tempDir` creates the
-temporary directories that the test JVM deletes when it exits. `AgentFixtures.scala` holds
-`ScriptedModel`, `RecordingUI` and `completion`, `LocalServer` stands in for a provider over
+temporary directories that the test JVM deletes when it exits. `agent.AgentFixtures` holds
+`ScriptedModel`, `RecordingUI` and `completion`, `llm.LocalServer` stands in for a provider over
 local HTTP, and `ui.TestTerminal` builds the terminals of the ui suites. `ReplAssertions` checks
 snippets. Prefer `ProcessFixture` over host shell commands for portable process tests; reserve
-native commands for `PlatformProcessSuite`.
+native commands for `platform.PlatformProcessSuite`.
 `tests/atc_test.sh` uses temporary files and stubbed downloads/Java to test the Unix wrapper
 and checkout environment loading; `tests/atc_test.ps1` does the same for the Windows wrapper
 without touching the registry.
