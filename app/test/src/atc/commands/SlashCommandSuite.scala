@@ -43,6 +43,8 @@ class SlashCommandSuite extends munit.FunSuite:
   test("a command's arguments complete under its aliases and in any case"):
     def complete(words: String*) = Commands.complete(words.toList, List("a", "p/b"), List("low", "high"))
     assertEquals(complete("/mo"), names)
+    assert(complete("/ex").contains("/exit"))
+    assert(complete("/ap").contains("/api"))
     assertEquals(complete("/classified", ""), List("none", "a", "p/b"))
     assertEquals(complete("/MODEL", "p"), List("a", "p/b"))
     assertEquals(complete("/effort", ""), List("low", "high"))

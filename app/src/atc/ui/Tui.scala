@@ -68,8 +68,8 @@ final class Tui private (
   def completions_=(value: List[String] => List[String]): Unit = prompt.completions = value
 
   /** The commands listed under a prompt holding a partial command (see [[PromptReader.commandList]]). */
-  def commandList: List[(String, String)] = prompt.commandList
-  def commandList_=(value: List[(String, String)]): Unit = prompt.commandList = value
+  def commandList: List[Tui.CommandEntry] = prompt.commandList
+  def commandList_=(value: List[Tui.CommandEntry]): Unit = prompt.commandList = value
 
   // ── state ─────────────────────────────────────────────────────────
 
@@ -878,6 +878,9 @@ object Tui:
         case _: DiffSpan.Removed => style(text, Red)
         case _: DiffSpan.Plain => text
     "    " + line.mkString
+
+  /** One command offered by the `/` prompt popup: its `usage`, `help` text, and optional `aliases`. */
+  final case class CommandEntry(usage: String, help: String, aliases: List[String] = Nil)
 
   /** What a turn cost, for the summary line `endTurn` prints. */
   final case class TurnStats(

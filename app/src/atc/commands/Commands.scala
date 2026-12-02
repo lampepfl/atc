@@ -5,6 +5,7 @@ import atc.agent.Prompts
 import atc.commands.SlashCommand as Cmd
 import atc.perms.Mode
 import atc.skills.Skill
+import atc.ui.Tui
 
 import java.util.Locale
 import scala.util.control.NonFatal
@@ -24,9 +25,10 @@ final class Commands(app: App):
 
   private def skills: List[Skill] = app.loadSkills()
 
-  /** Combined usage/description rows for the interactive `/` prompt popup. */
-  def commandTable: List[(String, String)] =
-    SlashCommand.table ++ skills.map(s => s.usage -> s.helpDescription)
+  /** Combined command and skill entries (including aliases) for the interactive `/` prompt popup. */
+  def commandTable: List[Tui.CommandEntry] =
+    SlashCommand.values.toList.map(c => Tui.CommandEntry(c.usage, c.help, c.aliases.toList)) ++
+      skills.map(s => Tui.CommandEntry(s.usage, s.helpDescription))
 
   /** Completion candidates for the words typed so far: command names, then a command's choices. */
   def complete(words: List[String]): List[String] =
@@ -137,7 +139,15 @@ object Commands:
     monitorIds: => List[String] = Nil,
     outputIds: => List[String] = Nil,
   ): List[String] = words match
-    case _ :: Nil => SlashCommand.names ++ skillNames
+    case typed :: Nil =>
+      val lower = typed.toLowerCase(Locale.ROOT)
+      val matchingAliases =
+        if !lower.startsWith("/") then Nil
+        else
+          SlashCommand.values.toList.flatMap: cmd =>
+            if cmd.name.startsWith(lower) then Nil
+            else cmd.aliases.filter(_.startsWith(lower)).toList
+      SlashCommand.names ++ matchingAliases ++ skillNames
     case typed :: args =>
       SlashCommand.parse(typed).toOption.fold(Nil): (command, _) =>
         (command, args) match

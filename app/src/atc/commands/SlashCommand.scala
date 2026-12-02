@@ -56,7 +56,8 @@ object SlashCommand:
     case SandboxPerms extends Section("Sandbox & permissions")
     case ToolsBackground extends Section("Tools & background")
 
-  /** The names, in `/help` order, for Tab completion (aliases are accepted but not offered). */
+  /** Primary command names in `/help` order; aliases are offered when the typed prefix
+    * matches an alias rather than the primary name. */
   val names: List[String] = values.toList.map(_.name)
 
   /** All built-in command spellings (names and aliases, lowercase), so skills never shadow them. */
