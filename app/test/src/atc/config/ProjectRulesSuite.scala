@@ -2,6 +2,7 @@ package atc.config
 
 import atc.TestEnv
 import atc.perms.*
+import atc.platform.Platform
 
 import java.nio.file.{Files, Path}
 
@@ -85,17 +86,23 @@ class ProjectRulesSuite extends munit.FunSuite:
     val atcDir = project.resolve(".atc").nn
     val atcFile = project.resolve(".atc/config.json").nn
     val globby = project.resolve("a[1]").nn
-    val trailingSpace = project.resolve("dir ").nn
-    val controlChar = project.resolve("bad\tname").nn
+    val braces = project.resolve("a{1,2}").nn
+    // Windows refuses trailing spaces and control characters in `Path` itself before `ProjectRules` sees them.
+    val unixOnly =
+      if Platform.isWindows then Nil
+      else
+        List(
+          FileRequest(project.resolve("dir ").nn, Access.Read, readPerm, "trailing space"),
+          FileRequest(project.resolve("bad\tname").nn, Access.Read, readPerm, "control"),
+        )
     val ineligible = List(
       FileRequest(outside, Access.Read, readPerm, "outside"),
       FileRequest(git, Access.Write, readPerm, "capped", ceiling = Access.Read),
       FileRequest(atcDir, Access.Write, readPerm, "atc dir"),
       FileRequest(atcFile, Access.Read, readPerm, "atc file"),
       FileRequest(globby, Access.Read, readPerm, "glob"),
-      FileRequest(trailingSpace, Access.Read, readPerm, "trailing space"),
-      FileRequest(controlChar, Access.Read, readPerm, "control"),
-    )
+      FileRequest(braces, Access.Read, readPerm, "braces"),
+    ) ++ unixOnly
     ineligible.foreach: req =>
       assertEquals(ProjectRules.plan(project, req, global), None, req.reason)
       intercept[IllegalStateException](ProjectRules.save(project, req, global))
