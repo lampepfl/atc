@@ -567,10 +567,24 @@ asked for, and nothing when no prompt was needed, because what is held is not al
 by a grant of the same text: a file grant would also raise every stricter unlocked rule below
 its path, and `./run.sh` is held under `*.sh` but as a pattern would also allow arguments.
 `AllowOnce` applies to the child scope; `AllowSession` also records the grant on
-`ScopeId.Base`. Denial throws before a child scope is opened. The callback runs through
-`Host.inScope`, whose `finally` block terminates scoped processes and closes the scope. The
-compiler's lifetime checks and the host's scope IDs therefore enforce complementary parts of
-the same request contract.
+`ScopeId.Base`. `AllowAlways` does the same and persists the grant to the project config:
+`App.askAndPersist` offers it where `ProjectRules.plan` finds a writable target, and
+`ProjectRules.save` writes it after the user chooses it (downgrading to `AllowSession` if
+saving fails so the model is never told a failed write persisted). Commands and hosts join
+the config's lists; a file grant becomes a `./`-anchored rule, offered only inside the
+project root, outside `.atc`, for a path without glob, control, or trailing-whitespace
+characters, and when no configured rule caps the path below the request
+(`FileRequest.ceiling`), since the saved rule would grant nothing. The config is created in
+the working directory when no enclosing project config (distinct from `~/.atc`) exists;
+nothing is offered in the home directory or inside `~/.atc`, and symlinked or foreign-owned
+`.atc` paths are refused. `ObjectText.withAppended` appends entries while preserving
+hand-formatted list layout, and `ProjectRules.save` validates the edited config in memory
+before writing and rolls back on failure. A trusted project stays trusted with the exact
+validated addition; an untrusted project stays untrusted, so saved commands and hosts take
+effect in later sessions only after the user trusts the project. Denial throws before a
+child scope is opened. The callback runs through `Host.inScope`, whose `finally` block
+terminates scoped processes and closes the scope. The compiler's lifetime checks and the
+host's scope IDs therefore enforce complementary parts of the same request contract.
 
 Permission requests display numbered command or host rows, and a `note` row when a command
 pattern holds `*`, which allows any arguments and so, for an interpreter, any code, and
@@ -631,7 +645,7 @@ hexadecimal IPv4 forms and IPv6 zone identifiers). DNS resolution is never perfo
 `denyHosts` entry for an IP address does not cover hostnames resolving to that address.
 Deny rules are enforced at every use, even if a matching pattern was previously granted.
 Each permission decision is included in tool output so the model knows whether access was
-granted once, granted for the session, or denied.
+granted once, granted for the session, saved to the project config, or denied.
 
 ### Request blocks from the agent's side
 
@@ -641,14 +655,14 @@ command execution, which needs `FileSystem^`, still compiles only in local and f
 `requestExec` widens only `Exec^`; a command that also needs a file permission that is not
 configured needs a nested `requestFiles` block. The result of a request tells the agent
 what the user decided, so "once" needs another request next time while "for the session"
-does not. In the pop-up, **Tell the agent what to change** sends the typed text back
-instead of a grant: the original request receives nothing and the remaining tool calls of
-that batch are skipped. Empty or cancelled feedback returns to the menu. Without a
-menu-capable terminal the prompt accepts exact `y`/`yes` and `s`/`session` approvals and
-`n`/`no` denials, and any other non-empty answer is `Decision.Revise`, so "yes, except the
-deployment command" is feedback, not approval; EOF and an empty answer deny. A `-p` run never
-prompts: a request fails unless `--approve-all` approves it for the session
-(`App.permissionPrompter`).
+and "always in this project" do not. In the pop-up, **Tell the agent what to change** sends
+the typed text back instead of a grant: the original request receives nothing and the
+remaining tool calls of that batch are skipped. Empty or cancelled feedback returns to the
+menu. Without a menu-capable terminal the prompt accepts exact `y`/`yes`, `s`/`session`,
+`a`/`always` (only when saving is offered), and `n`/`no` denials, and any other non-empty
+answer is `Decision.Revise`, so "yes, except the deployment command" is feedback, not
+approval; EOF and an empty answer deny. A `-p` run never prompts: a request fails unless
+`--approve-all` approves it for the session (`App.permissionPrompter`).
 
 ## Host operations
 

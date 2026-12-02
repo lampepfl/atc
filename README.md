@@ -90,8 +90,9 @@ You approve or deny the request in an interactive dialog:
     note:      * matches any arguments; for an interpreter, any code
     ❯ 1. Allow once
       2. Allow for this session
-      3. Deny this request
-      4. Tell the agent what to change
+      3. Always allow in this project (save to .atc/config.json)
+      4. Deny this request
+      5. Tell the agent what to change
 ```
 
 ## Setup
@@ -362,13 +363,14 @@ requestExec(Set("npm *"), "install deps") { exec("npm", List("install")) }
 requestNetwork(Set("api.github.com"), "check PRs") { httpGet("https://api.github.com/...") }
 ```
 
-The interactive dialog offers **Allow once**, **Allow for this session**, **Deny this
-request**, and **Tell the agent what to change**. Choosing the fourth option returns your
-instructions instead of granting access (for example, "request only the first four
-commands; skip deployment"), prompting the agent to revise its plan. Granted capabilities
-cannot escape their block, and the host closes the scope on block exit. `locked` rules
-cannot be widened, and `denyCommands` or `denyHosts` matches are rejected immediately
-without prompting.
+The interactive dialog offers **Allow once**, **Allow for this session**, **Always allow
+in this project** (when the grant can be saved to the project's `.atc/config.json`),
+**Deny this request**, and **Tell the agent what to change**. Choosing the last option
+returns your instructions instead of granting access (for example, "request only the first
+four commands; skip deployment"), prompting the agent to revise its plan. Granted
+capabilities cannot escape their block, and the host closes the scope on block exit.
+`locked` rules cannot be widened, and `denyCommands` or `denyHosts` matches are rejected
+immediately without prompting.
 
 ## Configuration
 

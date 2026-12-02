@@ -97,6 +97,51 @@ class DialogsSuite extends munit.FunSuite:
       assertEquals(Menus.permissionReply(answer), Decision.Deny)
     for answer <- List("yes, except the fifth command", "skip deployment", "session only for tests", "只运行测试") do
       assertEquals(Menus.permissionReply(Some(answer)), Decision.Revise(answer))
+    // `always` saves the grant only where the prompt offered it.
+    assertEquals(Menus.permissionReply(Some("a"), canSave = true), Decision.AllowAlways)
+    assertEquals(Menus.permissionReply(Some(" Always "), canSave = true), Decision.AllowAlways)
+    assertEquals(Menus.permissionReply(Some("always")), Decision.Revise("always"))
+    assertEquals(Menus.permissionReply(Some("a")), Decision.Revise("a"))
+
+  test("permission dialogs offer saving to the project config when eligible and sanitize target paths"):
+    // Option 3 selects AllowAlways when saveTarget is present; option 4 selects Deny.
+    val (saveDialog, saveOut) = dialogsReading(paced(500L -> "3"), width = 100, plain = false)
+    assertEquals(
+      saveDialog.permission(ExecRequest(List("npm test"), "run tests"), saveTarget = Some(".atc/config.json")),
+      Decision.AllowAlways,
+    )
+    assert(written(saveOut).contains("Always allow in this project (save to .atc/config.json)"), written(saveOut))
+
+    val (denyDialog, _) = dialogsReading(paced(500L -> "4"), width = 100, plain = false)
+    assertEquals(
+      denyDialog.permission(ExecRequest(List("npm test"), "run tests"), saveTarget = Some(".atc/config.json")),
+      Decision.Deny,
+    )
+
+    // Control characters in saveTarget are escaped visibly.
+    val (escapedDialog, escapedOut) = dialogsReading(paced(500L -> "3"), width = 100, plain = false)
+    assertEquals(
+      escapedDialog.permission(
+        ExecRequest(List("npm test"), "run tests"),
+        saveTarget = Some("bad\u001b[31m\n/.atc/config.json")
+      ),
+      Decision.AllowAlways,
+    )
+    assert(written(escapedOut).contains("bad\\u001b[31m\\n/.atc/config.json"), written(escapedOut))
+
+    // A tall prompt with saveTarget still opens on Deny.
+    val many = ExecRequest((1 to 40).map(i => s"tool$i --flag").toList, "run the build")
+    val (tallDialog, _) = dialogsReading(paced(500L -> "\r"), width = 80, plain = false)
+    assertEquals(tallDialog.permission(many, saveTarget = Some(".atc/config.json")), Decision.Deny)
+
+    // Plain terminal accepts `a` when saveTarget is present and echoes confirmation.
+    val (plainDialog, plainOut) = dialogs("a\r", plain = true)
+    assertEquals(
+      plainDialog.permission(ExecRequest(List("npm test"), "run tests"), saveTarget = Some(".atc/config.json")),
+      Decision.AllowAlways,
+    )
+    assert(written(plainOut).contains("[a]lways (save to .atc/config.json)"), written(plainOut))
+    assert(written(plainOut).contains("allowed, and saved to the project config"), written(plainOut))
 
   test("permission dialogs support number shortcuts and highlight field labels and wildcard notes"):
     val (d, out) = dialogsReading(paced(500L -> "3"), width = 80, plain = false)
@@ -111,7 +156,7 @@ class DialogsSuite extends munit.FunSuite:
       assertEquals(Menus.skillReply(Some(answer)), Decision.AllowOnce)
     for answer <- List(None, Some(""), Some("  "), Some("n"), Some("NO")) do
       assertEquals(Menus.skillReply(answer), Decision.Deny)
-    for answer <- List("s", "session", "add a rollback step") do
+    for answer <- List("s", "session", "a", "always", "add a rollback step") do
       assertEquals(Menus.skillReply(Some(answer)), Decision.Revise(answer))
 
   test("skill approval dialog renders colored diffs, omits AllowSession, and supports Approve/Deny/Revise"):

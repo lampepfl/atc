@@ -159,6 +159,10 @@ final class Policy(
         computed
       case found => found
 
+  /** The lowest access any configured rule matching `p` allows: no rule saved for `p` can
+    * grant more. `p` must be canonical. */
+  def ceiling(p: Path): Access = matchingRules(p).flatMap(_.access).minOption.getOrElse(Access.Write)
+
   /** Permission from the configuration only. `p` must be canonical. */
   def configPerm(p: Path): Perm =
     val matching = matchingRules(p)
@@ -200,7 +204,7 @@ final class Policy(
       if current.locked then
         throw SecurityException(s"Access denied: '$shown' is locked to ${current.access.label} by the configuration")
       val alsoChanges = widenedSubpaths(parentId, p, access)
-      decide(FileRequest(p, access, current, reason, alsoChanges), s"${access.label} on '$shown'") {
+      decide(FileRequest(p, access, current, reason, alsoChanges, ceiling(p)), s"${access.label} on '$shown'") {
         base.synchronized:
           if !base.fileGrants.contains(p -> access) then base.fileGrants ::= (p -> access)
       }
@@ -404,7 +408,7 @@ final class Policy(
       case Decision.Revise(_) =>
         throw SecurityException(s"Permission request not approved: $what. The user supplied instructions to revise it.")
       case Decision.AllowOnce => ()
-      case Decision.AllowSession => remember
+      case Decision.AllowSession | Decision.AllowAlways => remember
 
   /** Record a user approval/denial/revision decision made by a host-mediated prompt
     * (such as skill creation) so the model receives the same fenced decision summary

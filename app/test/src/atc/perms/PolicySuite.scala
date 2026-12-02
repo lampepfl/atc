@@ -117,6 +117,19 @@ class PolicySuite extends munit.FunSuite:
     assertEquals(p.effective(ScopeId.Base, f).access, Access.Write)
     assertEquals(prompter.requests.size, 3)
 
+  test("always allowing grants for the session, and a file request carries the configured ceiling"):
+    val prompter = ScriptedPrompter(List(Decision.AllowAlways))
+    val p = Policy(
+      rules((".", Some(Access.Write), None, false), (".git", Some(Access.Read), None, false)),
+      Nil,
+      Nil,
+      prompter,
+    )
+    val hook = root.resolve(".git/hooks/pre-commit")
+    p.closeScope(p.requestFile(ScopeId.Base, hook, Access.Write, "hook"))
+    assertEquals(p.effective(ScopeId.Base, hook).access, Access.Write, "a standing grant, like the session's")
+    assertEquals(prompter.requests.toList.collect { case f: FileRequest => f.ceiling }, List(Access.Read))
+
   test("a request that needs no prompt does not raise stricter rules below its path"):
     val prompter = ScriptedPrompter()
     val p = Policy(

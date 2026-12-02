@@ -40,12 +40,14 @@ class ToolOutputSuite extends munit.FunSuite:
       List(
         Decision.AllowOnce -> "commands gti status",
         Decision.AllowSession -> "read on '/tmp/project'",
+        Decision.AllowAlways -> "hosts api.github.com",
         Decision.Deny -> "write on '/tmp/project'",
       ),
     )
     assert(rendered.contains("[permissions:"), rendered)
     assert(rendered.contains("the user allowed commands gti status once (this call only"), rendered)
     assert(rendered.contains("the user allowed read on '/tmp/project' for the rest of this session"), rendered)
+    assert(rendered.contains("the user allowed hosts api.github.com and saved it to the project config"), rendered)
     assert(rendered.contains("the user denied write on '/tmp/project'"), rendered)
     assert(rendered.endsWith(")]"), rendered)
 

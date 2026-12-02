@@ -42,11 +42,15 @@ private[ui] final class Dialogs(screen: Screen, alerts: Alerts, status: StatusLi
     TextLayout.wrap(Ansi.sanitize(question), width - 5, Under.length).zipWithIndex.foreach: (line, index) =>
       write(Indent + styled((if index == 0 then "? " else "  ") + line, Cyan, Bold) + "\n")
 
-  /** A permission request: allow once, allow for the session, deny, or instructions for the
-    * agent. A cancelled menu denies, so Esc is shown as deny; empty or cancelled instructions
-    * return to the menu. A plain terminal reads a typed reply ([[Menus.permissionReply]]). */
-  def permission(req: PermissionRequest): Decision =
-    val choices = List(Menus.AllowOnce, Menus.AllowSession, Menus.DenyLabel, Menus.ReviseLabel)
+  /** A permission request: allow once, allow for the session, always allow in the project
+    * (when `saveTarget`, the project config it would be saved to, is given), deny, or
+    * instructions for the agent. A cancelled menu denies, so Esc is shown as deny; empty or
+    * cancelled instructions return to the menu. A plain terminal reads a typed reply
+    * ([[Menus.permissionReply]]). */
+  def permission(req: PermissionRequest, saveTarget: Option[String] = None): Decision =
+    val visibleTarget = saveTarget.map(PermissionRequest.visible)
+    val always = visibleTarget.map(Menus.allowAlways)
+    val choices = List(Menus.AllowOnce, Menus.AllowSession) ++ always ++ List(Menus.DenyLabel, Menus.ReviseLabel)
     val scrolled = screen.frame:
       // The request embeds model-chosen paths and command lines: sanitize.
       write(Indent + styled(s"${g.warn} Permission request: ${Ansi.sanitize(req.title)}", Yellow, Bold) + "\n")
@@ -66,6 +70,7 @@ private[ui] final class Dialogs(screen: Screen, alerts: Alerts, status: StatusLi
       menu(choices, escape = "deny", initial) match
         case Some(Menus.AllowOnce) => Some(Decision.AllowOnce)
         case Some(Menus.AllowSession) => Some(Decision.AllowSession)
+        case Some(label) if always.contains(label) => Some(Decision.AllowAlways)
         case Some(Menus.ReviseLabel) =>
           note("Describe what to change. The current request will not be approved.")
           freeText(Under + styled("instructions> ", Cyan)) match
@@ -76,8 +81,9 @@ private[ui] final class Dialogs(screen: Screen, alerts: Alerts, status: StatusLi
     val chosen =
       if !plain then choose(if scrolled then choices.indexOf(Menus.DenyLabel) else 0)
       else
-        val reply = freeText(styled("Allow? [y]es once / [s]ession / [n]o / type instructions: ", Yellow))
-        Some(Menus.permissionReply(reply))
+        val alwaysHint = visibleTarget.fold("")(target => s" / [a]lways (save to $target)")
+        val reply = freeText(styled(s"Allow? [y]es once / [s]ession$alwaysHint / [n]o / type instructions: ", Yellow))
+        Some(Menus.permissionReply(reply, canSave = saveTarget.isDefined))
     val decision = chosen.getOrElse(Decision.Deny)
     // The menu echoes the choice and the instructions stay where they were typed; confirm
     // only what the user did not see.
@@ -87,6 +93,7 @@ private[ui] final class Dialogs(screen: Screen, alerts: Alerts, status: StatusLi
         val label = decision match
           case Decision.AllowOnce => styled(s"${g.arrow} allowed once", Green)
           case Decision.AllowSession => styled(s"${g.arrow} allowed for this session", Green)
+          case Decision.AllowAlways => styled(s"${g.arrow} allowed, and saved to the project config", Green)
           case _ => styled(s"${g.arrow} denied", Red)
         screen.frame(write(Under + label + "\n"))
       case _ => ()
