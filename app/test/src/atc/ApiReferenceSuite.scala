@@ -1,70 +1,212 @@
 package atc
 
-/** The API reference the model reads: the compact form of the bundled `Interface.scala`
-  * and the documentation `help` prints. */
+import atc.perms.Mode
+
+/** Directive-driven, multi-file, mode-aware API reference (`ApiReference`). */
 class ApiReferenceSuite extends munit.FunSuite:
-  private val full = ApiReference.full
-  private val compact = ApiReference.compact
+  private val fullRef = ApiReference.full(Mode.Full)
+  private val compactRef = ApiReference.compact(Mode.Full)
 
-  test("the reference is bundled"):
-    assert(full.contains("trait Interface:"), full.take(200))
+  test("all bundled lib files parse and cover every public Interface method"):
+    assert(ApiReference.bundledSources.size >= 10, s"bundled files: ${ApiReference.bundledSources.map(_._1)}")
+    assert(!fullRef.contains(ApiReference.Unavailable))
 
-  test("the compact reference keeps every public method's signature"):
-    val signatures = full.linesIterator.map(_.trim)
-      .filter(l => l.startsWith("def ") || l.startsWith("update def "))
-      .map(l => l.indexOf(" = ") match { case -1 => l; case body => l.take(body) })
-      .toList
-    assert(signatures.size > 100, signatures.size)
-    val kept = compact.linesIterator.map(_.trim).toSet
-    assertEquals(signatures.filterNot(kept), Nil)
+    val documentedTopLevel =
+      for
+        sec <- ApiReference.bundledCatalog.sections
+        entry <- sec.entries
+      yield entry.name
 
-  test("the compact reference drops examples, bodies, annotations and imports, and is much smaller"):
-    for noise <- List("@assumeSafe", "import ", "this match", "private[atc] ()", "private def") do
-      assert(!compact.contains(noise), noise)
-    assertEquals(compact.split("\\{\\{\\{").length - 1, 3, "only the docs kept whole keep their examples")
-    assert(compact.length * 10 < full.length * 7, s"${compact.length} of ${full.length}")
-    assert(compact.contains("case class ProcessResult(exitCode: Int, stdout: String, stderr: String)\n"))
-    assert(compact.contains("def zip[B](that: Classified[B]): Classified[(T, B)]\n"))
+    val interfaceMethods = classOf[atc.lib.Interface].getMethods.toList
+      .filter(_.getDeclaringClass.getName.startsWith("atc.lib."))
+      .map(_.getName)
+      .distinct
+      .sorted
+    assert(interfaceMethods.size > 40, interfaceMethods.size)
+    assertEquals(interfaceMethods.filterNot(documentedTopLevel.toSet), Nil)
 
-  test("a doc comment keeps its first sentence, with a mark when more was cut"):
-    assert(compact.contains("/** Read a whole file. */"))
-    assert(compact.contains("/** Start a `Process` using `exec`'s grammar and checks. … */"))
-    assert(compact.contains("/** Minimal JSON. … */"), "a cut before a code example is marked")
+  test("compact reference collapses overloads with defaults, drops internal noise, and is much smaller"):
+    for noise <- List("@assumeSafe", "import ", "package ", "this match", "private[atc]", "trait Cap", "JsonCodec") do
+      assert(!compactRef.contains(noise), s"unexpected noise in compact: $noise")
+      assert(!fullRef.contains(noise), s"unexpected noise in full: $noise")
 
-  test("the docs marked to stay whole do, and neither form shows the marker"):
-    for kept <- List(
-        "A leading `NAME=value` is refused: use `ExecOptions(env = Map(...))`.", // exec
-        "The only supported destinations are `println`", // Classified
-        "they MUST be independent", // parallel
+    // Overloads are collapsed into single display signatures showing default parameters.
+    assertEquals(compactRef.linesIterator.count(_.trim.startsWith("def exec(")), 1, compactRef)
+    assert(
+      compactRef.contains(
+        "def exec(command: String, args: Seq[String] = Nil, options: ExecOptions = ExecOptions())(using Exec^, FileSystem^): ProcessResult"
+      ),
+      compactRef,
+    )
+    assertEquals(compactRef.linesIterator.count(_.trim.startsWith("def ask(")), 1, compactRef)
+    assert(compactRef.contains("def searchSkill(query: String = \"\"): List[Skill]"), compactRef)
+    assert(compactRef.contains("case class ProcessResult(exitCode: Int, stdout: String, stderr: String)\n"))
+    assert(compactRef.contains("  def zip[B](that: Classified[B]): Classified[(T, B)]\n"))
+
+    // Compact omits full-only code examples (`{{{`) and is substantially smaller than full.
+    assert(!compactRef.contains("{{{"), "compact mode should omit full-only code examples")
+    assert(fullRef.contains("{{{"), "full mode retains code examples")
+    assert(compactRef.length * 10 < fullRef.length * 7, s"${compactRef.length} of ${fullRef.length}")
+
+  test("short vs full descriptions mark entries that have fuller docs in help"):
+    // `read` has only @short -> no ellipsis cut marker.
+    assert(compactRef.contains("/** Read a whole file. */"), compactRef)
+    // `sed` and `spawn` have both @short and @full -> marked with `…` in compact, expanded in full.
+    assert(
+      compactRef.contains("/** Replace regex matches in place and return match count (throws if 0 matches). … */"),
+      compactRef,
+    )
+    assert(
+      compactRef.contains("/** Start an interactive `Process` using `exec`'s grammar and checks. … */"),
+      compactRef
+    )
+    assert(!fullRef.contains(" … */"), "full mode never truncates descriptions")
+
+  test("mode filtering hides unavailable sections, types, tools, and mutating FileEntry members"):
+    val ro = ApiReference.compact(Mode.ReadOnly)
+    val local = ApiReference.compact(Mode.Local)
+
+    // Read-only keeps read/search/classified/monitors/user/JSON tools and FileEntry read members.
+    for present <-
+        List("def read(", "def cat(", "def grepRecursive(", "class FileEntry", "def readClassified(", "enum Json:")
+    do
+      assert(ro.contains(present), s"missing in read-only: $present")
+
+    // Read-only omits write tools, FileEntry update methods, commands/processes, and network.
+    for hidden <- List(
+        "File writing and editing",
+        "Commands and processes",
+        "─── Network",
+        "def write(",
+        "def replaceExact(",
+        "def sed(",
+        "def createSkill(",
+        "update def write(",
+        "update def delete(",
+        "update def mkdir(",
+        "class Exec",
+        "class Process",
+        "def exec(",
+        "def spawn(",
+        "class Network",
+        "def httpGet(",
+        "def httpPost(",
       )
-    do assert(compact.contains(kept), kept)
-    assert(ApiReference.bundled.contains(ApiReference.KeepWhole), "the source marks them")
-    assert(!full.contains(ApiReference.KeepWhole) && !compact.contains(ApiReference.KeepWhole))
+    do assert(!ro.contains(hidden), s"unexpected in read-only: $hidden")
 
-  test("a sentence ends outside backticks and after a word that is not an abbreviation"):
-    assertEquals(ApiReference.firstSentence("Use `a.b`. Then more."), "Use `a.b`.")
-    assertEquals(ApiReference.firstSentence("A list, e.g. this one. More."), "A list, e.g. this one.")
-    assertEquals(ApiReference.firstSentence("No full stop"), "No full stop")
+    // Local mode includes writes and commands, while still omitting network.
+    for present <- List(
+        "def write(",
+        "def replaceExact(",
+        "update def write(",
+        "def exec(",
+        "abstract class Process extends caps.ExclusiveCapability:",
+      )
+    do assert(local.contains(present), s"missing in local: $present")
+    for hidden <- List("─── Network", "class Network", "case class HttpResponse", "def httpGet(", "def httpPost(") do
+      assert(!local.contains(hidden), s"unexpected in local: $hidden")
 
-  test("help gives a method's whole doc, its overloads together"):
-    val sed = ApiReference.help(full, "sed")
-    assert(sed.contains("It throws `IllegalArgumentException` when\n *  nothing matches"), sed)
-    assert(sed.contains("quoteReplacement(\"foo(a, b, c)\")"), "the example stays")
-    val exec = ApiReference.help(full, "exec")
-    assertEquals(exec.linesIterator.count(_.startsWith("def exec(")), 4)
-    assert(!exec.contains("\n\n"), "one block")
+  test("help returns full docs, coalesces multi-part types, and labels shared member names by mode"):
+    val sed = ApiReference.help(Mode.Full, "sed")
+    assert(sed.contains("It throws `IllegalArgumentException` when"), sed)
+    assert(sed.contains("quoteReplacement(\"foo(a, b, c)\")"), sed)
 
-  test("help labels a name that several types declare, and Type.member picks one"):
-    val read = ApiReference.help(full, "read")
-    for label <- List("// read", "// FileEntry.read", "// Process.read") do assert(read.contains(label), read)
+    // `read` in Full mode shows top-level `read`, `FileEntry.read`, and `Process.read`;
+    // in ReadOnly mode `Process.read` is excluded so only active-mode declarations appear.
+    val readFull = ApiReference.help(Mode.Full, "read")
+    for label <- List("// read", "// FileEntry.read", "// Process.read") do assert(readFull.contains(label), readFull)
+
+    val readRo = ApiReference.help(Mode.ReadOnly, "read")
+    assert(readRo.contains("// read") && readRo.contains("// FileEntry.read"), readRo)
+    assert(!readRo.contains("Process.read"), readRo)
+
     assertEquals(
-      ApiReference.help(full, "Process.read"),
+      ApiReference.help(Mode.Full, "Process.read"),
       "/** Stdout produced since the last read, consumed; \"\" when there is none. Never blocks. */\ndef read(): String",
     )
 
-  test("help gives a type with its members' docs, and suggests names for an unknown one"):
-    val process = ApiReference.help(full, "Process")
-    assert(process.contains("abstract class Process extends caps.ExclusiveCapability:"), process)
-    assert(process.contains("/** Wait up to `timeoutMs` for the process to exit"), process)
-    assertEquals(ApiReference.help(full, "grepp"), "No API name `grepp`; similar names: grep.")
-    assertEquals(ApiReference.help(full, "nothing"), "No API name `nothing`.")
+    // `Json` coalesces both `enum Json` and `object Json` with member docs.
+    val json = ApiReference.help(Mode.Full, "Json")
+    assert(json.contains("enum Json:") && json.contains("object Json:") && json.contains("def parse("), json)
+
+    // `FileEntry` in ReadOnly mode omits mutating `update def` members; Full mode includes them.
+    assert(!ApiReference.help(Mode.ReadOnly, "FileEntry").contains("update def write("))
+    assert(ApiReference.help(Mode.Full, "FileEntry").contains("update def write("))
+
+  test("help notes the required mode when querying an out-of-mode tool, and suggests similar names"):
+    val execInRo = ApiReference.help(Mode.ReadOnly, "exec")
+    assert(execInRo.startsWith("// Unavailable in read-only mode (requires local or full mode)."), execInRo)
+    assert(execInRo.contains("def exec("), execInRo)
+
+    val httpInLocal = ApiReference.help(Mode.Local, "httpGet")
+    assert(httpInLocal.startsWith("// Unavailable in local mode (requires full mode)."), httpInLocal)
+    assert(httpInLocal.contains("def httpGet("), httpInLocal)
+
+    val entryWriteInRo = ApiReference.help(Mode.ReadOnly, "FileEntry.write")
+    assert(entryWriteInRo.startsWith("// Unavailable in read-only mode (requires local or full mode)."), entryWriteInRo)
+
+    assertEquals(ApiReference.help(Mode.Full, "grepp"), "No API name `grepp`; similar names: grep.")
+    assertEquals(ApiReference.help(Mode.Full, "nothing"), "No API name `nothing`.")
+
+  test(
+    "parser relies solely on special comments, supports @order/@nocode/@views/@code/@show, and rejects bad directives"
+  ):
+    val fileB =
+      """// @order 20
+        |// @section Second
+        |// @modes full
+        |trait IgnoredScalaTrait:
+        |  def unannotatedHelper(x: Int): Int = x + 1
+        |
+        |  // @api customSig
+        |  // @short Short summary.
+        |  // @full Full details line 1.
+        |  //   Full details line 2.
+        |  // @code CUSTOM SIGNATURE(a = 1)
+        |  def realCodeIsIgnored(): Unit = ()
+        |
+        |  // @api proseOnly
+        |  // @views full, help
+        |  // @short Conceptual note without code.
+        |  // @nocode
+        |  val alsoIgnored = 42
+        |""".stripMargin
+
+    val fileA =
+      """// @order 10
+        |// @section First
+        |// @short Intro line.
+        |// @api Box
+        |// @code TYPE Box
+        |class UnparsedScalaSyntax
+        |
+        |// @api Box.item
+        |// @show
+        |  RAW MEMBER LINE
+        |// @end
+        |""".stripMargin
+
+    val catalog = ApiReference.parse(Seq("b.scala" -> fileB, "a.scala" -> fileA))
+
+    // File ordering puts `First` (@order 10) ahead of `Second` (@order 20), and ignores unannotated Scala defs.
+    val fullOut = catalog.render(Mode.Full, compact = false)
+    assert(fullOut.indexOf("First") < fullOut.indexOf("Second"), fullOut)
+    assert(!fullOut.contains("IgnoredScalaTrait") && !fullOut.contains("unannotatedHelper"), fullOut)
+    assert(!fullOut.contains("realCodeIsIgnored") && !fullOut.contains("alsoIgnored"), fullOut)
+    assert(fullOut.contains("TYPE Box:\n  RAW MEMBER LINE"), fullOut)
+    assert(fullOut.contains("CUSTOM SIGNATURE(a = 1)"), fullOut)
+    assert(fullOut.contains("/** Conceptual note without code. */"), fullOut)
+
+    // `@views full, help` hides `proseOnly` from compact, while `Second` (@modes full) vanishes in ReadOnly.
+    val compactOut = catalog.render(Mode.Full, compact = true)
+    assert(!compactOut.contains("Conceptual note without code."), compactOut)
+    assert(compactOut.contains("/** Short summary. … */"), compactOut)
+
+    val roOut = catalog.render(Mode.ReadOnly, compact = true)
+    assert(roOut.contains("TYPE Box:\n  RAW MEMBER LINE") && !roOut.contains("Second"), roOut)
+
+    // Validation catches unknown directives, missing code specs, and unclosed @show blocks.
+    intercept[IllegalArgumentException](ApiReference.parse(Seq("bad.scala" -> "// @api x\n// @bogus 1\n// @nocode\n")))
+    intercept[IllegalArgumentException](ApiReference.parse(Seq("bad.scala" -> "// @api x\n// @short hi\ndef x = 1\n")))
+    intercept[IllegalArgumentException](ApiReference.parse(Seq("bad.scala" -> "// @api x\n// @show\ndef x = 1\n")))
+    intercept[IllegalArgumentException](ApiReference.parse(Seq("bad.scala" -> "// @api Missing.member\n// @nocode\n")))

@@ -18,8 +18,9 @@ object Prompts:
   val toolParameters: String =
     """{"type":"object","properties":{"code":{"type":"string","description":"Scala 3 code to compile and run in the sandbox REPL."},"texts":{"type":"object","additionalProperties":{"type":"string"},"description":"Optional named strings the code reads with texts(\"name\"), exactly as sent with no Scala escaping, e.g. {\"app.py\": \"print('hi')\\n\"} and write(\"app.py\", texts(\"app.py\"))."}},"required":["code"],"additionalProperties":false}"""
 
-  /** Bundled agent-facing API source (`Interface.scala`). */
-  def interfaceSource: String = atc.ApiReference.full
+  /** Bundled agent-facing API reference for `mode` (full descriptions). */
+  def interfaceSource(mode: Mode): String = atc.ApiReference.full(mode)
+  def interfaceSource: String = interfaceSource(Mode.Full)
 
   /** Mode-specific capability summary: which givens are in scope and what operations compile. */
   def modeSection(mode: Mode): String = mode match
@@ -95,14 +96,14 @@ object Prompts:
     // `stripMargin` runs after interpolation. Prefixing each line of the API source
     // with `|` ensures lines in the source starting with `|` survive intact.
     val api =
-      (if compactReference then atc.ApiReference.compact else interfaceSource).stripTrailing.replace("\n", "\n|")
+      atc.ApiReference.render(policy.mode, compact = compactReference).stripTrailing.replace("\n", "\n|")
     val referenceNote =
       if compactReference then
-        "Most doc comments below are truncated to their first sentence (`…` marks a cut). Before first using a\n" +
-          "truncated helper whose grammar, limits, or failure modes matter, read its whole documentation with\n" +
+        "Shortened doc comments below end with `…`. Before first using a helper marked with `…` whose grammar,\n" +
+          "limits, or failure modes matter, read its whole documentation with\n" +
           "`help(\"name\")` (e.g. `println(help(\"name\"))`) rather than guessing; one snippet can inspect several names."
       else
-        "Every helper is documented below with its grammar and failure modes: read its doc comment before the\n" +
+        "Every helper for this mode is documented below with its grammar and failure modes: read its doc comment before the\n" +
           "first use rather than guessing."
     val configuredInstructions = extra.fold(""): text =>
       val bounded =

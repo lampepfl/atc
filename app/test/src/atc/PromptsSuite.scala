@@ -65,12 +65,14 @@ class PromptsSuite extends munit.FunSuite:
   test("the system prompt really bundles the API reference"):
     // `Prompts.interfaceSource` falls back to "(API reference unavailable)" when the
     // packaged resource is missing, so this checks that packaging succeeded.
-    val source = Prompts.interfaceSource
+    val source = Prompts.interfaceSource(atc.perms.Mode.Full)
     assert(source.contains("def httpPostClassified"), source.take(200))
-    assert(!source.contains("API reference unavailable"), "the Interface.scala resource was not bundled")
+    assert(!source.contains("API reference unavailable"), "the API resources were not bundled")
+    val env = TestEnv(prefix = "atc-prompt")
+    env.policy.mode = atc.perms.Mode.Full
     val prompt = Prompts.system(
       AgentEnvironment("/p", "test-os"),
-      TestEnv(prefix = "atc-prompt").policy,
+      env.policy,
       classifiedModelConfigured = false,
       safeMode = true,
       respectGitignore = true,
@@ -80,14 +82,33 @@ class PromptsSuite extends munit.FunSuite:
     assert(prompt.contains(s"```scala\n${source.stripTrailing}\n```"), "the API source must reach the prompt verbatim")
     assert(prompt.contains("read its doc comment before the\nfirst use"), prompt)
 
-  test("the prompt holds the compact reference by default, and the whole source when the config says full"):
-    val compact = agentPrompt()
-    assert(compact.contains(s"```scala\n${ApiReference.compact.stripTrailing}\n```"), "the compact reference is there")
+  test("the prompt holds the mode-filtered compact reference by default, and full when configured"):
+    val env = TestEnv(prefix = "atc-prompt")
+    env.policy.mode = atc.perms.Mode.Full
+    val compact = agentPrompt(env = env)
+    assert(
+      compact.contains(s"```scala\n${ApiReference.compact(atc.perms.Mode.Full).stripTrailing}\n```"),
+      "the compact reference is there",
+    )
     assert(compact.contains("read its whole documentation with\n`help(\"name\")`"), compact)
-    assert(!compact.contains(ApiReference.full.stripTrailing), "not the whole source")
-    val full = agentPrompt(Config(apiReference = "full"))
-    assert(full.contains(s"```scala\n${ApiReference.full.stripTrailing}\n```"), "the whole source is there")
+    assert(!compact.contains(ApiReference.full(atc.perms.Mode.Full).stripTrailing), "not the whole source")
+    val full = agentPrompt(Config(apiReference = "full"), env = env)
+    assert(
+      full.contains(s"```scala\n${ApiReference.full(atc.perms.Mode.Full).stripTrailing}\n```"),
+      "the whole source is there",
+    )
     assert(!full.contains("read its whole documentation"), full)
+
+    // Switching policy mode filters out unavailable APIs from the prompt.
+    env.policy.mode = atc.perms.Mode.ReadOnly
+    val roPrompt = agentPrompt(env = env)
+    assert(roPrompt.contains("def read(path: String)(using FileSystem): String"))
+    assert(!roPrompt.contains("def replaceExact(") && !roPrompt.contains("def httpGet("))
+
+    env.policy.mode = atc.perms.Mode.Local
+    val localPrompt = agentPrompt(env = env)
+    assert(localPrompt.contains("def replaceExact(") && localPrompt.contains("def exec("))
+    assert(!localPrompt.contains("def httpGet("))
 
   test("the system prompt says whether a classified model exists, never which one"):
     val without = agentPrompt()

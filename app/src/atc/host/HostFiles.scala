@@ -28,6 +28,14 @@ private[host] trait HostFiles:
   ): T =
     requestFiles(path, access, "")(op)
 
+  def requestFiles[T, C <: caps.CapSet](path: String, reason: String)(using
+    UserIO,
+    FileSystem
+  )(
+    op: FileSystem ?=> T
+  ): T =
+    requestFiles(path, Access.Read, reason)(op)
+
   def requestFiles[T, C <: caps.CapSet](path: String, access: Access, reason: String)(using
     user: UserIO,
     parent: FileSystem

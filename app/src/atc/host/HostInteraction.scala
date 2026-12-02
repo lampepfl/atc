@@ -76,7 +76,7 @@ private[host] trait HostInteraction:
       output.print(rendered, rendered)
 
   def println(value: Any)(using UserIO): Unit = emit(value, "\n")
-  def help(name: String): String = atc.ApiReference.help(atc.ApiReference.full, name)
+  def help(name: String): String = atc.ApiReference.help(policy.mode, name)
   def println()(using UserIO): Unit = output.print("\n", "\n")
   def print(value: Any)(using UserIO): Unit = emit(value)
   def printf(format: String, args: Any*)(using UserIO): Unit =

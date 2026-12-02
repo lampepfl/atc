@@ -291,20 +291,28 @@ constitute a formal verification of ATC, its dependencies or its runtime environ
 
 ## The capability design
 
-The build bundles `lib/src/atc/lib/Interface.scala` into the system prompt and `/interface`.
-Its comments are API documentation for the model: keep contracts and examples there;
-keep implementation rationale in this guide or beside host code. Add operations to the
-interface and host together, then verify their required capabilities.
+The build bundles all `lib/src/atc/lib/*.scala` files (listed in `/atc/api/sources.txt`)
+for the system prompt and `/interface`. `Interface` composes domain traits (`SkillsApi`,
+`FilesApi`, `ProcessesApi`, `NetworkApi`, `MonitorsApi`, `UserApi`, `ClassifiedApi`)
+defined across separate files alongside `Capabilities.scala` and `Json.scala`. Add
+operations to the appropriate domain trait and host together, document them with `// @api`
+directives (`ApiReferenceSuite` verifies every public `Interface` method is documented),
+and verify their required capabilities.
 
-`ApiReference` derives what the model reads from that source. The setting `apiReference`
-chooses the form: `compact` (the default) keeps every signature and cuts each doc comment to
-its first sentence, marking a cut with `…`, and drops code examples, method bodies,
-annotations and imports; `full` sends the source whole. A doc comment with a `@keepWhole`
-line stays whole in the compact form, for the few APIs where a guess causes a security slip or
-broken code (`Classified`, `exec`, `parallel`, `addMonitor`); neither form shows the marker. `help(name)`
-returns the whole documentation of a method with its overloads, of a type with its members, or
-of `Type.member`, and suggests names for an unknown one. On the current source the compact
-form is about two thirds of the full one.
+`ApiReference` builds what the model reads exclusively from `// @...` directive comments,
+never by scanning for Scala keywords:
+
+- `// @order <int>` orders files when assembling the reference (default `100`, ties broken by path).
+- `// @section <title>` starts a section and sets default `@modes` / `@views` for entries in it; empty sections are omitted automatically.
+- `// @api <Name>` or `// @api <Owner.member>` defines a top-level symbol or attaches a member to its enclosing `@api <Owner>`. Unannotated code (`Cap`, `@assumeSafe`, companion objects, method bodies, imports, `Runtime`, `JsonCodec`) is never shown.
+- `// @modes <m1>, <m2>, ...` restricts sections, types, tools, or individual members (such as `FileEntry`'s `update def` methods) to `readonly`, `local`, or `full`. Both the system prompt and `/interface` filter by the active mode.
+- `// @views <v1>, <v2>, ...` restricts visibility across `compact`, `full`, and `help` (all three by default).
+- `// @short ...` and `// @full ...` supply concise and complete documentation. The setting `apiReference` chooses `compact` (the default, showing `@short` and marking entries that also define `@full` with `…`) or `full` (showing `@full`, falling back to `@short`).
+- `// @code <line>`, `// @nocode`, or `// @show` ... `// @end` controls displayed code. Overloaded capability-taking methods use `@code` to present a single signature with default parameter values while keeping separate overloads in real Scala code for capture-checking soundness.
+
+`help(name)` returns full documentation for a method, a type with its active-mode members,
+or `Type.member`. When queried for a symbol excluded by the active mode, it notes which
+mode is required alongside the documentation; for an unknown name it suggests similar ones.
 
 | Mode | Machine capabilities supplied by the preamble |
 |---|---|
@@ -1887,9 +1895,9 @@ ordinary, since an `inline` parameter is evaluated at each use (see the
 [Scala 3 inline guide](https://docs.scala-lang.org/scala3/guides/macros/inline.html)).
 Use `Platform` and `PlatformPath` for OS decisions and `ScalaSource` for generated Scala
 literals. Keep model/provider escaping, shell quoting and terminal sanitization separate.
-Scalafmt uses a 120-column configuration that preserves existing layout. `Interface.scala`
-and `Runtime.scala` are excluded because the formatter cannot parse their capture-checking
-syntax; format them by hand. Preserve tests for capability contracts when editing them.
+Scalafmt uses a 120-column configuration that preserves existing layout. `lib/src/atc/lib/*.scala`
+files are excluded because the formatter cannot parse their capture-checking syntax; format
+them by hand. Preserve tests for capability contracts when editing them.
 
 ## Wrappers, releases and CI
 

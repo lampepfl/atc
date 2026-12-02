@@ -29,6 +29,12 @@ private[host] trait HostProcesses:
   def requestExec[T](commands: Iterable[String], reason: String)(op: Exec ?=> T)(using user: UserIO, parent: Exec): T =
     inScope(policy.requestExec(scopeOf(parent), commands.toList, reason))(id => op(using ExecImpl(id, envOf(parent))))
 
+  def requestExec[T](commands: Iterable[String], env: Map[String, String])(op: Exec ?=> T)(using
+    UserIO,
+    Exec
+  ): T =
+    requestExec(commands, "", env)(op)
+
   def requestExec[T](commands: Iterable[String], reason: String, env: Map[String, String])(op: Exec ?=> T)(using
     user: UserIO,
     parent: Exec
@@ -87,6 +93,9 @@ private[host] trait HostProcesses:
     kept ++ vars
 
   def exec(command: String)(using Exec, FileSystem): ProcessResult = exec(command, Nil, ExecOptions())
+
+  def exec(command: String, options: ExecOptions)(using Exec, FileSystem): ProcessResult =
+    exec(command, Nil, options)
 
   def exec(command: String, args: Seq[String])(using Exec, FileSystem): ProcessResult =
     exec(command, args, ExecOptions())
@@ -385,6 +394,9 @@ private[host] trait HostProcesses:
     spawned.keys.map(id => s"p$id").toList
 
   def execOutput(command: String)(using Exec, FileSystem): String = execOutput(command, Nil, ExecOptions())
+
+  def execOutput(command: String, options: ExecOptions)(using Exec, FileSystem): String =
+    execOutput(command, Nil, options)
 
   def execOutput(command: String, args: Seq[String])(using Exec, FileSystem): String =
     execOutput(command, args, ExecOptions())

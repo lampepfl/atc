@@ -272,6 +272,13 @@ final class Tui private (
   /** A plain line supplied by the application. Config values, policy summaries
     * and paths may be repository-controlled, so terminal controls never pass. */
   def println(s: String = ""): Unit = renderedLine(Ansi.sanitize(s))
+
+  /** Print Scala source (such as `/interface`) with syntax highlighting when the
+    * terminal supports color; sanitizes input before highlighting. */
+  def showScala(code: String): Unit =
+    val clean = Ansi.sanitize(code.stripTrailing)
+    val lines = if screen.colors > 0 then Highlight.scala(clean) else clean.split("\n", -1).toList
+    renderedLine(lines.mkString("\n"))
   /** Print an indented line whose added and removed spans are colored green and red;
     * their `+ ` / `- ` prefixes stay visible on terminals without color. */
   def diffLine(spans: List[Tui.DiffSpan]): Unit =
@@ -812,6 +819,10 @@ object Tui:
     * Used by `--output json`, where stdout carries the JSONL event stream exclusively. */
   def plainOn(out: OutputStream, historyFile: Path): Tui =
     new Tui(historyFile, openTerminal(nonInteractive = true, InputStream.nullInputStream().nn, out), None)
+
+  /** A TUI attached to a caller-supplied terminal (for UI tests with color support). */
+  private[ui] def onTerminal(terminal: Terminal, historyFile: Path): Tui =
+    new Tui(historyFile, terminal, None)
 
   /** A scripted `-p` run never needs console discovery or raw mode, and its terminal is its
     * standard error: standard output is kept for the answer ([[Screen.writeAnswer]]). Giving it

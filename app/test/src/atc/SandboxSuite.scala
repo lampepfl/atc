@@ -58,6 +58,15 @@ class SandboxSuite extends munit.FunSuite, ReplAssertions:
     val res = assertOk(run("""def lookup(): String = help("replaceExact"); lookup()"""))
     assert(res.output.contains("Missing or ambiguous text throws before writing."), res.output)
     assertEquals(env.agentOut.toString, "")
+    env.policy.mode = Mode.ReadOnly
+    try
+      val restricted = assertOk(run("""help("replaceExact")"""))
+      assert(restricted.output.contains("Unavailable in read-only mode"), restricted.output)
+    finally env.policy.mode = Mode.Full
+
+  test("convenience overloads match displayed default-parameter signatures"):
+    assertOk(run("""requestFiles(".", reason = "read check") { exists("a.txt") }"""))
+    assertOk(run("""exec("echo", options = ExecOptions(timeoutMs = 10000L)).exitCode"""))
 
   test("file effects go through the real host"):
     assertOk(run("""write("a.txt", "content")"""))

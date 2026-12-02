@@ -76,7 +76,12 @@ final class Commands(app: App):
     case Cmd.Mode => sessionCommands.switchMode(arg)
     case Cmd.Perms => statusCommands.permissions(arg)
     case Cmd.Config => configCommands.run(arg)
-    case Cmd.Interface => tui.println(Prompts.interfaceSource)
+    case Cmd.Interface =>
+      val ref =
+        if arg.isEmpty then atc.ApiReference.full(app.policy.mode)
+        else atc.ApiReference.help(app.policy.mode, arg)
+      if ref.startsWith("No API name ") || ref == atc.ApiReference.Unavailable then tui.println(ref)
+      else tui.showScala(ref)
     case Cmd.Run => sessionCommands.run(arg)
     case Cmd.New => sessionCommands.newSession()
     case Cmd.Reset => sessionCommands.reset()
