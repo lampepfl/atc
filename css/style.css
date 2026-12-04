@@ -1,9 +1,11 @@
 /* ==========================================================================
    ATC — Editorial Scala-lang.org Inspired Bright & Dark Design System
-   Brand Red: #DC322F · Light Neutral Slate · Dark Midnight Petrol Slate
+   Deep Petrol Blue-Green (#002B36 / #0F5666) · Calmer Crimson (#B8322C)
    ========================================================================== */
 
 :root {
+  color-scheme: light;
+
   /* Scala Palette — Deep Petrol Blue-Green + Calmer Crimson Accent */
   --scala-red: #b8322c;
   --scala-red-hover: #9e2722;
@@ -12,6 +14,7 @@
   --petrol-dark: #0a3542;
   --petrol-accent: #0f5666;
   --petrol-accent-hover: #0a424f;
+  --petrol-btn: #0f5666;
   --petrol-tint: rgba(15, 86, 102, 0.08);
 
   /* Bright (Light) Palette — Crisp White + Cool Blue-Green Slate */
@@ -21,8 +24,8 @@
   --surface-subtle: #e9f1f3;
   --header-bg: rgba(255, 255, 255, 0.92);
   --text: #08232d;
-  --text-muted: #3c5965;
-  --text-faint: #617c87;
+  --text-muted: #385460;
+  --text-faint: #4a6470;
   --border: #d7e4e8;
   --border-strong: #b6cbd2;
   --code-inline-bg: rgba(8, 45, 58, 0.065);
@@ -31,59 +34,68 @@
   --shadow-popover: 0 10px 28px rgba(0, 43, 54, 0.14);
 
   /* Terminal & Code Windows — Light Theme (Crisp Cool Petrol Light) */
-  --term-bg: #f8fbfc;
-  --term-chrome: #ecf3f5;
-  --term-footer: #edf4f6;
-  --term-border: #cedde2;
-  --term-fg: #0e2833;
-  --term-dim: #577380;
-  --term-cyan: #0b697d;
-  --term-mag: #8b38a3;
-  --term-green: #147a46;
-  --term-yellow: #a16800;
-  --term-red: #bf2d27;
-  --term-err-bg: rgba(191, 45, 39, 0.075);
-  --term-err-fg: #9c221d;
-  --term-dialog-bg: rgba(161, 104, 0, 0.065);
-  --term-dialog-border: rgba(161, 104, 0, 0.28);
-  --term-menu-hover-bg: rgba(11, 105, 125, 0.11);
-  --term-menu-hover-fg: #08232d;
-  --term-inline-code-bg: rgba(8, 45, 58, 0.08);
+  --term-bg: #f1f6f8;
+  --term-chrome: #e2ecef;
+  --term-footer: #e4eef1;
+  --term-border: #b8cdd5;
+  --term-fg: #0b232d;
+  --term-dim: #46626f;
+  --term-cyan: #0a6073;
+  --term-mag: #7e3096;
+  --term-green: #116d3e;
+  --term-yellow: #8f5b00;
+  --term-red: #b52923;
+  --term-mode-bg: rgba(10, 96, 115, 0.12);
+  --term-mode-border: rgba(10, 96, 115, 0.30);
+  --term-mode-ro-bg: rgba(17, 109, 62, 0.12);
+  --term-mode-ro-border: rgba(17, 109, 62, 0.30);
+  --term-err-bg: rgba(181, 41, 35, 0.08);
+  --term-err-fg: #93201b;
+  --term-dialog-bg: rgba(143, 91, 0, 0.07);
+  --term-dialog-border: rgba(143, 91, 0, 0.32);
+  --term-menu-hover-bg: rgba(10, 96, 115, 0.12);
+  --term-menu-hover-fg: #07202a;
+  --term-inline-code-bg: rgba(8, 45, 58, 0.09);
   --term-tab-active-fg: #08232d;
   --term-tab-active-line: #0f5666;
   --term-copy-hover-bg: #0f5666;
 
   /* Light Code Window Syntax */
-  --syn-kw: #0c5296;
-  --syn-type: #0c6c78;
-  --syn-fn: #7a5610;
-  --syn-str: #a33124;
-  --syn-num: #1a7846;
-  --syn-comment: #627d8a;
-  --syn-cap: #8c2ca3;
-  --syn-key: #0c5296;
+  --syn-kw: #0b4d8f;
+  --syn-type: #0a636e;
+  --syn-fn: #724f0c;
+  --syn-str: #9c2d20;
+  --syn-num: #156e40;
+  --syn-comment: #516c78;
+  --syn-cap: #802696;
+  --syn-key: #0b4d8f;
 
   /* VS Code Light Modern Workbench */
   --vsc-bg: #ffffff;
   --vsc-sidebar: #f6f9fa;
   --vsc-activity: #eef4f6;
   --vsc-title: #e9f0f2;
-  --vsc-border: #d9e3e7;
-  --vsc-border-subtle: #e9eff1;
-  --vsc-fg: #1d2d34;
-  --vsc-muted: #546972;
-  --vsc-faint: #7d929b;
-  --vsc-inset: #eef4f6;
-  --vsc-chip: #e2ecef;
-  --vsc-accent: #0f5f75;
-  --vsc-green: #197848;
-  --vsc-yellow: #a16a07;
-  --vsc-red: #b8322c;
-  --vsc-purple: #6c3899;
+  --vsc-border: #d4dfe4;
+  --vsc-border-subtle: #e7eef1;
+  --vsc-fg: #1a2a31;
+  --vsc-muted: #475d66;
+  --vsc-faint: #526a73;
+  --vsc-inset: #edf3f5;
+  --vsc-chip: #e0eaee;
+  --vsc-accent: #0f5c71;
+  --vsc-btn-primary-bg: #0f5c71;
+  --vsc-green: #157042;
+  --vsc-yellow: #966000;
+  --vsc-red: #b52b25;
+  --vsc-purple: #6a3299;
+  --vsc-badge-allow-bg: rgba(21, 112, 66, 0.12);
+  --vsc-badge-always-bg: rgba(106, 50, 153, 0.12);
+  --vsc-badge-deny-bg: rgba(181, 43, 37, 0.12);
+  --vsc-badge-revise-bg: rgba(15, 92, 113, 0.12);
   --vsc-status-bg: #093d4c;
   --vsc-status-fg: #e8f3f6;
-  --vsc-diff-add-bg: rgba(25, 120, 72, 0.11);
-  --vsc-diff-del-bg: rgba(184, 50, 44, 0.10);
+  --vsc-diff-add-bg: rgba(21, 112, 66, 0.12);
+  --vsc-diff-del-bg: rgba(181, 43, 37, 0.10);
 
   --vtok-kw: #0047ab;
   --vtok-type: #0f6b7a;
@@ -97,9 +109,9 @@
   --mode-local: #0f5666;
   --mode-full: #b8322c;
 
-  /* Typography */
-  --font-sans: 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Hiragino Sans', 'Yu Gothic UI', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-  --font-display: 'Lato', 'Inter', 'PingFang SC', 'Hiragino Sans', 'Yu Gothic UI', sans-serif;
+  /* Typography (CJK glyph-accurate overrides below) */
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-display: 'Lato', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
   --container: 1140px;
@@ -109,15 +121,28 @@
   --radius-lg: 12px;
 }
 
+html[lang="zh-CN"] {
+  --font-sans: 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  --font-display: 'Lato', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+}
+
+html[lang="ja"] {
+  --font-sans: 'Inter', 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', 'Yu Gothic UI', 'Meiryo', sans-serif;
+  --font-display: 'Lato', 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', 'Yu Gothic UI', 'Meiryo', sans-serif;
+}
+
 /* ==========================================================================
    Dark Theme — Iconic Scala Deep Petrol Blue-Green (#002B36 / #051D26)
    ========================================================================== */
 [data-theme="dark"] {
+  color-scheme: dark;
+
   --scala-red: #c44942;
   --scala-red-hover: #d45851;
   --scala-red-tint: rgba(196, 73, 66, 0.14);
   --petrol-accent: #44b0c2;
   --petrol-accent-hover: #58c2d4;
+  --petrol-btn: #0f6477;
   --petrol-tint: rgba(68, 176, 194, 0.13);
 
   --bg: #041922;
@@ -126,8 +151,8 @@
   --surface-subtle: #113746;
   --header-bg: rgba(4, 25, 34, 0.90);
   --text: #e6f1f5;
-  --text-muted: #93b0bc;
-  --text-faint: #678794;
+  --text-muted: #96b3bf;
+  --text-faint: #7b9aa7;
   --border: rgba(154, 210, 224, 0.12);
   --border-strong: rgba(154, 210, 224, 0.24);
   --code-inline-bg: rgba(154, 210, 224, 0.09);
@@ -140,12 +165,16 @@
   --term-footer: #051a22;
   --term-border: rgba(154, 210, 224, 0.14);
   --term-fg: #e2eff3;
-  --term-dim: #7c9da8;
+  --term-dim: #84a4b0;
   --term-cyan: #57c7d9;
   --term-mag: #cf8be3;
   --term-green: #52cf94;
   --term-yellow: #e8ba54;
   --term-red: #e56d69;
+  --term-mode-bg: rgba(87, 199, 217, 0.13);
+  --term-mode-border: rgba(87, 199, 217, 0.28);
+  --term-mode-ro-bg: rgba(82, 207, 148, 0.13);
+  --term-mode-ro-border: rgba(82, 207, 148, 0.28);
   --term-err-bg: rgba(229, 109, 105, 0.10);
   --term-err-fg: #f7a7a4;
   --term-dialog-bg: rgba(232, 186, 84, 0.06);
@@ -163,7 +192,7 @@
   --syn-fn: #ecd887;
   --syn-str: #eba484;
   --syn-num: #a8df95;
-  --syn-comment: #688e9c;
+  --syn-comment: #769aa8;
   --syn-cap: #d693eb;
   --syn-key: #7bc4f2;
 
@@ -175,15 +204,20 @@
   --vsc-border: #25333b;
   --vsc-border-subtle: #1e2a31;
   --vsc-fg: #d6e2e8;
-  --vsc-muted: #92a7b2;
-  --vsc-faint: #657b87;
+  --vsc-muted: #98adb8;
+  --vsc-faint: #8ca5b2;
   --vsc-inset: #1b242a;
   --vsc-chip: #222e35;
   --vsc-accent: #44b0c2;
+  --vsc-btn-primary-bg: #0f6477;
   --vsc-green: #4ec98c;
   --vsc-yellow: #d9a73a;
   --vsc-red: #df6660;
-  --vsc-purple: #b184d9;
+  --vsc-purple: #b88be0;
+  --vsc-badge-allow-bg: rgba(78, 201, 140, 0.16);
+  --vsc-badge-always-bg: rgba(184, 139, 224, 0.18);
+  --vsc-badge-deny-bg: rgba(223, 102, 96, 0.16);
+  --vsc-badge-revise-bg: rgba(68, 176, 194, 0.16);
   --vsc-status-bg: #0b2c38;
   --vsc-status-fg: #cfe2e8;
   --vsc-diff-add-bg: rgba(78, 201, 140, 0.14);
@@ -193,7 +227,7 @@
   --vtok-type: #4ec9b0;
   --vtok-fn: #e3d696;
   --vtok-str: #da997f;
-  --vtok-comment: #6d9c75;
+  --vtok-comment: #76a67e;
   --vtok-cap: #c586c0;
 
   --mode-ro: #52cf94;
@@ -264,13 +298,25 @@ td code {
   outline-offset: 2px;
 }
 
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 .skip-link {
   position: absolute;
   left: -9999px;
   top: 8px;
   z-index: 300;
   padding: 9px 15px;
-  background: var(--petrol-accent);
+  background: var(--petrol-btn);
   color: #fff;
   border-radius: var(--radius-sm);
   font-size: 13.5px;
@@ -972,15 +1018,15 @@ html[lang="zh-CN"] .hero-title {
   font-weight: 600;
   padding: 1px 8px;
   border-radius: 4px;
-  background: rgba(88, 196, 220, 0.12);
+  background: var(--term-mode-bg);
   color: var(--term-cyan);
-  border: 1px solid rgba(88, 196, 220, 0.25);
+  border: 1px solid var(--term-mode-border);
 }
 
 .term-mode-tag.is-ro {
-  background: rgba(88, 209, 138, 0.12);
+  background: var(--term-mode-ro-bg);
   color: var(--term-green);
-  border-color: rgba(88, 209, 138, 0.26);
+  border-color: var(--term-mode-ro-border);
 }
 
 .term-body {
@@ -1025,7 +1071,7 @@ html[lang="zh-CN"] .hero-title {
 
 .term-kv {
   display: grid;
-  grid-template-columns: 56px auto;
+  grid-template-columns: 74px auto;
   gap: 8px;
 }
 
@@ -1534,8 +1580,18 @@ html[lang="zh-CN"] .hero-title {
 }
 
 .vsc-file-link {
+  border: none;
+  background: transparent;
+  padding: 0;
   color: var(--vsc-accent);
+  font-family: var(--font-mono);
+  font-size: 11px;
   font-weight: 600;
+  cursor: pointer;
+}
+
+.vsc-file-link:hover {
+  text-decoration: underline;
 }
 
 .vsc-diff-stats {
@@ -1550,9 +1606,18 @@ html[lang="zh-CN"] .hero-title {
 
 .vsc-diff-tag {
   padding: 1px 6px;
+  border: 1px solid transparent;
   border-radius: 4px;
   background: var(--vsc-chip);
   color: var(--vsc-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.vsc-diff-tag:hover {
+  border-color: var(--vsc-accent);
+  color: var(--vsc-fg);
 }
 
 .vsc-diff-line {
@@ -1580,6 +1645,9 @@ html[lang="zh-CN"] .hero-title {
 .vsc-perm-card.outcome-allow { border-color: color-mix(in srgb, var(--vsc-green) 52%, var(--vsc-border)); border-left-color: var(--vsc-green); }
 .vsc-perm-card.outcome-always { border-color: color-mix(in srgb, var(--vsc-purple) 52%, var(--vsc-border)); border-left-color: var(--vsc-purple); }
 .vsc-perm-card.outcome-deny { border-color: color-mix(in srgb, var(--vsc-red) 52%, var(--vsc-border)); border-left-color: var(--vsc-red); }
+.vsc-perm-card.outcome-revise { border-color: color-mix(in srgb, var(--vsc-accent) 52%, var(--vsc-border)); border-left-color: var(--vsc-accent); }
+
+.vsc-dot.is-accent { background: var(--vsc-accent); }
 
 .vsc-perm-head {
   display: flex;
@@ -1609,9 +1677,10 @@ html[lang="zh-CN"] .hero-title {
   font-weight: 600;
 }
 
-.vsc-perm-card.outcome-allow .vsc-perm-badge { background: rgba(78, 201, 112, 0.16); color: var(--vsc-green); }
-.vsc-perm-card.outcome-always .vsc-perm-badge { background: rgba(177, 128, 215, 0.18); color: var(--vsc-purple); }
-.vsc-perm-card.outcome-deny .vsc-perm-badge { background: rgba(241, 76, 76, 0.16); color: var(--vsc-red); }
+.vsc-perm-card.outcome-allow .vsc-perm-badge { background: var(--vsc-badge-allow-bg); color: var(--vsc-green); }
+.vsc-perm-card.outcome-always .vsc-perm-badge { background: var(--vsc-badge-always-bg); color: var(--vsc-purple); }
+.vsc-perm-card.outcome-deny .vsc-perm-badge { background: var(--vsc-badge-deny-bg); color: var(--vsc-red); }
+.vsc-perm-card.outcome-revise .vsc-perm-badge { background: var(--vsc-badge-revise-bg); color: var(--vsc-accent); }
 
 .vsc-perm-body {
   padding: 9px 10px;
@@ -1646,6 +1715,20 @@ html[lang="zh-CN"] .hero-title {
   gap: 6px;
 }
 
+.vsc-perm-actions[hidden] {
+  display: none;
+}
+
+.vsc-btn-revise {
+  grid-column: 1 / -1;
+  background: transparent;
+  color: var(--vsc-muted);
+}
+
+.vsc-btn-revise:hover {
+  color: var(--vsc-fg);
+}
+
 .vsc-btn {
   padding: 6px 6px;
   border-radius: 5px;
@@ -1662,8 +1745,8 @@ html[lang="zh-CN"] .hero-title {
 .vsc-btn:hover { border-color: var(--vsc-accent); }
 
 .vsc-btn-primary {
-  background: var(--vsc-accent);
-  border-color: var(--vsc-accent);
+  background: var(--vsc-btn-primary-bg);
+  border-color: var(--vsc-btn-primary-bg);
   color: #ffffff;
 }
 
@@ -1673,6 +1756,7 @@ html[lang="zh-CN"] .hero-title {
 }
 
 .vsc-perm-reset-row { text-align: center; }
+.vsc-perm-reset-row[hidden] { display: none; }
 
 .vsc-link-btn {
   border: none;
@@ -1758,7 +1842,7 @@ html[lang="zh-CN"] .hero-title {
   width: 22px;
   height: 22px;
   border-radius: 5px;
-  background: var(--vsc-accent);
+  background: var(--vsc-btn-primary-bg);
   color: #ffffff;
   font-size: 11.5px;
   font-weight: 700;
@@ -1818,6 +1902,13 @@ html[lang="zh-CN"] .hero-title {
   text-align: right;
   color: var(--vsc-faint);
   user-select: none;
+}
+
+.vsc-line-highlight {
+  display: inline-block;
+  padding: 0 6px 0 2px;
+  border-radius: 3px;
+  background: var(--vsc-diff-add-bg);
 }
 
 .vtok-kw { color: var(--vtok-kw); }
@@ -2041,6 +2132,21 @@ html[lang="zh-CN"] .hero-title {
   padding: 20px 22px;
 }
 
+.install-note {
+  margin: 0;
+  padding: 12px 22px 16px;
+  border-top: 1px solid var(--term-border);
+  background: var(--term-footer);
+  color: var(--term-dim);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.install-note code {
+  background: var(--term-inline-code-bg);
+  color: var(--term-fg);
+}
+
 .install-pre {
   margin: 0;
   padding-right: 72px;
@@ -2234,7 +2340,12 @@ html[lang="zh-CN"] .hero-title {
     grid-template-columns: 40px minmax(0, 1fr);
   }
 
-  .vsc-editor {
+  .vsc-act-icon {
+    width: 40px;
+  }
+
+  .vsc-editor,
+  .hint-editor-part {
     display: none;
   }
 }

@@ -4,24 +4,32 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>ATC — Agent with Tracked Capabilities</title>
-  <meta name="description" content="ATC (Agent with Tracked Capabilities) is a safety-first coding agent powered by Scala 3 capture checking, deny-by-default permissions, and type-enforced secret isolation.">
+  <meta name="description" content="ATC (Agent with Tracked Capabilities) is a safety-first coding agent powered by Scala 3 capture checking, layered deny-by-default permissions, and type-enforced secret isolation.">
   <link rel="icon" type="image/svg+xml" href="assets/atc-logo.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:ital,wght@0,400;0,500;0,600;1,400&family=Lato:wght@700;900&display=swap" rel="stylesheet">
   <script>
     (function () {
+      var theme = null;
       try {
-        var params = new URLSearchParams(window.location.search);
-        var qTheme = params.get('theme');
-        var savedTheme = localStorage.getItem('atc-theme');
-        var theme = (qTheme === 'dark' || qTheme === 'light')
-          ? qTheme
-          : (savedTheme === 'dark' || savedTheme === 'light'
-            ? savedTheme
-            : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
-        document.documentElement.setAttribute('data-theme', theme);
+        var q = new URLSearchParams(window.location.search).get('theme');
+        if (q === 'dark' || q === 'light') theme = q;
       } catch (e) {}
+      if (!theme) {
+        try {
+          var saved = localStorage.getItem('atc-theme');
+          if (saved === 'dark' || saved === 'light') theme = saved;
+        } catch (e) {}
+      }
+      if (!theme) {
+        try {
+          theme = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        } catch (e) {
+          theme = 'light';
+        }
+      }
+      document.documentElement.setAttribute('data-theme', theme);
     })();
   </script>
   <link rel="stylesheet" href="css/style.css">
@@ -32,14 +40,14 @@
   <!-- Top Navigation -->
   <header class="site-header" id="top">
     <div class="container header-inner">
-      <a class="brand" href="#top" aria-label="ATC Home">
+      <a class="brand" href="#top" aria-label="ATC Home" data-i18n-aria="a11y.home">
         <img class="brand-mark" src="assets/atc-logo.svg" alt="" width="28" height="28">
         <span class="brand-name">ATC</span>
         <span class="brand-divider" aria-hidden="true">/</span>
         <span class="brand-sub" data-i18n="brand.sub">Scala 3</span>
       </a>
 
-      <nav class="main-nav" aria-label="Primary Navigation">
+      <nav class="main-nav" aria-label="Primary navigation" data-i18n-aria="a11y.primaryNav">
         <a href="#guarantees" data-i18n="nav.safety">Safety</a>
         <a href="#mechanisms" data-i18n="nav.examples">Mechanisms</a>
         <a href="#interfaces" data-i18n="nav.interfaces">Interfaces</a>
@@ -48,27 +56,28 @@
       </nav>
 
       <div class="header-controls">
-        <!-- Compact Language Dropdown -->
+        <!-- Compact Language Switcher -->
         <div class="lang-dropdown" id="lang-dropdown">
-          <button type="button" class="ctrl-btn lang-trigger" id="lang-trigger" aria-haspopup="listbox" aria-expanded="false" aria-label="Language" data-i18n-aria="a11y.lang">
+          <button type="button" class="ctrl-btn lang-trigger" id="lang-trigger" aria-expanded="false" aria-controls="lang-menu">
             <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
               <circle cx="10" cy="10" r="7.5"/>
               <path d="M2.8 10h14.4M10 2.5c2.2 2.2 3.2 4.8 3.2 7.5S12.2 15.3 10 17.5C7.8 15.3 6.8 12.7 6.8 10S7.8 4.7 10 2.5z"/>
             </svg>
+            <span class="sr-only" data-i18n="a11y.langPrefix">Language:</span>
             <span id="lang-current-label">EN</span>
             <svg class="caret-icon" viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
               <path d="M2.5 4.5L6 8l3.5-3.5"/>
             </svg>
           </button>
-          <div class="lang-menu" id="lang-menu" role="listbox" aria-label="Select language" hidden>
-            <button type="button" class="lang-option is-active" role="option" aria-selected="true" data-lang="en"><span>English</span><span class="lang-code">EN</span></button>
-            <button type="button" class="lang-option" role="option" aria-selected="false" data-lang="fr"><span>Français</span><span class="lang-code">FR</span></button>
-            <button type="button" class="lang-option" role="option" aria-selected="false" data-lang="zh"><span>简体中文</span><span class="lang-code">ZH</span></button>
-            <button type="button" class="lang-option" role="option" aria-selected="false" data-lang="jp"><span>日本語</span><span class="lang-code">JP</span></button>
+          <div class="lang-menu" id="lang-menu" role="group" aria-label="Select language" data-i18n-aria="a11y.selectLang" hidden>
+            <button type="button" class="lang-option is-active" aria-current="true" data-lang="en"><span>English</span><span class="lang-code">EN</span></button>
+            <button type="button" class="lang-option" aria-current="false" data-lang="fr"><span>Français</span><span class="lang-code">FR</span></button>
+            <button type="button" class="lang-option" aria-current="false" data-lang="zh"><span>简体中文</span><span class="lang-code">中文</span></button>
+            <button type="button" class="lang-option" aria-current="false" data-lang="jp"><span>日本語</span><span class="lang-code">日本語</span></button>
           </div>
         </div>
 
-        <button type="button" class="ctrl-btn icon-only theme-toggle" id="theme-toggle" aria-label="Toggle dark or bright theme" data-i18n-aria="a11y.theme">
+        <button type="button" class="ctrl-btn icon-only theme-toggle" id="theme-toggle" aria-pressed="false" aria-label="Toggle dark or bright theme" data-i18n-aria="a11y.theme">
           <svg class="icon-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="4"/>
             <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
@@ -78,14 +87,14 @@
           </svg>
         </button>
 
-        <a class="ctrl-btn github-btn" href="https://github.com/lampepfl/atc" target="_blank" rel="noopener noreferrer" aria-label="ATC on GitHub">
+        <a class="ctrl-btn github-btn" href="https://github.com/lampepfl/atc" target="_blank" rel="noopener noreferrer" aria-label="ATC on GitHub" data-i18n-aria="a11y.github">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
             <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2z"/>
           </svg>
           <span class="github-label">GitHub</span>
         </a>
 
-        <button type="button" class="ctrl-btn icon-only menu-toggle" id="menu-toggle" aria-label="Open menu" aria-expanded="false" aria-controls="mobile-drawer" data-i18n-aria="a11y.menu">
+        <button type="button" class="ctrl-btn icon-only menu-toggle" id="menu-toggle" aria-label="Open navigation menu" aria-expanded="false" aria-controls="mobile-drawer" data-i18n-aria="a11y.menuOpen">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
             <path d="M4 7h16M4 12h16M4 17h16"/>
           </svg>
@@ -95,7 +104,7 @@
 
     <!-- Mobile Navigation Drawer -->
     <div class="mobile-drawer" id="mobile-drawer" hidden>
-      <nav class="mobile-nav" aria-label="Mobile Navigation">
+      <nav class="mobile-nav" aria-label="Mobile navigation" data-i18n-aria="a11y.mobileNav">
         <a href="#guarantees" data-i18n="nav.safety">Safety</a>
         <a href="#mechanisms" data-i18n="nav.examples">Mechanisms</a>
         <a href="#interfaces" data-i18n="nav.interfaces">Interfaces</a>
@@ -120,9 +129,9 @@
           </h1>
 
           <p class="hero-lead" data-i18n="hero.lead">
-            ATC executes every model action as type-checked Scala 3 inside a persistent sandboxed REPL.
-            Static capability types, deny-by-default permissions, and <code>Classified[T]</code> confidentiality
-            boundaries verify least privilege before a single instruction runs.
+            ATC runs agent-generated Scala 3 snippets in a persistent sandboxed REPL.
+            Static capability checking and <code>Classified[T]</code> boundaries verify code before execution,
+            while the host enforces layered deny-by-default permissions at runtime.
           </p>
 
           <div class="hero-actions">
@@ -137,7 +146,7 @@
             </div>
             <div>
               <dt data-i18n="hero.spec2k">Policy</dt>
-              <dd data-i18n="hero.spec2v">Hierarchical, deny-by-default</dd>
+              <dd data-i18n="hero.spec2v">Layered, deny-by-default</dd>
             </div>
             <div>
               <dt data-i18n="hero.spec3k">Privacy</dt>
@@ -150,9 +159,9 @@
           </dl>
         </div>
 
-        <!-- Crisp Hero Terminal Preview -->
+        <!-- Hero Terminal Preview (Product UI kept authentically in English) -->
         <div class="hero-stage">
-          <div class="term-window" role="region" aria-label="ATC Compile-Time Safety Preview">
+          <div class="term-window" lang="en" role="region" aria-label="ATC Compile-Time Safety Preview" data-i18n-aria="a11y.heroTerm">
             <div class="term-chrome">
               <div class="term-dots" aria-hidden="true">
                 <span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span>
@@ -163,27 +172,20 @@
             <div class="term-body">
               <div class="term-banner">
                 <svg class="term-tower-svg" viewBox="0 0 88 94" width="76" height="82" fill="none" aria-hidden="true">
-                  <!-- Red warning beacon -->
                   <circle cx="34" cy="8" r="1.4" fill="var(--term-red)" opacity="0.45"/>
                   <circle cx="44" cy="8" r="2.6" fill="var(--term-red)"/>
                   <circle cx="54" cy="8" r="1.4" fill="var(--term-red)" opacity="0.45"/>
                   <line x1="44" y1="11" x2="44" y2="20" stroke="var(--term-cyan)" stroke-width="2.2"/>
-                  <!-- Control cab roof -->
                   <path d="M10 20H78" stroke="var(--term-cyan)" stroke-width="2.4" stroke-linecap="square"/>
-                  <!-- Slanted observation cab -->
                   <path d="M11 20L19 44H69L77 20" stroke="var(--term-cyan)" stroke-width="2.2" stroke-linejoin="round"/>
-                  <!-- Glowing control room glass -->
                   <rect x="23" y="25" width="9" height="14" rx="1" fill="var(--term-yellow)" opacity="0.34"/>
                   <rect x="36" y="25" width="16" height="14" rx="1" fill="var(--term-yellow)" opacity="0.62"/>
                   <rect x="56" y="25" width="9" height="14" rx="1" fill="var(--term-yellow)" opacity="0.34"/>
-                  <!-- Cab structural mullions -->
                   <line x1="34" y1="21" x2="34" y2="43" stroke="var(--term-cyan)" stroke-width="2"/>
                   <line x1="54" y1="21" x2="54" y2="43" stroke="var(--term-cyan)" stroke-width="2"/>
-                  <!-- Support shaft -->
                   <line x1="36" y1="44" x2="36" y2="84" stroke="var(--term-cyan)" stroke-width="2.2" opacity="0.88"/>
                   <line x1="52" y1="44" x2="52" y2="84" stroke="var(--term-cyan)" stroke-width="2.2" opacity="0.88"/>
                   <rect x="40" y="57" width="8" height="10" rx="1" fill="var(--term-yellow)" opacity="0.30"/>
-                  <!-- Ground line & footings -->
                   <line x1="6" y1="84" x2="32" y2="84" stroke="var(--term-dim)" stroke-width="2" opacity="0.55"/>
                   <line x1="32" y1="84" x2="56" y2="84" stroke="var(--term-cyan)" stroke-width="2.2" opacity="0.65"/>
                   <line x1="56" y1="84" x2="82" y2="84" stroke="var(--term-dim)" stroke-width="2" opacity="0.55"/>
@@ -191,30 +193,30 @@
                 <div class="term-banner-meta">
                   <div class="term-banner-head"><span class="t-cyan t-bold">ATC</span> <span class="t-dim">v0.2.4</span></div>
                   <div class="term-banner-sub t-dim">Agent with Tracked Capabilities</div>
-                  <div class="term-kv"><span class="t-dim">mode</span><span class="t-green t-bold">read-only</span></div>
                   <div class="term-kv"><span class="t-dim">model</span><span class="t-cyan">claude</span></div>
-                  <div class="term-kv"><span class="t-dim">policy</span><span>.atc/config.json</span></div>
+                  <div class="term-kv"><span class="t-dim">mode</span><span class="t-green t-bold">read-only</span></div>
+                  <div class="term-kv"><span class="t-dim">directory</span><span>~/acme-service</span></div>
                 </div>
               </div>
 
               <div class="term-prompt-line">
                 <span class="t-green t-bold">read-only</span> <span class="t-cyan t-bold">&gt;</span>
-                <span>add a "review tests" item to TODO.md</span>
+                <span>add a "review the tests" item to TODO.md</span>
               </div>
 
               <div class="term-block">
                 <div class="term-block-head"><span class="t-mag">●</span> <span class="t-mag t-bold">run_scala</span></div>
-                <div class="term-gutter-line"><span class="t-mag">│</span> <span class="syn-fn">append</span>(<span class="syn-str">"TODO.md"</span>, <span class="syn-str">"- review tests\n"</span>)</div>
+                <div class="term-gutter-line"><span class="t-mag">│</span> <span class="syn-fn">append</span>(<span class="syn-str">"TODO.md"</span>, <span class="syn-str">"- review the tests\n"</span>)</div>
                 <div class="term-gutter-sec"><span class="t-red">├</span> <span class="t-red t-bold">error</span></div>
-                <div class="term-gutter-line"><span class="t-red">│</span> Found:    (fs : <span class="syn-type">FileSystem</span><span class="syn-cap">^{io.rd}</span>)</div>
-                <div class="term-gutter-line"><span class="t-red">│</span> Required: <span class="syn-type">FileSystem</span><span class="syn-cap">^{any}</span></div>
-                <div class="term-gutter-line"><span class="t-red">│</span> <span class="t-dim">… cannot subsume read-only capture set</span></div>
+                <div class="term-gutter-line"><span class="t-red">│</span> Found:    (fs : <span class="syn-type">atc.lib.FileSystem</span><span class="syn-cap">^{io.rd}</span>)</div>
+                <div class="term-gutter-line"><span class="t-red">│</span> Required: <span class="syn-type">atc.lib.FileSystem</span><span class="syn-cap">^{any}</span></div>
+                <div class="term-gutter-line"><span class="t-red">│</span> <span class="t-dim">… it cannot subsume a read-only capture set</span></div>
                 <div class="term-gutter-end"><span class="t-red">└</span> <span class="t-red">failed</span> <span class="t-dim">84 ms</span></div>
               </div>
 
               <div class="term-assistant">
                 <span class="t-cyan">●</span>
-                <span data-i18n="hero.termReply">I am in read-only mode, so I cannot write TODO.md. Switch to <code>/mode local</code> or press Shift-Tab.</span>
+                <span>I am in read-only mode, so I cannot write TODO.md. Switch to <code>/mode local</code> or Shift-Tab and I will add the line.</span>
               </div>
             </div>
             <div class="term-footer">
@@ -262,12 +264,12 @@
                 <rect x="3" y="11" width="18" height="10" rx="2"/>
                 <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
               </svg>
-              <h3 data-i18n="safety.c2.title">Hierarchical, Deny-by-Default Permissions</h3>
+              <h3 data-i18n="safety.c2.title">Layered, Deny-by-Default Permissions</h3>
             </div>
             <p data-i18n="safety.c2.desc">
-              Nothing is pre-authorized in the binary. Rules inherit down a strict global → project → explicit
-              hierarchy where child layers cannot relax parent limits; unpermitted actions trigger scoped
-              <code>request*</code> prompts while deny rules always take precedence.
+              Nothing is pre-authorized in the binary. Global and explicit (<code>-c</code>) policies can grant access,
+              while repository configs are confined to their own tree and can only tighten global limits. Unpermitted
+              operations prompt via scoped <code>request*</code> blocks, while locked rules and deny lists reject immediately.
             </p>
           </article>
 
@@ -297,9 +299,10 @@
               <h3 data-i18n="safety.c4.title">Auditable REPL &amp; Local Privacy</h3>
             </div>
             <p data-i18n="safety.c4.desc">
-              Every action is concise, inspectable Scala 3 checked by a pre-compile lexical validator and
+              Every snippet is concise, inspectable Scala 3 checked by a pre-compile lexical validator and
               restricted class loader. API keys stay owner-only in <code>~/.atc/keys.properties</code>,
-              project configs require explicit trust, and local endpoints like Ollama or vLLM run out of the box.
+              project grants beyond file rules require explicit trust, and local endpoints like Ollama or vLLM
+              can be configured by base URL.
             </p>
           </article>
         </div>
@@ -315,49 +318,49 @@
             <h2 class="section-title" data-i18n="mech.title">Inspect every boundary in real Scala 3.</h2>
           </div>
           <p class="section-summary" data-i18n="mech.lead">
-            Select a mechanism to see the exact types, compiler diagnostics, and configuration semantics that govern the sandbox.
+            Select a mechanism to see the Scala 3 types, compiler diagnostics, and policy semantics that govern the sandbox.
           </p>
         </div>
 
         <div class="mech-layout">
-          <div class="mech-rail" role="tablist" aria-label="Safety mechanisms">
-            <button type="button" class="mech-tab is-active" role="tab" aria-selected="true" aria-controls="mech-readonly" data-mech="readonly">
+          <div class="mech-rail" role="tablist" aria-orientation="vertical" aria-label="Safety mechanisms" data-i18n-aria="a11y.mechTabs">
+            <button type="button" class="mech-tab is-active" role="tab" id="tab-mech-readonly" tabindex="0" aria-selected="true" aria-controls="mech-readonly" data-mech="readonly">
               <span class="mech-tab-title" data-i18n="mech.t1.title">Static Read-Only Views</span>
               <span class="mech-tab-sub" data-i18n="mech.t1.sub">Compile-time rejection of mutating update methods</span>
             </button>
-            <button type="button" class="mech-tab" role="tab" aria-selected="false" aria-controls="mech-scoped" data-mech="scoped">
+            <button type="button" class="mech-tab" role="tab" id="tab-mech-scoped" tabindex="-1" aria-selected="false" aria-controls="mech-scoped" data-mech="scoped">
               <span class="mech-tab-title" data-i18n="mech.t2.title">Non-Escaping Permission Scopes</span>
               <span class="mech-tab-sub" data-i18n="mech.t2.sub">Lexically bounded request* blocks revoked on exit</span>
             </button>
-            <button type="button" class="mech-tab" role="tab" aria-selected="false" aria-controls="mech-classified" data-mech="classified">
+            <button type="button" class="mech-tab" role="tab" id="tab-mech-classified" tabindex="-1" aria-selected="false" aria-controls="mech-classified" data-mech="classified">
               <span class="mech-tab-title" data-i18n="mech.t3.title">Classified[T] Confidentiality</span>
               <span class="mech-tab-sub" data-i18n="mech.t3.sub">Compute on secrets without exposing plaintext to the LLM</span>
             </button>
-            <button type="button" class="mech-tab" role="tab" aria-selected="false" aria-controls="mech-policy" data-mech="policy">
-              <span class="mech-tab-title" data-i18n="mech.t4.title">Hierarchical Deny-by-Default Policy</span>
-              <span class="mech-tab-sub" data-i18n="mech.t4.sub">Global → project → explicit hierarchy where deny always wins</span>
+            <button type="button" class="mech-tab" role="tab" id="tab-mech-policy" tabindex="-1" aria-selected="false" aria-controls="mech-policy" data-mech="policy">
+              <span class="mech-tab-title" data-i18n="mech.t4.title">Layered Deny-by-Default Policy</span>
+              <span class="mech-tab-sub" data-i18n="mech.t4.sub">Project configs can only tighten; deny rules always win</span>
             </button>
           </div>
 
           <div class="mech-stage">
             <!-- Panel 1 -->
-            <div class="mech-panel is-active" id="mech-readonly" role="tabpanel" data-mech-panel="readonly">
-              <div class="code-window">
+            <div class="mech-panel is-active" id="mech-readonly" role="tabpanel" aria-labelledby="tab-mech-readonly" data-mech-panel="readonly">
+              <div class="code-window" lang="en">
                 <div class="code-window-bar">
-                  <span class="code-filename">SandboxRepl.scala</span>
+                  <span class="code-filename">Scala 3 REPL · read-only</span>
                   <span class="code-status is-err" data-i18n="mech.p1.status">Compile-time rejected</span>
                 </div>
-<pre class="code-pre"><code><span class="syn-comment">// Capability-typed library API (atc.lib.Interface)</span>
+<pre class="code-pre"><code><span class="syn-comment">// Top-level helpers in atc.lib.Interface:</span>
 <span class="syn-kw">def</span> <span class="syn-fn">read</span>(path: <span class="syn-type">String</span>)(<span class="syn-kw">using</span> <span class="syn-type">FileSystem</span>): <span class="syn-type">String</span>
-<span class="syn-kw">update def</span> <span class="syn-fn">write</span>(content: <span class="syn-type">String</span>)(<span class="syn-kw">using</span> <span class="syn-type">FileSystem</span><span class="syn-cap">^</span>): <span class="syn-type">Unit</span>
+<span class="syn-kw">def</span> <span class="syn-fn">write</span>(path: <span class="syn-type">String</span>, content: <span class="syn-type">String</span>)(<span class="syn-kw">using</span> <span class="syn-type">FileSystem</span><span class="syn-cap">^</span>): <span class="syn-type">Unit</span>
 
-<span class="syn-comment">// In read-only mode, `fs` has type FileSystem^{io.rd}</span>
-<span class="syn-kw">val</span> notes: <span class="syn-type">FileEntry</span><span class="syn-cap">^{fs}</span> = fs.<span class="syn-fn">access</span>(<span class="syn-str">"TODO.md"</span>)
-notes.<span class="syn-fn">read</span>()                       <span class="syn-comment">// compiles</span>
-notes.<span class="syn-fn">write</span>(<span class="syn-str">"- review tests\n"</span>)    <span class="syn-comment">// rejected before execution</span>
+<span class="syn-comment">// FileEntry handles inherit the view of `fs` (read-only here):</span>
+<span class="syn-kw">val</span> e: <span class="syn-type">FileEntry</span><span class="syn-cap">^{fs}</span> = fs.<span class="syn-fn">access</span>(<span class="syn-str">"notes.md"</span>)
+e.<span class="syn-fn">read</span>()                       <span class="syn-comment">// compiles through either view</span>
+e.<span class="syn-fn">write</span>(<span class="syn-str">"hello"</span>)               <span class="syn-comment">// update def: needs full capability</span>
 
-<span class="syn-err">Cannot call update method write of notes
-since its capture set {notes} is read-only.</span></code></pre>
+<span class="syn-err">Cannot call update method write of e
+since its capture set {e} is read-only.</span></code></pre>
               </div>
               <p class="mech-note" data-i18n="mech.p1.note">
                 Read-only views propagate across helper functions and file handles. Even if a model attempts a write
@@ -366,10 +369,10 @@ since its capture set {notes} is read-only.</span></code></pre>
             </div>
 
             <!-- Panel 2 -->
-            <div class="mech-panel" id="mech-scoped" role="tabpanel" data-mech-panel="scoped" hidden>
-              <div class="code-window">
+            <div class="mech-panel" id="mech-scoped" role="tabpanel" aria-labelledby="tab-mech-scoped" data-mech-panel="scoped" hidden>
+              <div class="code-window" lang="en">
                 <div class="code-window-bar">
-                  <span class="code-filename">ScopedRequest.scala</span>
+                  <span class="code-filename">Scala 3 REPL · request* scope</span>
                   <span class="code-status is-warn" data-i18n="mech.p2.status">User approval required</span>
                 </div>
 <pre class="code-pre"><code><span class="syn-comment">// Narrow elevation for a single lexical block</span>
@@ -391,10 +394,10 @@ since its capture set {notes} is read-only.</span></code></pre>
             </div>
 
             <!-- Panel 3 -->
-            <div class="mech-panel" id="mech-classified" role="tabpanel" data-mech-panel="classified" hidden>
-              <div class="code-window">
+            <div class="mech-panel" id="mech-classified" role="tabpanel" aria-labelledby="tab-mech-classified" data-mech-panel="classified" hidden>
+              <div class="code-window" lang="en">
                 <div class="code-window-bar">
-                  <span class="code-filename">ClassifiedCheck.scala</span>
+                  <span class="code-filename">Scala 3 REPL · Classified[T]</span>
                   <span class="code-status is-purple" data-i18n="mech.p3.status">Confidentiality boundary</span>
                 </div>
 <pre class="code-pre"><code><span class="syn-kw">val</span> key  = <span class="syn-fn">readClassified</span>(<span class="syn-str">"secrets/api.env"</span>)
@@ -403,23 +406,24 @@ since its capture set {notes} is read-only.</span></code></pre>
 
 <span class="syn-fn">println</span>(live)   <span class="syn-comment">// Terminal shows: [classified] true</span>
 
-<span class="syn-comment">// Exfiltration through UserIO^, FileSystem^, Exec^, or Network^ fails to compile:</span>
+<span class="syn-comment">// Leakage via UserIO^, FileSystem^, Memory^, Exec^, or Network^ fails:</span>
 key.<span class="syn-fn">map</span>(k => <span class="syn-fn">println</span>(k))
 
-<span class="syn-err">Reference `rs$line$3` is not included in the allowed capture set
-{any.rd} of an enclosing function literal with expected type String -> Unit.
-Note that `rs$line$3` captures field user: atc.lib.UserIO^.</span></code></pre>
+<span class="syn-err">Reference `rs$line$3` is not included in the allowed capture set {any.rd}
+of an enclosing function literal with expected type String -> Unit.
+Note that `rs$line$3` is a capability because it contains a field user: atc.lib.UserIO^.</span></code></pre>
               </div>
               <p class="mech-note" data-i18n="mech.p3.note">
                 <code>Classified.map</code> admits only read-only captures (<code>T ->{any.rd} B</code>). Secrets can leave
                 only through authorized sinks: terminal display, <code>writeClassified</code>, <code>rememberClassified</code>,
-                an isolated <code>classifiedModel</code>, or allow-listed <code>secretHeaders</code>.
+                <code>classifiedChat</code> (to an isolated <code>classifiedModel</code>), <code>httpPostClassified</code>,
+                or <code>secretHeaders</code> to an allow-listed host.
               </p>
             </div>
 
             <!-- Panel 4 -->
-            <div class="mech-panel" id="mech-policy" role="tabpanel" data-mech-panel="policy" hidden>
-              <div class="code-window">
+            <div class="mech-panel" id="mech-policy" role="tabpanel" aria-labelledby="tab-mech-policy" data-mech-panel="policy" hidden>
+              <div class="code-window" lang="en">
                 <div class="code-window-bar">
                   <span class="code-filename">.atc/config.json</span>
                   <span class="code-status is-ok" data-i18n="mech.p4.status">Schema validated</span>
@@ -439,9 +443,10 @@ Note that `rs$line$3` captures field user: atc.lib.UserIO^.</span></code></pre>
 }</code></pre>
               </div>
               <p class="mech-note" data-i18n="mech.p4.note">
-                Global (<code>~/.atc/config.json</code>), project (<code>.atc/config.json</code>), and explicit (<code>-c</code>)
-                layers merge conservatively. Repository configs cannot access paths outside the repository or relax global
-                limits, and grants beyond file rules require explicit trust whenever they change.
+                Global (<code>~/.atc/config.json</code>) and explicit (<code>-c</code>) layers may grant any permission;
+                repository configs (<code>.atc/config.json</code>) are confined to their own tree and can only tighten
+                global rules. Deny lists accumulate across all layers, and project grants beyond file rules require
+                explicit user trust whenever they change.
               </p>
             </div>
           </div>
@@ -470,14 +475,14 @@ Note that `rs$line$3` captures field user: atc.lib.UserIO^.</span></code></pre>
               <h3 class="stage-title" data-i18n="tui.title">Interactive Terminal (TUI)</h3>
               <p class="stage-subtitle" data-i18n="tui.subtitle">Keyboard-first workflow with inline slash commands, live turn steering, and resumable sessions.</p>
             </div>
-            <div class="stage-switcher" role="tablist" aria-label="TUI Scenarios">
-              <button type="button" class="seg-btn is-active" role="tab" aria-selected="true" data-tui-scene="perm" data-i18n="tui.scenePerm">Permission Dialog</button>
-              <button type="button" class="seg-btn" role="tab" aria-selected="false" data-tui-scene="classified" data-i18n="tui.sceneClassified">Classified Output</button>
-              <button type="button" class="seg-btn" role="tab" aria-selected="false" data-tui-scene="inspect" data-i18n="tui.sceneInspect">REPL Inspection</button>
+            <div class="stage-switcher" role="tablist" aria-label="TUI scenarios" data-i18n-aria="a11y.tuiTabs">
+              <button type="button" class="seg-btn is-active" role="tab" id="tab-tui-perm" tabindex="0" aria-selected="true" aria-controls="tui-panel-perm" data-tui-scene="perm" data-i18n="tui.scenePerm">Permission Dialog</button>
+              <button type="button" class="seg-btn" role="tab" id="tab-tui-classified" tabindex="-1" aria-selected="false" aria-controls="tui-panel-classified" data-tui-scene="classified" data-i18n="tui.sceneClassified">Classified Output</button>
+              <button type="button" class="seg-btn" role="tab" id="tab-tui-inspect" tabindex="-1" aria-selected="false" aria-controls="tui-panel-inspect" data-tui-scene="inspect" data-i18n="tui.sceneInspect">REPL Inspection</button>
             </div>
           </div>
 
-          <div class="term-window stage-term" role="region" aria-label="Interactive ATC Terminal UI Illustration">
+          <div class="term-window stage-term" lang="en" role="region" aria-label="Interactive ATC Terminal UI Illustration" data-i18n-aria="a11y.tuiRegion">
             <div class="term-chrome">
               <div class="term-dots" aria-hidden="true">
                 <span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span>
@@ -487,7 +492,7 @@ Note that `rs$line$3` captures field user: atc.lib.UserIO^.</span></code></pre>
             </div>
 
             <!-- TUI Scene 1: Permission Prompt -->
-            <div class="term-body tui-scene is-active" data-tui-panel="perm">
+            <div class="term-body tui-scene is-active" id="tui-panel-perm" role="tabpanel" aria-labelledby="tab-tui-perm" data-tui-panel="perm">
               <div class="term-prompt-line">
                 <span class="t-cyan t-bold">&gt;</span>
                 <span>install dependencies and run the test suite</span>
@@ -506,31 +511,31 @@ Note that `rs$line$3` captures field user: atc.lib.UserIO^.</span></code></pre>
                 <div class="term-dialog-kv"><span class="t-dim">reason:</span><span>install dependencies and run the test suite</span></div>
                 <div class="term-dialog-kv"><span class="t-dim">command 1:</span><span class="t-cyan t-bold">npm *</span></div>
                 <div class="term-dialog-kv"><span class="t-dim">note:</span><span class="t-dim">* matches any arguments; for an interpreter, any code</span></div>
-                <div class="term-menu" id="tui-perm-menu">
+                <div class="term-menu" id="tui-perm-menu" role="group" aria-label="Permission choices">
                   <button type="button" class="term-menu-item is-selected" data-tui-choice="once">
-                    <span class="term-pointer">❯</span><span>1. Allow once</span>
+                    <span class="term-pointer" aria-hidden="true">❯</span><span>1. Allow once</span>
                   </button>
                   <button type="button" class="term-menu-item" data-tui-choice="session">
-                    <span class="term-pointer"> </span><span>2. Allow for this session</span>
+                    <span class="term-pointer" aria-hidden="true"> </span><span>2. Allow for this session</span>
                   </button>
                   <button type="button" class="term-menu-item" data-tui-choice="always">
-                    <span class="term-pointer"> </span><span>3. Always allow in this project (save to .atc/config.json)</span>
+                    <span class="term-pointer" aria-hidden="true"> </span><span>3. Always allow in this project (save to .atc/config.json)</span>
                   </button>
                   <button type="button" class="term-menu-item" data-tui-choice="deny">
-                    <span class="term-pointer"> </span><span>4. Deny this request</span>
+                    <span class="term-pointer" aria-hidden="true"> </span><span>4. Deny this request</span>
                   </button>
                   <button type="button" class="term-menu-item" data-tui-choice="revise">
-                    <span class="term-pointer"> </span><span>5. Tell the agent what to change</span>
+                    <span class="term-pointer" aria-hidden="true"> </span><span>5. Tell the agent what to change</span>
                   </button>
                 </div>
                 <div class="term-choice-result" id="tui-choice-result" aria-live="polite">
-                  <span class="t-dim" data-i18n="tui.menuHint">Click an option above to preview the host decision · ↑/↓ select · 1–5 quick pick · Esc deny</span>
+                  <span class="t-dim">Click or use ↑/↓, 1–5, Esc to test the permission dialog</span>
                 </div>
               </div>
             </div>
 
             <!-- TUI Scene 2: Classified Secret -->
-            <div class="term-body tui-scene" data-tui-panel="classified" hidden>
+            <div class="term-body tui-scene" id="tui-panel-classified" role="tabpanel" aria-labelledby="tab-tui-classified" data-tui-panel="classified" hidden>
               <div class="term-prompt-line">
                 <span class="t-cyan t-bold">&gt;</span>
                 <span>secrets/api.env holds our vendor key. Is it a live key? They start with "sk-live".</span>
@@ -561,9 +566,9 @@ Note that `rs$line$3` captures field user: atc.lib.UserIO^.</span></code></pre>
             </div>
 
             <!-- TUI Scene 3: REPL Inspection -->
-            <div class="term-body tui-scene" data-tui-panel="inspect" hidden>
+            <div class="term-body tui-scene" id="tui-panel-inspect" role="tabpanel" aria-labelledby="tab-tui-inspect" data-tui-panel="inspect" hidden>
               <div class="term-prompt-line">
-                <span class="t-cyan t-bold">&gt;</span>
+                <span class="t-green t-bold">read-only</span> <span class="t-cyan t-bold">&gt;</span>
                 <span>which methods in the library can mutate a file?</span>
               </div>
 
@@ -576,18 +581,19 @@ Note that `rs$line$3` captures field user: atc.lib.UserIO^.</span></code></pre>
                 <div class="term-gutter-line"><span class="t-dim">│</span> 133  update def writeBytes(content: Array[Byte])(using FileSystem^): Unit</div>
                 <div class="term-gutter-line"><span class="t-dim">│</span> 139  update def append(content: String)(using FileSystem^): Unit</div>
                 <div class="term-gutter-line"><span class="t-dim">│</span> 146  update def delete()(using FileSystem^): Unit</div>
+                <div class="term-gutter-line"><span class="t-dim">│</span> 153  update def mkdir()(using FileSystem^): Unit</div>
                 <div class="term-gutter-line"><span class="t-dim">│</span> 181  update def writeClassified(content: Classified[String])(using FileSystem^): Unit</div>
                 <div class="term-gutter-end"><span class="t-green">└</span> <span class="t-green">ok</span> <span class="t-dim">121 ms</span></div>
               </div>
 
               <div class="term-assistant">
                 <span class="t-cyan">●</span>
-                <span>Each mutating operation is declared <code>update</code>, so it compiles only through a full <code>FileSystem^</code>.</span>
+                <span>Six of them: write, writeBytes, append, delete, mkdir and writeClassified. Each is declared <code>update</code>, so it compiles only through a full <code>FileSystem^</code>.</span>
               </div>
             </div>
 
             <div class="term-footer">
-              <span><span class="t-cyan">local</span> <span class="t-dim">·</span> claude <span class="t-dim">·</span> ~/my-scala-app <span class="t-dim">·</span> <span class="t-green">1m</span></span>
+              <span><span class="t-cyan" id="tui-footer-mode">local</span> <span class="t-dim">·</span> claude <span class="t-dim">·</span> ~/my-scala-app <span class="t-dim">·</span> <span class="t-green">1m</span></span>
               <span class="t-dim">18.4k / 200k (9%)</span>
             </div>
           </div>
@@ -599,11 +605,11 @@ Note that `rs$line$3` captures field user: atc.lib.UserIO^.</span></code></pre>
             </div>
             <div class="callout-item">
               <h4 data-i18n="tui.c2.title">Live Steering &amp; Background Monitors</h4>
-              <p data-i18n="tui.c2.desc">Send mid-turn corrections while tools run, track builds via <code>/monitors</code>, and resume auto-saved sessions with tab status titles.</p>
+              <p data-i18n="tui.c2.desc">Send mid-turn corrections while tools run, inspect or stop background watchers with <code>/monitors</code>, and resume auto-saved sessions.</p>
             </div>
             <div class="callout-item">
-              <h4 data-i18n="tui.c3.title">Headless JSONL Automation</h4>
-              <p data-i18n="tui.c3.desc">Run non-interactive single turns with <code>atc -p "…" --output json</code> for CI pipelines and structured tooling.</p>
+              <h4 data-i18n="tui.c3.title">Non-Interactive JSONL Mode</h4>
+              <p data-i18n="tui.c3.desc">Run single non-interactive turns with <code>atc -p "…" --output json</code> for CI pipelines and structured tooling.</p>
             </div>
           </div>
         </div>
@@ -615,10 +621,12 @@ Note that `rs$line$3` captures field user: atc.lib.UserIO^.</span></code></pre>
               <h3 class="stage-title" data-i18n="vscode.title">VS Code Extension</h3>
               <p class="stage-subtitle" data-i18n="vscode.subtitle">Persistent <code>atc --ide</code> JSONL integration with inline diffs, approval cards, and schema-validated configuration.</p>
             </div>
-            <span class="stage-hint" data-i18n="vscode.tryHint">Interactive preview — click approval buttons or editor tabs</span>
+            <span class="stage-hint">
+              <span data-i18n="vscode.tryHintBase">Interactive preview — click approval buttons</span><span class="hint-editor-part" data-i18n="vscode.tryHintEditor"> or editor tabs</span>
+            </span>
           </div>
 
-          <div class="vsc-window" role="region" aria-label="Interactive ATC VS Code Extension Illustration">
+          <div class="vsc-window" lang="en" role="region" aria-label="Interactive ATC VS Code Extension Illustration" data-i18n-aria="a11y.vscRegion">
             <div class="vsc-titlebar">
               <div class="term-dots" aria-hidden="true">
                 <span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span>
@@ -660,18 +668,18 @@ Note that `rs$line$3` captures field user: atc.lib.UserIO^.</span></code></pre>
 
                 <div class="vsc-timeline">
                   <div class="vsc-user-card">
-                    Verify <code>secrets/api.env</code> prefix without exposing it and tighten <code>Audit.inspect</code> to read-only.
+                    Verify <code>secrets/api.env</code> has a live key without exposing it, and enable strict mode in <code>BillingConfig.scala</code>.
                   </div>
 
                   <div class="vsc-rail">
                     <div class="vsc-rail-step">
                       <span class="vsc-dot"></span>
-                      <button type="button" class="vsc-thinking-btn" id="vsc-thinking-toggle" aria-expanded="false">
+                      <button type="button" class="vsc-thinking-btn" id="vsc-thinking-toggle" aria-expanded="false" aria-controls="vsc-thinking-body">
                         <span class="vsc-chev" aria-hidden="true">▸</span>
                         <span>Thought for 2.4s</span>
                       </button>
                       <div class="vsc-thinking-body" id="vsc-thinking-body" hidden>
-                        <code>secrets/api.env</code> is marked classified in <code>.atc/config.json</code>. I will check its prefix inside <code>Classified.map</code>, update <code>Audit.scala</code> to require only a read-only <code>FileSystem</code>, and request permission to run tests.
+                        <code>secrets/api.env</code> is marked classified in <code>.atc/config.json</code>. I will check its prefix inside <code>Classified.map</code>, update <code>src/BillingConfig.scala</code> with <code>replaceExact</code>, and request permission to run tests.
                       </div>
                     </div>
 
@@ -679,13 +687,14 @@ Note that `rs$line$3` captures field user: atc.lib.UserIO^.</span></code></pre>
                       <span class="vsc-dot is-ok"></span>
                       <div class="vsc-tool-head">
                         <span class="vsc-tool-name">Run</span>
-                        <span class="vsc-tool-sum">readClassified("secrets/api.env") &amp; update src/Audit.scala</span>
+                        <span class="vsc-tool-sum">readClassified &amp; replaceExact src/BillingConfig.scala</span>
                         <span class="vsc-tool-meta">48 ms</span>
                       </div>
                       <div class="vsc-tool-card">
                         <div class="vsc-tool-code">
 <pre><code><span class="vtok-kw">val</span> key = <span class="vtok-fn">readClassified</span>(<span class="vtok-str">"secrets/api.env"</span>)
-<span class="vtok-fn">println</span>(key.<span class="vtok-fn">map</span>(_.trim.<span class="vtok-fn">startsWith</span>(<span class="vtok-str">"sk-live"</span>)))</code></pre>
+<span class="vtok-fn">println</span>(key.<span class="vtok-fn">map</span>(_.trim.<span class="vtok-fn">startsWith</span>(<span class="vtok-str">"sk-live"</span>)))
+<span class="vtok-fn">replaceExact</span>(<span class="vtok-str">"src/BillingConfig.scala"</span>, <span class="vtok-str">"strict = false"</span>, <span class="vtok-str">"strict = true"</span>)</code></pre>
                         </div>
                         <div class="vsc-tool-out">
                           <span class="vsc-classified-pill">🔒 Classified</span>
@@ -694,16 +703,15 @@ Note that `rs$line$3` captures field user: atc.lib.UserIO^.</span></code></pre>
                         </div>
                         <div class="vsc-diff-box">
                           <div class="vsc-diff-head">
-                            <span class="vsc-file-link">src/Audit.scala:7</span>
+                            <button type="button" class="vsc-file-link" data-vsc-open="scala">src/BillingConfig.scala:8</button>
                             <span class="vsc-diff-stats">
-                              <span class="vsc-add">+2</span>
+                              <span class="vsc-add">+1</span>
                               <span class="vsc-del">-1</span>
-                              <span class="vsc-diff-tag">Diff</span>
+                              <button type="button" class="vsc-diff-tag" data-vsc-open="scala">Diff</button>
                             </span>
                           </div>
-                          <div class="vsc-diff-line is-del">- def inspect(using fs: FileSystem^): String = fs.read("audit.log")</div>
-                          <div class="vsc-diff-line is-add">+ def inspect(using fs: FileSystem): String =</div>
-                          <div class="vsc-diff-line is-add">+   fs.read("audit.log") // read-only capability view</div>
+                          <div class="vsc-diff-line is-del">-   strict = false,</div>
+                          <div class="vsc-diff-line is-add">+   strict = true,</div>
                         </div>
                       </div>
                     </div>
@@ -716,18 +724,19 @@ Note that `rs$line$3` captures field user: atc.lib.UserIO^.</span></code></pre>
                             <span class="vsc-perm-icon" id="vsc-perm-icon">⚠</span>
                             <span>Permission request: Run commands</span>
                           </span>
-                          <span class="vsc-perm-badge" id="vsc-perm-badge"></span>
+                          <span class="vsc-perm-badge" id="vsc-perm-badge" aria-live="polite"></span>
                         </div>
                         <div class="vsc-perm-body">
                           <div class="vsc-perm-kv">
                             <div><span class="vsc-k">command</span><span class="vsc-v">./mill app.test</span></div>
-                            <div><span class="vsc-k">reason</span><span class="vsc-v">verify Audit capability tests</span></div>
+                            <div><span class="vsc-k">reason</span><span class="vsc-v">verify BillingConfig tests</span></div>
                           </div>
                           <div class="vsc-perm-actions" id="vsc-perm-actions">
                             <button type="button" class="vsc-btn vsc-btn-primary" data-vsc-decision="allow-once">Allow Once</button>
                             <button type="button" class="vsc-btn" data-vsc-decision="allow-session">Allow Session</button>
                             <button type="button" class="vsc-btn" data-vsc-decision="allow-always">Always Allow</button>
                             <button type="button" class="vsc-btn vsc-btn-danger" data-vsc-decision="deny">Deny</button>
+                            <button type="button" class="vsc-btn vsc-btn-revise" data-vsc-decision="revise">Revise…</button>
                           </div>
                           <div class="vsc-perm-reset-row" id="vsc-perm-reset-row" hidden>
                             <button type="button" class="vsc-link-btn" id="vsc-perm-reset">Reset demo prompt</button>
@@ -758,7 +767,7 @@ Note that `rs$line$3` captures field user: atc.lib.UserIO^.</span></code></pre>
                         </svg>
                         <span>11%</span>
                       </span>
-                      <span class="vsc-chip" title="Configuration">⚙</span>
+                      <span class="vsc-chip" aria-hidden="true">⚙</span>
                       <span class="vsc-send" aria-hidden="true">↑</span>
                     </div>
                   </div>
@@ -767,31 +776,29 @@ Note that `rs$line$3` captures field user: atc.lib.UserIO^.</span></code></pre>
 
               <!-- Editor Pane -->
               <div class="vsc-editor">
-                <div class="vsc-editor-tabs" role="tablist" aria-label="VS Code Editor Files">
-                  <button type="button" class="vsc-tab is-active" role="tab" aria-selected="true" data-vsc-tab="scala">src/Audit.scala</button>
-                  <button type="button" class="vsc-tab" role="tab" aria-selected="false" data-vsc-tab="config">.atc/config.json</button>
+                <div class="vsc-editor-tabs" role="tablist" aria-label="VS Code editor files">
+                  <button type="button" class="vsc-tab is-active" role="tab" id="tab-vsc-scala" tabindex="0" aria-selected="true" aria-controls="vsc-file-scala" data-vsc-tab="scala">src/BillingConfig.scala</button>
+                  <button type="button" class="vsc-tab" role="tab" id="tab-vsc-config" tabindex="-1" aria-selected="false" aria-controls="vsc-file-config" data-vsc-tab="config">.atc/config.json</button>
                 </div>
 
-                <div class="vsc-editor-code is-active" data-vsc-file="scala">
-<pre><code><span class="vsc-ln"> 1</span> <span class="vtok-kw">package</span> acme.security
+                <div class="vsc-editor-code is-active" id="vsc-file-scala" role="tabpanel" aria-labelledby="tab-vsc-scala" data-vsc-file="scala">
+<pre><code><span class="vsc-ln"> 1</span> <span class="vtok-kw">package</span> acme.billing
 <span class="vsc-ln"> 2</span>
-<span class="vsc-ln"> 3</span> <span class="vtok-kw">import</span> atc.lib.{<span class="vtok-type">Classified</span>, <span class="vtok-type">FileSystem</span>}
-<span class="vsc-ln"> 4</span>
-<span class="vsc-ln"> 5</span> <span class="vtok-kw">object</span> <span class="vtok-type">Audit</span>:
-<span class="vsc-ln"> 6</span>   <span class="vtok-comment">/** Read-only view: mutations rejected at compile time */</span>
-<span class="vsc-ln"> 7</span>   <span class="vtok-kw">def</span> <span class="vtok-fn">inspect</span>(<span class="vtok-kw">using</span> fs: <span class="vtok-type">FileSystem</span>): <span class="vtok-type">String</span> =
-<span class="vsc-ln"> 8</span>     fs.<span class="vtok-fn">read</span>(<span class="vtok-str">"audit.log"</span>)
-<span class="vsc-ln"> 9</span>
-<span class="vsc-ln">10</span>   <span class="vtok-comment">/** Full capability required to mutate state */</span>
-<span class="vsc-ln">11</span>   <span class="vtok-kw">def</span> <span class="vtok-fn">append</span>(entry: <span class="vtok-type">String</span>)(<span class="vtok-kw">using</span> fs: <span class="vtok-type">FileSystem</span><span class="vtok-cap">^</span>): <span class="vtok-type">Unit</span> =
-<span class="vsc-ln">12</span>     fs.<span class="vtok-fn">append</span>(<span class="vtok-str">"audit.log"</span>, entry + <span class="vtok-str">"\n"</span>)
-<span class="vsc-ln">13</span>
-<span class="vsc-ln">14</span>   <span class="vtok-comment">/** Derived values remain wrapped in Classified[Boolean] */</span>
-<span class="vsc-ln">15</span>   <span class="vtok-kw">def</span> <span class="vtok-fn">isLiveKey</span>(k: <span class="vtok-type">Classified</span>[<span class="vtok-type">String</span>]): <span class="vtok-type">Classified</span>[<span class="vtok-type">Boolean</span>] =
-<span class="vsc-ln">16</span>     k.<span class="vtok-fn">map</span>(_.trim.<span class="vtok-fn">startsWith</span>(<span class="vtok-str">"sk-live"</span>))</code></pre>
+<span class="vsc-ln"> 3</span> <span class="vtok-kw">final case class</span> <span class="vtok-type">BillingConfig</span>(
+<span class="vsc-ln"> 4</span>   endpoint: <span class="vtok-type">String</span>,
+<span class="vsc-ln"> 5</span>   strict: <span class="vtok-type">Boolean</span>,
+<span class="vsc-ln"> 6</span>   maxRetries: <span class="vtok-type">Int</span>
+<span class="vsc-ln"> 7</span> )
+<span class="vsc-ln"> 8</span>
+<span class="vsc-ln"> 9</span> <span class="vtok-kw">object</span> <span class="vtok-type">BillingConfig</span>:
+<span class="vsc-ln">10</span>   <span class="vtok-kw">val</span> default: <span class="vtok-type">BillingConfig</span> = <span class="vtok-type">BillingConfig</span>(
+<span class="vsc-ln">11</span>     endpoint = <span class="vtok-str">"https://api.acme.example/v2"</span>,
+<span class="vsc-ln">12</span>     <span class="vsc-line-highlight">strict = <span class="vtok-kw">true</span>,</span>
+<span class="vsc-ln">13</span>     maxRetries = 3
+<span class="vsc-ln">14</span>   )</code></pre>
                 </div>
 
-                <div class="vsc-editor-code" data-vsc-file="config" hidden>
+                <div class="vsc-editor-code" id="vsc-file-config" role="tabpanel" aria-labelledby="tab-vsc-config" data-vsc-file="config" hidden>
 <pre><code><span class="vsc-ln"> 1</span> {
 <span class="vsc-ln"> 2</span>   <span class="vtok-str">"mode"</span>: <span class="vtok-str">"local"</span>,
 <span class="vsc-ln"> 3</span>   <span class="vtok-str">"files"</span>: [
@@ -858,7 +865,7 @@ Note that `rs$line$3` captures field user: atc.lib.UserIO^.</span></code></pre>
 
         <!-- Publication-Grade Vector Architecture Diagram -->
         <div class="arch-figure">
-          <svg class="arch-svg" viewBox="0 0 920 300" role="img" aria-label="ATC Two Capability Roots Architecture Diagram">
+          <svg class="arch-svg" viewBox="0 0 920 318" role="img" aria-label="ATC Two Capability Roots Architecture Diagram" data-i18n-aria="a11y.archDiagram">
             <defs>
               <marker id="arr-line" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                 <path d="M0 1.5L8 5L0 8.5Z" fill="var(--border-strong)"/>
@@ -873,7 +880,7 @@ Note that `rs$line$3` captures field user: atc.lib.UserIO^.</span></code></pre>
             <path d="M396 102 C448 102, 448 102, 502 102" stroke="var(--border-strong)" stroke-width="1.4" fill="none" marker-end="url(#arr-line)"/>
             <path d="M396 102 C448 102, 448 162, 502 162" stroke="var(--border-strong)" stroke-width="1.4" fill="none" marker-end="url(#arr-line)"/>
             <path d="M396 102 C448 102, 448 222, 502 222" stroke="var(--border-strong)" stroke-width="1.4" fill="none" marker-end="url(#arr-line)"/>
-            <path d="M204 268 H502" stroke="var(--border-strong)" stroke-width="1.4" stroke-dasharray="4 4" marker-end="url(#arr-line)"/>
+            <path d="M204 282 H502" stroke="var(--border-strong)" stroke-width="1.4" stroke-dasharray="4 4" marker-end="url(#arr-line)"/>
 
             <g>
               <rect x="16" y="75" width="188" height="54" rx="6" fill="var(--surface)" stroke="var(--border-strong)"/>
@@ -885,7 +892,7 @@ Note that `rs$line$3` captures field user: atc.lib.UserIO^.</span></code></pre>
             <g>
               <rect x="290" y="75" width="106" height="54" rx="6" fill="var(--petrol-tint)" stroke="var(--petrol-accent)" stroke-width="1.4"/>
               <text x="343" y="99" text-anchor="middle" class="svg-mono svg-petrol">io: IOCap^</text>
-              <text x="343" y="117" text-anchor="middle" class="svg-sub">capture root</text>
+              <text x="343" y="117" text-anchor="middle" class="svg-sub" data-i18n="arch.svgCapRoot">capture root</text>
             </g>
 
             <g>
@@ -917,15 +924,15 @@ Note that `rs$line$3` captures field user: atc.lib.UserIO^.</span></code></pre>
             </g>
 
             <g>
-              <rect x="16" y="244" width="188" height="48" rx="6" fill="var(--surface)" stroke="var(--border-strong)"/>
-              <text x="32" y="265" class="svg-mono svg-strong">Runtime.rootUser</text>
-              <text x="32" y="282" class="svg-sub" data-i18n="arch.svgRootUser">Decoupled UI root</text>
+              <rect x="16" y="258" width="188" height="48" rx="6" fill="var(--surface)" stroke="var(--border-strong)"/>
+              <text x="32" y="279" class="svg-mono svg-strong">Runtime.rootUser</text>
+              <text x="32" y="296" class="svg-sub" data-i18n="arch.svgRootUser">Decoupled UI root</text>
             </g>
 
             <g>
-              <rect x="508" y="248" width="396" height="40" rx="6" fill="var(--surface)" stroke="var(--border)"/>
-              <text x="524" y="266" class="svg-mono svg-strong">user: UserIO^</text>
-              <text x="524" y="281" class="svg-sub" data-i18n="arch.svgUser">println · ask · setTodos · chat (always in scope)</text>
+              <rect x="508" y="260" width="396" height="44" rx="6" fill="var(--surface)" stroke="var(--border)"/>
+              <text x="524" y="280" class="svg-mono svg-strong">user: UserIO^</text>
+              <text x="524" y="295" class="svg-sub" data-i18n="arch.svgUser">println · ask · setTodos · chat (always in scope)</text>
             </g>
           </svg>
         </div>
@@ -958,7 +965,7 @@ Note that `rs$line$3` captures field user: atc.lib.UserIO^.</span></code></pre>
                 <td><code>Memory^{io}</code></td>
                 <td><code>Exec^{io}</code></td>
                 <td class="cell-none">—</td>
-                <td data-i18n="matrix.localUse">Offline editing, refactoring, and running allow-listed build or test suites</td>
+                <td data-i18n="matrix.localUse">Editing, refactoring, and running allow-listed build or test commands without agent Network capability</td>
               </tr>
               <tr>
                 <td><span class="mode-code is-full">full</span></td>
@@ -987,7 +994,7 @@ Note that `rs$line$3` captures field user: atc.lib.UserIO^.</span></code></pre>
             <ul class="trust-list">
               <li data-i18n="trust.l1"><strong>Authorized commands run with OS privileges:</strong> Approve narrow subcommands (<code>git status</code>, <code>./mill app.test</code>), never bare shells.</li>
               <li data-i18n="trust.l2"><strong>Isolated classified models:</strong> Configure <code>classifiedModel</code> only for an offline local model; by default it stays unset.</li>
-              <li data-i18n="trust.l3"><strong>Transparent TCB:</strong> Guarantees rely on the JVM, Scala 3 compiler, OS, host implementation, and your policy file.</li>
+              <li data-i18n="trust.l3"><strong>Side channels &amp; experimental TCB:</strong> Confidentiality tracking is termination-insensitive (timing/resource side channels are out of scope), and Scala 3 capture checking and safe mode are experimental compiler features alongside the JVM, OS, and host.</li>
             </ul>
           </div>
         </div>
@@ -1009,38 +1016,37 @@ Note that `rs$line$3` captures field user: atc.lib.UserIO^.</span></code></pre>
 
         <div class="start-grid">
           <div class="install-box">
-            <div class="install-tabs" role="tablist" aria-label="Installation platform">
-              <button type="button" class="install-tab is-active" role="tab" aria-selected="true" data-install="unix" data-i18n="start.tabUnix">macOS &amp; Linux</button>
-              <button type="button" class="install-tab" role="tab" aria-selected="false" data-install="win" data-i18n="start.tabWin">Windows</button>
-              <button type="button" class="install-tab" role="tab" aria-selected="false" data-install="vscode" data-i18n="start.tabVscode">VS Code (.vsix)</button>
+            <div class="install-tabs" role="tablist" aria-label="Installation platform" data-i18n-aria="a11y.installTabs">
+              <button type="button" class="install-tab is-active" role="tab" id="tab-install-unix" tabindex="0" aria-selected="true" aria-controls="install-panel-unix" data-install="unix" data-i18n="start.tabUnix">macOS &amp; Linux</button>
+              <button type="button" class="install-tab" role="tab" id="tab-install-win" tabindex="-1" aria-selected="false" aria-controls="install-panel-win" data-install="win" data-i18n="start.tabWin">Windows</button>
+              <button type="button" class="install-tab" role="tab" id="tab-install-vscode" tabindex="-1" aria-selected="false" aria-controls="install-panel-vscode" data-install="vscode" data-i18n="start.tabVscode">VS Code (.vsix)</button>
             </div>
 
-            <div class="install-panel is-active" data-install-panel="unix">
-              <div class="install-code-wrap">
+            <div class="install-panel is-active" id="install-panel-unix" role="tabpanel" aria-labelledby="tab-install-unix" data-install-panel="unix">
+              <div class="install-code-wrap" lang="en">
 <pre class="install-pre"><code id="code-unix">curl -fsSL https://raw.githubusercontent.com/lampepfl/atc/refs/heads/main/atc -o atc
 chmod +x atc
-./atc setup
-cd ~/my-project &amp;&amp; atc</code></pre>
+./atc setup</code></pre>
                 <button type="button" class="copy-btn" data-copy-target="code-unix" data-i18n="start.copy">Copy</button>
               </div>
+              <p class="install-note" data-i18n="start.noteUnix">Opens a guided setup and installs <code>~/.local/bin/atc</code>. In a new terminal, run <code>cd ~/my-project &amp;&amp; atc</code>.</p>
             </div>
 
-            <div class="install-panel" data-install-panel="win" hidden>
-              <div class="install-code-wrap">
+            <div class="install-panel" id="install-panel-win" role="tabpanel" aria-labelledby="tab-install-win" data-install-panel="win" hidden>
+              <div class="install-code-wrap" lang="en">
 <pre class="install-pre"><code id="code-win">irm https://raw.githubusercontent.com/lampepfl/atc/refs/heads/main/atc.ps1 -OutFile atc.ps1
-powershell -ExecutionPolicy Bypass -File .\atc.ps1 setup
-cd ~\my-project; atc</code></pre>
+powershell -ExecutionPolicy Bypass -File .\atc.ps1 setup</code></pre>
                 <button type="button" class="copy-btn" data-copy-target="code-win" data-i18n="start.copy">Copy</button>
               </div>
+              <p class="install-note" data-i18n="start.noteWin">Installs <code>atc</code> in <code>%USERPROFILE%\.atc\bin</code>. Open a new terminal, then run <code>atc</code> in your project directory.</p>
             </div>
 
-            <div class="install-panel" data-install-panel="vscode" hidden>
-              <div class="install-code-wrap">
-<pre class="install-pre"><code id="code-vscode"># Download atc-vscode-&lt;version&gt;.vsix from GitHub Releases:
-code --install-extension atc-vscode-0.2.4.vsix
-# Open your workspace and press Cmd+Alt+A (Ctrl+Alt+A)</code></pre>
+            <div class="install-panel" id="install-panel-vscode" role="tabpanel" aria-labelledby="tab-install-vscode" data-install-panel="vscode" hidden>
+              <div class="install-code-wrap" lang="en">
+<pre class="install-pre"><code id="code-vscode">code --install-extension atc-vscode-&lt;version&gt;.vsix</code></pre>
                 <button type="button" class="copy-btn" data-copy-target="code-vscode" data-i18n="start.copy">Copy</button>
               </div>
+              <p class="install-note" data-i18n="start.noteVscode">Requires JDK 17+ and ATC installed first. Download the <code>.vsix</code> from GitHub Releases, install it, and press <code>Cmd+Alt+A</code> / <code>Ctrl+Alt+A</code>.</p>
             </div>
           </div>
 
@@ -1048,7 +1054,7 @@ code --install-extension atc-vscode-0.2.4.vsix
             <h3 data-i18n="start.providersTitle">Multi-Provider &amp; Local Endpoints</h3>
             <p data-i18n="start.providersDesc">
               Store API keys owner-only in <code>~/.atc/keys.properties</code>, sign in via browser OAuth or CLI,
-              or point ATC at an OpenAI/Anthropic-compatible local server.
+              or configure any OpenAI/Anthropic-compatible local server by base URL.
             </p>
             <dl class="provider-list">
               <div>
@@ -1061,7 +1067,7 @@ code --install-extension atc-vscode-0.2.4.vsix
               </div>
               <div>
                 <dt data-i18n="start.pLocal">Private Local</dt>
-                <dd>Ollama · LM Studio · vLLM (incl. isolated <code>classifiedModel</code>)</dd>
+                <dd data-i18n="start.pLocalDesc">Ollama · LM Studio · vLLM (optional isolated <code>classifiedModel</code>)</dd>
               </div>
             </dl>
           </aside>
@@ -1087,7 +1093,7 @@ code --install-extension atc-vscode-0.2.4.vsix
       <div class="footer-col">
         <h4 data-i18n="footer.colProject">Project</h4>
         <ul>
-          <li><a href="https://github.com/lampepfl/atc" target="_blank" rel="noopener noreferrer">GitHub Repository</a></li>
+          <li><a href="https://github.com/lampepfl/atc" target="_blank" rel="noopener noreferrer" data-i18n="footer.repo">GitHub Repository</a></li>
           <li><a href="https://github.com/lampepfl/atc/releases" target="_blank" rel="noopener noreferrer" data-i18n="footer.releases">Releases &amp; VSIX</a></li>
           <li><a href="https://github.com/lampepfl/atc#security-model" target="_blank" rel="noopener noreferrer" data-i18n="footer.security">Security Model</a></li>
           <li><a href="https://github.com/lampepfl/atc/tree/main/vscode" target="_blank" rel="noopener noreferrer" data-i18n="footer.vscode">VS Code Extension</a></li>
@@ -1097,9 +1103,9 @@ code --install-extension atc-vscode-0.2.4.vsix
       <div class="footer-col">
         <h4 data-i18n="footer.colEcosystem">Ecosystem</h4>
         <ul>
-          <li><a href="https://www.scala-lang.org/" target="_blank" rel="noopener noreferrer">Scala Language</a></li>
+          <li><a href="https://www.scala-lang.org/" target="_blank" rel="noopener noreferrer" data-i18n="footer.scala">Scala Language</a></li>
           <li><a href="https://nightly.scala-lang.org/docs/reference/experimental/capture-checking/mutability.html" target="_blank" rel="noopener noreferrer" data-i18n="footer.cc">Scala 3 Capture Checking</a></li>
-          <li><a href="https://github.com/lampepfl/tacit" target="_blank" rel="noopener noreferrer">TACIT (LAMP / EPFL)</a></li>
+          <li><a href="https://github.com/lampepfl/tacit" target="_blank" rel="noopener noreferrer" data-i18n="footer.tacit">TACIT (LAMP / EPFL)</a></li>
         </ul>
       </div>
     </div>
