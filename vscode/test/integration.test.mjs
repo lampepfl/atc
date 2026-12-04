@@ -181,6 +181,37 @@ describe('AtcClient live integration with atc.jar --ide', () => {
       assert.equal(iface.language, 'scala');
       assert.ok(iface.content.includes('def read'));
 
+      // 3d. /skills panel open, toggle_skill, and delete_skill against live backend
+      const skillDir = path.join(workDir, '.atc', 'skills', 'smoke');
+      fs.mkdirSync(skillDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(skillDir, 'SKILL.md'),
+        '---\nname: smoke\ndescription: Smoke test skill\n---\n\nRun smoke.\n',
+        'utf8'
+      );
+      const openSkillsPromise = waitForEvent(client, (e) => e.type === 'open_panel' && e.panel === 'skills', 10000);
+      client.send({ type: 'command', line: '/skills' });
+      await openSkillsPromise;
+      assert.ok(client.state?.skills.some((s) => s.name === 'smoke' && s.enabled === true));
+
+      const disableSkillPromise = waitForEvent(
+        client,
+        (e) => e.type === 'state' && e.skills.some((s) => s.name === 'smoke' && s.enabled === false),
+        10000
+      );
+      client.send({ type: 'toggle_skill', name: 'smoke', source: 'project', enabled: false });
+      await disableSkillPromise;
+      assert.ok(!client.state?.commands.some((c) => c.name === '/smoke'));
+
+      const deleteSkillPromise = waitForEvent(
+        client,
+        (e) => e.type === 'state' && !e.skills.some((s) => s.name === 'smoke'),
+        10000
+      );
+      client.send({ type: 'delete_skill', name: 'smoke', source: 'project' });
+      await deleteSkillPromise;
+      assert.equal(fs.existsSync(skillDir), false);
+
       // 4. Mode switch to read-only rejects file writes statically
       const modePromise = waitForEvent(client, (e) => e.type === 'state' && e.mode === 'read-only', 20000);
       client.send({ type: 'set_mode', mode: 'readonly' });

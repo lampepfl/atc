@@ -18,6 +18,8 @@ enum SlashCommand(val usage: String, val help: String, val aliases: String*):
   case Perms
       extends SlashCommand("/perms [revoke [number|all]]", "show permissions or revoke session grants", "/permissions")
   case Config extends SlashCommand("/config [show|setting value]", "change a setting, or show the configuration")
+  case Skills
+      extends SlashCommand("/skills [list|enable|disable|delete <name>]", "list, enable, disable, or delete skills")
   case Interface extends SlashCommand("/interface [name]", "show the sandbox API reference", "/api")
   case Run extends SlashCommand("/run [code]", "run Scala; omit code for multiline input", "/scala")
   case New extends SlashCommand("/new", "clear conversation, task state, REPL and session grants")
@@ -31,6 +33,12 @@ enum SlashCommand(val usage: String, val help: String, val aliases: String*):
   case Cost extends SlashCommand("/cost", "show token usage and context", "/usage", "/context")
   case Output extends SlashCommand("/output [number|last] [line]", "inspect retained tool output and file changes")
   case Task extends SlashCommand("/task", "show the task goal, constraints and progress")
+  case Memory
+      extends SlashCommand(
+        "/memory [list|show|add|search|delete|clear]",
+        "inspect, add, or delete persistent memories",
+        "/mem"
+      )
   case Save extends SlashCommand("/save [file]", "save conversation and task notes to a new file")
   case Resume extends SlashCommand("/resume [file]", "restore the last session or a saved file")
   case Quit extends SlashCommand("/quit", "save the session and exit", "/exit", "/q")
@@ -41,8 +49,9 @@ enum SlashCommand(val usage: String, val help: String, val aliases: String*):
   val helpUsage: String = if aliases.isEmpty then usage else s"$usage (${aliases.mkString(", ")})"
   /** Group under which `/help` displays this command. */
   def section: SlashCommand.Section = this match
-    case Model | ClassifiedModel | Models | Providers | Effort | Config | Title => SlashCommand.Section.ModelsConfig
-    case New | Reset | Compact | Save | Resume | Task | Cost | Quit => SlashCommand.Section.SessionContext
+    case Model | ClassifiedModel | Models | Providers | Effort | Config | Skills | Title =>
+      SlashCommand.Section.ModelsConfig
+    case New | Reset | Compact | Save | Resume | Task | Memory | Cost | Quit => SlashCommand.Section.SessionContext
     case Mode | Perms | Interface => SlashCommand.Section.SandboxPerms
     case Run | Output | Todos | Ps | Kill | Monitors | Help => SlashCommand.Section.ToolsBackground
 

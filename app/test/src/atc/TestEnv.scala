@@ -1,7 +1,8 @@
 package atc
 
 import atc.host.*
-import atc.lib.{Classified, Exec, FileSystem, IOCap, Network, Todo, UserIO}
+import atc.lib.{Classified, Exec, FileSystem, IOCap, Memory, Network, Todo, UserIO}
+import atc.memory.MemoryStore
 import atc.perms.*
 import atc.platform.PlatformPath
 import atc.sandbox.{ReplSession, SandboxConfig}
@@ -32,6 +33,7 @@ final class TestEnv(
   skills: () => List[atc.skills.Skill] = () => Nil,
   skillGlobalDir: Path = TestEnv.tempDir("atc-test-global"),
   reservedSkillNames: Set[String] = atc.commands.SlashCommand.reservedNames,
+  memoryRules: List[MemoryRule] = TestEnv.defaultMemoryRules,
 ):
   val root: Path = TestEnv.tempDir(prefix).toRealPath().nn
 
@@ -39,7 +41,9 @@ final class TestEnv(
   export prompter.{decisions, decisions_=, onRequest, onRequest_=, requests}
 
   val policy: Policy =
-    Policy(mkRules(root), commands, hosts, prompter, denyCommands, denyHosts, environmentRules, denyEnv)
+    Policy(mkRules(root), commands, hosts, prompter, denyCommands, denyHosts, environmentRules, denyEnv, memoryRules)
+
+  val memoryStore: MemoryStore = MemoryStore(skillGlobalDir, root)
 
   // ── recorded host interactions ──
   val agentOut: StringBuilder = StringBuilder()
@@ -139,12 +143,14 @@ final class TestEnv(
     skillProjectRoot = () => Some(root),
     skillGlobalDir = skillGlobalDir,
     reservedSkillNames = reservedSkillNames,
+    memoryStoreOpt = Some(memoryStore),
   )
 
   /** Root capabilities for calling the host directly from tests. */
   given io: IOCap = new IOCap()
   given user: UserIO = new UserIO()
   given fs: FileSystem = host.fileSystem
+  given mem: Memory = host.memory
   given ex: Exec = host.processes
   given net: Network = host.network
 
@@ -232,6 +238,16 @@ object TestEnv:
 
   /** The working directory is writable; nothing else is accessible. */
   val defaultRules: Path => List[FileRule] = root => List(FileRule(PathPattern(".", root), Some(Access.Write), None))
+
+  /** Project memory is writable, secrets/credentials/private/classified namespaces are classified,
+    * and global memory requires explicit permission. */
+  val defaultMemoryRules: List[MemoryRule] = List(
+    MemoryRule(MemoryPattern("project"), Some(Access.Write), None),
+    MemoryRule(MemoryPattern("secrets"), None, Some(true)),
+    MemoryRule(MemoryPattern("credentials"), None, Some(true)),
+    MemoryRule(MemoryPattern("private"), None, Some(true)),
+    MemoryRule(MemoryPattern("classified"), None, Some(true)),
+  )
 
   /** Writable cwd with a classified `secrets/` directory and the `.env` component pattern. */
   val withSecrets: Path => List[FileRule] = root =>

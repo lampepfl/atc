@@ -66,22 +66,39 @@ class ApiReferenceSuite extends munit.FunSuite:
     val ro = ApiReference.compact(Mode.ReadOnly)
     val local = ApiReference.compact(Mode.Local)
 
-    // Read-only keeps read/search/classified/monitors/user/JSON tools and FileEntry read members.
+    // Read-only keeps read/search/classified/monitors/user/JSON tools and FileEntry/MemoryEntry read members.
     for present <-
-        List("def read(", "def cat(", "def grepRecursive(", "class FileEntry", "def readClassified(", "enum Json:")
+        List(
+          "def read(",
+          "def cat(",
+          "def grepRecursive(",
+          "class FileEntry",
+          "def readClassified(",
+          "class Memory",
+          "class MemoryEntry",
+          "def recall(",
+          "def recallClassified(",
+          "def requestMemory[",
+          "enum Json:",
+        )
     do
       assert(ro.contains(present), s"missing in read-only: $present")
 
-    // Read-only omits write tools, FileEntry update methods, commands/processes, and network.
+    // Read-only omits write tools, FileEntry/MemoryEntry update methods, commands/processes, and network.
     for hidden <- List(
         "File writing and editing",
+        "Writing persistent memory",
         "Commands and processes",
         "─── Network",
         "def write(",
+        "def remember(",
+        "def rememberClassified(",
+        "def forget(",
         "def replaceExact(",
         "def sed(",
         "def createSkill(",
         "update def write(",
+        "update def writeClassified(",
         "update def delete(",
         "update def mkdir(",
         "class Exec",
@@ -94,9 +111,12 @@ class ApiReferenceSuite extends munit.FunSuite:
       )
     do assert(!ro.contains(hidden), s"unexpected in read-only: $hidden")
 
-    // Local mode includes writes and commands, while still omitting network.
+    // Local mode includes writes, memory writes, and commands, while still omitting network.
     for present <- List(
         "def write(",
+        "def remember(",
+        "def rememberClassified(",
+        "def forget(",
         "def replaceExact(",
         "update def write(",
         "def exec(",
@@ -111,13 +131,17 @@ class ApiReferenceSuite extends munit.FunSuite:
     assert(sed.contains("It throws `IllegalArgumentException` when"), sed)
     assert(sed.contains("quoteReplacement(\"foo(a, b, c)\")"), sed)
 
-    // `read` in Full mode shows top-level `read`, `FileEntry.read`, and `Process.read`;
+    // `read` in Full mode shows top-level `read`, `FileEntry.read`, `MemoryEntry.read`, and `Process.read`;
     // in ReadOnly mode `Process.read` is excluded so only active-mode declarations appear.
     val readFull = ApiReference.help(Mode.Full, "read")
-    for label <- List("// read", "// FileEntry.read", "// Process.read") do assert(readFull.contains(label), readFull)
+    for label <- List("// read", "// FileEntry.read", "// MemoryEntry.read", "// Process.read") do
+      assert(readFull.contains(label), readFull)
 
     val readRo = ApiReference.help(Mode.ReadOnly, "read")
-    assert(readRo.contains("// read") && readRo.contains("// FileEntry.read"), readRo)
+    assert(
+      readRo.contains("// read") && readRo.contains("// FileEntry.read") && readRo.contains("// MemoryEntry.read"),
+      readRo
+    )
     assert(!readRo.contains("Process.read"), readRo)
 
     assertEquals(

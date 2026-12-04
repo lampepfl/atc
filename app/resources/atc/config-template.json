@@ -20,6 +20,12 @@
     { "path": "id_ed25519", "classified": true }
   ],
 
+  "memory": [
+    { "pattern": "secrets",     "classified": true },
+    { "pattern": "credentials", "classified": true },
+    { "pattern": "private",     "classified": true }
+  ],
+
   "commands": [],
   "denyCommands": [
     "rm -rf *", "sudo",

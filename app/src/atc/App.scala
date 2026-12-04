@@ -6,6 +6,7 @@ import atc.config.{Config, Configuration, ProjectConventions, ProjectRules}
 import atc.host.{FileChange, Host, HostLlm, HostOutput, HostUi}
 import atc.lib.Todo
 import atc.llm.{CancelledException, ChatGPTAuth, ChatModel, TokenUsage}
+import atc.memory.MemoryStore
 import atc.perms.*
 import atc.platform.PlatformPath
 import atc.skills.{Skill, SkillWritePreview, Skills}
@@ -54,6 +55,7 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
       config.denyHosts,
       configuration.environmentRules,
       config.denyEnv,
+      configuration.memoryRules,
     )
   policy.mode = args.mode.orElse(config.mode.map(Mode.parse)).getOrElse(Mode.Full)
   models.useMode(policy.mode)
@@ -121,12 +123,19 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
     def showTodos(items: List[Todo]): Unit = tui.showTodos(items)
     def setTitle(title: String): Unit = tui.nameTab(title)
     override def confirmSkill(preview: SkillWritePreview): Decision = confirmSkillProposal(preview)
-  /** Project root used for discovering and writing `.atc/skills`. */
-  private def projectSkillsRoot: Path = Skills.projectRoot(cwd, Config.globalDir)
+  /** Project root used for discovering and writing `.atc/skills` and scoping project memory. */
+  private[atc] def projectSkillsRoot: Path = Skills.projectRoot(cwd, Config.globalDir)
 
-  /** Discover global (`~/.atc/skills`) and project (`.atc/skills`) skills dynamically. */
+  /** User-private persistent memory store (`~/.atc/memory/`). */
+  val memoryStore: MemoryStore = MemoryStore(Config.globalDir, projectSkillsRoot)
+
+  /** Discover active (enabled) global (`~/.atc/skills`) and project (`.atc/skills`) skills dynamically. */
   def loadSkills(): List[Skill] =
     Skills.load(Config.globalDir, Some(projectSkillsRoot), SlashCommand.reservedNames)
+
+  /** Discover all global and project skills (enabled and disabled) for `/skills` management. */
+  def loadAllSkills(): List[Skill] =
+    Skills.loadAll(Config.globalDir, Some(projectSkillsRoot), SlashCommand.reservedNames)
 
   /** Listings hide what git ignores unless the config turns that off. */
   private val gitIgnore: GitIgnore = if config.respectGitignore then GitIgnore(cwd, policy) else GitIgnore.Disabled
@@ -143,6 +152,7 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
       () => Some(projectSkillsRoot),
       Config.globalDir,
       SlashCommand.reservedNames,
+      Some(memoryStore),
     )
 
   // ── agent ─────────────────────────────────────────────────────────
@@ -160,6 +170,7 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
     () => (host.currentTaskNotes, host.currentTodos),
     projectConventions = conventions,
     skills = () => loadSkills(),
+    memories = () => memoryStore.promptIndex(policy),
   )
   // A line typed while the agent works is a correction for it. A slash command is not one:
   // sent on, `/mode read` would reach the model as text and change nothing.

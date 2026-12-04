@@ -15,12 +15,15 @@ import atc.config.{
 import atc.host.FileChange
 import atc.lib.{TaskNotes, Todo}
 import atc.llm.{Msg, SdkJson, TokenUsage}
-import atc.perms.{Decision, ExecRequest, FileRequest, NetRequest, PermissionRequest, Policy, SessionGrant}
+import atc.perms.{
+  Decision, ExecRequest, FileRequest, MemoryRequest, NetRequest, PermissionRequest, Policy, SessionGrant
+}
 import atc.platform.PlatformPath
 import atc.sandbox.ExecutionResult
-import atc.skills.{DiffLineKind, Skill, SkillFileAction, SkillWritePreview}
+import atc.skills.{DiffLineKind, Skill, SkillFileAction, SkillWritePreview, Skills}
 
 import java.io.PrintStream
+import java.nio.file.Path
 import java.time.Instant
 import java.util.Locale
 
@@ -292,6 +295,7 @@ private[atc] object IdeProtocol:
   def permissionRequest(id: String, request: PermissionRequest, saveTarget: Option[String]): ujson.Obj =
     val kind = request match
       case _: FileRequest => "file"
+      case _: MemoryRequest => "memory"
       case _: ExecRequest => "exec"
       case _: NetRequest => "network"
     val obj = ujson.Obj(
@@ -317,6 +321,13 @@ private[atc] object IdeProtocol:
         if e.environment.nonEmpty then obj("environment") = ujson.Arr.from(e.environment.map(PermissionRequest.visible))
       case n: NetRequest =>
         obj("hosts") = ujson.Arr.from(n.hosts.map(PermissionRequest.visible))
+      case m: MemoryRequest =>
+        obj("memory") = ujson.Obj(
+          "namespace" -> PermissionRequest.visible(m.namespace),
+          "access" -> m.access.label,
+          "current" -> m.current.describe,
+          "alsoChanges" -> ujson.Arr.from(m.alsoChanges.map(PermissionRequest.visible)),
+        )
     obj
 
   def askRequest(id: String, question: String, options: List[String], multiple: Boolean): ujson.Obj =
@@ -556,6 +567,10 @@ private[atc] object IdeProtocol:
             obj("kind") = "file"
             obj("target") = PlatformPath.portable(path)
             obj("access") = access.label
+          case SessionGrant.Memory(namespace, access) =>
+            obj("kind") = "memory"
+            obj("target") = namespace
+            obj("access") = access.label
           case SessionGrant.Command(pattern) =>
             obj("kind") = "command"
             obj("target") = pattern
@@ -576,9 +591,20 @@ private[atc] object IdeProtocol:
       r.grantsWithin.filter(_ => r.access.exists(_ != atc.perms.Access.None)).foreach: root =>
         obj("projectScoped") = PlatformPath.portable(root)
       obj
+    val memoryRules = snapshot.memoryRules.map: r =>
+      val obj = ujson.Obj(
+        "pattern" -> r.pattern.toString,
+        "classified" -> r.classified.contains(true),
+        "locked" -> r.locked,
+      )
+      r.access.foreach(a => obj("access") = a.label)
+      if r.projectOnly && r.access.exists(_ != atc.perms.Access.None) then obj("projectScoped") = true
+      obj
     val obj = ujson.Obj(
       "fileRules" -> ujson.Arr.from(fileRules),
       "classifiedPatterns" -> ujson.Arr.from(snapshot.classifiedPatterns),
+      "memoryRules" -> ujson.Arr.from(memoryRules),
+      "classifiedMemoryPatterns" -> ujson.Arr.from(snapshot.classifiedMemoryPatterns),
       "commands" -> ujson.Arr.from(snapshot.commands),
       "denyCommands" -> ujson.Arr.from(snapshot.denyCommands),
       "hosts" -> ujson.Arr.from(snapshot.hosts),
@@ -589,14 +615,19 @@ private[atc] object IdeProtocol:
     snapshot.environment.foreach(e => obj("environment") = e)
     obj
 
-  def skillsJson(skills: List[Skill]): ujson.Arr =
+  def skillsJson(skills: List[Skill], cwd: Path): ujson.Arr =
     ujson.Arr.from(skills.map: s =>
       ujson.Obj(
         "name" -> s.name,
         "slashName" -> s.slashName,
         "usage" -> s.usage,
-        "description" -> s.helpDescription,
-        "source" -> (if s.source == Skill.Source.Project then "project" else "user"),
+        "description" -> PermissionRequest.visible(s.description),
+        "source" -> s.source.label,
+        "enabled" -> s.enabled,
+        "disableModelInvocation" -> s.disableModelInvocation,
+        "shadowed" -> Skills.isShadowed(s, skills),
+        "location" -> Skills.displayLocation(s, cwd),
+        "resourceCount" -> s.resourceFiles.size,
       ))
 
   def commandsJson(skills: List[Skill]): ujson.Arr =

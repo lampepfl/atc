@@ -484,7 +484,7 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
     else if line.startsWith("-") then styled(line, Red)
     else line
 
-private[ui] object ToolBlock:
+private[atc] object ToolBlock:
   /** Rows of code and of output tail a running block shows in the compact view. */
   private val CodePreviewRows = 8
   private val OutputTailRows = 10

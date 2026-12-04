@@ -116,6 +116,22 @@ final case class NetRequest(hosts: List[String], reason: String) extends Permiss
   protected def fields: List[(String, String)] =
     hosts.zipWithIndex.map((host, index) => s"host ${index + 1}" -> host)
 
+/** `ceiling` is the most that configured rules allow at `namespace`: a rule saved for it can grant no more. */
+final case class MemoryRequest(
+  namespace: String,
+  access: Access,
+  current: Perm,
+  reason: String,
+  alsoChanges: List[String] = Nil,
+  ceiling: Access = Access.Write,
+) extends PermissionRequest:
+  def title: String = s"Memory access: ${access.label}"
+  protected def fields: List[(String, String)] =
+    List("memory" -> namespace, "current" -> current.describe) ++
+      Option.when(alsoChanges.nonEmpty)(
+        "note" -> s"approving this also changes configured access under this namespace: ${alsoChanges.mkString(", ")}"
+      )
+
 /** Shows the permission pop-up to the user. */
 trait PermissionPrompter:
   def ask(request: PermissionRequest): Decision

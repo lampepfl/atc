@@ -1,7 +1,7 @@
 package atc.config
 
 import atc.{Debug, TextFiles}
-import atc.perms.{Access, FileRule, Mode, PathPattern}
+import atc.perms.{Access, FileRule, MemoryPattern, MemoryRule, Mode, PathPattern}
 import atc.platform.PlatformPath
 
 import java.nio.file.{Files, Path}
@@ -122,21 +122,26 @@ object ConfigLayer:
   * matches. Either way the rule's access is also a ceiling. */
 final case class LayeredRule(rule: FileRuleConfig, base: Option[Path])
 
+/** A memory rule annotated with whether it came from a project config (`projectOnly = true`,
+  * granting only within `project/...`, while its ceilings, classification, and locking apply everywhere). */
+final case class LayeredMemoryRule(rule: MemoryRuleConfig, projectOnly: Boolean)
+
 /** The configuration in force: every layer, combined.
   *
-  * The file rules are [[rules]], kept per layer with their anchor, and the
-  * environment pre-approvals are [[environmentRules]], kept from every active
-  * layer; the `files` / `env` fields of [[settings]] must not be used to build
-  * the policy. `settings.commands` / `settings.hosts` and `settings.denyCommands`
-  * / `settings.denyHosts` / `settings.denyEnv` are the union over every layer and
-  * are what the policy uses.
+  * The file rules are [[rules]], kept per layer with their anchor, the memory
+  * rules are [[layeredMemoryRules]], and the environment pre-approvals are
+  * [[environmentRules]], kept from every active layer; the `files` / `memory` / `env`
+  * fields of [[settings]] must not be used to build the policy. `settings.commands`
+  * / `settings.hosts` and `settings.denyCommands` / `settings.denyHosts` /
+  * `settings.denyEnv` are the union over every layer and are what the policy uses.
   */
 final case class Configuration(
   layers: List[ConfigLayer],
   settings: Config,
   rules: List[LayeredRule],
   /** The `${VAR}` bindings from `.atc/keys.properties`; kept apart from the settings. */
-  keys: KeyBindings = KeyBindings.empty
+  keys: KeyBindings = KeyBindings.empty,
+  layeredMemoryRules: List[LayeredMemoryRule] = Nil,
 ):
   /** Whether the bundled starting config stands in for a missing global one. */
   def bundledGlobal: Boolean = layers.exists(l => l.origin == Origin.Global && l.path.isEmpty)
@@ -155,6 +160,18 @@ final case class Configuration(
         r.rule.classified,
         r.rule.locked,
         grantsWithin = r.base,
+      )
+
+  /** The configured memory rules, in layer order. Project-layer rules grant only within
+    * `project/...`, while their ceilings, classification, and locking apply everywhere. */
+  def memoryRules: List[MemoryRule] =
+    layeredMemoryRules.map: r =>
+      MemoryRule(
+        MemoryPattern(r.rule.pattern),
+        r.rule.access.map(Access.parse),
+        r.rule.classified,
+        r.rule.locked,
+        projectOnly = r.projectOnly,
       )
 
   /** The environment variables that hold provider credentials, which commands must not inherit. */
@@ -188,6 +205,7 @@ object Configuration:
     * grants, which every trusted layer may add to) merges in layer order. */
   private val PolicyKeys = Set(
     "files",
+    "memory",
     "denyCommands",
     "denyHosts",
     "denyEnv",
@@ -244,7 +262,9 @@ object Configuration:
     val settings = narrowing.foldLeft(base)(tighten)
     val rules = layers.flatMap(l => l.config.files.map(LayeredRule(_, base = l.base)))
     rules.foreach(ConfigValidation.validateRule)
-    Configuration(layers, ConfigValidation.validate(settings), rules, keys)
+    val memRules = layers.flatMap(l => l.config.memory.map(LayeredMemoryRule(_, projectOnly = !l.origin.grants)))
+    memRules.foreach(ConfigValidation.validateMemoryRule)
+    Configuration(layers, ConfigValidation.validate(settings), rules, keys, memRules)
 
   /** What a narrowing layer may set on a provider: which models it offers and whether it is on. */
   private val NarrowingProviderKeys = Set("models", "enabled")
@@ -319,7 +339,7 @@ object Configuration:
 
   /** List settings extend rather than replace (a later layer can add a deny
     * pattern, and cannot drop one an earlier layer set). */
-  private val ListKeys = Set("files", "commands", "hosts", "denyCommands", "denyHosts", "denyEnv")
+  private val ListKeys = Set("files", "memory", "commands", "hosts", "denyCommands", "denyHosts", "denyEnv")
 
   /** `over` on top of `base`: list settings are concatenated, `providers` are
     * merged by name (and within one, its `models` by alias, a redefined alias

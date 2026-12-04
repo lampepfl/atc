@@ -447,6 +447,14 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
       chatView.openPanel('permissions');
     }),
 
+    vscode.commands.registerCommand('atc.manageSkills', async () => {
+      await chatView.reveal();
+      if (!(await ensureReady())) {
+        return;
+      }
+      chatView.openPanel('skills');
+    }),
+
     vscode.commands.registerCommand('atc.manageBackground', async () => {
       if (!(await ensureReady())) {
         return;

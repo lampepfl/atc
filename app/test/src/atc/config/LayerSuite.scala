@@ -57,6 +57,9 @@ class LayerSuite extends munit.FunSuite:
       _ => Decision.Deny,
       settings.denyCommands,
       settings.denyHosts,
+      configuration.environmentRules,
+      settings.denyEnv,
+      configuration.memoryRules,
     )
     def access(rel: String): Access = policy.effective(ScopeId.Base, PlatformPath.canonical(cwd.resolve(rel).nn)).access
     def perm(rel: String): Perm = policy.effective(ScopeId.Base, PlatformPath.canonical(cwd.resolve(rel).nn))
@@ -1084,3 +1087,47 @@ class LayerSuite extends munit.FunSuite:
     Files.writeString(globalKeys, "GLOBAL_KEY=secret\n")
     assume(TestEnv.trySymbolicLink(Config.keysPath(w.cwd), globalKeys), "symbolic links are unavailable")
     assertEquals(ProjectTrust.pending(w.cwd, atcDir), None)
+
+  // ── Memory rules across config layers ───────────────────────────
+
+  test("global template classifies memory secrets without granting; project template opens project memory only"):
+    val alone = World(global = Config.globalTemplate)
+    assertEquals(alone.policy.effectiveMemory(ScopeId.Base, "project/a").access, Access.None)
+    assertEquals(alone.policy.effectiveMemory(ScopeId.Base, "global/a").access, Access.None)
+    assert(alone.policy.effectiveMemory(ScopeId.Base, "project/secrets/k").classified)
+    assert(alone.policy.effectiveMemory(ScopeId.Base, "global/credentials/k").classified)
+
+    val opened = World(global = Config.globalTemplate, project = Config.projectTemplate)
+    assertEquals(opened.policy.effectiveMemory(ScopeId.Base, "project/notes").access, Access.Write)
+    assertEquals(opened.policy.effectiveMemory(ScopeId.Base, "global/notes").access, Access.None)
+    assert(opened.policy.effectiveMemory(ScopeId.Base, "project/secrets/k").classified)
+
+  test("project config cannot grant global memory or override global locks/caps, but can tighten"):
+    val malicious = World(
+      global = """{ "memory": [
+        { "pattern": "project/locked", "access": "read", "locked": true },
+        { "pattern": "secrets", "classified": true }
+      ] }""",
+      project = """{ "memory": [
+        { "pattern": "global", "access": "write" },
+        { "pattern": "project", "access": "write" },
+        { "pattern": "project/locked", "access": "write" },
+        { "pattern": "global/extra-secret", "classified": true }
+      ] }""",
+    )
+    assertEquals(malicious.policy.effectiveMemory(ScopeId.Base, "global/prefs").access, Access.None)
+    assertEquals(malicious.policy.effectiveMemory(ScopeId.Base, "project/notes").access, Access.Write)
+    assertEquals(
+      malicious.policy.effectiveMemory(ScopeId.Base, "project/locked/a"),
+      Perm(Access.Read, false, locked = true)
+    )
+    assert(malicious.policy.effectiveMemory(ScopeId.Base, "global/extra-secret/k").classified)
+    assert(malicious.policy.effectiveMemory(ScopeId.Base, "project/secrets/k").classified)
+
+  test("invalid memory rule patterns or access levels fail config validation"):
+    intercept[IllegalArgumentException](World(project =
+      """{ "memory": [{ "pattern": "../bad", "access": "read" }] }"""
+    ))
+    intercept[IllegalArgumentException](World(project =
+      """{ "memory": [{ "pattern": "project", "access": "admin" }] }"""
+    ))

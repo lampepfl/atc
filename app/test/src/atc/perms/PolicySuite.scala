@@ -598,6 +598,86 @@ class PolicySuite extends munit.FunSuite:
     assert(GlobMatcher.matchesHost("[::ffff:a9fe:a9fe]", "[::ffff:a9fe:*]"))
     assert(GlobMatcher.matchesHost("10.0.0.1", "[::ffff:0a00:*]"))
     assert(!GlobMatcher.matchesHost("10.1.0.1", "[::ffff:0a00:*]"))
+
+  // ── Memory patterns and policy algebra ──────────────────────────
+
+  test("MemoryPattern anchors root scopes and matches component and anchored globs case-insensitively"):
+    val projectPat = MemoryPattern("project")
+    assert(projectPat.matches("project"))
+    assert(projectPat.matches("project/notes/a"))
+    assert(projectPat.matches("PROJECT/Notes"))
+    assert(!projectPat.matches("global/project/notes"), "root-anchored `project` must not match under `global`")
+
+    val globalPat = MemoryPattern("global/**")
+    assert(globalPat.matches("global"))
+    assert(globalPat.matches("global/prefs/style"))
+    assert(!globalPat.matches("project/global/prefs"))
+
+    val secretsPat = MemoryPattern("secrets")
+    assert(secretsPat.matches("project/secrets"))
+    assert(secretsPat.matches("project/secrets/db"))
+    assert(secretsPat.matches("global/work/SECRETS/token"))
+    assert(!secretsPat.matches("project/mysecrets/db"))
+
+    val extPat = MemoryPattern("*.secret")
+    assert(extPat.matches("project/api.secret"))
+    assert(extPat.matches("global/ops/db.SECRET/pass"))
+    assert(!extPat.matches("project/secret"))
+
+    val anchoredPat = MemoryPattern("global/prefs/*")
+    assert(anchoredPat.matches("global/prefs/style"))
+    assert(anchoredPat.matches("global/prefs/style/scala"))
+    assert(!anchoredPat.matches("global/prefs"))
+    assert(!anchoredPat.matches("project/prefs/style"))
+
+    for bad <- List("", "   ", "/project", "project/../global", "project//a", "a\\b", "bad\npat") do
+      intercept[IllegalArgumentException](MemoryPattern(bad))
+
+  test("MemoryRule algebra enforces strictest ceiling, projectOnly isolation, classification, and locks"):
+    val p = Policy(
+      rules = Nil,
+      baseCommands = Nil,
+      baseHosts = Nil,
+      prompter = _ => Decision.AllowOnce,
+      memoryRules = List(
+        MemoryRule(MemoryPattern("project"), Some(Access.Write), None, projectOnly = true),
+        MemoryRule(MemoryPattern("global"), Some(Access.Write), None, projectOnly = true), // cannot grant global!
+        MemoryRule(MemoryPattern("project/readonly"), Some(Access.Read), None),
+        MemoryRule(MemoryPattern("project/locked"), Some(Access.Read), None, locked = true),
+        MemoryRule(MemoryPattern("secrets"), None, Some(true)),
+      ),
+    )
+    assertEquals(p.effectiveMemory(ScopeId.Base, "project/a"), Perm(Access.Write, classified = false))
+    assertEquals(p.effectiveMemory(ScopeId.Base, "global/a"), Perm(Access.None, classified = false))
+    assertEquals(p.effectiveMemory(ScopeId.Base, "project/readonly/x"), Perm(Access.Read, classified = false))
+    assertEquals(p.effectiveMemory(ScopeId.Base, "project/secrets/k"), Perm(Access.Write, classified = true))
+    assertEquals(
+      p.effectiveMemory(ScopeId.Base, "project/locked/x"),
+      Perm(Access.Read, classified = false, locked = true)
+    )
+
+    // Widening project/readonly works; locked refuses; MemoryRequest notes unlocked sub-rules.
+    var seen = List.empty[MemoryRequest]
+    val recording = Policy(
+      rules = Nil,
+      baseCommands = Nil,
+      baseHosts = Nil,
+      prompter = {
+        case m: MemoryRequest =>
+          seen :+= m
+          Decision.AllowOnce
+        case _ => Decision.Deny
+      },
+      memoryRules = List(
+        MemoryRule(MemoryPattern("project/readonly"), Some(Access.Read), None),
+        MemoryRule(MemoryPattern("project/locked"), Some(Access.None), None, locked = true),
+      ),
+    )
+    val s = recording.requestMemory(ScopeId.Base, "project", Access.Write, "write memory")
+    assertEquals(seen.last.alsoChanges, List("project/readonly (read -> write)"))
+    assertEquals(recording.effectiveMemory(s, "project/readonly/x").access, Access.Write)
+    assertEquals(recording.effectiveMemory(s, "project/locked/x").access, Access.None)
+    recording.closeScope(s)
     assert(PathGlob.pattern("[a&b].txt").matcher("&.txt").matches())
     assert(!PathGlob.pattern("[a&b].txt").matcher("c.txt").matches())
     val bracePattern = PathPattern("src/{,sub}", root)

@@ -160,6 +160,7 @@ object ReplSession:
           "@assumeSafe implicit val io: IOCap^ = atc.lib.Runtime.rootIO",
           "@assumeSafe implicit val user: UserIO^ = atc.lib.Runtime.rootUser",
           "@assumeSafe implicit val fs: FileSystem^{io} = atc.lib.Runtime.fileSystem",
+          "@assumeSafe implicit val mem: Memory^{io} = atc.lib.Runtime.memory",
           "@assumeSafe implicit val ex: Exec^{io} = atc.lib.Runtime.processes",
           "@assumeSafe implicit val net: Network^{io} = atc.lib.Runtime.network",
         )
@@ -168,6 +169,7 @@ object ReplSession:
           "@assumeSafe implicit val io: IOCap^ = atc.lib.Runtime.rootIO",
           "@assumeSafe implicit val user: UserIO^ = atc.lib.Runtime.rootUser",
           "@assumeSafe implicit val fs: FileSystem^{io} = atc.lib.Runtime.fileSystem",
+          "@assumeSafe implicit val mem: Memory^{io} = atc.lib.Runtime.memory",
           "@assumeSafe implicit val ex: Exec^{io} = atc.lib.Runtime.processes",
         )
       case Mode.ReadOnly =>
@@ -175,6 +177,7 @@ object ReplSession:
           "@assumeSafe implicit val io: IOCap = atc.lib.Runtime.rootIO",
           "@assumeSafe implicit val user: UserIO^ = atc.lib.Runtime.rootUser",
           "@assumeSafe implicit val fs: FileSystem^{io.rd} = atc.lib.Runtime.readOnlyFileSystem",
+          "@assumeSafe implicit val mem: Memory^{io.rd} = atc.lib.Runtime.readOnlyMemory",
         )
     base :: capabilities
 

@@ -193,7 +193,8 @@ mode exposes only the subset it permits:
 
 ```
                         ┌── fs:  FileSystem^{io}    read files; write with a full view
-Runtime.rootIO  ──► io ─┼── ex:  Exec^{io}          run permitted commands
+Runtime.rootIO  ──► io ─┼── mem: Memory^{io}        read memories; write/delete with a full view
+                        ├── ex:  Exec^{io}          run permitted commands
                         └── net: Network^{io}       reach permitted hosts
 
 Runtime.rootUser ──► user: UserIO^                  println · print · ask · setTodos · chat
@@ -210,6 +211,8 @@ provides a full `fs` under the same root.
 | `IOCap` | No direct operations; serves as the capture root for machine capabilities | Preamble `io` |
 | `FileSystem` | `read`, `ls`, `walk`, `grep`, and related reads; mutating calls (`write`, `append`, `delete`, `mkdir`) require a full view | Preamble `fs`, derived from `io` (`val ro: FileSystem^{fs.rd} = fs` yields a read-only view) |
 | `FileEntry` | Handle to one file or directory, inheriting the access view of its originating `FileSystem` | `access(path)` |
+| `Memory` | `recall`, `listMemories`, `searchMemory`, `recallClassified`, and related reads; mutating calls (`remember`, `rememberClassified`, `forget`) require a full view | Preamble `mem`, derived from `io` (`val rom: Memory^{mem.rd} = mem` yields a read-only view) |
+| `MemoryEntry` | Handle to one memory key, inheriting the access view of its originating `Memory` | `memoryEntry(key)` |
 | `Exec` | Process execution, paired with a full `FileSystem^` | Preamble `ex` (local and full modes) |
 | `Network` | Outbound HTTP requests | Preamble `net` (full mode) |
 | `UserIO` | Terminal output, user questions, TODO updates, and normal-model `chat` | Preamble `user` (always full) |
@@ -220,8 +223,8 @@ read-only mode.
 
 ### Read-only and full views
 
-The stateful capabilities `FileSystem`, `FileEntry`, `IOCap`, and `UserIO` each have two
-views under the Scala 3 nightly
+The stateful capabilities `FileSystem`, `FileEntry`, `Memory`, `MemoryEntry`, `IOCap`, and
+`UserIO` each have two views under the Scala 3 nightly
 [mutable-capability model](https://nightly.scala-lang.org/docs/reference/experimental/capture-checking/mutability.html):
 the **bare** type (`FileSystem`, `IOCap`) is the **read-only** view, whereas `^` or
 `^{io}` (as capable as `io`) is the **full** view. `Exec` and `Network` have no read-only
@@ -266,13 +269,13 @@ Capabilities restrict *effects*; confidentiality follows a separate, orthogonal 
 `readClassified(path)` returns a `Classified[String]`, whose `map` and `flatMap` callbacks
 may capture only **read-only** capabilities (`T ->{any.rd} B`). Every untrusted outward
 channel requires a *full* capability (`println`, `ask`, and normal-model `chat` require
-`UserIO^`; `write` requires `FileSystem^`; `exec` requires `Exec^` and `FileSystem^`;
-`httpGet` requires `Network^`), so none of them compiles inside `map`. The agent can
-transform confidential data without observing it; `toString` always returns
-`Classified(***)`. Authorized sinks are `println` (displayed to the user as `[classified]`
-while the model sees `Classified(***)`), `writeClassified` to a classified path,
-`classifiedChat` to the configured classified model, and `httpPostClassified` or
-`secretHeaders` to an allowed host. Any HTTP request carrying classified input returns a
+`UserIO^`; `write` requires `FileSystem^`; `remember`/`rememberClassified`/`forget` require
+`Memory^`; `exec` requires `Exec^` and `FileSystem^`; `httpGet` requires `Network^`), so none
+of them compiles inside `map`. The agent can transform confidential data without observing it;
+`toString` always returns `Classified(***)`. Authorized sinks are `println` (displayed to the
+user as `[classified]` while the model sees `Classified(***)`), `writeClassified` to a
+classified path, `rememberClassified` to persistent classified memory, `classifiedChat` to the
+configured classified model, and `httpPostClassified` or `secretHeaders` to an allowed host. Any HTTP request carrying classified input returns a
 `Classified` response so a remote server cannot reflect a secret into plain output.
 
 In the example below, `secrets/` is marked classified in project configuration, and the
@@ -339,8 +342,8 @@ what agent code can express before the runtime policy is even consulted:
 
 | Mode | Capabilities granted |
 |---|---|
-| **read-only** | Read files, report output, ask questions |
-| **local** | Also write files and run commands |
+| **read-only** | Read files and persistent memories, report output, ask questions |
+| **local** | Also write files and memories, and run commands |
 | **full** | Also make HTTP requests and use provider web search |
 
 Restricting the mode removes capabilities from the preamble while keeping the conversation
@@ -358,6 +361,9 @@ that operation:
 ```scala
 requestFiles(".cache/atc", Access.Write, reason = "cache build outputs") {
   write(".cache/atc/out.txt", "done")     // a wider FileSystem^ is in scope inside the block
+}
+requestMemory("global/prefs", Access.Read, reason = "check user style preferences") {
+  recall("global/prefs/scala")            // a wider Memory is in scope inside the block
 }
 requestExec(Set("npm *"), "install deps") { exec("npm", List("install")) }
 requestNetwork(Set("api.github.com"), "check PRs") { httpGet("https://api.github.com/...") }
@@ -397,9 +403,12 @@ entries change. A project configuration owned by another user is ignored. Use `/
 adjust non-policy settings (input prediction, notifications, web search, compaction, and
 API reference verbosity) for the current session or in either config file. Accessible
 unclassified `AGENTS.md` / `CLAUDE.md` files are loaded automatically as project
-conventions, and reusable Markdown skills under `~/.atc/skills/` and `.atc/skills/` can be
+conventions, reusable Markdown skills under `~/.atc/skills/` and `.atc/skills/` can be
 invoked as `/<skill> [args]` or loaded on demand via `readSkill` / `searchSkill` (and
-proposed via `createSkill`). Exact merge semantics are documented in
+proposed via `createSkill`), and user-private persistent memories live under `~/.atc/memory/`
+(split into `project/...` per project and `global/...`, governed by `"memory"` rules and
+managed via `/memory`; classified memories stay strictly out of plain recall, search, and
+the system prompt). Exact merge semantics are documented in
 [doc/development.md](doc/development.md#configuration-semantics).
 
 ```json

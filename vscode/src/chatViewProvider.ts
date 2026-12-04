@@ -152,7 +152,7 @@ export class AtcChatViewProvider implements vscode.WebviewViewProvider, vscode.D
     this.postToWebview({ type: 'insert_input', text, submit });
   }
 
-  openPanel(panel: 'general' | 'providers' | 'models' | 'cost' | 'permissions'): void {
+  openPanel(panel: 'general' | 'providers' | 'models' | 'cost' | 'permissions' | 'skills'): void {
     this.postToWebview({ type: 'open_panel', panel });
   }
 
@@ -685,6 +685,16 @@ export class AtcChatViewProvider implements vscode.WebviewViewProvider, vscode.D
         </div>
         <div id="perms-panel-body" class="sheet-body"></div>
         <div id="perms-panel-footer" class="sheet-footer"></div>
+      </section>
+
+      <section id="skills-panel" class="overlay-sheet hidden" aria-label="Skills">
+        <div class="sheet-header">
+          <span class="sheet-title">Skills <span id="skills-count-tag" class="sheet-count"></span></span>
+          <button type="button" class="sheet-close-btn" data-close-sheet aria-label="Close skills"
+            data-tip="Close (Esc)">✕</button>
+        </div>
+        <div id="skills-panel-body" class="sheet-body"></div>
+        <div id="skills-panel-footer" class="sheet-footer"></div>
       </section>
 
       <section id="todos-panel" class="overlay-sheet hidden" aria-label="Tasks">

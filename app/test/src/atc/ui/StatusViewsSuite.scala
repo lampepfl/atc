@@ -2,7 +2,7 @@ package atc.ui
 
 import atc.agent.ContextManager
 import atc.llm.TokenUsage
-import atc.perms.{Access, FileRule, Mode, PathPattern, Policy, SessionGrant}
+import atc.perms.{Access, FileRule, MemoryPattern, MemoryRule, Mode, PathPattern, Policy, SessionGrant}
 
 import java.nio.file.Path
 
@@ -48,11 +48,17 @@ class StatusViewsSuite extends munit.FunSuite:
     environment = Some("PATH, HOME"),
     denyEnvironment = List("AWS_SECRET_ACCESS_KEY"),
     openScopes = 0,
+    memoryRules = List(
+      MemoryRule(MemoryPattern("project"), Some(Access.Write), None, projectOnly = true),
+      MemoryRule(MemoryPattern("global/locked"), Some(Access.Read), None, locked = true),
+    ),
+    classifiedMemoryPatterns = List("secrets", "credentials"),
   )
 
   private val sampleGrants = List(
     SessionGrant.Command("./mill app.test"),
     SessionGrant.File(Path.of("../shared/spec.md").nn, Access.Read),
+    SessionGrant.Memory("global/prefs", Access.Read),
     SessionGrant.Host("docs.scala-lang.org"),
   )
 
@@ -110,10 +116,12 @@ class StatusViewsSuite extends munit.FunSuite:
     assert(text.contains("Permissions"), text)
     assert(text.contains("local"), text)
     assert(text.contains("Auto-approve (--approve-all)"), text)
-    assert(text.contains("Session grants (3)"), text)
+    assert(text.contains("Session grants (4)"), text)
     assert(text.contains("[cmd]") && text.contains("./mill app.test"), text)
     assert(text.contains("[read]") && text.contains("../shared/spec.md"), text)
+    assert(text.contains("[mem:read]") && text.contains("global/prefs"), text)
     assert(text.contains("[net]") && text.contains("docs.scala-lang.org"), text)
+    assert(text.contains("Memory") && text.contains("global/locked") && text.contains("classified (2): secrets"), text)
     assert(text.contains("[write]") && text.contains("project"), text)
     assert(text.contains("[classified]") && text.contains("[locked]") && text.contains("[none]"), text)
     assert(text.contains("classified (5): .env"), text)

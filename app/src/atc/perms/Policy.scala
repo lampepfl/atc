@@ -51,11 +51,13 @@ final case class FileRule(
 /** A grant the user made for the session, as `/perms` lists it and `/perms revoke` removes it. */
 enum SessionGrant:
   case File(path: Path, access: Access)
+  case Memory(namespace: String, access: Access)
   case Command(pattern: String)
   case Host(pattern: String)
 
   def describe: String = this match
     case File(path, access) => s"${access.label} on ${PlatformPath.portable(path)}"
+    case Memory(namespace, access) => s"memory ${access.label} on $namespace"
     case Command(pattern) => s"commands: $pattern"
     case Host(pattern) => s"hosts: $pattern"
 
@@ -63,6 +65,7 @@ enum SessionGrant:
   * of its ancestors; the base scope holds the session grants. */
 private[perms] final class Scope(val id: ScopeId, val parent: Option[Scope]):
   @volatile var fileGrants: List[(Path, Access)] = Nil
+  @volatile var memoryGrants: List[(String, Access)] = Nil
   @volatile var commands: List[String] = Nil
   @volatile var hosts: List[String] = Nil
   def chain: List[Scope] = this :: parent.toList.flatMap(_.chain)
@@ -97,6 +100,7 @@ final class Policy(
   denyHosts: List[String] = Nil,
   private[atc] val environmentRules: List[EnvironmentRule] = Nil,
   denyEnv: List[String] = Nil,
+  val memoryRules: List[MemoryRule] = Nil,
 ):
   private val base = Scope(ScopeId.Base, None)
   private val scopes = TrieMap[ScopeId, Scope](ScopeId.Base -> base)
@@ -247,6 +251,106 @@ final class Policy(
                   val from = strictestAccess(raw, ruleAccess)
                   entries += s"$raw (${from.label} -> ${access.label})"
       entries.toList
+
+  // ── memory ────────────────────────────────────────────────────────
+
+  /** The lowest access any configured memory rule matching `key` allows: no saved rule can grant more. */
+  def memoryCeiling(key: String): Access =
+    memoryRules.filter(_.pattern.matches(key)).flatMap(_.access).minOption.getOrElse(Access.Write)
+
+  /** Configured memory permission for canonical `key` (or namespace). */
+  def configMemoryPerm(key: String): Perm =
+    val matching = memoryRules.filter(_.pattern.matches(key))
+    val granted = matching.filter(_.grants(key)).flatMap(_.access).maxOption.getOrElse(Access.None)
+    val ceiling = matching.flatMap(_.access).minOption.getOrElse(Access.Write)
+    Perm(
+      granted.min(ceiling),
+      classified = matching.exists(_.classified.contains(true)),
+      locked = matching.exists(_.locked),
+    )
+
+  private def grantedMemoryAccess(s: Scope, key: String): Access =
+    s.chain.flatMap(_.memoryGrants).collect { case (ns, access) if MemoryKey.within(key, ns) => access }
+      .maxOption.getOrElse(Access.None)
+
+  /** Effective memory permission in `scopeId` for canonical `key` (or namespace). */
+  def effectiveMemory(scopeId: ScopeId, key: String): Perm =
+    val currentScope = scope(scopeId)
+    val configured = configMemoryPerm(key)
+    val perm =
+      if configured.locked then configured
+      else configured.copy(access = configured.access.max(grantedMemoryAccess(currentScope, key)))
+    if mode.allowsWrite then perm else perm.copy(access = perm.access.min(Access.Read))
+
+  /** Whether `scopeId` holds read access to any memory namespace (root or sub-namespace). */
+  def hasAnyMemoryRead(scopeId: ScopeId): Boolean =
+    val currentScope = scope(scopeId)
+    effectiveMemory(scopeId, MemoryScope.Project.label).canRead ||
+    effectiveMemory(scopeId, MemoryScope.Global.label).canRead ||
+    currentScope.chain.exists(_.memoryGrants.exists((ns, acc) =>
+      acc >= Access.Read && effectiveMemory(scopeId, ns).canRead
+    )) ||
+    memoryRules.exists(r =>
+      r.access.exists(_ >= Access.Read) &&
+        !r.pattern.matches(MemoryScope.Project.label) &&
+        !r.pattern.matches(MemoryScope.Global.label)
+    )
+
+  def requestMemory(parentId: ScopeId, rawNamespace: String, access: Access, reason: String): ScopeId =
+    val namespace = MemoryKey.normalizeNamespace(rawNamespace)
+    val parent = scope(parentId)
+    if access == Access.Write && !mode.allowsWrite then
+      throw SecurityException(
+        s"Access denied: the sandbox is in ${mode.label} mode; writing memory '$namespace' cannot be granted"
+      )
+    val current = effectiveMemory(parentId, namespace)
+    if current.access >= access then openScope(parent)
+    else
+      if current.locked then
+        throw SecurityException(
+          s"Access denied: memory '$namespace' is locked to ${current.access.label} by the configuration"
+        )
+      val alsoChanges = widenedMemorySubpaths(parentId, namespace, access)
+      decide(
+        MemoryRequest(namespace, access, current, reason, alsoChanges, memoryCeiling(namespace)),
+        s"memory ${access.label} on '$namespace'",
+      ) {
+        base.synchronized:
+          if !base.memoryGrants.contains(namespace -> access) then base.memoryGrants ::= (namespace -> access)
+      }
+      openScope(parent, memoryGrants = List(namespace -> access))
+
+  /** Configured unlocked memory rules strictly beneath `namespace` whose effective access
+    * would be raised to `access` if a grant on `namespace` is approved. */
+  private def widenedMemorySubpaths(parentId: ScopeId, namespace: String, access: Access): List[String] =
+    val exactTargets = mutable.LinkedHashSet[String]()
+    val patternEntries = mutable.LinkedHashSet[String]()
+    val entries = mutable.LinkedHashSet[String]()
+    def strictestAccess(raw: String, fallback: Access): Access =
+      memoryRules.filter(_.pattern.raw == raw).flatMap(_.access).minOption.getOrElse(fallback)
+    memoryRules.foreach: rule =>
+      rule.access.filter(_ < access).foreach: ruleAccess =>
+        if !rule.locked then
+          rule.pattern.descendantUnder(namespace).foreach:
+            case MemoryPattern.Descendant.Exact(target) =>
+              if exactTargets.add(target) then
+                val sub = effectiveMemory(parentId, target)
+                if !sub.locked && sub.access < access then
+                  entries += s"$target (${sub.access.label} -> ${access.label})"
+            case MemoryPattern.Descendant.Anchored(raw) =>
+              if patternEntries.add(raw) && !memoryRules.exists(r => r.locked && r.pattern.raw == raw) then
+                val from = strictestAccess(raw, ruleAccess)
+                entries += s"$raw (${from.label} -> ${access.label})"
+            case MemoryPattern.Descendant.Component(raw, Some(literal)) =>
+              val sample = s"$namespace/$literal"
+              val sub = effectiveMemory(parentId, sample)
+              if !sub.locked && sub.access < access then
+                entries += s"$literal (${sub.access.label} -> ${access.label})"
+            case MemoryPattern.Descendant.Component(raw, None) =>
+              if patternEntries.add(raw) && !memoryRules.exists(r => r.locked && r.pattern.raw == raw) then
+                val from = strictestAccess(raw, ruleAccess)
+                entries += s"$raw (${from.label} -> ${access.label})"
+    entries.toList
 
   // ── commands ──────────────────────────────────────────────────────
 
@@ -434,11 +538,13 @@ final class Policy(
   private def openScope(
     parent: Scope,
     fileGrants: List[(Path, Access)] = Nil,
+    memoryGrants: List[(String, Access)] = Nil,
     commands: List[String] = Nil,
     hosts: List[String] = Nil
   ): ScopeId =
     val s = Scope(ScopeId(nextId.getAndIncrement()), Some(parent))
     s.fileGrants = fileGrants
+    s.memoryGrants = memoryGrants
     s.commands = commands
     s.hosts = hosts
     scopes.put(s.id, s)
@@ -453,6 +559,7 @@ final class Policy(
     scopes.filterInPlace((id, _) => id == ScopeId.Base)
     base.synchronized:
       base.fileGrants = Nil
+      base.memoryGrants = Nil
       base.commands = Nil
       base.hosts = Nil
     decisionLog.synchronized:
@@ -465,6 +572,7 @@ final class Policy(
   /** Structured, read-only view of the configured policy rules for IDE clients. */
   private[atc] def snapshot: Policy.Snapshot =
     val (classifiedOnly, explicit) = rules.partition(_.classifiedOnly)
+    val (classifiedMemOnly, explicitMem) = memoryRules.partition(_.classifiedOnly)
     val envDesc =
       if environmentRules.isEmpty then None
       else Some(PermissionRequest.visible(EnvironmentRule.describe(environmentRules)))
@@ -478,11 +586,14 @@ final class Policy(
       environment = envDesc,
       denyEnvironment = denyEnv.map(PermissionRequest.visible),
       openScopes = openScopeCount,
+      memoryRules = explicitMem,
+      classifiedMemoryPatterns = classifiedMemOnly.map(_.pattern.toString),
     )
 
   /** Current session grants, in display order. Configuration rules are separate. */
   def sessionGrants: List[SessionGrant] =
     base.fileGrants.reverse.distinct.map((path, access) => SessionGrant.File(path, access)) ++
+      base.memoryGrants.reverse.distinct.map((ns, access) => SessionGrant.Memory(ns, access)) ++
       base.commands.distinct.map(SessionGrant.Command(_)) ++ base.hosts.distinct.map(SessionGrant.Host(_))
 
   /** The session file grants. Every change replaces the list, so a caller can
@@ -493,6 +604,7 @@ final class Policy(
   def revoke(grant: SessionGrant): Unit = base.synchronized:
     grant match
       case SessionGrant.File(path, access) => base.fileGrants = base.fileGrants.filterNot(_ == (path -> access))
+      case SessionGrant.Memory(ns, access) => base.memoryGrants = base.memoryGrants.filterNot(_ == (ns -> access))
       case SessionGrant.Command(pattern) => base.commands = base.commands.filterNot(_ == pattern)
       case SessionGrant.Host(pattern) => base.hosts = base.hosts.filterNot(_ == pattern)
 
@@ -526,6 +638,15 @@ final class Policy(
     if withSession && base.fileGrants.nonEmpty then
       lines += "Session file grants:"
       lines ++= base.fileGrants.reverse.distinct.map((p, a) => s"  ${PlatformPath.portable(p)}: ${a.label}")
+    val (classifiedMemOnly, explicitMem) = memoryRules.partition(_.classifiedOnly)
+    if explicitMem.nonEmpty || classifiedMemOnly.nonEmpty || (withSession && base.memoryGrants.nonEmpty) then
+      lines += "Memory rules (strictest matching rule wins; unmatched namespaces are inaccessible):"
+      lines ++= explicitMem.map(r => s"  ${r.describe}")
+      if classifiedMemOnly.nonEmpty then
+        lines += s"  classified patterns: ${classifiedMemOnly.map(_.pattern).mkString(", ")}"
+      if withSession && base.memoryGrants.nonEmpty then
+        lines += "Session memory grants:"
+        lines ++= base.memoryGrants.reverse.distinct.map((ns, a) => s"  $ns: ${a.label}")
     lines += s"Commands: ${listOf(baseCommands)}${session(base.commands)}"
     if denyCommands.nonEmpty then lines += s"  always refused: ${denyCommands.mkString(", ")}"
     lines += s"Hosts:    ${listOf(baseHosts)}${session(base.hosts)}"
@@ -550,6 +671,8 @@ object Policy:
     environment: Option[String],
     denyEnvironment: List[String],
     openScopes: Int,
+    memoryRules: List[MemoryRule] = Nil,
+    classifiedMemoryPatterns: List[String] = Nil,
   )
 
   /** `matchingRules`' memo is bounded so a huge walk cannot keep an unbounded

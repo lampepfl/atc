@@ -639,3 +639,104 @@ class SkillsSuite extends munit.FunSuite:
       SkillWriter.prepare(projectRoot, globalDir, SlashCommand.reservedNames, LibSkill("corrupt", "desc", "body"))
     )
     assert(utf8Err.getMessage.nn.contains("not valid UTF-8"), utf8Err.getMessage)
+
+  test("SkillManager enables, disables, resolves scopes, and deletes skills safely without following symlinks"):
+    val globalDir = TestEnv.tempDir("atc-sm-global")
+    val projectRoot = TestEnv.tempDir("atc-sm-project")
+    val outside = TestEnv.tempDir("atc-sm-outside")
+    val globalSkills = Files.createDirectories(globalDir.resolve("skills")).nn
+    val projectSkills = Files.createDirectories(projectRoot.resolve(".atc/skills")).nn
+
+    // 1. Folder skill with existing frontmatter in global, plus same-named project skill (shadowed while global is on).
+    val globalReview = Files.createDirectories(globalSkills.resolve("review")).nn
+    Files.writeString(
+      globalReview.resolve("SKILL.md"),
+      "---\nname: review\ndescription: Global review\n---\n\nGlobal body.\n",
+    )
+    val projectReview = Files.createDirectories(projectSkills.resolve("review")).nn
+    Files.writeString(
+      projectReview.resolve("SKILL.md"),
+      "---\nname: review\ndescription: Project review\n---\n\nProject body.\n",
+    )
+    Files.createDirectories(projectReview.resolve("notes"))
+    Files.writeString(projectReview.resolve("notes/check.txt"), "companion")
+
+    // 2. Flat project skill without frontmatter (CRLF line endings).
+    val flatFile = projectSkills.resolve("quick.md").nn
+    Files.writeString(flatFile, "# Quick check\r\nRun smoke tests.\r\n")
+
+    val initialAll = Skills.loadAll(globalDir, Some(projectRoot), SlashCommand.reservedNames)
+    assertEquals(
+      initialAll.map(s => (s.name, s.source, s.enabled)),
+      List(
+        ("quick", Skill.Source.Project, true),
+        ("review", Skill.Source.Global, true),
+        ("review", Skill.Source.Project, true),
+      )
+    )
+    assert(Skills.isShadowed(
+      initialAll.find(s => s.name == "review" && s.source == Skill.Source.Project).get,
+      initialAll
+    ))
+
+    // Ambiguous bare name returns actionable error; scoped reference resolves cleanly.
+    assert(SkillManager.resolveTarget(initialAll, "review").isLeft)
+    val resolvedGlobal = SkillManager.resolveTarget(initialAll, "user:review").toOption.get
+    assertEquals(resolvedGlobal.source, Skill.Source.Global)
+    val resolvedQuick = SkillManager.resolveTarget(initialAll, "/quick").toOption.get
+    assertEquals(resolvedQuick.name, "quick")
+
+    // Disabling global `review` hides it from active skills and un-shadows project `review`.
+    SkillManager.setEnabled(resolvedGlobal, enabled = false, globalDir, Some(projectRoot))
+    val afterDisableGlobal = Skills.loadAll(globalDir, Some(projectRoot), SlashCommand.reservedNames)
+    val activeAfterDisable = Skills.active(afterDisableGlobal)
+    assertEquals(activeAfterDisable.find(_.name == "review").map(_.source), Some(Skill.Source.Project))
+    assert(!Skills.isShadowed(
+      afterDisableGlobal.find(s => s.name == "review" && s.source == Skill.Source.Project).get,
+      afterDisableGlobal,
+    ))
+    assert(Files.readString(globalReview.resolve("SKILL.md")).nn.contains("enabled: false"))
+
+    // Re-enabling global `review` removes `enabled: false` and restores global precedence.
+    val disabledGlobal = SkillManager.findExact(afterDisableGlobal, "review", Skill.Source.Global).get
+    SkillManager.setEnabled(disabledGlobal, enabled = true, globalDir, Some(projectRoot))
+    assert(!Files.readString(globalReview.resolve("SKILL.md")).nn.contains("enabled: false"))
+    assertEquals(
+      Skills.load(globalDir, Some(projectRoot), SlashCommand.reservedNames).find(_.name == "review").map(_.source),
+      Some(Skill.Source.Global)
+    )
+
+    // Disabling then re-enabling a frontmatter-less flat file preserves CRLF and removes the empty fence cleanly.
+    SkillManager.setEnabled(resolvedQuick, enabled = false, globalDir, Some(projectRoot))
+    val disabledFlatContent = Files.readString(flatFile).nn
+    assert(disabledFlatContent.contains("enabled: false\r\n"), disabledFlatContent)
+    assert(Skills.load(globalDir, Some(projectRoot), SlashCommand.reservedNames).forall(_.name != "quick"))
+    val disabledQuick =
+      Skills.loadAll(globalDir, Some(projectRoot), SlashCommand.reservedNames).find(_.name == "quick").get
+    SkillManager.setEnabled(disabledQuick, enabled = true, globalDir, Some(projectRoot))
+    assertEquals(Files.readString(flatFile).nn, "# Quick check\r\nRun smoke tests.\r\n")
+
+    // Deleting project folder skill removes directory + companion files; deleting flat skill removes only the file.
+    val projReviewSkill =
+      Skills.loadAll(globalDir, Some(projectRoot), SlashCommand.reservedNames)
+        .find(s => s.name == "review" && s.source == Skill.Source.Project)
+        .get
+    SkillManager.delete(projReviewSkill, globalDir, Some(projectRoot), projectRoot)
+    assert(!Files.exists(projectReview))
+    assert(Files.exists(globalReview))
+
+    val quickSkill =
+      Skills.loadAll(globalDir, Some(projectRoot), SlashCommand.reservedNames).find(_.name == "quick").get
+    SkillManager.delete(quickSkill, globalDir, Some(projectRoot), projectRoot)
+    assert(!Files.exists(flatFile))
+
+    // Deleting a global symlinked skill removes ONLY the link and preserves the external target directory.
+    if !Platform.isWindows then
+      val externalSkillDir = Files.createDirectories(outside.resolve("linked-skill")).nn
+      val externalFile = Files.writeString(externalSkillDir.resolve("SKILL.md"), "External linked skill.\n").nn
+      val linkPath = Files.createSymbolicLink(globalSkills.resolve("linked"), externalSkillDir).nn
+      val linkedSkill =
+        Skills.loadAll(globalDir, Some(projectRoot), SlashCommand.reservedNames).find(_.name == "linked").get
+      SkillManager.delete(linkedSkill, globalDir, Some(projectRoot), projectRoot)
+      assert(!Files.exists(linkPath, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+      assert(Files.exists(externalFile), "External symlink target must not be deleted")

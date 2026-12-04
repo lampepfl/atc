@@ -1,7 +1,7 @@
 package atc.config
 
 import atc.Debug
-import atc.perms.{Access, Mode, PathPattern, PermissionRequest}
+import atc.perms.{Access, MemoryPattern, Mode, PathPattern, PermissionRequest}
 
 import java.nio.file.Paths
 import java.util.Locale
@@ -125,6 +125,17 @@ object ConfigValidation:
     def invalid(what: String) = IllegalArgumentException(s"Invalid config: files entry '$path': $what")
     if path.trim.isEmpty then throw invalid("the path must not be blank")
     try PathPattern(path, r.base.getOrElse(Paths.get("").nn.toAbsolutePath.nn))
+    catch case NonFatal(e) => throw invalid(s"not a valid pattern (${Debug.message(e)})")
+    r.rule.access.foreach: a =>
+      try Access.parse(a)
+      catch case e: IllegalArgumentException => throw invalid(Debug.message(e))
+
+  /** A `memory` entry of any layer: validates its pattern and access level before startup. */
+  private[config] def validateMemoryRule(r: LayeredMemoryRule): Unit =
+    val pattern = r.rule.pattern
+    def invalid(what: String) = IllegalArgumentException(s"Invalid config: memory entry '$pattern': $what")
+    if pattern.trim.isEmpty then throw invalid("the pattern must not be blank")
+    try MemoryPattern(pattern)
     catch case NonFatal(e) => throw invalid(s"not a valid pattern (${Debug.message(e)})")
     r.rule.access.foreach: a =>
       try Access.parse(a)

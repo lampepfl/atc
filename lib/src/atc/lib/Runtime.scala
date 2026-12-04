@@ -15,6 +15,10 @@ trait Derivations:
   def network(using io: IOCap^): Network^{io}
   /** The configured file system as read-only, whatever `io` is (read-only mode's `fs`). */
   def readOnlyFileSystem(using io: IOCap): FileSystem^{io.rd}
+  /** The configured persistent memory store, full (read + write); needs a full `io`. */
+  def memory(using io: IOCap^): Memory^{io}
+  /** The configured persistent memory store as read-only, whatever `io` is (read-only mode's `mem`). */
+  def readOnlyMemory(using io: IOCap): Memory^{io.rd}
 
 /** The sandbox's injection point. It is not part of the agent API and is never
   * bundled into the system prompt. The host installs its [[Interface]] implementation
@@ -40,6 +44,8 @@ object Runtime:
   def processes(using io: IOCap^): Exec^{io} = host.processes
   def network(using io: IOCap^): Network^{io} = host.network
   def readOnlyFileSystem(using io: IOCap): FileSystem^{io.rd} = host.readOnlyFileSystem
+  def memory(using io: IOCap^): Memory^{io} = host.memory
+  def readOnlyMemory(using io: IOCap): Memory^{io.rd} = host.readOnlyMemory
 
   /** The root-capability labels. They carry no authority of their own: every check
     * is made per call against the policy, so one shared instance of each serves

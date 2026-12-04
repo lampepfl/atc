@@ -12,7 +12,7 @@ import atc.agent.{
   SessionStore,
   TurnOutcome,
 }
-import atc.commands.{ConfigCommands, SlashCommand}
+import atc.commands.{ConfigCommands, MemoryCommands, SkillCommands, SlashCommand}
 import atc.config.{
   Config,
   Configuration,
@@ -32,13 +32,14 @@ import atc.config.{
   Tokens,
 }
 import atc.host.{FileChange, Host, HostLlm, HostOutput, HostUi}
-import atc.lib.{TaskNotes, Todo}
+import atc.lib.{MemoryOptions, TaskNotes, Todo}
 import atc.llm.{CancelledException, ChatGPTAuth, ChatModel, TokenUsage}
-import atc.perms.{Decision, GitIgnore, Mode, PermissionRequest, Policy, ScopeId, SessionGrant}
+import atc.memory.MemoryStore
+import atc.perms.{Decision, GitIgnore, MemoryKey, MemoryScope, Mode, PermissionRequest, Policy, ScopeId, SessionGrant}
 import atc.platform.PlatformPath
-import atc.sandbox.ExecutionResult
-import atc.skills.{Skill, SkillWritePreview, Skills}
-import atc.ui.{Format, Notifier}
+import atc.sandbox.{ExecutionResult, ReplSession}
+import atc.skills.{Skill, SkillManager, SkillWritePreview, Skills}
+import atc.ui.{Format, Notifier, ToolBlock}
 
 import upickle.default.writeJs
 
@@ -146,6 +147,8 @@ private[atc] final class IdeServer(
     )
     case KillProcess(target: String)
     case StopMonitor(target: String)
+    case ToggleSkill(name: String, source: String, enabled: Boolean)
+    case DeleteSkill(name: String, source: String)
     case InitProject
     case GetState
     case WakeMonitor
@@ -461,6 +464,10 @@ private[atc] final class IdeServer(
                 PlatformPath.within(PlatformPath.canonical(resolved), PlatformPath.canonical(cwd))
               catch case NonFatal(_) => false
             emit(IdeProtocol.pathPolicyResult(reqId, path, classified = false, access = "none", locked = false, within))
+      case "toggle_skill" =>
+        actions.offer(Action.ToggleSkill(str("name"), str("source"), bool("enabled")))
+      case "delete_skill" =>
+        actions.offer(Action.DeleteSkill(str("name"), str("source")))
       case "init_project" => actions.offer(Action.InitProject)
       case "get_state" => actions.offer(Action.GetState)
       case "quit" => initiateShutdown()
@@ -1059,7 +1066,7 @@ private[atc] final class IdeServer(
     @volatile private var activeGeneration: Long = 0L
     @volatile private var cachedClassifiedCatalog: ModelCatalog =
       models.configuration.granting.catalog(ChatModel.listModels, models.lists)
-    @volatile private var cachedSkills: List[Skill] = Nil
+    @volatile private var cachedAllSkills: List[Skill] = Nil
     private val stateExecutor: ExecutorService =
       Executors.newSingleThreadExecutor(Threads.daemon("atc-ide-state")(_))
     private val stateEmitPending = AtomicBoolean(false)
@@ -1085,6 +1092,7 @@ private[atc] final class IdeServer(
         config.denyHosts,
         configuration.environmentRules,
         config.denyEnv,
+        configuration.memoryRules,
       )
     policy.mode = args.mode.orElse(config.mode.map(Mode.parse)).getOrElse(Mode.Full)
     models.useMode(policy.mode)
@@ -1121,17 +1129,19 @@ private[atc] final class IdeServer(
             requestBlocking("skill_response", Some(activeGeneration))(id => IdeProtocol.skillRequest(id, preview))
               .map(IdeProtocol.parseSkillDecision)
               .getOrElse(Decision.Deny)
-          if decision == Decision.AllowOnce then cachedSkills = loadSkills()
+          if decision == Decision.AllowOnce then refreshSkills()
           decision,
       )
 
     private val agentUi: IdeAgentUi = IdeAgentUi(emit, nextToolId)
+    private val printLock = new AnyRef
 
     private val output: HostOutput = new HostOutput:
       override def fileChanged(change: FileChange): Unit =
         emit(IdeProtocol.fileChanged(change))
-      def print(agentText: String, userText: String): Unit =
+      def print(agentText: String, userText: String): Unit = printLock.synchronized:
         sandbox.session.foreach(_.printStream.print(agentText))
+        agentUi.recordPrinted(agentText)
         emit(IdeProtocol.toolPrint(userText, classified = agentText != userText))
       override def commandRunning(commandLine: String): Unit =
         emit(IdeProtocol.commandRunning(commandLine))
@@ -1188,7 +1198,14 @@ private[atc] final class IdeServer(
       override def confirmSkill(preview: SkillWritePreview): Decision = confirmSkillProposal(preview)
 
     private def projectSkillsRoot: Path = Skills.projectRoot(cwd, globalDir)
-    private def loadSkills(): List[Skill] = Skills.load(globalDir, Some(projectSkillsRoot), SlashCommand.reservedNames)
+    private val memoryStore: MemoryStore = MemoryStore(globalDir, projectSkillsRoot)
+    private def loadAllSkills(): List[Skill] =
+      Skills.loadAll(globalDir, Some(projectSkillsRoot), SlashCommand.reservedNames)
+    private def loadSkills(): List[Skill] = Skills.active(loadAllSkills())
+    private def refreshSkills(): List[Skill] =
+      val all = loadAllSkills()
+      cachedAllSkills = all
+      all
 
     private val gitIgnore: GitIgnore = if config.respectGitignore then GitIgnore(cwd, policy) else GitIgnore.Disabled
 
@@ -1204,6 +1221,7 @@ private[atc] final class IdeServer(
       () => Some(projectSkillsRoot),
       globalDir,
       SlashCommand.reservedNames,
+      Some(memoryStore),
     )
 
     private val conventions: List[(String, String)] = ProjectConventions.load(cwd, policy)
@@ -1219,6 +1237,7 @@ private[atc] final class IdeServer(
       () => (host.currentTaskNotes, host.currentTodos),
       projectConventions = conventions,
       skills = () => loadSkills(),
+      memories = () => memoryStore.promptIndex(policy),
     )
 
     val predictor: InputPredictor = InputPredictor(
@@ -1270,7 +1289,7 @@ private[atc] final class IdeServer(
           case NonFatal(_) => stateEmitPending.set(false)
 
     def start(): Unit =
-      cachedSkills = loadSkills()
+      refreshSkills()
       agentUi.onToolCompleted = () => scheduleStateEmit()
       agentUi.onConfirmMoreToolCalls = (used, budget) =>
         popupBlock:
@@ -1354,9 +1373,11 @@ private[atc] final class IdeServer(
                   revokeGrant(kind, target, access, index, all)
                 case Action.KillProcess(target) => killProcess(target)
                 case Action.StopMonitor(target) => stopMonitor(target)
+                case Action.ToggleSkill(name, source, enabled) => toggleSkillInSession(name, source, enabled)
+                case Action.DeleteSkill(name, source) => deleteSkillInSession(name, source)
                 case Action.InitProject => initProject()
                 case Action.GetState =>
-                  cachedSkills = loadSkills()
+                  refreshSkills()
                   emitState()
                 case Action.WakeMonitor =>
                   if !closing.get() && hasPendingInput then
@@ -1384,7 +1405,8 @@ private[atc] final class IdeServer(
     // ── state snapshot ──────────────────────────────────────────────
 
     private def buildState(): ujson.Obj =
-      val skills = cachedSkills
+      val allSkills = cachedAllSkills
+      val activeSkills = Skills.active(allSkills)
       val activeModel = agent.model
       val catalog = models.catalog
       val classifiedCat = classifiedCatalog
@@ -1479,8 +1501,8 @@ private[atc] final class IdeServer(
         "settings" -> settingsObj,
         "sandboxConfig" -> sandboxObj,
         "configLayers" -> configLayers,
-        "skills" -> IdeProtocol.skillsJson(skills),
-        "commands" -> IdeProtocol.commandsJson(skills),
+        "skills" -> IdeProtocol.skillsJson(allSkills, cwd),
+        "commands" -> IdeProtocol.commandsJson(activeSkills),
         "conventions" -> ujson.Arr.from(conventions.map(_._1)),
         "cwdReadable" -> cwdReadable,
         "projectConfigExists" -> projectConfigExists,
@@ -1548,7 +1570,7 @@ private[atc] final class IdeServer(
     private def afterTurn(outcome: TurnOutcome): Unit =
       if outcome != TurnOutcome.Finished then monitorsHeld = true
       if outcome == TurnOutcome.Interrupted then discardQueuedSteering()
-      cachedSkills = loadSkills()
+      refreshSkills()
       checkpoint()
       emitState()
 
@@ -1592,7 +1614,8 @@ private[atc] final class IdeServer(
       import SlashCommand as Cmd
       SlashCommand.parse(line) match
         case Left(typed) =>
-          loadSkills().find(_.slashName == typed) match
+          val all = refreshSkills()
+          Skills.active(all).find(_.slashName == typed) match
             case Some(skill) =>
               val parts = line.trim.split("\\s+", 2)
               val arg = if parts.length > 1 then parts(1).trim else ""
@@ -1600,7 +1623,11 @@ private[atc] final class IdeServer(
               monitorsHeld = false
               afterTurn(runTurn(skill.expand(arg), "skill", generation, displayInput = Some(line.trim)))
             case None =>
-              emit(IdeProtocol.error(s"unknown command $typed (try /help)"))
+              all.find(s => s.slashName == typed && !s.enabled) match
+                case Some(disabled) =>
+                  emit(IdeProtocol.error(s"Skill ${disabled.slashName} is disabled. Run /skills to enable it."))
+                case None =>
+                  emit(IdeProtocol.error(s"unknown command $typed (try /help)"))
           true
         case Right((Cmd.Quit, _)) => false
         case Right((cmd, arg)) =>
@@ -1629,6 +1656,7 @@ private[atc] final class IdeServer(
               case Cmd.Mode => switchMode(arg)
               case Cmd.Perms => runPermsCommand(arg)
               case Cmd.Config => runConfigCommand(arg)
+              case Cmd.Skills => runSkillsCommand(arg, generation)
               case Cmd.Interface =>
                 val ref =
                   if arg.isEmpty then ApiReference.full(policy.mode)
@@ -1666,6 +1694,7 @@ private[atc] final class IdeServer(
                   IdeProtocol.info("Tool outputs are shown inline in the chat view (expand any tool block to inspect).")
                 )
               case Cmd.Task => showTask()
+              case Cmd.Memory => runMemoryCommand(arg)
               case Cmd.Save => saveSession(arg)
               case Cmd.Resume =>
                 if arg.isEmpty then listSessions() else resumeSession(arg)
@@ -1734,7 +1763,7 @@ private[atc] final class IdeServer(
       val next = models.catalog
       val granted = models.configuration.granting.catalog(ChatModel.listModels, models.lists)
       cachedClassifiedCatalog = granted
-      cachedSkills = loadSkills()
+      refreshSkills()
       def moved(m: ChatModel, catalog: ModelCatalog): ChatModel =
         Try(catalog.find(m.ref)).toOption match
           case Some(spec) =>
@@ -2066,7 +2095,7 @@ private[atc] final class IdeServer(
       if startOver() then
         try Files.deleteIfExists(autoSaveFile)
         catch case NonFatal(e) => Debug.trace(e)
-        cachedSkills = loadSkills()
+        refreshSkills()
         emit(IdeProtocol.sessionCleared())
         emit(IdeProtocol.success("new session: conversation, task notes and session grants cleared"))
         emitState()
@@ -2172,7 +2201,7 @@ private[atc] final class IdeServer(
         else
           val saved = SessionStore.read(target)
           if startOver() then
-            cachedSkills = loadSkills()
+            refreshSkills()
             host.restoreTaskState(saved.task, saved.todos)
             agent.restore(saved)
             emit(IdeProtocol.historyRestored(saved))
@@ -2205,6 +2234,91 @@ private[atc] final class IdeServer(
         case _ =>
           emit(IdeProtocol.error("Usage: /perms [revoke <number|all>]"))
 
+    private def runSkillsCommand(arg: String, generation: Long): Unit =
+      val all = refreshSkills()
+      SlashCommand.words(arg) match
+        case Nil =>
+          emitState()
+          emit(IdeProtocol.openPanel("skills"))
+        case sub :: Nil if sub.equalsIgnoreCase("list") =>
+          emit(IdeProtocol.outputBlock("Skills", SkillCommands.formatList(all, cwd)))
+        case sub :: Nil
+            if sub.equalsIgnoreCase("enable") || sub.equalsIgnoreCase("disable") || sub.equalsIgnoreCase("delete") =>
+          emitState()
+          emit(IdeProtocol.openPanel("skills"))
+        case sub :: target :: Nil if sub.equalsIgnoreCase("enable") =>
+          SkillManager.resolveTarget(all, target) match
+            case Left(err) => emit(IdeProtocol.error(err))
+            case Right(skill) => setSkillEnabled(skill, enabled = true)
+        case sub :: target :: Nil if sub.equalsIgnoreCase("disable") =>
+          SkillManager.resolveTarget(all, target) match
+            case Left(err) => emit(IdeProtocol.error(err))
+            case Right(skill) => setSkillEnabled(skill, enabled = false)
+        case sub :: target :: Nil if sub.equalsIgnoreCase("delete") =>
+          SkillManager.resolveTarget(all, target) match
+            case Left(err) => emit(IdeProtocol.error(err))
+            case Right(skill) =>
+              val loc = Skills.displayLocation(skill, cwd)
+              val question = s"Delete ${skill.source.label} skill '/${skill.name}' ($loc)?"
+              if confirmInIde(question, "Delete", generation) then deleteSkill(skill)
+              else emit(IdeProtocol.info("Cancelled."))
+        case _ =>
+          emit(IdeProtocol.error("Usage: /skills [list | enable <name> | disable <name> | delete <name>]"))
+
+    private def confirmInIde(question: String, confirmLabel: String, generation: Long): Boolean =
+      popupBlock:
+        requestBlocking("ask_response", Some(generation))(id =>
+          IdeProtocol.askRequest(id, question, List(confirmLabel, "Cancel"), multiple = false)
+        )
+          .flatMap(_.value.get("answer").flatMap(_.strOpt))
+          .exists(_.trim.equalsIgnoreCase(confirmLabel))
+
+    private def toggleSkillInSession(name: String, rawSource: String, enabled: Boolean): Unit =
+      val all = refreshSkills()
+      SkillManager.parseSource(rawSource) match
+        case None => emit(IdeProtocol.error(s"Unknown skill scope '$rawSource'."))
+        case Some(source) =>
+          SkillManager.findExact(all, name, source) match
+            case None => emit(IdeProtocol.error(s"Skill '/$name' (${source.label}) was not found."))
+            case Some(skill) => setSkillEnabled(skill, enabled)
+
+    private def deleteSkillInSession(name: String, rawSource: String): Unit =
+      val all = refreshSkills()
+      SkillManager.parseSource(rawSource) match
+        case None => emit(IdeProtocol.error(s"Unknown skill scope '$rawSource'."))
+        case Some(source) =>
+          SkillManager.findExact(all, name, source) match
+            case None => emit(IdeProtocol.error(s"Skill '/$name' (${source.label}) was not found."))
+            case Some(skill) => deleteSkill(skill)
+
+    private def setSkillEnabled(skill: Skill, enabled: Boolean): Unit =
+      if skill.enabled == enabled then
+        val stateWord = if enabled then "enabled" else "disabled"
+        emit(IdeProtocol.info(s"Skill /${skill.name} (${skill.source.label}) is already $stateWord."))
+        emitState()
+      else
+        try
+          SkillManager.setEnabled(skill, enabled, globalDir, Some(projectSkillsRoot))
+          refreshSkills()
+          val verb = if enabled then "Enabled" else "Disabled"
+          emit(IdeProtocol.success(s"$verb ${skill.source.label} skill /${skill.name}."))
+          emitState()
+        catch
+          case NonFatal(e) =>
+            emit(IdeProtocol.error(s"Could not update skill /${skill.name}: ${Debug.message(e)}"))
+            Debug.trace(e)
+
+    private def deleteSkill(skill: Skill): Unit =
+      try
+        val removed = SkillManager.delete(skill, globalDir, Some(projectSkillsRoot), cwd)
+        refreshSkills()
+        emit(IdeProtocol.success(s"Deleted ${skill.source.label} skill /${skill.name} ($removed)."))
+        emitState()
+      catch
+        case NonFatal(e) =>
+          emit(IdeProtocol.error(s"Could not delete skill /${skill.name}: ${Debug.message(e)}"))
+          Debug.trace(e)
+
     def revokeGrant(
       kind: Option[String],
       target: Option[String],
@@ -2229,6 +2343,11 @@ private[atc] final class IdeServer(
             grants.collectFirst:
               case g @ SessionGrant.File(path, acc)
                   if PlatformPath.portable(path) == t && wantedAccess.forall(_ == acc.label) => g
+          case (Some("memory"), Some(t)) =>
+            val wantedAccess = access.map(_.trim.toLowerCase(Locale.ROOT))
+            grants.collectFirst:
+              case g @ SessionGrant.Memory(ns, acc)
+                  if ns == t && wantedAccess.forall(_ == acc.label) => g
           case (Some("command"), Some(t)) =>
             grants.collectFirst { case g @ SessionGrant.Command(pat) if pat == t => g }
           case (Some("host"), Some(t)) =>
@@ -2377,6 +2496,72 @@ private[atc] final class IdeServer(
             values.foreach(v => sb.append(s"  - $v\n"))
         emit(IdeProtocol.outputBlock("Task Notes", sb.toString.trim))
 
+    private def runMemoryCommand(arg: String): Unit =
+      val trimmed = arg.trim
+      if trimmed.isEmpty then
+        val all = memoryStore.allForUser()
+        if all.isEmpty then emit(IdeProtocol.info(MemoryCommands.EmptyMessage))
+        else emit(IdeProtocol.outputBlock("Memories", MemoryCommands.formatList(all, policy)))
+      else
+        val parts = trimmed.split("\\s+", 2)
+        val sub = parts(0).toLowerCase(Locale.ROOT)
+        val rest = if parts.length > 1 then parts(1).trim else ""
+        sub match
+          case "list" =>
+            MemoryCommands.parseOptionalScope(rest) match
+              case Left(err) => emit(IdeProtocol.error(err))
+              case Right(scope) =>
+                val entries = memoryStore.allForUser(scope)
+                if entries.isEmpty then emit(IdeProtocol.info(MemoryCommands.emptyMessage(scope)))
+                else emit(IdeProtocol.outputBlock("Memories", MemoryCommands.formatList(entries, policy)))
+          case "show" =>
+            if rest.isEmpty then emit(IdeProtocol.error("Usage: /memory show <key>"))
+            else
+              val key = MemoryKey.normalizeKey(rest)
+              memoryStore.get(key) match
+                case Some(entry) =>
+                  emit(IdeProtocol.outputBlock(s"Memory: $key", MemoryCommands.formatEntry(entry, policy)))
+                case None => emit(IdeProtocol.error(s"No memory stored at '$key'."))
+          case "search" =>
+            if rest.isEmpty then emit(IdeProtocol.error("Usage: /memory search <query>"))
+            else
+              val matches = MemoryStore.search(rest, memoryStore.allForUser())
+              if matches.isEmpty then emit(IdeProtocol.info(s"No memories matched '$rest'."))
+              else emit(IdeProtocol.outputBlock(s"Memory Search: $rest", MemoryCommands.formatList(matches, policy)))
+          case "add" =>
+            MemoryCommands.parseAddArgs(rest) match
+              case Left(err) => emit(IdeProtocol.error(err))
+              case Right(parsed) =>
+                val key = MemoryKey.normalizeKey(parsed.rawKey)
+                val policyClassified = policy.configMemoryPerm(key).classified
+                val options = MemoryOptions(kind = parsed.kind, tags = parsed.tags)
+                if parsed.classified || policyClassified then
+                  val validOpts = memoryStore.prepareClassifiedSlot(key, options)
+                  memoryStore.commitClassifiedContent(key, parsed.content, validOpts)
+                  emit(IdeProtocol.success(s"Saved classified memory '$key'."))
+                else
+                  memoryStore.putPlain(key, parsed.content, options)
+                  emit(IdeProtocol.success(s"Saved memory '$key'."))
+          case "delete" | "rm" | "forget" =>
+            if rest.isEmpty then emit(IdeProtocol.error("Usage: /memory delete <key>"))
+            else
+              val key = MemoryKey.normalizeKey(rest)
+              if memoryStore.delete(key) then emit(IdeProtocol.success(s"Deleted memory '$key'."))
+              else emit(IdeProtocol.error(s"No memory stored at '$key'."))
+          case "clear" =>
+            val scopes = rest.trim.toLowerCase(Locale.ROOT) match
+              case "" | "project" => Right(List(MemoryScope.Project))
+              case "global" => Right(List(MemoryScope.Global))
+              case "all" => Right(List(MemoryScope.Project, MemoryScope.Global))
+              case other => Left(s"Unknown scope '$other' (expected project, global, or all).")
+            scopes match
+              case Left(err) => emit(IdeProtocol.error(err))
+              case Right(targets) =>
+                val removed = targets.map(memoryStore.clearScope).sum
+                emit(IdeProtocol.success(s"Cleared $removed memor${if removed == 1 then "y" else "ies"}."))
+          case _ =>
+            emit(IdeProtocol.error(MemoryCommands.Usage))
+
     private def initProject(): Unit =
       val target = Config.projectPath(cwd)
       if Files.exists(target, LinkOption.NOFOLLOW_LINKS) || Config.samePath(target, globalPath) then
@@ -2400,11 +2585,26 @@ private final class IdeAgentUi(
   emit: ujson.Obj => Unit,
   nextToolId: AtomicInteger,
 ) extends AgentUI:
+  private val printed = StringBuilder()
   @volatile private var currentToolId: Int = 0
   @volatile var onToolCompleted: () => Unit = () => ()
   @volatile var onConfirmMoreToolCalls: (Int, Int) => Boolean = (_, _) => false
 
+  private def resetPrinted(): Unit = printed.synchronized(printed.clear())
+
+  /** Record agent-visible text written to the REPL stream so `toolEnd` can strip already-emitted
+    * live prints (including `Classified(***)` placeholders) and avoid displaying them twice. */
+  def recordPrinted(agentText: String): Unit = printed.synchronized:
+    val room = ReplSession.MaxOutputBytes - printed.length
+    if room > 0 then printed.append(agentText.take(room))
+
+  private def takePrinted(): String = printed.synchronized:
+    val text = printed.toString
+    printed.clear()
+    text
+
   def startUserRun(code: String): Unit =
+    resetPrinted()
     val id = nextToolId.incrementAndGet()
     currentToolId = id
     emit(IdeProtocol.toolStart(id, "/run", code, Nil))
@@ -2418,11 +2618,13 @@ private final class IdeAgentUi(
   override def thinkingDelta(text: String): Unit =
     if text.nonEmpty then emit(IdeProtocol.thinking(text))
   override def toolStart(code: String, texts: List[(String, String)]): Unit =
+    resetPrinted()
     val id = nextToolId.incrementAndGet()
     currentToolId = id
     emit(IdeProtocol.toolStart(id, "run_scala", code, texts))
   override def toolEnd(result: ExecutionResult, millis: Long): Unit =
-    emit(IdeProtocol.toolEnd(currentToolId, result, millis))
+    val remaining = ToolBlock.withoutPrinted(result.output, takePrinted())
+    emit(IdeProtocol.toolEnd(currentToolId, result.copy(output = remaining), millis))
     onToolCompleted()
   override def status(text: String): Unit =
     emit(IdeProtocol.status(text))

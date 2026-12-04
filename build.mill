@@ -1,4 +1,4 @@
-//| mill-version: 1.4.0
+//| mill-version: 1.4.1
 //| mill-jvm-version: system
 package build
 
@@ -7,12 +7,12 @@ import mill.scalalib.scalafmt.ScalafmtModule
 
 object Versions:
   val atc = "0.2.4"
-  val scala = "3.11.0-RC1-bin-20261201-a98892d-NIGHTLY"
+  val scala = "3.11.0-RC1-bin-20261202-f4a7917-NIGHTLY"
   val jline = "4.7.1"
   val upickle = "4.4.3"
-  val openai = "4.115.0"
-  val anthropic = "3.16.0"
-  val okhttp = "4.12.0" // Matches the provider SDKs; call cancellation needs its public API.
+  val openai = "4.117.0"
+  val anthropic = "3.17.0"
+  val okhttp = "4.12.1" // Matches the provider SDKs; call cancellation needs its public API.
   val munit = "1.3.6"
 
 val scalaNightlies = "https://repo.scala-lang.org/artifactory/maven-nightlies/"

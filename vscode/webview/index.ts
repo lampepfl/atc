@@ -11,6 +11,7 @@ import {
   RestoredMessage,
   SandboxMode,
   ServerEvent,
+  SkillInfo,
   SkillRequestEvent,
   StateEvent,
   TodoItem,
@@ -66,6 +67,10 @@ const permsPanel = document.getElementById('perms-panel') as HTMLElement;
 const permsModeTag = document.getElementById('perms-mode-tag') as HTMLSpanElement;
 const permsPanelBody = document.getElementById('perms-panel-body') as HTMLDivElement;
 const permsPanelFooter = document.getElementById('perms-panel-footer') as HTMLDivElement;
+const skillsPanel = document.getElementById('skills-panel') as HTMLElement;
+const skillsCountTag = document.getElementById('skills-count-tag') as HTMLSpanElement;
+const skillsPanelBody = document.getElementById('skills-panel-body') as HTMLDivElement;
+const skillsPanelFooter = document.getElementById('skills-panel-footer') as HTMLDivElement;
 
 const todosPanel = document.getElementById('todos-panel') as HTMLElement;
 const todosProgress = document.getElementById('todos-progress') as HTMLSpanElement;
@@ -107,13 +112,14 @@ const DEFAULT_PLACEHOLDER = 'Ask ATC… (/ commands, @ files)';
 const BUSY_PLACEHOLDER = 'Steer ATC mid-turn, or Esc to stop…';
 const RING_CIRCUMFERENCE = 37.7;
 
-type SheetKind = 'config' | 'model' | 'effort' | 'cost' | 'mode' | 'perms' | 'todos' | 'bg' | null;
+type SheetKind = 'config' | 'model' | 'effort' | 'cost' | 'mode' | 'perms' | 'skills' | 'todos' | 'bg' | null;
 
 let currentState: StateEvent | undefined;
 let currentSuggestion: string | null = null;
 let isBusy = false;
 let expandedView = false;
 let activeSheet: SheetKind = null;
+let pendingDeleteSkillKey: string | null = null;
 let lastLaunchInfo = '';
 let lastConnectionStatus: ConnectionStatus = 'stopped';
 let autoRestartAfterProjectInit = false;
@@ -202,6 +208,7 @@ timeline.addEventListener('scroll', hideTooltip, { passive: true });
 configPanelBody.addEventListener('scroll', hideTooltip, { passive: true });
 costPanelBody.addEventListener('scroll', hideTooltip, { passive: true });
 permsPanelBody.addEventListener('scroll', hideTooltip, { passive: true });
+skillsPanelBody.addEventListener('scroll', hideTooltip, { passive: true });
 
 // ── Timeline Active Turn Tracking ───────────────────────────────────
 
@@ -257,6 +264,23 @@ function mountPromptCard(card: HTMLDivElement): void {
     promptOverlay.appendChild(card);
     syncPromptOverlayVisibility();
     promptOverlay.scrollTop = promptOverlay.scrollHeight;
+  } else if (activeTurnRail) {
+    // Keep interactive prompts inline inside the turn rail right after the step that requested them,
+    // rather than appending to the outer timeline where subsequent turn steps would render above them.
+    finishThinking();
+    flushAssistantMarkdown(true);
+    activeAssistant = undefined;
+
+    const kindCls = Array.from(card.classList).find((c) => c.startsWith('kind-')) ?? '';
+    const step = document.createElement('div');
+    step.className = `rail-step prompt-step is-pending${kindCls ? ` ${kindCls}` : ''}`;
+
+    const dot = document.createElement('span');
+    dot.className = 'rail-dot';
+    step.appendChild(dot);
+    step.appendChild(card);
+    activeTurnRail.appendChild(step);
+    scrollToBottom(true);
   } else {
     timeline.appendChild(card);
     scrollToBottom(true);
@@ -497,12 +521,16 @@ function setActiveSheet(next: SheetKind): void {
     hidePopup();
   }
   activeSheet = next;
+  if (activeSheet !== 'skills') {
+    pendingDeleteSkillKey = null;
+  }
   configPanel.classList.toggle('hidden', activeSheet !== 'config');
   modelPanel.classList.toggle('hidden', activeSheet !== 'model');
   effortPanel.classList.toggle('hidden', activeSheet !== 'effort');
   costPanel.classList.toggle('hidden', activeSheet !== 'cost');
   modePanel.classList.toggle('hidden', activeSheet !== 'mode');
   permsPanel.classList.toggle('hidden', activeSheet !== 'perms');
+  skillsPanel.classList.toggle('hidden', activeSheet !== 'skills');
   todosPanel.classList.toggle('hidden', activeSheet !== 'todos');
   bgPanel.classList.toggle('hidden', activeSheet !== 'bg');
 
@@ -536,6 +564,11 @@ function setActiveSheet(next: SheetKind): void {
   } else if (activeSheet === 'perms') {
     if (currentState) {
       renderPermsSheet(currentState);
+    }
+    sendAtc({ type: 'get_state' });
+  } else if (activeSheet === 'skills') {
+    if (currentState) {
+      renderSkillsSheet(currentState);
     }
     sendAtc({ type: 'get_state' });
   }
@@ -583,6 +616,7 @@ function renderPlusMenu(): void {
     },
     { action: 'cost', label: 'Usage & context breakdown', key: '/cost' },
     { action: 'perms', label: 'Permissions & session grants', key: '/perms' },
+    { action: 'skills', label: 'Manage skills', key: '/skills' },
   ];
   plusMenu.innerHTML = items
     .map(
@@ -713,6 +747,8 @@ function applyState(state: StateEvent): void {
     renderModeSheet(state);
   } else if (activeSheet === 'perms') {
     renderPermsSheet(state);
+  } else if (activeSheet === 'skills') {
+    renderSkillsSheet(state);
   }
   settingsUi.setState(state);
   syncTrayVisibility();
@@ -1191,6 +1227,139 @@ function renderPermsSheet(state: StateEvent): void {
   `;
 }
 
+function skillKey(skill: Pick<SkillInfo, 'source' | 'name'>): string {
+  return `${skill.source}:${skill.name}`;
+}
+
+function renderSkillsSheet(state: StateEvent): void {
+  const skills = state.skills ?? [];
+  const enabledCount = skills.filter((s) => s.enabled).length;
+  const disabledCount = skills.length - enabledCount;
+  if (skills.length === 0) {
+    skillsCountTag.textContent = '0';
+  } else if (disabledCount > 0) {
+    skillsCountTag.textContent = `${enabledCount} on · ${disabledCount} off`;
+  } else {
+    skillsCountTag.textContent = `${enabledCount}`;
+  }
+
+  if (pendingDeleteSkillKey && !skills.some((s) => skillKey(s) === pendingDeleteSkillKey)) {
+    pendingDeleteSkillKey = null;
+  }
+
+  const renderGroup = (title: string, subtitle: string, items: SkillInfo[]): string => {
+    const rows = items
+      .map((s) => {
+        const key = skillKey(s);
+        const confirming = pendingDeleteSkillKey === key;
+        const badges: string[] = [];
+        if (!s.enabled) {
+          badges.push('<span class="skill-pill is-off">disabled</span>');
+        }
+        if (s.disableModelInvocation) {
+          badges.push(
+            '<span class="skill-pill is-manual" data-tip="Manual only" data-tip-sub="Hidden from agent catalog; invoke explicitly via slash command">manual</span>'
+          );
+        }
+        if (s.shadowed) {
+          badges.push(
+            '<span class="skill-pill is-warn" data-tip="Shadowed" data-tip-sub="An enabled user skill with the same name takes precedence">shadowed</span>'
+          );
+        }
+        if (s.resourceCount && s.resourceCount > 0) {
+          const n = s.resourceCount;
+          badges.push(`<span class="skill-pill">+${n} file${n === 1 ? '' : 's'}</span>`);
+        }
+
+        const nameHtml = s.enabled
+          ? `<button type="button" class="skill-name-btn" data-skill-run="${escapeHtml(s.slashName)}"
+               data-tip="Use ${escapeHtml(s.slashName)}"
+               data-tip-sub="Inserts ${escapeHtml(s.slashName)} into the prompt composer">${escapeHtml(s.slashName)}</button>`
+          : `<span class="skill-name-text">${escapeHtml(s.slashName)}</span>`;
+
+        const controlsHtml = confirming
+          ? `<span class="skill-confirm-group">
+               <button type="button" class="btn btn-danger btn-xs"
+                 data-skill-delete-confirm data-skill-name="${escapeHtml(s.name)}" data-skill-source="${escapeHtml(s.source)}">Delete</button>
+               <button type="button" class="code-action-btn" data-skill-delete-cancel>Cancel</button>
+             </span>`
+          : `<button type="button" class="config-toggle${s.enabled ? ' is-on' : ''}" role="switch"
+               aria-checked="${s.enabled ? 'true' : 'false'}"
+               aria-label="${s.enabled ? 'Disable' : 'Enable'} ${escapeHtml(s.slashName)}"
+               data-skill-toggle data-skill-name="${escapeHtml(s.name)}" data-skill-source="${escapeHtml(s.source)}"
+               data-skill-enabled="${s.enabled ? 'true' : 'false'}"
+               data-tip="${s.enabled ? 'Disable skill' : 'Enable skill'}"
+               data-tip-sub="${s.enabled ? 'Hides from / commands and the agent catalog' : 'Re-enables this skill in / commands and catalog'}"></button>
+             <button type="button" class="code-action-btn skill-delete-btn"
+               data-skill-delete-arm="${escapeHtml(key)}"
+               data-tip="Delete ${escapeHtml(s.slashName)}"
+               data-tip-sub="Removes ${escapeHtml(s.location ?? s.name)} from disk">Delete</button>`;
+
+        const locHtml = s.location
+          ? s.source === 'project'
+            ? `<button type="button" class="skill-loc-link" data-skill-open-file="${escapeHtml(s.location)}"
+                 title="Open ${escapeHtml(s.location)}">${escapeHtml(s.location)}</button>`
+            : `<span class="skill-loc-text" title="${escapeHtml(s.location)}">${escapeHtml(s.location)}</span>`
+          : '';
+
+        return `<div class="skill-item-row${s.enabled ? '' : ' is-disabled'}${confirming ? ' is-confirming' : ''}">
+          <div class="skill-item-top">
+            <div class="skill-item-title">
+              ${nameHtml}
+              ${badges.join('')}
+            </div>
+            <div class="skill-item-actions">${controlsHtml}</div>
+          </div>
+          <div class="skill-item-desc">${escapeHtml(s.description)}</div>
+          ${locHtml ? `<div class="skill-item-foot">${locHtml}</div>` : ''}
+        </div>`;
+      })
+      .join('');
+
+    return `
+      <div class="cost-card">
+        <div class="cost-section-head">
+          <span class="cost-section-title">${escapeHtml(title)} <span class="sheet-count">(${items.length})</span></span>
+          <span class="config-key-tag">${escapeHtml(subtitle)}</span>
+        </div>
+        <div class="skill-item-list">${rows}</div>
+      </div>
+    `;
+  };
+
+  if (skills.length === 0) {
+    skillsPanelBody.innerHTML = `
+      <div class="cost-card">
+        <div class="cost-section-head">
+          <span class="cost-section-title">No skills found</span>
+        </div>
+        <p class="field-help">
+          Add Markdown skills in <code class="inline-code">.atc/skills/&lt;name&gt;/SKILL.md</code> (project)
+          or <code class="inline-code">~/.atc/skills/&lt;name&gt;/SKILL.md</code> (user), or ask ATC to create one.
+        </p>
+      </div>
+    `;
+  } else {
+    const projectSkills = skills.filter((s) => s.source === 'project');
+    const userSkills = skills.filter((s) => s.source === 'user');
+    const blocks: string[] = [];
+    if (projectSkills.length > 0) {
+      blocks.push(renderGroup('Project Skills', '.atc/skills', projectSkills));
+    }
+    if (userSkills.length > 0) {
+      blocks.push(renderGroup('User Skills', '~/.atc/skills', userSkills));
+    }
+    skillsPanelBody.innerHTML = blocks.join('');
+  }
+
+  skillsPanelFooter.innerHTML = `
+    <span class="skills-footer-hint">Toggle to enable/disable; click a project path to open</span>
+    <button type="button" class="btn btn-secondary btn-xs" data-skills-refresh
+      data-tip="Rescan skills"
+      data-tip-sub="Reload .atc/skills and ~/.atc/skills from disk">Refresh</button>
+  `;
+}
+
 function renderTodos(items: TodoItem[]): void {
   if (!items || items.length === 0) {
     todosChip.classList.add('hidden');
@@ -1488,7 +1657,17 @@ function appendNotice(kind: 'info' | 'success' | 'warn' | 'error', message: stri
   const el = document.createElement('div');
   el.className = `notice notice-${kind}`;
   el.textContent = message;
-  timeline.appendChild(el);
+  if (activeTurnRail) {
+    const step = document.createElement('div');
+    step.className = `rail-step notice-step notice-step-${kind}`;
+    const dot = document.createElement('span');
+    dot.className = 'rail-dot';
+    step.appendChild(dot);
+    step.appendChild(el);
+    activeTurnRail.appendChild(step);
+  } else {
+    timeline.appendChild(el);
+  }
   scrollToBottom();
 }
 
@@ -1688,30 +1867,77 @@ function startToolStep(
   scrollToBottom();
 }
 
+function createClassifiedBox(text: string): HTMLSpanElement {
+  const box = document.createElement('span');
+  box.className = text.includes('\n') ? 'classified-box is-multiline' : 'classified-box';
+  box.dataset.tip = 'Classified — hidden from model';
+  box.dataset.tipSub = 'This content is classified; only you can see it and the model cannot.';
+  box.textContent = text;
+  return box;
+}
+
 function appendToolPrint(text: string, classified: boolean): void {
   const tool = activeTool;
   if (!tool) {
     if (classified) {
-      appendNotice('info', `[classified] ${text}`);
+      hideEmptyState();
+      const pre = document.createElement('pre');
+      pre.className = 'tool-output tool-live-pre';
+      pre.dataset.rawText = text;
+      pre.appendChild(createClassifiedBox(text.replace(/\r?\n$/, '')));
+      timeline.appendChild(pre);
+      scrollToBottom();
     }
     return;
   }
   tool.outRow.classList.remove('hidden');
   if (classified) {
     tool.hasClassified = true;
-    const row = document.createElement('div');
-    row.className = 'classified-line';
-    row.innerHTML = `<span class="classified-tag">🔒 Classified</span><span class="classified-text">${escapeHtml(text)}</span>`;
-    tool.outBox.appendChild(row);
-  } else {
-    let pre = tool.outBox.lastElementChild;
-    if (!pre || !pre.classList.contains('tool-live-pre')) {
-      pre = document.createElement('pre');
-      pre.className = 'tool-output tool-live-pre';
-      tool.outBox.appendChild(pre);
-    }
-    pre.textContent = (pre.textContent ?? '') + text;
   }
+
+  // Keep plain and classified prints in one live stream so inline `print(...)` flows naturally
+  // and classified boxes wrap tightly around only the classified content rather than a full line.
+  let pre = tool.outBox.lastElementChild as HTMLPreElement | null;
+  if (!pre || !pre.classList.contains('tool-live-pre')) {
+    pre = document.createElement('pre');
+    pre.className = 'tool-output tool-live-pre';
+    pre.dataset.rawText = '';
+    pre.dataset.trailingNl = '';
+    tool.outBox.appendChild(pre);
+  }
+
+  if (pre.dataset.trailingNl) {
+    pre.appendChild(document.createTextNode(pre.dataset.trailingNl));
+    pre.dataset.trailingNl = '';
+  }
+
+  let body = text;
+  let trailingNl = '';
+  if (body.endsWith('\r\n')) {
+    body = body.slice(0, -2);
+    trailingNl = '\n';
+  } else if (body.endsWith('\n')) {
+    body = body.slice(0, -1);
+    trailingNl = '\n';
+  }
+
+  if (classified) {
+    const lastNode = pre.lastChild;
+    if (lastNode instanceof HTMLSpanElement && lastNode.classList.contains('classified-box')) {
+      const merged = (lastNode.textContent ?? '') + body;
+      lastNode.textContent = merged;
+      if (merged.includes('\n')) {
+        lastNode.classList.add('is-multiline');
+      }
+    } else {
+      pre.appendChild(createClassifiedBox(body));
+    }
+  } else if (body.length > 0) {
+    pre.appendChild(document.createTextNode(body));
+  }
+
+  pre.dataset.trailingNl = trailingNl;
+  pre.dataset.rawText = (pre.dataset.rawText ?? '') + text;
   scrollToBottom();
 }
 
@@ -1823,6 +2049,8 @@ function finishToolStep(success: boolean, millis: number, output: string, error?
   } else if (t.hasClassified) {
     badges.push('🔒');
     t.metaBadgeEl.classList.add('is-classified');
+    t.metaBadgeEl.dataset.tip = 'Contains classified output';
+    t.metaBadgeEl.dataset.tipSub = 'Hidden from the model; only visible to you';
   }
   if (t.diffCount > 0) {
     badges.push(`${t.diffCount} file${t.diffCount === 1 ? '' : 's'}`);
@@ -1833,10 +2061,10 @@ function finishToolStep(success: boolean, millis: number, output: string, error?
   }
 
   const displayText = error && error.trim().length > 0 ? error.trim() : output.trim();
-  const livePre = t.outBox.querySelector('.tool-live-pre');
-  const liveText = (livePre?.textContent ?? '').trim();
+  const livePres = Array.from(t.outBox.querySelectorAll<HTMLElement>('.tool-live-pre'));
+  const liveText = livePres.map((el) => el.dataset.rawText ?? el.textContent ?? '').join('').trim();
 
-  if (displayText.length > 0 && (!success || !livePre || displayText !== liveText)) {
+  if (displayText.length > 0 && (!success || livePres.length === 0 || displayText !== liveText)) {
     t.outRow.classList.remove('hidden');
     if (!success) {
       t.outRow.classList.add('is-error');
@@ -1847,8 +2075,9 @@ function finishToolStep(success: boolean, millis: number, output: string, error?
     t.outBox.appendChild(resPre);
   }
 
-  // Fold finished executions by default unless expanded view (Ctrl+O) is active
-  if (!expandedView) {
+  // Fold finished executions by default unless expanded view (Ctrl+O) is active or the tool
+  // printed classified content that only the user can read directly here.
+  if (!expandedView && !t.hasClassified) {
     t.step.classList.add('collapsed');
   }
 
@@ -1916,6 +2145,60 @@ function appendOutputBlock(title: string, content: string, language: 'text' | 's
 
 // ── Interactive Blocking Prompt Cards ───────────────────────────────
 
+type PromptOutcome =
+  | 'allow'
+  | 'allow-session'
+  | 'allow-always'
+  | 'deny'
+  | 'revise'
+  | 'caution'
+  | 'muted';
+
+function applyPromptOutcome(
+  card: HTMLElement,
+  header: HTMLElement,
+  label: string,
+  outcome: PromptOutcome,
+  icon?: string
+): void {
+  card.classList.add('resolved');
+  if (outcome !== 'muted') {
+    card.classList.add(`outcome-${outcome}`);
+  }
+  const parentStep = card.parentElement;
+  if (parentStep?.classList.contains('prompt-step')) {
+    parentStep.classList.remove('is-pending');
+    if (outcome !== 'muted') {
+      parentStep.classList.add(`outcome-${outcome}`);
+    }
+  }
+  const badge = header.querySelector<HTMLSpanElement>('.prompt-resolved-badge');
+  if (badge) {
+    badge.textContent = label;
+    badge.title = label;
+  }
+  if (icon !== undefined) {
+    const iconEl = header.querySelector<HTMLSpanElement>('.prompt-card-icon');
+    if (iconEl) {
+      iconEl.textContent = icon;
+    }
+  }
+}
+
+function appendPromptAnswerBox(body: HTMLElement, label: string, text: string): void {
+  const answerBox = document.createElement('div');
+  answerBox.className = 'ask-answer-box';
+  const answerLabel = document.createElement('span');
+  answerLabel.className = 'ask-answer-label';
+  answerLabel.textContent = label;
+  const answerVal = document.createElement('div');
+  answerVal.className = 'ask-answer-text';
+  answerVal.textContent = text;
+  answerBox.appendChild(answerLabel);
+  answerBox.appendChild(answerVal);
+  body.appendChild(answerBox);
+}
+
 function renderPermissionCard(ev: PermissionRequestEvent): void {
   if (openPromptCards.has(ev.id)) {
     return;
@@ -1926,7 +2209,10 @@ function renderPermissionCard(ev: PermissionRequestEvent): void {
 
   const header = document.createElement('div');
   header.className = 'prompt-card-header';
-  header.innerHTML = `<span>⚠ ${escapeHtml(ev.title)}</span><span class="prompt-resolved-badge"></span>`;
+  header.innerHTML =
+    `<span class="prompt-card-title"><span class="prompt-card-icon" aria-hidden="true">⚠</span>` +
+    `<span class="prompt-card-title-text">${escapeHtml(ev.title)}</span></span>` +
+    '<span class="prompt-resolved-badge"></span>';
   card.appendChild(header);
 
   const body = document.createElement('div');
@@ -1969,34 +2255,47 @@ function renderPermissionCard(ev: PermissionRequestEvent): void {
   reviseBox.appendChild(reviseSend);
 
   let settled = false;
-  const finalizeCard = (label: string, expired = false) => {
+  const finalizeCard = (
+    label: string,
+    outcome: PromptOutcome,
+    icon: string,
+    noteText?: string,
+    expired = false
+  ) => {
     if (settled) {
       return;
     }
     settled = true;
     openPromptCards.delete(ev.id);
-    card.classList.add('resolved');
     if (expired) {
       card.classList.add('is-expired');
     }
     controls.remove();
-    (header.querySelector('.prompt-resolved-badge') as HTMLSpanElement).textContent = label;
+    applyPromptOutcome(card, header, label, outcome, icon);
+    if (noteText && noteText.trim().length > 0) {
+      appendPromptAnswerBox(body, 'Instructions', noteText);
+    }
     finishPromptOverlayCard(card);
   };
 
   const resolve = (
     decision: 'allow_once' | 'allow_session' | 'allow_always' | 'deny' | 'revise',
     label: string,
+    outcome: PromptOutcome,
+    icon: string,
     instructions?: string
   ) => {
     if (settled || lastConnectionStatus !== 'ready') {
       return;
     }
     sendAtc({ type: 'permission_response', id: ev.id, decision, instructions });
-    finalizeCard(label);
+    finalizeCard(label, outcome, icon, instructions);
   };
 
-  openPromptCards.set(ev.id, { kind: 'turn', expire: (label) => finalizeCard(label, true) });
+  openPromptCards.set(ev.id, {
+    kind: 'turn',
+    expire: (label) => finalizeCard(label, 'muted', '–', undefined, true),
+  });
 
   const makeBtn = (parent: HTMLElement, label: string, cls: string, onClick: () => void, tip?: string, tipSub?: string) => {
     const b = document.createElement('button');
@@ -2017,7 +2316,7 @@ function renderPermissionCard(ev: PermissionRequestEvent): void {
     primaryRow,
     'Allow Once',
     'btn-primary',
-    () => resolve('allow_once', 'Allowed once'),
+    () => resolve('allow_once', 'Allowed once', 'allow', '✓'),
     'Allow only inside this request block',
     'Capability expires as soon as the block finishes'
   );
@@ -2025,7 +2324,7 @@ function renderPermissionCard(ev: PermissionRequestEvent): void {
     primaryRow,
     'Deny',
     'btn-danger',
-    () => resolve('deny', 'Denied'),
+    () => resolve('deny', 'Denied', 'deny', '✕'),
     'Deny this permission request',
     'Blocks the operation and reports the refusal to ATC'
   );
@@ -2033,7 +2332,7 @@ function renderPermissionCard(ev: PermissionRequestEvent): void {
     secondaryRow,
     'Allow Session',
     'btn-secondary',
-    () => resolve('allow_session', 'Allowed for session'),
+    () => resolve('allow_session', 'Allowed for session', 'allow-session', '✓'),
     'Allow until session ends',
     'Can be revoked anytime from the grants chip or /perms revoke'
   );
@@ -2042,7 +2341,7 @@ function renderPermissionCard(ev: PermissionRequestEvent): void {
       secondaryRow,
       'Always Allow',
       'btn-secondary',
-      () => resolve('allow_always', `Saved to ${ev.saveTarget}`),
+      () => resolve('allow_always', `Saved to ${ev.saveTarget}`, 'allow-always', '★'),
       `Persist grant in ${ev.saveTarget}`,
       'Applies to this session and future sessions in this project'
     );
@@ -2065,7 +2364,7 @@ function renderPermissionCard(ev: PermissionRequestEvent): void {
     if (!txt) {
       return;
     }
-    resolve('revise', 'Revised', txt);
+    resolve('revise', 'Revised', 'revise', '↺', txt);
   };
   reviseSend.addEventListener('click', submitRevision);
   reviseInput.addEventListener('keydown', (e) => {
@@ -2094,26 +2393,39 @@ function renderAskCard(ev: AskRequestEvent): void {
 
   const header = document.createElement('div');
   header.className = 'prompt-card-header';
-  header.innerHTML = `<span>${escapeHtml(ev.question)}</span><span class="prompt-resolved-badge"></span>`;
+  const headerTitle = ev.multiple ? 'Question · Select one or more' : 'Question';
+  header.innerHTML =
+    `<span class="prompt-card-title"><span class="ask-header-dot" aria-hidden="true">?</span>${headerTitle}</span>` +
+    '<span class="prompt-resolved-badge"></span>';
   card.appendChild(header);
 
   const body = document.createElement('div');
   body.className = 'prompt-card-body';
 
+  const questionEl = document.createElement('div');
+  questionEl.className = 'ask-question';
+  questionEl.textContent = ev.question;
+  body.appendChild(questionEl);
+
+  const controls = document.createElement('div');
+  controls.className = 'ask-controls';
+
   const selected = new Set<string>();
   let settled = false;
-  const finalizeCard = (label: string, expired = false) => {
+  const finalizeCard = (statusBadge: string, outcome: PromptOutcome, answerText?: string, expired = false) => {
     if (settled) {
       return;
     }
     settled = true;
     openPromptCards.delete(ev.id);
-    card.classList.add('resolved');
     if (expired) {
       card.classList.add('is-expired');
     }
-    body.remove();
-    (header.querySelector('.prompt-resolved-badge') as HTMLSpanElement).textContent = label;
+    controls.remove();
+    applyPromptOutcome(card, header, statusBadge, outcome);
+    if (answerText && answerText.trim().length > 0) {
+      appendPromptAnswerBox(body, 'Answer', answerText);
+    }
     finishPromptOverlayCard(card);
   };
 
@@ -2122,10 +2434,30 @@ function renderAskCard(ev: AskRequestEvent): void {
       return;
     }
     sendAtc({ type: 'ask_response', id: ev.id, answer });
-    finalizeCard(answer !== null ? answer : 'Skipped');
+    if (answer !== null) {
+      finalizeCard('Answered', 'revise', answer);
+    } else {
+      finalizeCard('Skipped', 'muted');
+    }
   };
 
-  openPromptCards.set(ev.id, { kind: 'turn', expire: (label) => finalizeCard(label, true) });
+  openPromptCards.set(ev.id, {
+    kind: 'turn',
+    expire: (label) => finalizeCard(label, 'muted', undefined, true),
+  });
+
+  const submitBtn = document.createElement('button');
+  submitBtn.type = 'button';
+  submitBtn.className = 'btn btn-primary btn-sm ask-send-btn';
+  submitBtn.textContent = 'Send';
+
+  const syncSubmitLabel = () => {
+    if (ev.multiple && selected.size > 0) {
+      submitBtn.textContent = `Send (${selected.size})`;
+    } else {
+      submitBtn.textContent = 'Send';
+    }
+  };
 
   if (ev.options.length > 0) {
     const optsWrap = document.createElement('div');
@@ -2134,12 +2466,14 @@ function renderAskCard(ev: AskRequestEvent): void {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'ask-option-btn';
-      btn.innerHTML = `<span>${escapeHtml(opt)}</span><span class="quick-card-arrow">${ev.multiple ? '○' : '→'}</span>`;
+      btn.innerHTML =
+        `<span class="ask-option-label">${escapeHtml(opt)}</span>` +
+        `<span class="ask-option-indicator">${ev.multiple ? '○' : '→'}</span>`;
       btn.addEventListener('click', () => {
         if (!ev.multiple) {
           resolve(opt);
         } else {
-          const check = btn.querySelector('.quick-card-arrow') as HTMLSpanElement;
+          const check = btn.querySelector('.ask-option-indicator') as HTMLSpanElement;
           if (selected.has(opt)) {
             selected.delete(opt);
             btn.classList.remove('selected');
@@ -2149,24 +2483,26 @@ function renderAskCard(ev: AskRequestEvent): void {
             btn.classList.add('selected');
             check.textContent = '✓';
           }
+          syncSubmitLabel();
         }
       });
       optsWrap.appendChild(btn);
     }
-    body.appendChild(optsWrap);
+    controls.appendChild(optsWrap);
   }
 
   const customRow = document.createElement('div');
   customRow.className = 'ask-custom-row';
-  const input = document.createElement('input');
-  input.type = 'text';
+  const input = document.createElement('textarea');
+  input.rows = 1;
   input.className = 'ask-text-input';
-  input.placeholder = ev.options.length > 0 ? 'Or type a custom answer…' : 'Type your answer…';
+  input.placeholder = ev.options.length > 0 ? 'Or write a custom answer…' : 'Type your answer…';
 
-  const submitBtn = document.createElement('button');
-  submitBtn.type = 'button';
-  submitBtn.className = 'btn btn-primary btn-sm';
-  submitBtn.textContent = 'Send';
+  const autoResizeAskInput = () => {
+    input.style.height = 'auto';
+    input.style.height = `${Math.min(input.scrollHeight, 120)}px`;
+  };
+  input.addEventListener('input', autoResizeAskInput);
 
   const doSubmit = () => {
     const typed = input.value.trim();
@@ -2181,7 +2517,7 @@ function renderAskCard(ev: AskRequestEvent): void {
   };
   submitBtn.addEventListener('click', doSubmit);
   input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
+    if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       doSubmit();
     }
@@ -2189,7 +2525,7 @@ function renderAskCard(ev: AskRequestEvent): void {
 
   customRow.appendChild(input);
   customRow.appendChild(submitBtn);
-  body.appendChild(customRow);
+  controls.appendChild(customRow);
 
   const skipRow = document.createElement('div');
   skipRow.className = 'action-link-row';
@@ -2199,8 +2535,9 @@ function renderAskCard(ev: AskRequestEvent): void {
   skipBtn.textContent = 'Skip question';
   skipBtn.addEventListener('click', () => resolve(null));
   skipRow.appendChild(skipBtn);
-  body.appendChild(skipRow);
+  controls.appendChild(skipRow);
 
+  body.appendChild(controls);
   card.appendChild(body);
   mountPromptCard(card);
   if (ev.options.length === 0) {
@@ -2304,42 +2641,52 @@ function renderSkillCard(ev: SkillRequestEvent): void {
   reviseBox.appendChild(reviseSend);
 
   let settled = false;
-  const finalizeCard = (label: string, expired = false) => {
+  const finalizeCard = (label: string, outcome: PromptOutcome, noteText?: string, expired = false) => {
     if (settled) {
       return;
     }
     settled = true;
     openPromptCards.delete(ev.id);
-    card.classList.add('resolved');
     if (expired) {
       card.classList.add('is-expired');
     }
     controls.remove();
-    (header.querySelector('.prompt-resolved-badge') as HTMLSpanElement).textContent = label;
+    applyPromptOutcome(card, header, label, outcome);
+    if (noteText && noteText.trim().length > 0) {
+      appendPromptAnswerBox(body, 'Instructions', noteText);
+    }
     finishPromptOverlayCard(card);
   };
 
-  const resolve = (decision: 'allow_once' | 'deny' | 'revise', label: string, instructions?: string) => {
+  const resolve = (
+    decision: 'allow_once' | 'deny' | 'revise',
+    label: string,
+    outcome: PromptOutcome,
+    instructions?: string
+  ) => {
     if (settled || lastConnectionStatus !== 'ready') {
       return;
     }
     sendAtc({ type: 'skill_response', id: ev.id, decision, instructions });
-    finalizeCard(label);
+    finalizeCard(label, outcome, instructions);
   };
 
-  openPromptCards.set(ev.id, { kind: 'turn', expire: (label) => finalizeCard(label, true) });
+  openPromptCards.set(ev.id, {
+    kind: 'turn',
+    expire: (label) => finalizeCard(label, 'muted', undefined, true),
+  });
 
   const approveBtn = document.createElement('button');
   approveBtn.type = 'button';
   approveBtn.className = 'btn btn-primary btn-sm';
   approveBtn.textContent = 'Approve Once';
-  approveBtn.addEventListener('click', () => resolve('allow_once', 'Approved'));
+  approveBtn.addEventListener('click', () => resolve('allow_once', 'Approved', 'allow'));
 
   const denyBtn = document.createElement('button');
   denyBtn.type = 'button';
   denyBtn.className = 'btn btn-danger btn-sm';
   denyBtn.textContent = 'Deny';
-  denyBtn.addEventListener('click', () => resolve('deny', 'Denied'));
+  denyBtn.addEventListener('click', () => resolve('deny', 'Denied', 'deny'));
 
   actionGrid.appendChild(approveBtn);
   actionGrid.appendChild(denyBtn);
@@ -2359,7 +2706,7 @@ function renderSkillCard(ev: SkillRequestEvent): void {
   const submitRevision = () => {
     const txt = reviseInput.value.trim();
     if (txt) {
-      resolve('revise', 'Revised', txt);
+      resolve('revise', 'Revised', 'revise', txt);
     }
   };
   reviseSend.addEventListener('click', submitRevision);
@@ -2398,18 +2745,17 @@ function renderContinueCard(ev: ContinueRequestEvent): void {
   grid.className = 'action-grid';
 
   let settled = false;
-  const finalizeCard = (label: string, expired = false) => {
+  const finalizeCard = (label: string, outcome: PromptOutcome, expired = false) => {
     if (settled) {
       return;
     }
     settled = true;
     openPromptCards.delete(ev.id);
-    card.classList.add('resolved');
     if (expired) {
       card.classList.add('is-expired');
     }
     body.remove();
-    (header.querySelector('.prompt-resolved-badge') as HTMLSpanElement).textContent = label;
+    applyPromptOutcome(card, header, label, outcome);
     finishPromptOverlayCard(card);
   };
 
@@ -2418,10 +2764,13 @@ function renderContinueCard(ev: ContinueRequestEvent): void {
       return;
     }
     sendAtc({ type: 'continue_response', id: ev.id, allow });
-    finalizeCard(allow ? `+${ev.budget} calls` : 'Stopped');
+    finalizeCard(allow ? `+${ev.budget} calls` : 'Stopped', allow ? 'allow' : 'deny');
   };
 
-  openPromptCards.set(ev.id, { kind: 'turn', expire: (label) => finalizeCard(label, true) });
+  openPromptCards.set(ev.id, {
+    kind: 'turn',
+    expire: (label) => finalizeCard(label, 'muted', true),
+  });
 
   const allowBtn = document.createElement('button');
   allowBtn.type = 'button';
@@ -2453,7 +2802,10 @@ function renderTrustCard(ev: TrustRequestEvent): void {
   const stateWord = ev.changed ? 'changed since you last trusted it' : 'not yet trusted';
   const header = document.createElement('div');
   header.className = 'prompt-card-header';
-  header.innerHTML = `<span>⚠ Untrusted ${escapeHtml(ev.what)}</span><span class="prompt-resolved-badge"></span>`;
+  header.innerHTML =
+    `<span class="prompt-card-title"><span class="prompt-card-icon" aria-hidden="true">⚠</span>` +
+    `<span class="prompt-card-title-text">Untrusted ${escapeHtml(ev.what)}</span></span>` +
+    '<span class="prompt-resolved-badge"></span>';
   card.appendChild(header);
 
   const body = document.createElement('div');
@@ -2490,42 +2842,49 @@ function renderTrustCard(ev: TrustRequestEvent): void {
   grid.className = 'action-grid';
 
   let settled = false;
-  const finalizeCard = (label: string, expired = false) => {
+  const finalizeCard = (label: string, outcome: PromptOutcome, icon: string, expired = false) => {
     if (settled) {
       return;
     }
     settled = true;
     openPromptCards.delete(ev.id);
-    card.classList.add('resolved');
     if (expired) {
       card.classList.add('is-expired');
     }
     controls.remove();
-    (header.querySelector('.prompt-resolved-badge') as HTMLSpanElement).textContent = label;
+    applyPromptOutcome(card, header, label, outcome, icon);
     finishPromptOverlayCard(card);
   };
 
-  const resolve = (choice: 'trust' | 'without' | 'quit', label: string) => {
+  const resolve = (
+    choice: 'trust' | 'without' | 'quit',
+    label: string,
+    outcome: PromptOutcome,
+    icon: string
+  ) => {
     if (settled) {
       return;
     }
     sendAtc({ type: 'trust_response', id: ev.id, choice });
-    finalizeCard(label);
+    finalizeCard(label, outcome, icon);
   };
 
-  openPromptCards.set(ev.id, { kind: 'trust', expire: (label) => finalizeCard(label, true) });
+  openPromptCards.set(ev.id, {
+    kind: 'trust',
+    expire: (label) => finalizeCard(label, 'muted', '–', true),
+  });
 
   const withoutBtn = document.createElement('button');
   withoutBtn.type = 'button';
   withoutBtn.className = 'btn btn-primary btn-sm';
   withoutBtn.textContent = 'Run Without Grants';
-  withoutBtn.addEventListener('click', () => resolve('without', 'Without grants'));
+  withoutBtn.addEventListener('click', () => resolve('without', 'Without grants', 'caution', '–'));
 
   const trustBtn = document.createElement('button');
   trustBtn.type = 'button';
   trustBtn.className = 'btn btn-secondary btn-sm';
   trustBtn.textContent = 'Trust Config';
-  trustBtn.addEventListener('click', () => resolve('trust', 'Trusted'));
+  trustBtn.addEventListener('click', () => resolve('trust', 'Trusted', 'allow', '✓'));
 
   grid.appendChild(withoutBtn);
   grid.appendChild(trustBtn);
@@ -2536,7 +2895,7 @@ function renderTrustCard(ev: TrustRequestEvent): void {
   quitBtn.type = 'button';
   quitBtn.className = 'text-link-btn';
   quitBtn.textContent = 'Cancel startup';
-  quitBtn.addEventListener('click', () => resolve('quit', 'Cancelled'));
+  quitBtn.addEventListener('click', () => resolve('quit', 'Cancelled', 'deny', '✕'));
   cancelRow.appendChild(quitBtn);
 
   controls.appendChild(grid);
@@ -2600,6 +2959,7 @@ function renderRestoredHistory(messages: RestoredMessage[]): void {
       }
     }
   }
+  activeTurnRail = undefined;
   scrollToBottom(true);
 }
 
@@ -2634,6 +2994,8 @@ function handleServerEvent(ev: ServerEvent): void {
         setActiveSheet('cost');
       } else if (ev.panel === 'permissions') {
         setActiveSheet('perms');
+      } else if (ev.panel === 'skills') {
+        setActiveSheet('skills');
       }
       break;
     case 'state':
@@ -2741,6 +3103,7 @@ function handleServerEvent(ev: ServerEvent): void {
         (activeTurnRail ?? timeline).appendChild(note);
         scrollToBottom();
       }
+      activeTurnRail = undefined;
       break;
     }
     case 'prompt_cancelled':
@@ -3138,6 +3501,9 @@ plusMenu.addEventListener('click', (e) => {
     case 'perms':
       setActiveSheet('perms');
       break;
+    case 'skills':
+      setActiveSheet('skills');
+      break;
   }
 });
 
@@ -3226,6 +3592,65 @@ permsPanel.addEventListener('click', (e) => {
   }
 });
 
+skillsPanel.addEventListener('click', (e) => {
+  const target = e.target as HTMLElement;
+
+  const toggleBtn = target.closest<HTMLButtonElement>('[data-skill-toggle]');
+  if (toggleBtn?.dataset.skillName && toggleBtn.dataset.skillSource) {
+    const enabled = toggleBtn.dataset.skillEnabled !== 'true';
+    const source = toggleBtn.dataset.skillSource === 'project' ? 'project' : 'user';
+    pendingDeleteSkillKey = null;
+    sendAtc({ type: 'toggle_skill', name: toggleBtn.dataset.skillName, source, enabled });
+    return;
+  }
+
+  const armBtn = target.closest<HTMLButtonElement>('[data-skill-delete-arm]');
+  if (armBtn?.dataset.skillDeleteArm) {
+    pendingDeleteSkillKey = armBtn.dataset.skillDeleteArm;
+    if (currentState) {
+      renderSkillsSheet(currentState);
+    }
+    return;
+  }
+
+  if (target.closest('[data-skill-delete-cancel]')) {
+    pendingDeleteSkillKey = null;
+    if (currentState) {
+      renderSkillsSheet(currentState);
+    }
+    return;
+  }
+
+  const confirmBtn = target.closest<HTMLButtonElement>('[data-skill-delete-confirm]');
+  if (confirmBtn?.dataset.skillName && confirmBtn.dataset.skillSource) {
+    const source = confirmBtn.dataset.skillSource === 'project' ? 'project' : 'user';
+    pendingDeleteSkillKey = null;
+    sendAtc({ type: 'delete_skill', name: confirmBtn.dataset.skillName, source });
+    return;
+  }
+
+  const runBtn = target.closest<HTMLButtonElement>('[data-skill-run]');
+  if (runBtn?.dataset.skillRun) {
+    setActiveSheet(null);
+    promptInput.value = `${runBtn.dataset.skillRun} `;
+    promptInput.focus();
+    autoResizeInput();
+    syncPlaceholderAndSuggestion();
+    syncComposerButtons();
+    return;
+  }
+
+  const openFileBtn = target.closest<HTMLButtonElement>('[data-skill-open-file]');
+  if (openFileBtn?.dataset.skillOpenFile) {
+    vscode.postMessage({ type: 'open_file', path: openFileBtn.dataset.skillOpenFile });
+    return;
+  }
+
+  if (target.closest('[data-skills-refresh]')) {
+    sendAtc({ type: 'get_state' });
+  }
+});
+
 todosChip.addEventListener('click', () => toggleSheet('todos'));
 bgChip.addEventListener('click', () => toggleSheet('bg'));
 grantsBadge.addEventListener('click', () => toggleSheet('perms'));
@@ -3310,16 +3735,10 @@ timeline.addEventListener('click', (e) => {
     if (outContent) {
       const chunks: string[] = [];
       for (const child of Array.from(outContent.children)) {
-        if (child.classList.contains('classified-line')) {
-          const text = child.querySelector('.classified-text')?.textContent ?? child.textContent ?? '';
-          if (text) {
-            chunks.push(text);
-          }
-        } else {
-          const text = child.textContent ?? '';
-          if (text) {
-            chunks.push(text);
-          }
+        const el = child as HTMLElement;
+        const text = (el.dataset.rawText ?? el.textContent ?? '').replace(/\r?\n$/, '');
+        if (text) {
+          chunks.push(text);
         }
       }
       const raw = chunks.join('\n').trimEnd();
@@ -3389,6 +3808,8 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
         setActiveSheet('cost');
       } else if (msg.panel === 'permissions') {
         setActiveSheet('perms');
+      } else if (msg.panel === 'skills') {
+        setActiveSheet('skills');
       } else {
         openConfigTab(msg.panel);
       }

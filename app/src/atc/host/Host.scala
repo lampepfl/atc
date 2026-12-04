@@ -2,6 +2,7 @@ package atc.host
 
 import atc.config.Config
 import atc.lib.*
+import atc.memory.MemoryStore
 import atc.perms.{GitIgnore, Policy, ScopeId}
 import atc.skills.Skill
 
@@ -31,6 +32,8 @@ final class Host(
   private[host] val skillGlobalDir: Path = Config.globalDir,
   /** Reserved built-in slash command names/aliases that project skills cannot shadow. */
   private[host] val reservedSkillNames: Set[String] = Set.empty,
+  /** User-private persistent memory store backing `MemoryApi`. */
+  private[host] val memoryStoreOpt: Option[MemoryStore] = None,
 ) extends Interface,
       Derivations,
       HostPaths,
@@ -39,7 +42,11 @@ final class Host(
       HostNetwork,
       HostInteraction,
       HostMonitors,
-      HostSkills:
+      HostSkills,
+      HostMemory:
+
+  private[host] lazy val memoryStore: MemoryStore =
+    memoryStoreOpt.getOrElse(MemoryStore(skillGlobalDir, skillProjectRoot().getOrElse(cwd)))
 
   /** Report how many spawned processes and monitors are live, after either changed. Never
     * called holding a registry's lock: the port draws on the screen, whose lock is held while
@@ -84,6 +91,10 @@ final class Host(
   def fileSystem(using IOCap): FileSystem = FileSystemImpl(ScopeId.Base, this)
 
   def readOnlyFileSystem(using IOCap): FileSystem = FileSystemImpl(ScopeId.Base, this)
+
+  def memory(using IOCap): Memory = MemoryImpl(ScopeId.Base, this)
+
+  def readOnlyMemory(using IOCap): Memory = MemoryImpl(ScopeId.Base, this)
 
   def processes(using IOCap): Exec = ExecImpl(ScopeId.Base)
 
