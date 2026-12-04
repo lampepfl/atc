@@ -26,10 +26,7 @@ final class StatusCommands(app: App):
       tui.success(s"Revoked ${grant.describe} for future operations.")
     SlashCommand.words(arg) match
       case Nil =>
-        tui.showIndented(policy.summary)
-        list()
-        if grants.nonEmpty then
-          tui.info("Revoking a grant applies to future operations; /kill stops running processes.")
+        tui.showPermissions(policy.mode, policy.snapshot, grants, app.approveAll)
       case sub :: target :: Nil if sub.equalsIgnoreCase("revoke") && target.equalsIgnoreCase("all") =>
         if grants.isEmpty then list() else grants.foreach(revoke)
       case sub :: number :: Nil if sub.equalsIgnoreCase("revoke") =>
@@ -43,32 +40,15 @@ final class StatusCommands(app: App):
           tui.choose("Revoke a session grant", rows).flatMap(row => grants.lift(rows.indexOf(row))).foreach(revoke)
       case _ => tui.error("Usage: /perms [revoke [number|all]]")
 
-  /** `/cost`: token usage in total and, when there is more than one purpose, by purpose. */
+  /** `/cost`: context usage gauge, session token summary, and per-purpose breakdown. */
   def showCost(): Unit =
-    val by = agent.usageByPurpose
-    val total = by.foldLeft(TokenUsage())((acc, entry) => acc + entry._2)
-    val totalSum = total.input + total.output
-    val summary =
-      if totalSum >= 1000 then s"${Format.count(totalSum)} total (${StatusCommands.formatUsage(total)})"
-      else StatusCommands.formatUsage(total)
-    tui.println(s"Tokens: $summary; tool calls: ${Format.grouped(agent.toolCalls)}")
-    if by.size > 1 then
-      val pad = by.map(_._1.length).max.max(12)
-      by.foreach: (purpose, u) =>
-        tui.println(s"  ${purpose.padTo(pad, ' ')}  ${StatusCommands.formatUsage(u)}")
-    val breakdown = agent.contextBreakdown
-    val window = breakdown.window.fold(" (no contextWindow configured for this model)")(_ => "")
-    val split =
-      s" (system + tools ~${Format.count(breakdown.fixedTokens)}, history ~${Format.count(breakdown.historyTokens)})"
-    tui.println(
-      s"${Format.contextUsage(breakdown.tokens, breakdown.window)} estimated for the next request$split$window"
+    tui.showCost(
+      agent.model.ref,
+      agent.usageByPurpose,
+      agent.toolCalls,
+      agent.contextBreakdown,
+      agent.config.autoCompactThreshold,
     )
-    for
-      _ <- breakdown.window
-      reserve <- breakdown.outputReserve
-    do
-      val thresholdPct = math.round(agent.config.autoCompactThreshold * 100)
-      tui.info(s"Auto-compact at $thresholdPct% of context window; output reserve ~${Format.count(reserve)} tokens.")
 
   /** `/output [id|last] [line]`: list the retained tool results, or show one from a line on. */
   def output(arg: String): Unit =
