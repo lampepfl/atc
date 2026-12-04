@@ -261,6 +261,14 @@ class IdeServerSuite extends munit.FunSuite:
       val toolEnd = turn1.find(_("type").str == "tool_end").get
       assertEquals(toolEnd("success").bool, true)
       assert(!toolEnd("output").str.contains("sk-live-12345"), "Secret must never leak into model tool output")
+      assert(
+        !toolEnd("output").str.contains("Classified(***)"),
+        s"Already-emitted classified tool_print should not be duplicated in tool_end: ${toolEnd("output").str}",
+      )
+      assert(
+        toolEnd("output").str.contains("40"),
+        s"REPL return echo should remain in tool_end: ${toolEnd("output").str}"
+      )
 
       // 2. Direct /run reuses REPL state from turn 1 (`answer`).
       harness.send(ujson.Obj("type" -> "run_scala", "code" -> "answer + 2"))

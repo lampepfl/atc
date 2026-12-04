@@ -36,9 +36,9 @@ import atc.lib.{TaskNotes, Todo}
 import atc.llm.{CancelledException, ChatGPTAuth, ChatModel, TokenUsage}
 import atc.perms.{Decision, GitIgnore, Mode, PermissionRequest, Policy, ScopeId, SessionGrant}
 import atc.platform.PlatformPath
-import atc.sandbox.ExecutionResult
+import atc.sandbox.{ExecutionResult, ReplSession}
 import atc.skills.{Skill, SkillWritePreview, Skills}
-import atc.ui.{Format, Notifier}
+import atc.ui.{Format, Notifier, ToolBlock}
 
 import upickle.default.writeJs
 
@@ -1126,12 +1126,14 @@ private[atc] final class IdeServer(
       )
 
     private val agentUi: IdeAgentUi = IdeAgentUi(emit, nextToolId)
+    private val printLock = new AnyRef
 
     private val output: HostOutput = new HostOutput:
       override def fileChanged(change: FileChange): Unit =
         emit(IdeProtocol.fileChanged(change))
-      def print(agentText: String, userText: String): Unit =
+      def print(agentText: String, userText: String): Unit = printLock.synchronized:
         sandbox.session.foreach(_.printStream.print(agentText))
+        agentUi.recordPrinted(agentText)
         emit(IdeProtocol.toolPrint(userText, classified = agentText != userText))
       override def commandRunning(commandLine: String): Unit =
         emit(IdeProtocol.commandRunning(commandLine))
@@ -2400,11 +2402,26 @@ private final class IdeAgentUi(
   emit: ujson.Obj => Unit,
   nextToolId: AtomicInteger,
 ) extends AgentUI:
+  private val printed = StringBuilder()
   @volatile private var currentToolId: Int = 0
   @volatile var onToolCompleted: () => Unit = () => ()
   @volatile var onConfirmMoreToolCalls: (Int, Int) => Boolean = (_, _) => false
 
+  private def resetPrinted(): Unit = printed.synchronized(printed.clear())
+
+  /** Record agent-visible text written to the REPL stream so `toolEnd` can strip already-emitted
+    * live prints (including `Classified(***)` placeholders) and avoid displaying them twice. */
+  def recordPrinted(agentText: String): Unit = printed.synchronized:
+    val room = ReplSession.MaxOutputBytes - printed.length
+    if room > 0 then printed.append(agentText.take(room))
+
+  private def takePrinted(): String = printed.synchronized:
+    val text = printed.toString
+    printed.clear()
+    text
+
   def startUserRun(code: String): Unit =
+    resetPrinted()
     val id = nextToolId.incrementAndGet()
     currentToolId = id
     emit(IdeProtocol.toolStart(id, "/run", code, Nil))
@@ -2418,11 +2435,13 @@ private final class IdeAgentUi(
   override def thinkingDelta(text: String): Unit =
     if text.nonEmpty then emit(IdeProtocol.thinking(text))
   override def toolStart(code: String, texts: List[(String, String)]): Unit =
+    resetPrinted()
     val id = nextToolId.incrementAndGet()
     currentToolId = id
     emit(IdeProtocol.toolStart(id, "run_scala", code, texts))
   override def toolEnd(result: ExecutionResult, millis: Long): Unit =
-    emit(IdeProtocol.toolEnd(currentToolId, result, millis))
+    val remaining = ToolBlock.withoutPrinted(result.output, takePrinted())
+    emit(IdeProtocol.toolEnd(currentToolId, result.copy(output = remaining), millis))
     onToolCompleted()
   override def status(text: String): Unit =
     emit(IdeProtocol.status(text))

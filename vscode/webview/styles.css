@@ -842,28 +842,53 @@ pre code {
   white-space: nowrap;
 }
 
-.classified-line {
-  display: flex;
-  align-items: baseline;
-  gap: 7px;
-  padding: 5px 8px;
+.classified-box {
+  position: relative;
+  margin: 2px 0;
+  padding: 6px 24px 6px 9px;
   border-radius: var(--atc-radius-sm);
-  background: color-mix(in srgb, var(--atc-purple) 12%, transparent);
-  border: 1px solid color-mix(in srgb, var(--atc-purple) 26%, transparent);
-  font-family: var(--atc-mono);
-  font-size: 11.5px;
-  line-height: 1.44;
-  white-space: pre-wrap;
-  word-break: break-word;
+  background: color-mix(in srgb, var(--atc-purple) 9%, transparent);
+  border: 1px solid color-mix(in srgb, var(--atc-purple) 42%, var(--atc-border));
+  transition: border-color 120ms ease, background 120ms ease;
 }
 
-.classified-tag {
-  font-size: 9.5px;
-  font-weight: 700;
+.classified-box:hover {
+  border-color: var(--atc-purple);
+  background: color-mix(in srgb, var(--atc-purple) 14%, transparent);
+}
+
+.classified-box-lock {
+  position: absolute;
+  top: 6px;
+  right: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   color: var(--atc-purple);
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  flex-shrink: 0;
+  opacity: 0.65;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+
+.classified-box:hover .classified-box-lock {
+  opacity: 1;
+}
+
+.classified-content {
+  margin: 0;
+  font-family: var(--atc-mono);
+  font-size: 11.5px;
+  line-height: 1.46;
+  color: var(--atc-editor-fg);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 240px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.expanded-mode .classified-content {
+  max-height: 520px;
 }
 
 /* ── Inline File Diff inside Tool IO Card ────────────────────────── */

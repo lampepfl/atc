@@ -1688,29 +1688,64 @@ function startToolStep(
   scrollToBottom();
 }
 
+function createClassifiedBox(): HTMLDivElement {
+  const box = document.createElement('div');
+  box.className = 'classified-box';
+  box.dataset.rawText = '';
+  box.dataset.tip = 'Classified — hidden from model';
+  box.dataset.tipSub = 'Only you can see this real content; the model receives Classified(***) instead.';
+  box.innerHTML =
+    '<span class="classified-box-lock" aria-hidden="true">' +
+    '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">' +
+    '<rect x="3" y="7" width="10" height="7" rx="1.5" />' +
+    '<path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" />' +
+    '</svg></span>' +
+    '<pre class="classified-content"></pre>';
+  return box;
+}
+
+function appendClassifiedBoxText(box: HTMLDivElement, text: string): void {
+  const nextRaw = (box.dataset.rawText ?? '') + text;
+  box.dataset.rawText = nextRaw;
+  const contentEl = box.querySelector<HTMLPreElement>('.classified-content');
+  if (contentEl) {
+    contentEl.textContent = nextRaw.replace(/\r?\n$/, '');
+  }
+}
+
 function appendToolPrint(text: string, classified: boolean): void {
   const tool = activeTool;
   if (!tool) {
     if (classified) {
-      appendNotice('info', `[classified] ${text}`);
+      hideEmptyState();
+      const box = createClassifiedBox();
+      appendClassifiedBoxText(box, text);
+      timeline.appendChild(box);
+      scrollToBottom();
     }
     return;
   }
   tool.outRow.classList.remove('hidden');
   if (classified) {
     tool.hasClassified = true;
-    const row = document.createElement('div');
-    row.className = 'classified-line';
-    row.innerHTML = `<span class="classified-tag">🔒 Classified</span><span class="classified-text">${escapeHtml(text)}</span>`;
-    tool.outBox.appendChild(row);
+    const prev = tool.outBox.lastElementChild;
+    const box =
+      prev && prev.classList.contains('classified-box') ? (prev as HTMLDivElement) : createClassifiedBox();
+    if (box.parentElement !== tool.outBox) {
+      tool.outBox.appendChild(box);
+    }
+    appendClassifiedBoxText(box, text);
   } else {
-    let pre = tool.outBox.lastElementChild;
+    let pre = tool.outBox.lastElementChild as HTMLPreElement | null;
     if (!pre || !pre.classList.contains('tool-live-pre')) {
       pre = document.createElement('pre');
       pre.className = 'tool-output tool-live-pre';
+      pre.dataset.rawText = '';
       tool.outBox.appendChild(pre);
     }
-    pre.textContent = (pre.textContent ?? '') + text;
+    const nextRaw = (pre.dataset.rawText ?? '') + text;
+    pre.dataset.rawText = nextRaw;
+    pre.textContent = nextRaw.replace(/\r?\n$/, '');
   }
   scrollToBottom();
 }
@@ -1823,6 +1858,8 @@ function finishToolStep(success: boolean, millis: number, output: string, error?
   } else if (t.hasClassified) {
     badges.push('🔒');
     t.metaBadgeEl.classList.add('is-classified');
+    t.metaBadgeEl.dataset.tip = 'Contains classified output';
+    t.metaBadgeEl.dataset.tipSub = 'Hidden from the model; only visible to you';
   }
   if (t.diffCount > 0) {
     badges.push(`${t.diffCount} file${t.diffCount === 1 ? '' : 's'}`);
@@ -1833,10 +1870,10 @@ function finishToolStep(success: boolean, millis: number, output: string, error?
   }
 
   const displayText = error && error.trim().length > 0 ? error.trim() : output.trim();
-  const livePre = t.outBox.querySelector('.tool-live-pre');
-  const liveText = (livePre?.textContent ?? '').trim();
+  const livePres = Array.from(t.outBox.querySelectorAll<HTMLElement>('.tool-live-pre'));
+  const liveText = livePres.map((el) => el.dataset.rawText ?? el.textContent ?? '').join('').trim();
 
-  if (displayText.length > 0 && (!success || !livePre || displayText !== liveText)) {
+  if (displayText.length > 0 && (!success || livePres.length === 0 || displayText !== liveText)) {
     t.outRow.classList.remove('hidden');
     if (!success) {
       t.outRow.classList.add('is-error');
@@ -1847,8 +1884,9 @@ function finishToolStep(success: boolean, millis: number, output: string, error?
     t.outBox.appendChild(resPre);
   }
 
-  // Fold finished executions by default unless expanded view (Ctrl+O) is active
-  if (!expandedView) {
+  // Fold finished executions by default unless expanded view (Ctrl+O) is active or the tool
+  // printed classified content that only the user can read directly here.
+  if (!expandedView && !t.hasClassified) {
     t.step.classList.add('collapsed');
   }
 
@@ -3310,8 +3348,8 @@ timeline.addEventListener('click', (e) => {
     if (outContent) {
       const chunks: string[] = [];
       for (const child of Array.from(outContent.children)) {
-        if (child.classList.contains('classified-line')) {
-          const text = child.querySelector('.classified-text')?.textContent ?? child.textContent ?? '';
+        if (child.classList.contains('classified-box')) {
+          const text = child.querySelector('.classified-content')?.textContent ?? '';
           if (text) {
             chunks.push(text);
           }
