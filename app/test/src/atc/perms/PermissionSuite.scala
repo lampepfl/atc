@@ -537,7 +537,12 @@ class PermissionSuite extends munit.FunSuite:
     )
     import env.given
     def show(name: String)(using Exec) = env.host.exec(fixture("value", name)).stdout.trim
-    assertEquals((show("GIT_CONFIG_COUNT"), show("GIT_CONFIG_KEY_0")), ("1", "safe.bareRepository"))
+    // The count starts from an explicit baseline: the test JVM inherits `GIT_CONFIG_*` when it
+    // runs inside an outer ATC, which would otherwise shift every index asserted here.
+    val base = env.host.withEnv(Map("GIT_CONFIG_COUNT" -> "0")) {
+      (show("GIT_CONFIG_COUNT"), show("GIT_CONFIG_KEY_0"))
+    }
+    assertEquals(base, ("1", "safe.bareRepository"))
     // Added after the agent's own parameters, so a later one cannot turn it off.
     val own = Map("GIT_CONFIG_COUNT" -> "1", "GIT_CONFIG_KEY_0" -> "core.pager", "GIT_CONFIG_VALUE_0" -> "cat")
     val seen = env.host.withEnv(own) {
