@@ -62,11 +62,49 @@ jobs:
       if: ${{ !cancelled() && runner.os == 'Windows' }}
       shell: pwsh
       run: ./mill.bat --no-daemon app.test
+    - name: Set up Node.js 22
+      uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+        cache: 'npm'
+        cache-dependency-path: 'vscode/package-lock.json'
+    - name: Check VS Code extension version matches build.mill
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        atc_version=$(sed -nE 's/^ *val atc = "([^"]+)".*/\1/p' build.mill)
+        vscode_version=$(node -p "require('./vscode/package.json').version")
+        echo "Versions.atc: $atc_version, vscode/package.json: $vscode_version"
+        if [ "$vscode_version" != "$atc_version" ]; then
+          echo "::error::vscode/package.json version '$vscode_version' does not match Versions.atc = \"$atc_version\" in build.mill; bump both versions together"
+          exit 1
+        fi
+    - name: Install VS Code extension dependencies
+      run: npm --prefix vscode ci
+    - name: Typecheck VS Code extension
+      run: npm --prefix vscode run typecheck
+    - name: Test VS Code extension
+      run: npm --prefix vscode run test
+    - name: Package VS Code extension (VSIX)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        npm --prefix vscode run package
+        ls -lh vscode/atc-vscode-*.vsix
+    - name: Upload VS Code extension artifact
+      if: runner.os == 'Linux' && github.event_name != 'release'
+      uses: actions/upload-artifact@v4
+      with:
+        name: atc-vscode-vsix
+        path: vscode/atc-vscode-*.vsix
+        if-no-files-found: error
+        retention-days: 14
 
-  # Publishing a GitHub release (tag vX.Y.Z) builds the distribution and
-  # attaches both jars; the `atc` and `atc.ps1` wrappers download them and check
-  # them against the digests GitHub records. The build runs without write access;
-  # only the upload job, which runs no project code, has it.
+  # Publishing a GitHub release (tag vX.Y.Z) builds the distribution jars and
+  # the compiled VS Code extension (.vsix), then attaches all three; the `atc`
+  # and `atc.ps1` wrappers download the jars and check them against the digests
+  # GitHub records. The build runs without write access; only the upload job,
+  # which runs no project code, has it.
   build-release:
     if: github.event_name == 'release'
     needs: build
@@ -77,21 +115,34 @@ jobs:
     - uses: actions/checkout@v7
       with:
         persist-credentials: false
-    - name: Check that the release tag matches Versions.atc in build.mill
-      env:
-        TAG: ${{ github.event.release.tag_name }}
-      run: |
-        version=$(sed -nE 's/^ *val atc = "([^"]+)".*/\1/p' build.mill)
-        echo "tag: $TAG, Versions.atc: $version"
-        if [ "$TAG" != "v$version" ] && [ "$TAG" != "$version" ]; then
-          echo "::error::release tag '$TAG' does not match Versions.atc = \"$version\" in build.mill (atc --version would disagree with the tag); bump the version, move the tag and publish again"
-          exit 1
-        fi
     - name: Set up JDK 17
       uses: actions/setup-java@v6
       with:
         java-version: '17'
         distribution: 'temurin'
+    - name: Set up Node.js 22
+      uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+        cache: 'npm'
+        cache-dependency-path: 'vscode/package-lock.json'
+    - name: Check that the release tag matches Versions.atc and vscode/package.json
+      id: version
+      env:
+        TAG: ${{ github.event.release.tag_name }}
+      run: |
+        version=$(sed -nE 's/^ *val atc = "([^"]+)".*/\1/p' build.mill)
+        vscode_version=$(node -p "require('./vscode/package.json').version")
+        echo "tag: $TAG, Versions.atc: $version, vscode/package.json: $vscode_version"
+        if [ "$TAG" != "v$version" ] && [ "$TAG" != "$version" ]; then
+          echo "::error::release tag '$TAG' does not match Versions.atc = \"$version\" in build.mill (atc --version would disagree with the tag); bump the version, move the tag and publish again"
+          exit 1
+        fi
+        if [ "$vscode_version" != "$version" ]; then
+          echo "::error::vscode/package.json version '$vscode_version' does not match Versions.atc = \"$version\" in build.mill; bump both versions together before publishing"
+          exit 1
+        fi
+        echo "version=$version" >> "$GITHUB_OUTPUT"
     - name: Cache Mill and Coursier
       uses: coursier/cache-action@v9
     - name: Build distribution
@@ -102,12 +153,26 @@ jobs:
         java -Datc.lib.classpath=out/dist.dest/atc-lib.jar -jar out/dist.dest/atc.jar \
           -c "$RUNNER_TEMP/echo.json" -C "$RUNNER_TEMP" -p 'run: 1 + 1' | tee "$RUNNER_TEMP/turn.txt"
         grep -q 'res0: Int = 2' "$RUNNER_TEMP/turn.txt"
+    - name: Build, test, and package VS Code extension
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+      run: |
+        npm --prefix vscode ci
+        npm --prefix vscode run typecheck
+        npm --prefix vscode run test
+        npm --prefix vscode run package
+        test -f "vscode/atc-vscode-${VERSION}.vsix"
+    - name: Stage release assets
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+      run: |
+        mkdir -p "$RUNNER_TEMP/release-assets"
+        cp out/dist.dest/atc.jar out/dist.dest/atc-lib.jar "vscode/atc-vscode-${VERSION}.vsix" "$RUNNER_TEMP/release-assets/"
+        ls -lh "$RUNNER_TEMP/release-assets"
     - uses: actions/upload-artifact@v4
       with:
         name: release-assets
-        path: |
-          out/dist.dest/atc.jar
-          out/dist.dest/atc-lib.jar
+        path: ${{ runner.temp }}/release-assets/
         if-no-files-found: error
 
   publish-release:
@@ -123,11 +188,16 @@ jobs:
       with:
         name: release-assets
         path: assets
-    - name: Upload the jars to the GitHub release
+    - name: Upload the jars and VS Code extension to the GitHub release
       env:
         GH_TOKEN: ${{ github.token }}
         GH_REPO: ${{ github.repository }}
         TAG: ${{ github.event.release.tag_name }}
       run: |
-        gh release upload "$TAG" assets/atc.jar assets/atc-lib.jar --clobber
+        vsix=(assets/atc-vscode-*.vsix)
+        if [ "${#vsix[@]}" -ne 1 ] || [ ! -f "${vsix[0]}" ]; then
+          echo "::error::expected exactly one .vsix asset in assets/, found: ${vsix[*]}"
+          exit 1
+        fi
+        gh release upload "$TAG" assets/atc.jar assets/atc-lib.jar "${vsix[0]}" --clobber
         gh release view "$TAG" --json assets --jq '.assets[] | "\(.name)\t\(.size) bytes"'

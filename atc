@@ -476,7 +476,7 @@ should_check_update() {
   update_terminal_available || return 1
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      -p|--prompt|--prompt=*|-h|--help|-v|--version|--init|--init-global) return 1 ;;
+      -p|--prompt|--prompt=*|--ide|-h|--help|-v|--version|--init|--init-global) return 1 ;;
       -c|--config|-C|--cwd|-m|--model|--mode|--output)
         [[ $# -ge 2 ]] || return 1
         shift

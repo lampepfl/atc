@@ -397,6 +397,11 @@ private[host] trait HostProcesses:
     reapProcesses()
     spawned.keys.map(id => s"p$id").toList
 
+  /** Live processes as `(id, commandLine)` pairs for structured UI inspection. */
+  private[atc] def runningProcessDetails: List[(Int, String)] = spawned.synchronized:
+    reapProcesses()
+    spawned.values.map(p => p.id -> p.commandLine).toList
+
   def execOutput(command: String)(using Exec, FileSystem): String = execOutput(command, Nil, ExecOptions())
 
   def execOutput(command: String, options: ExecOptions)(using Exec, FileSystem): String =

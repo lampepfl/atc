@@ -578,6 +578,15 @@ final answer is written to standard output while notices, tool blocks, and stati
 standard error; with `--output json`, structured JSONL events (`start`, `tool_start`,
 `tool_end`, `delta`, `result`, …) are emitted to standard output instead.
 
+## VS Code extension
+
+A VS Code extension lives in [vscode/](vscode/README.md) and communicates with a persistent
+`atc --ide` session over a bidirectional JSONL stdio protocol. It provides a native sidebar
+chat panel with streaming Markdown, collapsible Scala 3 REPL tool blocks, clickable inline
+diffs, interactive permission/question/skill/project-trust approval cards, mode and model
+pickers, editor actions (send/explain selection, fix diagnostics, run Scala selection in the
+shared REPL), a status bar indicator, and JSON Schema validation for `.atc/config.json`.
+
 ## License
 
 Apache-2.0.

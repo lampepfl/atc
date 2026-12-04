@@ -214,7 +214,7 @@ function Test-StartupCheck([string[]]$Arguments) {
   if ($env:ATC_CHECK_UPDATES -eq '0' -or -not (Test-Terminal)) { return $false }
   for ($i = 0; $i -lt $Arguments.Count; $i++) {
     $arg = $Arguments[$i]
-    if ($arg -cin '-p', '--prompt', '-h', '--help', '-v', '--version', '--init', '--init-global' -or $arg.StartsWith('--prompt=')) { return $false }
+    if ($arg -cin '-p', '--prompt', '--ide', '-h', '--help', '-v', '--version', '--init', '--init-global' -or $arg.StartsWith('--prompt=')) { return $false }
     if ($arg -cin '-c', '--config', '-C', '--cwd', '-m', '--model', '--mode', '--output') {
       if ($i + 1 -ge $Arguments.Count) { return $false }
       $i++

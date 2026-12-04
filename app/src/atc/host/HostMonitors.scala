@@ -63,6 +63,10 @@ private[host] trait HostMonitors:
   private[atc] def runningMonitorIds: List[String] = monitorsById.synchronized:
     monitorsById.keys.map(id => s"m$id").toList
 
+  /** Live monitor snapshots for structured UI inspection. */
+  private[atc] def runningMonitors: List[MonitorInfo] = monitorsById.synchronized:
+    monitorsById.values.toList.map(_.info)
+
   def stopMonitor(id: Int)(using UserIO): Unit =
     val (monitor, added) = monitorsById.synchronized((monitorsById.get(id), id >= 1 && id <= nextMonitorId))
     monitor match

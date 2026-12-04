@@ -110,12 +110,14 @@ requests are echoed. It needs no API key or network connection.
 | `agent/` | Turn loop, completion decisions, history, context estimates, prompts and input prediction |
 | `config/` | Configuration layers, validation, project trust, project conventions (`AGENTS.md` / `CLAUDE.md`), key bindings, provider edits and the model catalog |
 | `host/` | File, process, network, skill and user operations implementing `Interface` |
+| `ide/` | Interactive `--ide` bidirectional JSONL stdio server (`IdeServer`, `IdeProtocol`) for IDE extensions |
 | `llm/` | Provider-neutral messages and provider adapters |
 | `perms/` | Policy, permission scopes, path patterns, modes and gitignore visibility |
 | `platform/` | OS behavior, path normalization and portable path globs |
 | `sandbox/` | Compiler setup, REPL evaluation, validation, class loading and interruption |
 | `skills/` | Discovery of `~/.atc/skills` and `.atc/skills`, `/<skill>` expansion, and user-approved `createSkill` writes (`SkillWriter`) |
 | `ui/` | JLine input, streaming output, Markdown and syntax highlighting |
+| `vscode/` | TypeScript VS Code extension (sidebar webview, status bar, commands, `.atc/config.json` JSON Schema) talking to `atc --ide` |
 
 One turn follows this path:
 
@@ -1986,10 +1988,45 @@ the wrapper after parsing the download. Java runs in the JAR directory, and `Sta
 passes the application arguments and the launch directory through private `ATC_INTERNAL_*`
 environment variables, which keep the Unicode and quotes a Windows command line can lose.
 
-CI builds distributions and runs application tests on Linux, macOS and Windows. Linux
-checks formatting; Unix jobs run the Bash wrapper tests, and the Windows job runs the
-PowerShell wrapper tests under Windows PowerShell and PowerShell 7. Published release tags
-must match `Versions.atc` (with an optional `v` prefix). After the platform jobs succeed,
-`build-release` builds the two JARs with read-only access, and `publish-release`, the only
-job with write access, uploads them without running project code. A release is public before
-its JARs are attached; both wrappers then say to try again.
+CI builds distributions and runs application tests plus the VS Code extension typecheck, unit
+tests, and live `atc.jar --ide` integration tests on Linux, macOS and Windows. Linux also checks
+Scala formatting, verifies that `vscode/package.json` matches `Versions.atc`, and packages a
+`.vsix` artifact (`atc-vscode-vsix`) for non-release builds; Unix jobs run the Bash wrapper tests,
+and the Windows job runs the PowerShell wrapper tests under Windows PowerShell and PowerShell 7.
+Published release tags must match `Versions.atc` and `vscode/package.json` (with an optional `v`
+prefix). After the platform jobs succeed, `build-release` builds the two JARs and the `.vsix`
+package with read-only access, and `publish-release`, the only job with write access, uploads all
+three without running project code. A release is public before its JARs are attached; both
+wrappers then say to try again.
+
+## IDE protocol and VS Code extension
+
+`atc --ide` runs `atc.ide.IdeServer` over UTF-8 newline-delimited JSON (`JSONL`) on stdin/stdout
+so editor extensions can drive a persistent REPL session without scraping terminal escape codes.
+`Main.runIde` captures the original `System.in` and `System.out` streams and redirects
+`System.out` to `System.err` before starting the server, ensuring REPL output-capture swaps or
+stray library prints never corrupt stdout JSONL framing.
+
+A dedicated reader thread decodes client commands continuously: prompt responses
+(`permission_response`, `ask_response`, `skill_response`, `continue_response`, `trust_response`),
+`cancel`, and mid-turn `steer` messages resolve immediately without waiting on the active turn,
+while turn and command actions run sequentially on the server loop thread. Closing stdin
+cancels pending prompts, interrupts any active turn, kills child processes and monitors, and
+exits cleanly.
+
+All security boundaries match the terminal UI: untrusted project configs emit `trust_request`
+before `ready` and fail closed unless explicitly trusted (or `--approve-all`); permission prompts
+escape every model-supplied value through `PermissionRequest.visible`, pause the REPL timeout
+clock, and serialize concurrent `parallel` prompts; skill creation never accepts session-wide
+grants; and `tool_print` tags `Classified` output separately from model-visible `Classified(***)`.
+
+The TypeScript VS Code extension lives in `vscode/`:
+
+```bash
+cd vscode
+npm install
+npm run typecheck
+npm run build
+npm test            # unit tests + live integration against out/dist.dest/atc.jar --ide
+npm run package     # builds a local .vsix package
+```

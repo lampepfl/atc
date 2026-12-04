@@ -1,0 +1,550 @@
+/** Shared TypeScript types for ATC's `--ide` JSONL stdio protocol and webview bridge. */
+
+export type SandboxMode = 'read-only' | 'local' | 'full';
+export type ModeArg = 'readonly' | 'local' | 'full';
+export type ConfigScope = 'session' | 'project' | 'global';
+
+export interface TokenUsage {
+  input: number;
+  output: number;
+  cacheRead: number;
+}
+
+export interface PurposeUsage extends TokenUsage {
+  purpose: string;
+}
+
+export interface ContextUsage {
+  tokens: number;
+  window?: number;
+  fixedTokens?: number;
+  historyTokens?: number;
+  outputReserve?: number;
+  calibration?: number;
+}
+
+export interface TodoItem {
+  text: string;
+  status: 'Pending' | 'InProgress' | 'Done';
+}
+
+export interface TaskNotes {
+  goal: string;
+  constraints: string[];
+  completed: string[];
+  remaining: string[];
+}
+
+export interface ModelSpecInfo {
+  ref: string;
+  label: string;
+  provider: string;
+  alias: string;
+  modelId: string;
+  displayName?: string;
+  reasoning?: string;
+  efforts?: string[];
+  contextWindow?: string;
+  webSearch?: boolean;
+}
+
+export interface ConfiguredModelEntry {
+  alias: string;
+  modelId: string;
+  enabled: boolean;
+  displayName?: string;
+  reasoning?: string;
+  efforts?: string[];
+  contextWindow?: string;
+  webSearch?: boolean;
+}
+
+export interface ProviderPresetInfo {
+  name: string;
+  label: string;
+  api: string;
+  canonicalApi: string;
+  url?: string;
+  keyVariable?: string;
+  keyUrl?: string;
+  keyBound: boolean;
+  configured: boolean;
+  isChatGPT: boolean;
+  requiresKey: boolean;
+  chatGPTEmail?: string;
+}
+
+export interface ProviderSummary {
+  name: string;
+  api: string;
+  canonicalApi: string;
+  url?: string;
+  enabled: boolean;
+  keyVariable?: string;
+  keyUrl?: string;
+  keyBound: boolean;
+  requiresKey: boolean;
+  isChatGPT: boolean;
+  chatGPTEmail?: string;
+  inUse: boolean;
+  offeredSummary: string;
+  hasExplicitModels: boolean;
+  models: ConfiguredModelEntry[];
+}
+
+export interface ProviderModelChoice {
+  id: string;
+  alias: string;
+  modelId: string;
+  displayName?: string;
+  enabled: boolean;
+  configured: boolean;
+  inUse: boolean;
+  reasoning?: string;
+  efforts?: string[];
+  contextWindow?: string;
+  webSearch?: boolean;
+}
+
+export interface ActiveModelInfo {
+  ref: string;
+  label: string;
+  description: string;
+  modelId: string;
+  displayName?: string;
+  webSearch: boolean;
+  effort: string;
+  efforts: string[];
+}
+
+export interface ClassifiedModelInfo {
+  ref: string;
+  label: string;
+  description: string;
+}
+
+export interface SessionGrantInfo {
+  index: number;
+  description: string;
+  kind?: 'file' | 'command' | 'host';
+  target?: string;
+  access?: string;
+}
+
+export interface PolicyFileRuleInfo {
+  pattern: string;
+  access?: string;
+  classified: boolean;
+  locked: boolean;
+  projectScoped?: string;
+}
+
+export interface PolicyInfo {
+  fileRules: PolicyFileRuleInfo[];
+  classifiedPatterns: string[];
+  commands: string[];
+  denyCommands: string[];
+  hosts: string[];
+  denyHosts: string[];
+  environment?: string;
+  denyEnvironment: string[];
+  openScopes: number;
+}
+
+export interface SkillInfo {
+  name: string;
+  slashName: string;
+  usage: string;
+  description: string;
+  source: 'user' | 'project';
+}
+
+export interface CommandEntry {
+  name: string;
+  usage: string;
+  help: string;
+  aliases: string[];
+  isSkill: boolean;
+}
+
+export interface ProcessItemInfo {
+  id: string;
+  command: string;
+}
+
+export interface MonitorItemInfo {
+  id: string;
+  name: string;
+  runs: number;
+  lastError?: string;
+}
+
+export interface StateEvent {
+  type: 'state';
+  mode: SandboxMode;
+  modeDescription: string;
+  model: ActiveModelInfo;
+  classifiedModel: ClassifiedModelInfo | null;
+  models: ModelSpecInfo[];
+  classifiedModels: ModelSpecInfo[];
+  providers?: ProviderSummary[];
+  providerPresets?: ProviderPresetInfo[];
+  globalConfigExists?: boolean;
+  defaultModel?: string;
+  defaultEffort?: string;
+  context: ContextUsage;
+  usage: TokenUsage & { toolCalls: number; byPurpose?: PurposeUsage[] };
+  todos: TodoItem[];
+  task: TaskNotes;
+  sessionGrants: SessionGrantInfo[];
+  processes: { count: number; ids: string[]; items?: ProcessItemInfo[]; summary: string };
+  monitors: {
+    count: number;
+    ids: string[];
+    items?: MonitorItemInfo[];
+    summary: string;
+    held?: boolean;
+    pendingMessages?: number;
+  };
+  queuedInputs?: number;
+  settings?: Record<string, string>;
+  sandboxConfig?: {
+    safeMode: boolean;
+    respectGitignore: boolean;
+    maxToolCalls: number;
+    executionTimeoutMs: number | null;
+  };
+  configLayers?: string[];
+  skills: SkillInfo[];
+  commands: CommandEntry[];
+  conventions: string[];
+  cwdReadable: boolean;
+  projectConfigExists: boolean;
+  hasAutoSave: boolean;
+  busy: boolean;
+  title: string;
+  approveAll: boolean;
+  policySummary: string;
+  policy?: PolicyInfo;
+}
+
+export interface ReadyEvent {
+  type: 'ready';
+  protocolVersion: number;
+  version: string;
+  cwd: string;
+  state: StateEvent;
+}
+
+export interface SetupRequiredEvent {
+  type: 'setup_required';
+  protocolVersion: number;
+  version: string;
+  cwd: string;
+  reason: 'first_run' | 'no_model' | string;
+  globalConfigExists: boolean;
+  projectConfigExists: boolean;
+  cwdReadable: boolean;
+  canSkip: boolean;
+  presets: ProviderPresetInfo[];
+  providers: ProviderSummary[];
+  message?: string;
+}
+
+export interface ProviderModelsEvent {
+  type: 'provider_models';
+  requestId: string;
+  provider: string;
+  ok: boolean;
+  choices: ProviderModelChoice[];
+  error?: string;
+}
+
+export interface ProviderSavedEvent {
+  type: 'provider_saved';
+  provider: string;
+  modelRef?: string;
+  createdGlobal: boolean;
+}
+
+export interface ChatGptLoginStartedEvent {
+  type: 'chatgpt_login_started';
+  url: string;
+}
+
+export interface ChatGptLoginResultEvent {
+  type: 'chatgpt_login_result';
+  ok: boolean;
+  email?: string;
+  error?: string;
+}
+
+export interface OpenPanelEvent {
+  type: 'open_panel';
+  panel: 'general' | 'providers' | 'models' | 'cost' | 'permissions' | string;
+}
+
+export interface PermissionRequestEvent {
+  type: 'permission_request';
+  id: string;
+  kind: 'file' | 'exec' | 'network';
+  title: string;
+  reason: string;
+  details: string[];
+  saveTarget: string | null;
+  file?: {
+    path: string;
+    access: string;
+    current: string;
+    alsoChanges: string[];
+  };
+  commands?: string[];
+  stages?: string[];
+  environment?: string[];
+  hosts?: string[];
+}
+
+export interface AskRequestEvent {
+  type: 'ask_request';
+  id: string;
+  question: string;
+  options: string[];
+  multiple: boolean;
+}
+
+export interface SkillDiffLine {
+  kind: 'hunk' | 'context' | 'added' | 'removed';
+  text: string;
+}
+
+export interface SkillFilePreview {
+  relativePath: string;
+  action: 'create' | 'update' | 'delete' | 'unchanged';
+  addedLines: number;
+  removedLines: number;
+  lines: SkillDiffLine[];
+}
+
+export interface SkillRequestEvent {
+  type: 'skill_request';
+  id: string;
+  name: string;
+  isUpdate: boolean;
+  displayDir: string;
+  disableModelInvocation: boolean;
+  reason: string;
+  notes: string[];
+  files: SkillFilePreview[];
+}
+
+export interface ContinueRequestEvent {
+  type: 'continue_request';
+  id: string;
+  used: number;
+  budget: number;
+}
+
+export interface TrustDiffSpan {
+  kind: 'plain' | 'added' | 'removed';
+  text: string;
+}
+
+export interface TrustRequestEvent {
+  type: 'trust_request';
+  id: string;
+  what: string;
+  configPath: string;
+  changed: boolean;
+  diff: TrustDiffSpan[][];
+  notes: string[];
+}
+
+export interface SavedSessionSummary {
+  path: string;
+  rawPath: string;
+  savedAt: string;
+  age: string;
+  cwd?: string;
+  model: string;
+  messages: number;
+  preview: string;
+  isCurrentDirectory: boolean;
+}
+
+export interface RestoredMessage {
+  role: 'user' | 'continuation' | 'monitor' | 'assistant' | 'tools';
+  text?: string;
+  calls?: Array<{ id: string; name: string; code: string }>;
+  results?: Array<{ callId: string; output: string; isError: boolean }>;
+}
+
+export type ServerEvent =
+  | ReadyEvent
+  | SetupRequiredEvent
+  | StateEvent
+  | ProviderModelsEvent
+  | ProviderSavedEvent
+  | ChatGptLoginStartedEvent
+  | ChatGptLoginResultEvent
+  | OpenPanelEvent
+  | { type: 'turn_start'; input: string; source: string }
+  | { type: 'status'; text: string }
+  | { type: 'thinking'; delta: string }
+  | { type: 'delta'; text: string }
+  | { type: 'note'; text: string }
+  | { type: 'assistant_end' }
+  | {
+      type: 'tool_start';
+      id: number;
+      title: string;
+      code: string;
+      texts: Array<{ name: string; chars: number }>;
+    }
+  | { type: 'tool_print'; text: string; classified: boolean }
+  | { type: 'command_running'; command: string }
+  | { type: 'command_output'; text: string }
+  | { type: 'file_changed'; path: string; summary: string; preview: string }
+  | {
+      type: 'tool_end';
+      id: number;
+      success: boolean;
+      millis: number;
+      output: string;
+      error?: string;
+    }
+  | { type: 'input_accepted'; text: string }
+  | { type: 'monitor_message'; text: string }
+  | { type: 'process_event'; text: string }
+  | { type: 'todos'; items: TodoItem[] }
+  | { type: 'title'; title: string }
+  | { type: 'suggestion'; text: string | null }
+  | {
+      type: 'turn_end';
+      outcome: string;
+      label: string;
+      exitCode: number;
+      durationSeconds: number;
+      toolCalls: number;
+      usage: TokenUsage;
+      context: ContextUsage;
+    }
+  | { type: 'info'; message: string }
+  | { type: 'success'; message: string }
+  | { type: 'warn'; message: string }
+  | { type: 'error'; message: string }
+  | { type: 'output_block'; title: string; content: string; language: 'text' | 'scala' | 'markdown' }
+  | { type: 'session_cleared' }
+  | { type: 'history_restored'; model: string; messages: RestoredMessage[] }
+  | { type: 'sessions_list'; sessions: SavedSessionSummary[] }
+  | PermissionRequestEvent
+  | AskRequestEvent
+  | SkillRequestEvent
+  | ContinueRequestEvent
+  | TrustRequestEvent;
+
+export type ClientMessage =
+  | { type: 'prompt'; text: string }
+  | { type: 'steer'; text: string }
+  | { type: 'cancel' }
+  | {
+      type: 'permission_response';
+      id: string;
+      decision: 'allow_once' | 'allow_session' | 'allow_always' | 'deny' | 'revise';
+      instructions?: string;
+    }
+  | { type: 'ask_response'; id: string; answer: string | null }
+  | {
+      type: 'skill_response';
+      id: string;
+      decision: 'allow_once' | 'deny' | 'revise';
+      instructions?: string;
+    }
+  | { type: 'continue_response'; id: string; allow: boolean }
+  | { type: 'trust_response'; id: string; choice: 'trust' | 'without' | 'quit' }
+  | { type: 'set_mode'; mode: ModeArg }
+  | { type: 'set_model'; model: string; scope?: ConfigScope }
+  | { type: 'set_effort'; effort: string; scope?: ConfigScope }
+  | { type: 'set_classified_model'; model: string }
+  | {
+      type: 'probe_provider';
+      requestId: string;
+      name?: string;
+      preset?: string;
+      api?: string;
+      url?: string;
+      apiKey?: string;
+    }
+  | {
+      type: 'save_provider';
+      name?: string;
+      preset?: string;
+      api?: string;
+      url?: string;
+      apiKey?: string;
+      selectModel?: string;
+      selectEffort?: string;
+      initProject?: boolean;
+    }
+  | { type: 'toggle_provider'; name: string; enabled: boolean }
+  | { type: 'shortlist_provider_models'; name: string; mode: 'shortlist' | 'all'; selectedIds?: string[] }
+  | {
+      type: 'configure_model';
+      provider: string;
+      alias: string;
+      modelId?: string;
+      displayName?: string;
+      reasoning?: string;
+      efforts?: string[];
+      contextWindow?: string;
+      webSearch?: boolean | null;
+      enabled?: boolean;
+    }
+  | { type: 'chatgpt_login_start'; again?: boolean }
+  | { type: 'chatgpt_login_paste'; url: string }
+  | { type: 'chatgpt_login_cancel' }
+  | { type: 'write_starter_config' }
+  | { type: 'skip_setup' }
+  | { type: 'run_scala'; code: string }
+  | { type: 'command'; line: string }
+  | { type: 'new_session' }
+  | { type: 'reset_repl' }
+  | { type: 'compact'; instructions?: string }
+  | { type: 'save_session'; path?: string }
+  | { type: 'resume_session'; path?: string }
+  | { type: 'list_sessions' }
+  | { type: 'revoke_grant'; index?: number; all?: boolean }
+  | { type: 'kill_process'; target: string }
+  | { type: 'stop_monitor'; target: string }
+  | { type: 'init_project' }
+  | { type: 'get_state' }
+  | { type: 'quit' };
+
+export type ConnectionStatus = 'stopped' | 'starting' | 'ready' | 'error';
+
+export interface WorkspaceFileMatch {
+  relativePath: string;
+  label: string;
+}
+
+/** Messages posted from the extension host to the webview. */
+export type HostToWebviewMessage =
+  | { type: 'connection'; status: ConnectionStatus; message?: string; launchInfo?: string }
+  | { type: 'atc_event'; event: ServerEvent }
+  | { type: 'insert_input'; text: string; submit?: boolean }
+  | { type: 'open_panel'; panel: 'general' | 'providers' | 'models' | 'cost' | 'permissions' }
+  | { type: 'file_matches'; query: string; files: WorkspaceFileMatch[] }
+  | { type: 'active_editor_context'; label: string; snippet: string };
+
+/** Messages posted from the webview to the extension host. */
+export type WebviewToHostMessage =
+  | { type: 'webview_ready' }
+  | { type: 'send_atc'; payload: ClientMessage }
+  | { type: 'open_file'; path: string; line?: number }
+  | { type: 'open_diff'; path: string }
+  | { type: 'open_external_url'; url: string }
+  | { type: 'browse_executable' }
+  | { type: 'search_files'; query: string }
+  | { type: 'attach_active_editor' }
+  | { type: 'run_vscode_command'; command: string }
+  | { type: 'start_backend' }
+  | { type: 'restart_backend' };

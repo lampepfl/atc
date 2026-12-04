@@ -1,6 +1,7 @@
 package atc
 
 import atc.config.{Config, ProjectTrust}
+import atc.ide.{IdeProtocol, IdeServer}
 import atc.ui.{Ansi, Tui}
 
 import java.nio.file.Path
@@ -20,6 +21,7 @@ object Main:
        |  -m, --model <ref>     model to use: an alias from the config, or provider/alias
        |  -p, --prompt <text>   run one turn non-interactively and exit
        |      --output <fmt>    output format for -p: text (default) | json (JSONL events on stdout)
+       |      --ide             run interactive JSONL protocol over stdin/stdout (for IDE plugins)
        |      --mode <mode>     sandbox mode: readonly | local | full (default: the config's "mode", else full)
        |      --approve-all     auto-approve permission requests (trusted setups only)
        |      --init            write a starter ./.atc/config.json (project layer) and exit
@@ -53,6 +55,7 @@ object Main:
             ProjectTrust.initProject(args.cwd, Config.globalDir),
             "edit the project's permissions"
           )
+      else if args.ide then runIde(args)
       else run(args)
     sys.exit(exitCode)
 
@@ -63,6 +66,22 @@ object Main:
     catch
       case NonFatal(e) =>
         System.err.println(Ansi.sanitize(s"atc: ${Debug.message(e)}"))
+        Debug.trace(e)
+        1
+
+  private def runIde(args: Cli.Args): Int =
+    // Capture the protocol streams before redirecting System.out to stderr so stray
+    // JVM/SDK writes or REPL stream swaps can never corrupt stdout JSONL framing.
+    val protocolIn = System.in.nn
+    val protocolOut = System.out.nn
+    System.setOut(System.err)
+    try IdeServer(args, protocolIn, protocolOut).run()
+    catch
+      case App.Exit(code) => code
+      case e: Throwable =>
+        val msg = Debug.message(e)
+        IdeProtocol.writeLine(protocolOut, IdeProtocol.error(msg))
+        System.err.println(Ansi.sanitize(s"atc: $msg"))
         Debug.trace(e)
         1
 

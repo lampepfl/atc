@@ -462,6 +462,24 @@ final class Policy(
 
   def openScopeCount: Int = scopes.size - 1
 
+  /** Structured, read-only view of the configured policy rules for IDE clients. */
+  private[atc] def snapshot: Policy.Snapshot =
+    val (classifiedOnly, explicit) = rules.partition(_.classifiedOnly)
+    val envDesc =
+      if environmentRules.isEmpty then None
+      else Some(PermissionRequest.visible(EnvironmentRule.describe(environmentRules)))
+    Policy.Snapshot(
+      fileRules = explicit,
+      classifiedPatterns = classifiedOnly.map(_.pattern.toString),
+      commands = baseCommands,
+      denyCommands = denyCommands,
+      hosts = baseHosts,
+      denyHosts = denyHosts,
+      environment = envDesc,
+      denyEnvironment = denyEnv.map(PermissionRequest.visible),
+      openScopes = openScopeCount,
+    )
+
   /** Current session grants, in display order. Configuration rules are separate. */
   def sessionGrants: List[SessionGrant] =
     base.fileGrants.reverse.distinct.map((path, access) => SessionGrant.File(path, access)) ++
@@ -521,6 +539,19 @@ final class Policy(
     lines.result().mkString("\n")
 
 object Policy:
+  /** Read-only structured snapshot of configured policy rules (never includes raw env values). */
+  private[atc] final case class Snapshot(
+    fileRules: List[FileRule],
+    classifiedPatterns: List[String],
+    commands: List[String],
+    denyCommands: List[String],
+    hosts: List[String],
+    denyHosts: List[String],
+    environment: Option[String],
+    denyEnvironment: List[String],
+    openScopes: Int,
+  )
+
   /** `matchingRules`' memo is bounded so a huge walk cannot keep an unbounded
     * number of entries alive; eviction only costs recomputation, never a
     * wrong answer, because the rules themselves are immutable. */

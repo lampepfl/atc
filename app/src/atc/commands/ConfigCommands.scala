@@ -126,7 +126,7 @@ object ConfigCommands:
   private def normalized(path: Path): Path = path.toAbsolutePath.nn.normalize.nn
 
   /** A path under `cwd` relative to it, others as [[PlatformPath.display]] shows them. */
-  private[commands] def display(cwd: Path, path: Path): String =
+  private[atc] def display(cwd: Path, path: Path): String =
     val base = normalized(cwd)
     val abs = normalized(path)
     if PlatformPath.within(abs, base) then PlatformPath.portable(base.relativize(abs).nn)
@@ -134,7 +134,7 @@ object ConfigCommands:
 
   /** The note on a value of `key` saved to `path`, naming a config file that comes after it in
     * `configuration`, sets the key too and so wins over it at the next start. */
-  private[commands] def saved(configuration: Configuration, cwd: Path, key: String, path: Path): String =
+  private[atc] def saved(configuration: Configuration, cwd: Path, key: String, path: Path): String =
     val later = configuration.layers.dropWhile(!_.path.exists(Config.samePath(_, path))).drop(1)
       .filter(l => l.origin != Origin.Session && l.defines(key)).flatMap(_.path).lastOption
     s" (saved to ${display(cwd, path)}" +
@@ -148,7 +148,7 @@ object ConfigCommands:
     * their final text, before `use` reads them. On failure the files get their bytes back, those
     * created are deleted, trust is restored when all files were restored cleanly, and the failure
     * is thrown again. */
-  private[commands] def editConfigs[A](cwd: Path, atcDir: Path, files: List[Path])(write: => Unit)(use: => A): A =
+  private[atc] def editConfigs[A](cwd: Path, atcDir: Path, files: List[Path])(write: => Unit)(use: => A): A =
     val global = normalized(atcDir.resolve("config.json").nn)
     val uniqueFiles = files.distinctBy(normalized)
     // A repository can ship `.atc`, or the config in it, as a link that points the write at
