@@ -343,10 +343,13 @@
     "package": "npm run build && vsce package --no-dependencies"
   },
   "devDependencies": {
-    "@types/node": "^22.0.0",
+    "@types/node": "^22.20.7",
     "@types/vscode": "^1.85.0",
     "@vscode/vsce": "^4.1.1",
-    "esbuild": "^0.25.0",
-    "typescript": "^5.7.0"
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2"
+  },
+  "overrides": {
+    "minimatch": "^11.0.10"
   }
 }
