@@ -231,10 +231,14 @@ export class SettingsUiController {
     this.setupState = ev;
     this.launchError = undefined;
     if (!this.onboardingWizard) {
-      this.onboardingWizard = this.createEmptyWizard('onboarding', !ev.projectConfigExists && !ev.cwdReadable);
+      // Leave project-config initialization unchecked by default so starter command and network
+      // grants are only written and trusted when the user explicitly opts in.
+      this.onboardingWizard = this.createEmptyWizard('onboarding', false);
     } else {
       this.onboardingWizard.saving = false;
-      this.onboardingWizard.initProject = !ev.projectConfigExists && !ev.cwdReadable;
+      if (ev.projectConfigExists || ev.cwdReadable) {
+        this.onboardingWizard.initProject = false;
+      }
     }
     this.syncOnboardingVisibility();
     this.renderOnboarding();
@@ -618,6 +622,7 @@ export class SettingsUiController {
 
     const bodyHtml = this.renderProviderWizardHtml(wizard, setup.presets, setup.providers, {
       showWorkspaceInit: !setup.projectConfigExists && !setup.cwdReadable,
+      parentProjectConfig: setup.parentProjectConfig,
       showFirstRunFooters: true,
       canSkip: setup.canSkip,
     });
@@ -644,7 +649,7 @@ export class SettingsUiController {
     w: ProviderWizardState,
     presets: ProviderPresetInfo[],
     existingProviders: ProviderSummary[],
-    opts: { showWorkspaceInit: boolean; showFirstRunFooters: boolean; canSkip: boolean }
+    opts: { showWorkspaceInit: boolean; parentProjectConfig?: string; showFirstRunFooters: boolean; canSkip: boolean }
   ): string {
     const scopeAttr = w.mode;
 
@@ -856,12 +861,16 @@ export class SettingsUiController {
           </div>`
         : '';
 
+    const parentWarn = opts.parentProjectConfig
+      ? `<span class="checkbox-sub">Note: a parent config already exists at <code class="inline-code">${escapeHtml(opts.parentProjectConfig)}</code>; creating one here overrides it for this folder.</span>`
+      : '';
     const wsHtml = opts.showWorkspaceInit
       ? `<label class="checkbox-card">
           <input type="checkbox" data-wiz-init-project data-wiz-mode="${scopeAttr}"${w.initProject ? ' checked' : ''} />
           <span>
-            <strong>Allow workspace access</strong>
-            <span class="checkbox-sub">Creates trusted <code class="inline-code">.atc/config.json</code> for scoped access to this folder</span>
+            <strong>Initialize &amp; trust starter project config</strong>
+            <span class="checkbox-sub">Creates and trusts <code class="inline-code">.atc/config.json</code> granting folder write access, read-only git commands, and documentation hosts.</span>
+            ${parentWarn}
           </span>
         </label>`
       : '';
@@ -1352,6 +1361,7 @@ export class SettingsUiController {
       api: w.isCustom ? w.customApi : w.preset?.api,
       url: w.isCustom ? w.url.trim() : w.preset?.url,
       apiKey: w.apiKey.trim() || undefined,
+      isNew: w.isCustom,
     });
   }
 
@@ -1632,6 +1642,7 @@ export class SettingsUiController {
       if (w) {
         w.isCustom = true;
         w.preset = undefined;
+        w.apiKey = '';
         w.probeError = '';
         w.step = 'auth';
         this.rerenderActiveViews();
@@ -1642,6 +1653,7 @@ export class SettingsUiController {
     if (quickFill?.dataset.wizQuickfill) {
       const w = this.getWizard(quickFill.dataset.wizMode);
       if (w) {
+        w.apiKey = '';
         if (quickFill.dataset.wizQuickfill === 'ollama') {
           w.customName = 'ollama';
           w.customApi = 'openai';
@@ -1664,6 +1676,9 @@ export class SettingsUiController {
       const w = this.getWizard(backBtn.dataset.wizMode);
       if (w) {
         w.step = backBtn.dataset.wizBack as 'choose' | 'auth';
+        if (w.step === 'choose') {
+          w.apiKey = '';
+        }
         w.probeError = '';
         this.rerenderActiveViews();
       }

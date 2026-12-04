@@ -3771,3 +3771,107 @@ button.tray-chip.active {
   word-break: break-word;
   color: var(--atc-muted);
 }
+
+/* ── Blocking Prompt Overlay & Skill Diff Controls ───────────────── */
+
+.prompt-overlay {
+  flex-shrink: 0;
+  max-height: 60vh;
+  overflow-y: auto;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-bottom: 1px solid var(--atc-border-strong);
+  background: var(--atc-canvas);
+  z-index: 40;
+}
+
+.prompt-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.prompt-meta {
+  font-size: 11.5px;
+  color: var(--atc-muted);
+}
+
+.prompt-sub {
+  font-size: 12px;
+}
+
+.prompt-card.is-expired {
+  opacity: 0.65;
+}
+
+.skill-meta-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 11.5px;
+  padding: 4px 8px;
+  border-radius: var(--atc-radius-sm);
+  background: var(--atc-inset);
+}
+
+.skill-file-head-left,
+.skill-file-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.skill-file-path {
+  font-family: var(--atc-mono);
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.skill-action-tag {
+  font-family: var(--atc-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--atc-chip-bg);
+  color: var(--atc-muted);
+  flex-shrink: 0;
+}
+
+.skill-action-tag.is-create {
+  color: var(--atc-green);
+  background: color-mix(in srgb, var(--atc-green) 14%, transparent);
+}
+
+.skill-action-tag.is-update {
+  color: var(--atc-cyan);
+  background: color-mix(in srgb, var(--atc-cyan) 14%, transparent);
+}
+
+.skill-action-tag.is-delete {
+  color: var(--atc-red);
+  background: color-mix(in srgb, var(--atc-red) 14%, transparent);
+}
+
+.diff-body.is-skill-diff {
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.diff-body.is-skill-diff.is-expanded {
+  max-height: none;
+}
+
+.trust-span-added {
+  color: var(--atc-green);
+}
+
+.trust-span-removed {
+  color: var(--atc-red);
+}

@@ -12,21 +12,22 @@ private[agent] final class Conversation:
   private var pendingNotes: List[String] = Nil
   private var requests = Vector.empty[String]
 
-  def history: List[Msg] = messages.toList
+  def history: List[Msg] = synchronized(messages.toList)
 
   /** The first user request of the conversation and up to [[RecentRequests]] recent ones. */
-  def userRequests: List[String] = requests.toList
+  def userRequests: List[String] = synchronized(requests.toList)
 
-  def notes: List[String] = pendingNotes
+  def notes: List[String] = synchronized(pendingNotes)
 
   private def remember(input: String): Unit =
     if input.nonEmpty then
       requests :+= TextFiles.takeChars(input, MaxRequestChars)
       if requests.size > RecentRequests + 1 then requests = requests.take(1) ++ requests.takeRight(RecentRequests)
 
-  def queueNote(note: String): Unit = pendingNotes :+= note
+  def queueNote(note: String): Unit = synchronized:
+    pendingNotes :+= note
 
-  def beginTurn(input: String): Unit =
+  def beginTurn(input: String): Unit = synchronized:
     remember(input)
     val message = AgentMessages.userMessage(pendingNotes, input)
     pendingNotes = Nil
@@ -37,10 +38,11 @@ private[agent] final class Conversation:
           append(Msg.User(message))
         case _ => append(Msg.User(message))
 
-  def append(message: Msg): Unit = messages :+= message
+  def append(message: Msg): Unit = synchronized:
+    messages :+= message
 
   /** Add a user correction only after pending tool calls have matching results. */
-  def steer(input: String): Unit =
+  def steer(input: String): Unit = synchronized:
     remember(input)
     messages.lastOption match
       case Some(Msg.User(text)) =>
@@ -52,7 +54,7 @@ private[agent] final class Conversation:
 
   /** Deliver a monitor's message as a distinct [[Msg.Monitor]] turn so untrusted monitor
     * output never fuses into a real [[Msg.User]] message or feeds next-input prediction. */
-  def deliver(message: String): Unit =
+  def deliver(message: String): Unit = synchronized:
     messages.lastOption match
       case Some(Msg.Monitor(prev)) =>
         messages = messages.init :+ Msg.Monitor(List(prev, message).filter(_.nonEmpty).mkString("\n\n"))
@@ -62,14 +64,15 @@ private[agent] final class Conversation:
       case _ => append(Msg.Monitor(message))
 
   /** Replace only what the model will see after context fitting. */
-  def useHistory(history: List[Msg]): Unit = messages = history.toVector
+  def useHistory(history: List[Msg]): Unit = synchronized:
+    messages = history.toVector
 
-  def clear(): Unit =
+  def clear(): Unit = synchronized:
     messages = Vector.empty
     pendingNotes = Nil
     requests = Vector.empty
 
-  def restore(history: List[Msg], queued: List[String], inputs: List[String]): Unit =
+  def restore(history: List[Msg], queued: List[String], inputs: List[String]): Unit = synchronized:
     messages = history.toVector
     pendingNotes = queued
     requests = inputs.toVector
@@ -80,7 +83,7 @@ private[agent] final class Conversation:
     * monitor message, or continuation gets `marker` as an assistant message. A history that
     * already ends with an assistant message or tool results needs no repair, and another
     * assistant message would be invalid. */
-  def repairAfter(marker: String): Unit =
+  def repairAfter(marker: String): Unit = synchronized:
     messages.lastOption match
       case Some(Msg.Assistant(_, calls, _)) if calls.nonEmpty =>
         append(Msg.ToolResults(calls.map(call => ToolResult(call.id, marker, isError = true))))
@@ -91,7 +94,7 @@ private[agent] final class Conversation:
   /** Close an interrupted user/tool-result edge. A round paused by the provider
     * already ends with an assistant message, and a second one would break the role
     * alternation that neutral replays require. */
-  def interrupt(): Unit =
+  def interrupt(): Unit = synchronized:
     if messages.nonEmpty && !messages.lastOption.exists(_.isInstanceOf[Msg.Assistant]) then
       append(Msg.Assistant(AgentMessages.interrupted, Nil, None))
 

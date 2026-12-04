@@ -37,19 +37,26 @@ function formatInline(raw: string): string {
     .join('');
 }
 
-function renderCodeBlock(lang: string, code: string): string {
+export interface MarkdownRenderOptions {
+  /** Action shown for Scala fenced blocks: `'insert'` places `/run <code>` in composer; `'none'` disables code execution actions (for untrusted content). */
+  scalaCodeAction?: 'insert' | 'none';
+}
+
+function renderCodeBlock(lang: string, code: string, options?: MarkdownRenderOptions): string {
   const normalizedLang = lang.trim().toLowerCase();
   const isScala = normalizedLang === 'scala' || normalizedLang === 'sc';
   const body = isScala ? highlightScala(code) : escapeHtml(code);
   const label = normalizedLang || 'code';
   const encoded = encodeURIComponent(code);
-  const runBtn = isScala
-    ? `<button type="button" class="code-action-btn" data-rerun-code="${encoded}" data-tip="Run in ATC Scala REPL" data-tip-sub="Evaluates this snippet in the shared sandbox (/run)">Run</button>`
-    : '';
+  const action = options?.scalaCodeAction ?? 'insert';
+  const scalaBtn =
+    isScala && action === 'insert'
+      ? `<button type="button" class="code-action-btn" data-insert-code="${encoded}" data-tip="Load into composer (/run)" data-tip-sub="Review or edit before running in the Scala REPL">Insert</button>`
+      : '';
   return `<div class="code-block">
     <span class="code-lang">${escapeHtml(label)}</span>
     <div class="code-block-actions">
-      ${runBtn}
+      ${scalaBtn}
       <button type="button" class="code-action-btn" data-copy-code="${encoded}" data-tip="Copy code to clipboard">Copy</button>
     </div>
     <pre class="code-pre"><code>${body}</code></pre>
@@ -70,7 +77,7 @@ function splitTableRow(line: string): string[] {
 }
 
 /** XSS-safe Markdown renderer supporting fenced code, Scala highlighting, tables, lists, blockquotes, and clickable workspace paths. */
-export function renderMarkdown(source: string): string {
+export function renderMarkdown(source: string, options?: MarkdownRenderOptions): string {
   const lines = source.replace(/\r\n/g, '\n').split('\n');
   const out: string[] = [];
   let i = 0;
@@ -96,7 +103,7 @@ export function renderMarkdown(source: string): string {
       if (i < lines.length) {
         i++; // closing fence
       }
-      out.push(renderCodeBlock(lang, codeLines.join('\n')));
+      out.push(renderCodeBlock(lang, codeLines.join('\n'), options));
       continue;
     }
 
@@ -129,7 +136,7 @@ export function renderMarkdown(source: string): string {
         quoteLines.push(lines[i]!.replace(/^\s*>\s?/, ''));
         i++;
       }
-      out.push(`<blockquote class="md-quote">${renderMarkdown(quoteLines.join('\n'))}</blockquote>`);
+      out.push(`<blockquote class="md-quote">${renderMarkdown(quoteLines.join('\n'), options)}</blockquote>`);
       continue;
     }
 

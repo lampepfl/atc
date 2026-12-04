@@ -29,6 +29,12 @@
   "activationEvents": [
     "onStartupFinished"
   ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "ATC runs a local Scala 3 REPL and configured tools inside your workspace, so workspace trust is required."
+    }
+  },
   "main": "./dist/extension.js",
   "contributes": {
     "viewsContainers": {
@@ -275,8 +281,15 @@
       "properties": {
         "atc.executablePath": {
           "type": "string",
+          "scope": "machine",
           "default": "",
-          "description": "Path to the `atc` launcher, `start.sh` / `start.ps1`, or `atc.jar`. Leave empty to auto-detect `atc` from PATH, ~/.local/bin/atc, or an ATC checkout in the current workspace."
+          "description": "Path to the `atc` launcher, `start.sh` / `start.ps1`, or `atc.jar`. Leave empty to auto-detect `atc` from PATH or ~/.local/bin/atc (~/.atc/bin on Windows)."
+        },
+        "atc.useCheckoutLauncher": {
+          "type": "boolean",
+          "scope": "machine",
+          "default": false,
+          "description": "Prefer a workspace ATC source checkout (`start.sh`/`start.ps1` with built `out/dist.dest/atc.jar`) over an installed `atc` binary. Intended only for developing ATC itself."
         },
         "atc.model": {
           "type": "string",
@@ -302,16 +315,19 @@
         },
         "atc.configPath": {
           "type": "string",
+          "scope": "machine",
           "default": "",
           "description": "Optional extra config file (`-c <file>`) merged over ~/.atc/config.json and .atc/config.json."
         },
         "atc.jvmMaxHeap": {
           "type": "string",
+          "scope": "machine",
           "default": "",
           "description": "Optional JVM maximum heap size passed to the launcher, e.g. `2g` or `4g`."
         },
         "atc.extraArgs": {
           "type": "array",
+          "scope": "machine",
           "items": {
             "type": "string"
           },
@@ -339,6 +355,7 @@
     "build": "node esbuild.mjs",
     "watch": "node esbuild.mjs --watch",
     "typecheck": "tsc --noEmit",
+    "test:unit": "npm run build && node --test test/unit.test.mjs",
     "test": "npm run build && node --test test/unit.test.mjs test/integration.test.mjs",
     "package": "npm run build && vsce package --no-dependencies"
   },

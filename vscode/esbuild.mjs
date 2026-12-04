@@ -38,6 +38,8 @@ const testHelpersConfig = {
   entryPoints: [
     'src/launcher.ts',
     'src/atcClient.ts',
+    'src/starter.ts',
+    'src/hostSecurity.ts',
     'webview/markdown.ts',
     'webview/highlight.ts',
   ],

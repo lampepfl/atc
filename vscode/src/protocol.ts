@@ -220,6 +220,7 @@ export interface StateEvent {
   conventions: string[];
   cwdReadable: boolean;
   projectConfigExists: boolean;
+  parentProjectConfig?: string;
   hasAutoSave: boolean;
   busy: boolean;
   title: string;
@@ -244,6 +245,7 @@ export interface SetupRequiredEvent {
   reason: 'first_run' | 'no_model' | string;
   globalConfigExists: boolean;
   projectConfigExists: boolean;
+  parentProjectConfig?: string;
   cwdReadable: boolean;
   canSkip: boolean;
   presets: ProviderPresetInfo[];
@@ -359,6 +361,22 @@ export interface TrustRequestEvent {
   notes: string[];
 }
 
+export interface PromptCancelledEvent {
+  type: 'prompt_cancelled';
+  ids: string[];
+  reason: string;
+}
+
+export interface PathPolicyEvent {
+  type: 'path_policy';
+  requestId: string;
+  path: string;
+  classified: boolean;
+  access: string;
+  locked: boolean;
+  withinWorkspace: boolean;
+}
+
 export interface SavedSessionSummary {
   path: string;
   rawPath: string;
@@ -429,9 +447,11 @@ export type ServerEvent =
       context: ContextUsage;
     }
   | { type: 'info'; message: string }
-  | { type: 'success'; message: string }
+  | { type: 'success'; message: string; restartRequired?: boolean }
   | { type: 'warn'; message: string }
   | { type: 'error'; message: string }
+  | PromptCancelledEvent
+  | PathPolicyEvent
   | { type: 'output_block'; title: string; content: string; language: 'text' | 'scala' | 'markdown' }
   | { type: 'session_cleared' }
   | { type: 'history_restored'; model: string; messages: RestoredMessage[] }
@@ -473,6 +493,7 @@ export type ClientMessage =
       api?: string;
       url?: string;
       apiKey?: string;
+      isNew?: boolean;
     }
   | {
       type: 'save_provider';
@@ -512,9 +533,17 @@ export type ClientMessage =
   | { type: 'save_session'; path?: string }
   | { type: 'resume_session'; path?: string }
   | { type: 'list_sessions' }
-  | { type: 'revoke_grant'; index?: number; all?: boolean }
+  | {
+      type: 'revoke_grant';
+      kind?: 'file' | 'command' | 'host';
+      target?: string;
+      access?: string;
+      index?: number;
+      all?: boolean;
+    }
   | { type: 'kill_process'; target: string }
   | { type: 'stop_monitor'; target: string }
+  | { type: 'check_path_policy'; requestId: string; path: string }
   | { type: 'init_project' }
   | { type: 'get_state' }
   | { type: 'quit' };

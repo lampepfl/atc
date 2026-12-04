@@ -46,10 +46,23 @@ describe('AtcClient live integration with atc.jar --ide', () => {
       return;
     }
 
+    const isolatedHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'atc-vscode-home-')));
     const workDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'atc-vscode-live-')));
     const outsideDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'atc-vscode-outside-')));
     const outsideFile = path.join(outsideDir, 'ext.txt');
     fs.writeFileSync(outsideFile, 'external-hello');
+
+    // Isolate the child JVM from the developer's real ~/.atc and API key environment variables.
+    const isolatedEnv = { ...process.env };
+    for (const key of Object.keys(isolatedEnv)) {
+      if (/(?:API_KEY|AUTH_TOKEN|OPENAI|ANTHROPIC|GEMINI|OPENROUTER|GROQ|MISTRAL|DEEPSEEK|XAI|CEREBRAS)/i.test(key)) {
+        delete isolatedEnv[key];
+      }
+    }
+    isolatedEnv.HOME = isolatedHome;
+    isolatedEnv.USERPROFILE = isolatedHome;
+    const prevJavaOpts = isolatedEnv.JAVA_TOOL_OPTIONS ? `${isolatedEnv.JAVA_TOOL_OPTIONS} ` : '';
+    isolatedEnv.JAVA_TOOL_OPTIONS = `${prevJavaOpts}"-Duser.home=${isolatedHome}"`;
 
     const cfgPath = path.join(workDir, 'test-config.json');
     fs.writeFileSync(
@@ -79,6 +92,7 @@ describe('AtcClient live integration with atc.jar --ide', () => {
         workspaceRoot: workDir,
         configPath: cfgPath,
         model: 'echo',
+        env: isolatedEnv,
       });
 
       const { matched: ready } = await readyPromise;
@@ -185,6 +199,7 @@ describe('AtcClient live integration with atc.jar --ide', () => {
       await client.stop();
       fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       fs.rmSync(outsideDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      fs.rmSync(isolatedHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });

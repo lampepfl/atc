@@ -4,6 +4,8 @@ import atc.config.{Config, ProjectTrust}
 import atc.ide.{IdeProtocol, IdeServer}
 import atc.ui.{Ansi, Tui}
 
+import java.io.{FileDescriptor, FileOutputStream, PrintStream}
+import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Path
 import scala.util.control.NonFatal
 
@@ -72,8 +74,10 @@ object Main:
   private def runIde(args: Cli.Args): Int =
     // Capture the protocol streams before redirecting System.out to stderr so stray
     // JVM/SDK writes or REPL stream swaps can never corrupt stdout JSONL framing.
+    // Use an explicit UTF-8 PrintStream on FileDescriptor.out so non-ASCII text never
+    // depends on the platform stdout encoding (JDK 18+ stdout.encoding / Windows / LANG=C).
     val protocolIn = System.in.nn
-    val protocolOut = System.out.nn
+    val protocolOut = PrintStream(FileOutputStream(FileDescriptor.out), true, UTF_8)
     System.setOut(System.err)
     try IdeServer(args, protocolIn, protocolOut).run()
     catch

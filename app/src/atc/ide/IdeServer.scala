@@ -35,7 +35,7 @@ import atc.host.{FileChange, Host, HostLlm, HostOutput, HostUi}
 import atc.lib.{TaskNotes, Todo}
 import atc.llm.{CancelledException, ChatGPTAuth, ChatModel, TokenUsage}
 import atc.perms.{Decision, GitIgnore, Mode, PermissionRequest, Policy, ScopeId, SessionGrant}
-import atc.platform.{OwnerOnlyFiles, PlatformPath}
+import atc.platform.PlatformPath
 import atc.sandbox.ExecutionResult
 import atc.skills.{Skill, SkillWritePreview, Skills}
 import atc.ui.{Format, Notifier}
@@ -46,16 +46,18 @@ import java.io.{BufferedReader, InputStream, InputStreamReader, PrintStream}
 import java.net.{URI, URISyntaxException}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{FileAlreadyExistsException, Files, LinkOption, Path}
-import java.time.Instant
-import java.util.Locale
+import java.security.SecureRandom
+import java.util.{HexFormat, Locale}
 import java.util.concurrent.{
   CancellationException,
   CompletableFuture,
   ConcurrentHashMap,
   ExecutionException,
+  Executors,
+  ExecutorService,
   LinkedBlockingQueue,
 }
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
 import java.util.concurrent.locks.ReentrantLock
 import scala.util.Try
 import scala.util.control.NonFatal
@@ -84,9 +86,9 @@ private[atc] final class IdeServer(
     else SessionStore.autoSavePath(home, cwd)
 
   private enum Action:
-    case Prompt(text: String)
-    case RunScala(code: String)
-    case Command(line: String)
+    case Prompt(text: String, generation: Long)
+    case RunScala(code: String, generation: Long)
+    case Command(line: String, generation: Long)
     case SetMode(mode: String)
     case SetModel(ref: String, scope: String)
     case SetEffort(effort: String, scope: String)
@@ -98,6 +100,7 @@ private[atc] final class IdeServer(
       api: String,
       url: String,
       apiKey: String,
+      isNew: Boolean,
     )
     case SaveProvider(
       name: String,
@@ -125,15 +128,22 @@ private[atc] final class IdeServer(
     case ChatGptLoginStart(again: Boolean)
     case ChatGptLoginPaste(url: String)
     case ChatGptLoginCancel
+    case ChatGptLoginCompleted(ok: Boolean, email: Option[String], error: Option[String])
     case WriteStarterConfig
     case SkipSetup
     case NewSession
     case ResetRepl
-    case Compact(instructions: String)
+    case Compact(instructions: String, generation: Long)
     case SaveSession(path: String)
     case ResumeSession(path: String)
     case ListSessions
-    case RevokeGrant(index: Option[Int], all: Boolean)
+    case RevokeGrant(
+      kind: Option[String],
+      target: Option[String],
+      access: Option[String],
+      index: Option[Int],
+      all: Boolean
+    )
     case KillProcess(target: String)
     case StopMonitor(target: String)
     case InitProject
@@ -141,14 +151,24 @@ private[atc] final class IdeServer(
     case WakeMonitor
     case Quit
 
+  private final case class PendingRequest(expectedResponseType: String, future: CompletableFuture[ujson.Obj])
+
+  private val MaxIncomingLineChars = 4 * 1024 * 1024
+  private val sessionToken: String =
+    val bytes = new Array[Byte](4)
+    SecureRandom().nextBytes(bytes)
+    HexFormat.of().nn.formatHex(bytes).nn
+
   private val actions = LinkedBlockingQueue[Action]()
-  private val pendingRequests = ConcurrentHashMap[String, CompletableFuture[ujson.Obj]]()
+  private val pendingRequests = ConcurrentHashMap[String, PendingRequest]()
   private val probedModels = ConcurrentHashMap[String, (ModelSpec, List[ModelSpec])]()
+  private val probeExecutor: ExecutorService = Executors.newFixedThreadPool(4, Threads.daemon("atc-ide-probe")(_))
   private val nextRequestId = AtomicInteger(0)
   private val nextToolId = AtomicInteger(0)
   private val popupLock = ReentrantLock()
+  private val turnStateLock = new AnyRef
   private val chatGptLock = new AnyRef
-  private val interrupted = AtomicBoolean(false)
+  private val cancelGeneration = AtomicLong(0L)
   private val closing = AtomicBoolean(false)
 
   @volatile private var busy: Boolean = false
@@ -156,17 +176,25 @@ private[atc] final class IdeServer(
   @volatile private var customTitle: Option[String] = None
   @volatile private var activeSession: Option[RunningSession] = None
   @volatile private var activeChatGptLogin: Option[ChatGPTAuth#Login] = None
+  @volatile private var trustDeclinedRoots: Set[Path] = Set.empty
 
   private def emit(obj: ujson.Obj): Unit = IdeProtocol.writeLine(out, obj)
 
-  private def requestBlocking(payload: String => ujson.Obj): Option[ujson.Obj] =
-    if closing.get() || interrupted.get() then None
+  private def isCancelled(generation: Long): Boolean =
+    closing.get() || cancelGeneration.get() != generation
+
+  private def requestBlocking(
+    expectedResponseType: String,
+    generation: Option[Long] = None,
+  )(payload: String => ujson.Obj): Option[ujson.Obj] =
+    val targetGen = generation.getOrElse(cancelGeneration.get())
+    if isCancelled(targetGen) then None
     else
-      val id = s"req-${nextRequestId.incrementAndGet()}"
+      val id = s"req-$sessionToken-${nextRequestId.incrementAndGet()}"
       val future = CompletableFuture[ujson.Obj]()
-      pendingRequests.put(id, future)
+      pendingRequests.put(id, PendingRequest(expectedResponseType, future))
       // Re-check after registering so a concurrent cancel/EOF cannot miss this future.
-      if closing.get() || interrupted.get() then
+      if isCancelled(targetGen) then
         pendingRequests.remove(id)
         None
       else
@@ -182,12 +210,28 @@ private[atc] final class IdeServer(
           pendingRequests.remove(id)
           ()
 
-  private def cancelAllPending(): Unit =
-    val iter = pendingRequests.values().nn.iterator().nn
+  private def cancelAllPending(reason: String): Unit =
+    val cancelledIds = List.newBuilder[String]
+    val iter = pendingRequests.entrySet().nn.iterator().nn
     while iter.hasNext do
-      iter.next().cancel(true)
-      ()
-    pendingRequests.clear()
+      val entry = iter.next().nn
+      val id = entry.getKey.nn
+      val pending = entry.getValue.nn
+      if pendingRequests.remove(id, pending) then
+        pending.future.cancel(true)
+        cancelledIds += id
+    val ids = cancelledIds.result()
+    if ids.nonEmpty then emit(IdeProtocol.promptCancelled(ids, reason))
+
+  private def initiateShutdown(): Unit =
+    closing.set(true)
+    cancelGeneration.incrementAndGet()
+    cancelAllPending("closed")
+    closeChatGptLogin()
+    activeSession.foreach(_.interruptActive())
+    actions.clear()
+    actions.offer(Action.Quit)
+    ()
 
   /** Run the IDE server until `quit` or stdin EOF. When no global config exists yet
     * (with no `-c` override) or no model is usable, enters interactive setup mode so
@@ -230,31 +274,47 @@ private[atc] final class IdeServer(
             session.shutdown()
     finally
       closing.set(true)
-      cancelAllPending()
+      cancelGeneration.incrementAndGet()
+      cancelAllPending("closed")
       closeChatGptLogin()
+      probeExecutor.shutdownNow()
       customChatGptAuth.foreach: auth =>
         try auth.close()
         catch case NonFatal(_) => ()
       reader.interrupt()
 
+  private def readBoundedLine(br: BufferedReader, maxChars: Int): Either[Int, Option[String]] =
+    val sb = StringBuilder()
+    var overflow = 0
+    var ch = br.read()
+    if ch == -1 then Right(None)
+    else
+      while ch != -1 && ch != '\n' do
+        if overflow > 0 then overflow += 1
+        else if sb.length < maxChars then
+          if ch != '\r' then sb.append(ch.toChar)
+        else overflow = sb.length + 1
+        ch = br.read()
+      if overflow > 0 then Left(overflow)
+      else Right(Some(sb.toString))
+
   private def readLoop(): Unit =
     val br = BufferedReader(InputStreamReader(in, UTF_8))
     try
-      var line = br.readLine()
-      while line != null && !closing.get() do
-        val trimmed = line.trim
-        if trimmed.nonEmpty then handleIncomingLine(trimmed)
-        line = br.readLine()
+      var done = false
+      while !done && !closing.get() do
+        readBoundedLine(br, MaxIncomingLineChars) match
+          case Right(None) => done = true
+          case Right(Some(line)) =>
+            val trimmed = line.trim
+            if trimmed.nonEmpty then handleIncomingLine(trimmed)
+          case Left(dropped) =>
+            emit(IdeProtocol.error(s"Incoming IDE message exceeded maximum size ($dropped chars) and was ignored."))
     catch
       case NonFatal(e) if !closing.get() =>
         Debug.trace(e)
     finally
-      closing.set(true)
-      interrupted.set(true)
-      cancelAllPending()
-      activeSession.foreach(_.interruptActive())
-      actions.offer(Action.Quit)
-      ()
+      initiateShutdown()
 
   private def handleIncomingLine(line: String): Unit =
     val objOpt =
@@ -281,24 +341,31 @@ private[atc] final class IdeServer(
     def strListOpt(key: String): Option[List[String]] =
       obj.value.get(key).flatMap(_.arrOpt).map(_.toList.flatMap(_.strOpt))
 
-    str("type").trim.toLowerCase(Locale.ROOT) match
+    val msgType = str("type").trim.toLowerCase(Locale.ROOT)
+    msgType match
       case "permission_response" | "ask_response" | "skill_response" | "continue_response" | "trust_response" =>
         val id = str("id")
-        val future = pendingRequests.remove(id)
-        if future != null then future.complete(obj)
+        val pending = pendingRequests.get(id)
+        if pending != null then
+          if pending.expectedResponseType == msgType then
+            if pendingRequests.remove(id, pending) then pending.future.complete(obj)
+          else
+            emit(IdeProtocol.warn(s"Ignoring mismatched response '$msgType' for request '$id'"))
       case "cancel" =>
-        interrupted.set(true)
-        cancelAllPending()
+        cancelGeneration.incrementAndGet()
+        cancelAllPending("cancelled")
         activeSession.foreach(_.interruptActive())
-      case "steer" =>
+      case "steer" | "prompt" =>
         val text = str("text")
-        activeSession.foreach(_.steer(text))
-      case "prompt" =>
-        val text = str("text")
-        if busy then activeSession.foreach(_.steer(text))
-        else actions.offer(Action.Prompt(text))
-      case "run_scala" => actions.offer(Action.RunScala(str("code")))
-      case "command" => actions.offer(Action.Command(str("line")))
+        turnStateLock.synchronized:
+          activeSession match
+            case Some(session) if busy =>
+              session.steer(text)
+              actions.offer(Action.WakeMonitor)
+            case _ =>
+              actions.offer(Action.Prompt(text, cancelGeneration.get()))
+      case "run_scala" => actions.offer(Action.RunScala(str("code"), cancelGeneration.get()))
+      case "command" => actions.offer(Action.Command(str("line"), cancelGeneration.get()))
       case "set_mode" => actions.offer(Action.SetMode(str("mode")))
       case "set_model" => actions.offer(Action.SetModel(str("model"), str("scope")))
       case "set_effort" => actions.offer(Action.SetEffort(str("effort"), str("scope")))
@@ -312,6 +379,7 @@ private[atc] final class IdeServer(
             api = str("api"),
             url = str("url"),
             apiKey = str("apiKey"),
+            isNew = bool("isNew"),
           )
         )
       case "save_provider" =>
@@ -357,22 +425,45 @@ private[atc] final class IdeServer(
       case "skip_setup" => actions.offer(Action.SkipSetup)
       case "new_session" => actions.offer(Action.NewSession)
       case "reset_repl" => actions.offer(Action.ResetRepl)
-      case "compact" => actions.offer(Action.Compact(str("instructions")))
+      case "compact" => actions.offer(Action.Compact(str("instructions"), cancelGeneration.get()))
       case "save_session" => actions.offer(Action.SaveSession(str("path")))
       case "resume_session" => actions.offer(Action.ResumeSession(str("path")))
       case "list_sessions" => actions.offer(Action.ListSessions)
-      case "revoke_grant" => actions.offer(Action.RevokeGrant(intOpt("index"), bool("all")))
-      case "kill_process" => actions.offer(Action.KillProcess(str("target")))
-      case "stop_monitor" => actions.offer(Action.StopMonitor(str("target")))
+      case "revoke_grant" =>
+        val kind = strOpt("kind")
+        val target = strOpt("target")
+        val access = strOpt("access")
+        val idx = intOpt("index")
+        val all = bool("all")
+        activeSession match
+          case Some(session) => session.revokeGrant(kind, target, access, idx, all, asyncState = true)
+          case None => actions.offer(Action.RevokeGrant(kind, target, access, idx, all))
+      case "kill_process" =>
+        val target = str("target")
+        activeSession match
+          case Some(session) => session.killProcess(target, asyncState = true)
+          case None => actions.offer(Action.KillProcess(target))
+      case "stop_monitor" =>
+        val target = str("target")
+        activeSession match
+          case Some(session) => session.stopMonitor(target, asyncState = true)
+          case None => actions.offer(Action.StopMonitor(target))
+      case "check_path_policy" =>
+        val reqId = str("requestId")
+        val path = str("path")
+        activeSession match
+          case Some(session) => session.checkPathPolicy(reqId, path)
+          case None =>
+            val within =
+              try
+                val p = PlatformPath.parse(path.trim)
+                val resolved = (if p.isAbsolute then p else cwd.resolve(p).nn).normalize.nn
+                PlatformPath.within(PlatformPath.canonical(resolved), PlatformPath.canonical(cwd))
+              catch case NonFatal(_) => false
+            emit(IdeProtocol.pathPolicyResult(reqId, path, classified = false, access = "none", locked = false, within))
       case "init_project" => actions.offer(Action.InitProject)
       case "get_state" => actions.offer(Action.GetState)
-      case "quit" =>
-        closing.set(true)
-        interrupted.set(true)
-        cancelAllPending()
-        closeChatGptLogin()
-        activeSession.foreach(_.interruptActive())
-        actions.offer(Action.Quit)
+      case "quit" => initiateShutdown()
       case other =>
         emit(IdeProtocol.warn(s"Unknown IDE protocol message type '$other'"))
 
@@ -395,22 +486,46 @@ private[atc] final class IdeServer(
       catch case _: URISyntaxException => false
     if valid then Right(url) else Left(s"'$url' is not a valid http or https URL.")
 
+  private def normalizedOrigin(raw: Option[String]): Option[(String, String, Int)] =
+    raw.map(_.trim).filter(_.nonEmpty).flatMap: s =>
+      try
+        val uri = URI(s)
+        val scheme = Option(uri.getScheme).map(_.toLowerCase(Locale.ROOT)).filter(_.nonEmpty)
+        val host = Option(uri.getHost).map(_.toLowerCase(Locale.ROOT)).filter(_.nonEmpty)
+        val port =
+          if uri.getPort >= 0 then uri.getPort
+          else if scheme.contains("https") then 443
+          else if scheme.contains("http") then 80
+          else -1
+        for sc <- scheme; h <- host yield (sc, h, port)
+      catch case _: URISyntaxException => None
+
+  /** True when two optional base URLs point to the same HTTP(S) origin (or both are absent). */
+  private def sameOrigin(a: Option[String], b: Option[String]): Boolean =
+    (a.map(_.trim).filter(_.nonEmpty), b.map(_.trim).filter(_.nonEmpty)) match
+      case (None, None) => true
+      case (Some(_), Some(_)) =>
+        (normalizedOrigin(a), normalizedOrigin(b)) match
+          case (Some(oa), Some(ob)) => oa == ob
+          case _ => false
+      case _ => false
+
   private def allocateKeyVariable(name: String, keys: KeyBindings): String =
     val base = name.toUpperCase(Locale.ROOT).map(c => if c.isLetterOrDigit then c else '_') + "_API_KEY"
     (Iterator(base) ++ Iterator.from(2).map(n => s"${base}_$n"))
       .find(v => keys.get(v).isEmpty && !keys.names.contains(v)).get
 
   private def chatGptEmailOpt: Option[String] =
-    chatGptAuth.load().flatMap(_.email).orElse(chatGptAuth.load().map(_ => "signed in"))
+    chatGptAuth.load().map(saved => saved.email.getOrElse("signed in"))
 
-  private def buildPresetsJson(keys: KeyBindings, configured: Set[String]): ujson.Arr =
-    val email = chatGptEmailOpt
+  private def buildPresetsJson(keys: KeyBindings, configured: Set[String], email: Option[String]): ujson.Arr =
     ujson.Arr.from(ProviderPreset.all.map(IdeProtocol.providerPresetJson(_, keys, configured, email)))
 
   private def buildProvidersJson(
     configuration: Configuration,
     lists: ModelListStore,
     inUseProviders: Set[String],
+    email: Option[String],
   ): ujson.Arr =
     val settings = configuration.settings
     val names = settings.providers.keys.toList.sorted
@@ -418,7 +533,6 @@ private[atc] final class IdeServer(
       val p = settings.providers(name)
       if p.models.isEmpty then None else ModelCatalog.endpoint(name, p, configuration.keys)
     val storedByProvider = if endpoints.isEmpty then Map.empty[String, List[ModelSpec]] else lists.load(endpoints)
-    val email = chatGptEmailOpt
     ujson.Arr.from(names.map: name =>
       val p = settings.providers(name)
       val offered =
@@ -426,6 +540,11 @@ private[atc] final class IdeServer(
         else if p.models.isEmpty then "all listed"
         else ProviderEdits.offered(p, storedByProvider.getOrElse(name, Nil))
       IdeProtocol.providerSummaryJson(name, p, configuration.keys, inUseProviders.contains(name), offered, email))
+
+  private def parentProjectConfigDisplay: Option[String] =
+    Config.projectRoot(cwd)
+      .filterNot(root => Config.samePath(root, cwd) || Config.samePath(root.resolve(".atc").nn, globalDir))
+      .map(root => PlatformPath.display(Config.projectPath(root)))
 
   private def cwdReadableFor(configuration: Configuration): Boolean =
     Policy(configuration.fileRules(cwd), Nil, Nil, _ => Decision.Deny)
@@ -448,8 +567,9 @@ private[atc] final class IdeServer(
     val lists = ModelListStore.in(globalDir)
     val globalExists = Files.isRegularFile(globalPath)
     val configuredNames = if globalExists then configuration.settings.providers.keySet else Set.empty[String]
-    val presets = buildPresetsJson(configuration.keys, configuredNames)
-    val providers = if globalExists then buildProvidersJson(configuration, lists, Set.empty) else ujson.Arr()
+    val email = chatGptEmailOpt
+    val presets = buildPresetsJson(configuration.keys, configuredNames, email)
+    val providers = if globalExists then buildProvidersJson(configuration, lists, Set.empty, email) else ujson.Arr()
     emit(
       IdeProtocol.setupRequired(
         version = Main.Version,
@@ -462,6 +582,7 @@ private[atc] final class IdeServer(
         presets = presets,
         providers = providers,
         message = message,
+        parentProjectConfig = parentProjectConfigDisplay,
       )
     )
 
@@ -477,58 +598,63 @@ private[atc] final class IdeServer(
     emitSetupState(currentConfig, reason, message)
 
     while !closing.get() do
-      actions.take() match
-        case Action.Quit => return None
-        case Action.GetState => emitSetupState(currentConfig, reason, message)
-        case Action.SkipSetup =>
-          return Some(currentConfig)
-        case Action.WriteStarterConfig =>
-          try
+      val action = actions.take()
+      if closing.get() || action == Action.Quit then return None
+      try
+        action match
+          case Action.Quit => return None
+          case Action.GetState => emitSetupState(currentConfig, reason, message)
+          case Action.SkipSetup =>
+            return Some(currentConfig)
+          case Action.WriteStarterConfig =>
             val created = Config.ensureGlobal(globalPath)
             if created.nonEmpty then
               emit(IdeProtocol.success(s"Wrote ${created.map(PlatformPath.display).mkString(" and ")}."))
             else emit(IdeProtocol.info(s"${PlatformPath.display(globalPath)} already exists."))
             currentConfig = loadConfiguration()
             emitSetupState(currentConfig, reason, None)
-          catch
-            case NonFatal(e) => emit(IdeProtocol.error(Debug.message(e)))
-        case Action.InitProject =>
-          val target = Config.projectPath(cwd)
-          if Files.exists(target, LinkOption.NOFOLLOW_LINKS) || Config.samePath(target, globalPath) then
-            emit(IdeProtocol.info(s"${PlatformPath.display(target)} already exists."))
-          else
-            try
+          case Action.InitProject =>
+            val target = Config.projectPath(cwd)
+            if Files.exists(target, LinkOption.NOFOLLOW_LINKS) || Config.samePath(target, globalPath) then
+              emit(IdeProtocol.info(s"${PlatformPath.display(target)} already exists."))
+            else
               val created = ProjectTrust.initProject(cwd, globalDir).map(p => PlatformPath.portable(cwd.relativize(p)))
               emit(IdeProtocol.success(s"Wrote ${created.mkString(" and ")}."))
               currentConfig = loadConfiguration()
               emitSetupState(currentConfig, reason, None)
-            catch
-              case NonFatal(e) => emit(IdeProtocol.error(s"Could not initialize project config: ${Debug.message(e)}"))
-        case probe: Action.ProbeProvider =>
-          handleProbeProvider(probe, currentConfig, Some(lists), Nil)
-        case save: Action.SaveProvider =>
-          handleSaveProvider(save, currentConfig, lists) match
-            case Right((providerName, modelRefOpt, createdGlobal)) =>
-              emit(IdeProtocol.providerSaved(providerName, modelRefOpt, createdGlobal))
-              return Some(loadConfiguration())
-            case Left(err) =>
-              emit(IdeProtocol.error(err))
-        case Action.ToggleProvider(name, enabled) =>
-          val edits = ProviderEdits.setEnabled(name, enabled)
-          applyProviderEdits(currentConfig, edits, None) match
-            case Right(_) =>
-              currentConfig = loadConfiguration()
-              emit(IdeProtocol.success(s"$name turned ${if enabled then "on" else "off"}"))
-              emitSetupState(currentConfig, reason, None)
-            case Left(err) => emit(IdeProtocol.error(err))
-        case Action.ChatGptLoginStart(again) =>
-          startChatGptLogin(again, () => emitSetupState(currentConfig, reason, None))
-        case Action.ChatGptLoginPaste(url) =>
-          pasteChatGptLogin(url, () => emitSetupState(currentConfig, reason, None))
-        case Action.ChatGptLoginCancel =>
-          closeChatGptLogin()
-        case _ =>
-          emit(IdeProtocol.info("Finish setting up a model provider first to start a session."))
+          case probe: Action.ProbeProvider =>
+            handleProbeProvider(probe, currentConfig, Some(lists), Nil)
+          case save: Action.SaveProvider =>
+            handleSaveProvider(save, currentConfig, lists) match
+              case Right((providerName, modelRefOpt, createdGlobal)) =>
+                emit(IdeProtocol.providerSaved(providerName, modelRefOpt, createdGlobal))
+                return Some(loadConfiguration())
+              case Left(err) =>
+                emit(IdeProtocol.error(err))
+          case Action.ToggleProvider(name, enabled) =>
+            val edits = ProviderEdits.setEnabled(name, enabled)
+            applyProviderEdits(currentConfig, edits, None) match
+              case Right(_) =>
+                currentConfig = loadConfiguration()
+                emit(IdeProtocol.success(s"$name turned ${if enabled then "on" else "off"}"))
+                emitSetupState(currentConfig, reason, None)
+              case Left(err) => emit(IdeProtocol.error(err))
+          case Action.ChatGptLoginStart(again) =>
+            startChatGptLogin(again)
+          case Action.ChatGptLoginPaste(url) =>
+            pasteChatGptLogin(url)
+          case Action.ChatGptLoginCancel =>
+            closeChatGptLogin()
+          case Action.ChatGptLoginCompleted(ok, email, err) =>
+            emit(IdeProtocol.chatGptLoginResult(ok = ok, email = email, error = err))
+            if ok then emitSetupState(currentConfig, reason, None)
+          case _ =>
+            emit(IdeProtocol.info("Finish setting up a model provider first to start a session."))
+      catch
+        case e: App.Exit => throw e
+        case NonFatal(e) =>
+          emit(IdeProtocol.error(Debug.message(e)))
+          Debug.trace(e)
     None
 
   private def handleProbeProvider(
@@ -537,81 +663,100 @@ private[atc] final class IdeServer(
     lists: Option[ModelListStore],
     inUseSpecs: List[ModelSpec],
   ): Unit =
-    val worker = Threads.daemon("atc-ide-probe") { () =>
-      try
-        val existingOpt =
-          Option(probe.name.trim).filter(_.nonEmpty).flatMap(configuration.settings.providers.get)
-        val presetOpt =
-          Option(probe.preset.trim).filter(_.nonEmpty).flatMap(n => ProviderPreset.all.find(_.name == n))
-            .orElse(Option(probe.name.trim).filter(_.nonEmpty).flatMap(n => ProviderPreset.all.find(_.name == n)))
+    if closing.get() then return
+    val _ = probeExecutor.submit(new Runnable:
+      override def run(): Unit =
+        try
+          val trimmedName = probe.name.trim
+          val trimmedPreset = probe.preset.trim
+          val trimmedUrl = Option(probe.url.trim).filter(_.nonEmpty)
+          val validatedUrl =
+            trimmedUrl.map(u => validateHttpUrl(u).fold(msg => throw IllegalArgumentException(msg), identity))
+          val typedKey = Option(probe.apiKey.trim).filter(_.nonEmpty)
 
-        val (providerName, baseProvider) = existingOpt match
-          case Some(p) =>
-            val updatedUrl = Option(probe.url.trim).filter(_.nonEmpty).orElse(p.url)
-            val updated = p.copy(url = updatedUrl.map(_.stripSuffix("/")))
-            probe.name.trim -> updated
-          case None =>
-            presetOpt match
-              case Some(preset) =>
-                val updatedUrl = Option(probe.url.trim).filter(_.nonEmpty).orElse(preset.url)
-                preset.name -> preset.config.copy(url = updatedUrl.map(_.stripSuffix("/")))
-              case None =>
-                val name = Option(probe.name.trim).filter(_.nonEmpty).getOrElse("custom")
-                val api = Option(probe.api.trim).filter(_.nonEmpty).getOrElse("openai")
-                val url = validateHttpUrl(probe.url).fold(msg => throw IllegalArgumentException(msg), identity)
-                val keyVar = Option.when(probe.apiKey.trim.nonEmpty)(allocateKeyVariable(name, configuration.keys))
-                name -> ProviderConfig(api = Some(api), url = Some(url), key = keyVar.map(v => s"$${$v}"))
-
-        val typedKey = Option(probe.apiKey.trim).filter(_.nonEmpty)
-        val keyVar = baseProvider.key.flatMap(KeyBindings.envRefName).orElse(baseProvider.keyEnv)
-        val effectiveProvider =
-          if typedKey.isDefined && keyVar.isEmpty then
-            val v = allocateKeyVariable(providerName, configuration.keys)
-            baseProvider.copy(key = Some(s"$${$v}"))
-          else baseProvider
-        val effectiveKeyVar = effectiveProvider.key.flatMap(KeyBindings.envRefName).orElse(effectiveProvider.keyEnv)
-        val effectiveKeys = (effectiveKeyVar, typedKey) match
-          case (Some(v), Some(k)) =>
-            KeyBindings((Path.of("(typed)"), Map(v -> k)) :: configuration.keys.files)
-          case _ => configuration.keys
-
-        val endpointOpt = ModelCatalog.endpoint(providerName, effectiveProvider, effectiveKeys)
-        val listed: List[ModelSpec] = endpointOpt match
-          case None =>
-            if existingOpt.exists(_.models.nonEmpty) then Nil
+          // Never inherit an existing provider's stored credentials when creating a new custom server.
+          val existingOpt =
+            if probe.isNew && trimmedPreset.isEmpty then None
+            else Option(trimmedName).filter(_.nonEmpty).flatMap(configuration.settings.providers.get)
+          val presetOpt =
+            if probe.isNew && trimmedPreset.isEmpty then None
             else
-              val varHint = effectiveKeyVar.fold("API key")(v => s"API key ($v)")
-              throw IllegalArgumentException(s"Enter an $varHint to fetch models for $providerName.")
-          case Some(spec) =>
-            val fetched = ChatModel.listModels(spec)
-            if existingOpt.isDefined then lists.foreach(_.save(spec, fetched))
-            else if fetched.nonEmpty then probedModels.put(providerName, spec -> fetched)
-            fetched
+              Option(trimmedPreset).filter(_.nonEmpty).flatMap(n => ProviderPreset.all.find(_.name == n))
+                .orElse(Option(trimmedName).filter(_.nonEmpty).flatMap(n => ProviderPreset.all.find(_.name == n)))
 
-        val choices = ProviderEdits.choices(effectiveProvider, listed)
-        val usedForProvider = inUseSpecs.filter(_.provider == providerName)
-        def isUsed(c: ProviderEdits.Choice): Boolean = usedForProvider.exists: m =>
-          c match
-            case ProviderEdits.Choice.Configured(alias, _) => m.alias == alias
-            case ProviderEdits.Choice.Listed(spec) => spec.modelId == m.modelId
+          // Bind stored credential reuse strictly to the previously configured/preset origin.
+          val (providerName, baseProvider, allowStoredKeys) = existingOpt match
+            case Some(p) =>
+              val updatedUrl = validatedUrl.orElse(p.url)
+              val originMatches = sameOrigin(p.url, updatedUrl)
+              val sanitized =
+                if originMatches then p.copy(url = updatedUrl)
+                else p.copy(url = updatedUrl, key = None, keyEnv = None)
+              (trimmedName, sanitized, originMatches)
+            case None =>
+              presetOpt match
+                case Some(preset) =>
+                  val updatedUrl = validatedUrl.orElse(preset.url)
+                  val originMatches = sameOrigin(preset.url, updatedUrl)
+                  val sanitized =
+                    if originMatches then preset.config.copy(url = updatedUrl)
+                    else preset.config.copy(url = updatedUrl, key = None, keyEnv = None)
+                  (preset.name, sanitized, originMatches)
+                case None =>
+                  val name = if trimmedName.nonEmpty then trimmedName else "custom"
+                  val api = Option(probe.api.trim).filter(_.nonEmpty).getOrElse("openai")
+                  val url =
+                    validatedUrl.getOrElse(throw IllegalArgumentException("Base URL is required for custom providers."))
+                  val keyVar = Option.when(typedKey.isDefined)(allocateKeyVariable(name, configuration.keys))
+                  (name, ProviderConfig(api = Some(api), url = Some(url), key = keyVar.map(v => s"$${$v}")), false)
 
-        val jsonChoices = ujson.Arr.from(choices.map(c => IdeProtocol.providerChoiceJson(c, isUsed(c))))
-        emit(IdeProtocol.providerModelsResult(probe.requestId, providerName, ok = true, choices = jsonChoices))
-      catch
-        case NonFatal(e) =>
-          val msg = Debug.causes(e).flatMap(t => Option(t.getMessage)).filter(_.nonEmpty).distinct.mkString(": ")
-          val detail = if msg.nonEmpty then msg else Debug.message(e)
-          val label = Option(probe.name.trim).filter(_.nonEmpty).orElse(Option(probe.preset.trim).filter(_.nonEmpty))
-            .getOrElse("provider")
-          emit(IdeProtocol.providerModelsResult(
-            probe.requestId,
-            label,
-            ok = false,
-            choices = ujson.Arr(),
-            error = Some(detail)
-          ))
-    }
-    worker.start()
+          val keyVar = baseProvider.key.flatMap(KeyBindings.envRefName).orElse(baseProvider.keyEnv)
+          val effectiveProvider =
+            if typedKey.isDefined && keyVar.isEmpty then
+              val v = allocateKeyVariable(providerName, configuration.keys)
+              baseProvider.copy(key = Some(s"$${$v}"))
+            else baseProvider
+          val effectiveKeyVar = effectiveProvider.key.flatMap(KeyBindings.envRefName).orElse(effectiveProvider.keyEnv)
+          val baseKeys = if allowStoredKeys then configuration.keys else KeyBindings.empty
+          val effectiveKeys = (effectiveKeyVar, typedKey) match
+            case (Some(v), Some(k)) => KeyBindings((Path.of("(typed)"), Map(v -> k)) :: baseKeys.files)
+            case _ => baseKeys
+
+          val endpointOpt = ModelCatalog.endpoint(providerName, effectiveProvider, effectiveKeys)
+          val listed: List[ModelSpec] = endpointOpt match
+            case None =>
+              if existingOpt.exists(_.models.nonEmpty) && allowStoredKeys then Nil
+              else
+                val varHint = effectiveKeyVar.fold("API key")(v => s"API key ($v)")
+                throw IllegalArgumentException(s"Enter an $varHint to fetch models for $providerName.")
+            case Some(spec) =>
+              val fetched = ChatModel.listModels(spec)
+              if existingOpt.isDefined && allowStoredKeys then lists.foreach(_.save(spec, fetched))
+              else if fetched.nonEmpty then probedModels.put(providerName, spec -> fetched)
+              fetched
+
+          val choices = ProviderEdits.choices(effectiveProvider, listed)
+          val usedForProvider = inUseSpecs.filter(_.provider == providerName)
+          def isUsed(c: ProviderEdits.Choice): Boolean = usedForProvider.exists: m =>
+            c match
+              case ProviderEdits.Choice.Configured(alias, _) => m.alias == alias
+              case ProviderEdits.Choice.Listed(spec) => spec.modelId == m.modelId
+
+          val jsonChoices = ujson.Arr.from(choices.map(c => IdeProtocol.providerChoiceJson(c, isUsed(c))))
+          emit(IdeProtocol.providerModelsResult(probe.requestId, providerName, ok = true, choices = jsonChoices))
+        catch
+          case NonFatal(e) =>
+            val msg = Debug.causes(e).flatMap(t => Option(t.getMessage)).filter(_.nonEmpty).distinct.mkString(": ")
+            val detail = if msg.nonEmpty then msg else Debug.message(e)
+            val label = Option(probe.name.trim).filter(_.nonEmpty).orElse(Option(probe.preset.trim).filter(_.nonEmpty))
+              .getOrElse("provider")
+            emit(IdeProtocol.providerModelsResult(
+              probe.requestId,
+              label,
+              ok = false,
+              choices = ujson.Arr(),
+              error = Some(detail)
+            )))
 
   private def applyProviderEdits(
     configuration: Configuration,
@@ -655,7 +800,10 @@ private[atc] final class IdeServer(
           val existingVar = existing.key.flatMap(KeyBindings.envRefName).orElse(existing.keyEnv)
           val keyVar =
             existingVar.orElse(Option.when(typedKey.isDefined)(allocateKeyVariable(rawName, configuration.keys)))
-          val updatedKey = existing.key.orElse(if existing.keyEnv.isDefined then None else keyVar.map(v => s"$${$v}"))
+          // When rotating a provider that previously stored a literal `key`, migrate it to `${VAR}`.
+          val updatedKey =
+            if typedKey.isDefined && existingVar.isEmpty then keyVar.map(v => s"$${$v}")
+            else existing.key.orElse(if existing.keyEnv.isDefined then None else keyVar.map(v => s"$${$v}"))
           val updated = existing.copy(url = urlOpt, key = updatedKey)
           (rawName, updated, keyVar, false)
       case None =>
@@ -686,14 +834,22 @@ private[atc] final class IdeServer(
               (name, cfg, keyVar, true)
 
     validatedResult.flatMap: (providerName, providerCfg, keyVarOpt, isNew) =>
-      val keysBefore =
-        if typedKey.isDefined && Files.exists(globalKeysPath) then Some(Files.readAllBytes(globalKeysPath).nn) else None
+      val previousKeyVal: Option[(String, Option[String])] =
+        for
+          keyVar <- keyVarOpt
+          if typedKey.isDefined
+        yield
+          val prev =
+            if Files.isRegularFile(globalKeysPath) then
+              Try(KeyBindings.load(List(globalKeysPath)).files.headOption.flatMap(_._2.get(keyVar))).toOption.flatten
+            else None
+          keyVar -> prev
       def rollbackKeys(): Unit =
-        if typedKey.isDefined then
+        previousKeyVal.foreach: (keyVar, prevVal) =>
           try
-            keysBefore match
-              case Some(bytes) => OwnerOnlyFiles.replace(globalKeysPath.toRealPath().nn, bytes, keepPermissions = false)
-              case None => Files.deleteIfExists(globalKeysPath)
+            prevVal match
+              case Some(old) => KeyBindings.bind(globalKeysPath, keyVar, old)
+              case None => KeyBindings.unbind(globalKeysPath, keyVar)
           catch case NonFatal(e) => Debug.trace(e)
 
       try
@@ -742,7 +898,8 @@ private[atc] final class IdeServer(
             Left(err)
           case Right(createdGlobal) =>
             val selectedRef = Option(save.selectModel.trim).filter(_.nonEmpty).map: raw =>
-              if raw.contains("/") then raw else s"$providerName/$raw"
+              if raw.toLowerCase(Locale.ROOT).startsWith(providerName.toLowerCase(Locale.ROOT) + "/") then raw
+              else s"$providerName/$raw"
             selectedRef.foreach(Models.rememberLast(globalDir, _))
 
             val selectedEffort = Option(save.selectEffort.trim.toLowerCase(Locale.ROOT)).filter(_.nonEmpty)
@@ -770,12 +927,11 @@ private[atc] final class IdeServer(
       catch case NonFatal(_) => ()
     activeChatGptLogin = None
 
-  private def startChatGptLogin(again: Boolean, onSuccess: () => Unit): Unit =
+  private def startChatGptLogin(again: Boolean): Unit =
     if !again then
       chatGptAuth.load() match
         case Some(saved) =>
-          emit(IdeProtocol.chatGptLoginResult(ok = true, email = saved.email))
-          onSuccess()
+          actions.offer(Action.ChatGptLoginCompleted(ok = true, email = saved.email, error = None))
           return
         case None => ()
     closeChatGptLogin()
@@ -784,25 +940,24 @@ private[atc] final class IdeServer(
       chatGptLock.synchronized { activeChatGptLogin = Some(login) }
       emit(IdeProtocol.chatGptLoginStarted(login.url))
       login.completion.whenComplete { (signIn, err) =>
-        val stillActive = chatGptLock.synchronized:
+        val claimed = chatGptLock.synchronized:
           val same = activeChatGptLogin.exists(_ eq login)
           if same then activeChatGptLogin = None
           same
         try login.close()
         catch case NonFatal(_) => ()
-        if stillActive && !closing.get() then
+        if claimed && !closing.get() then
           if err != null then
             val cause = Option(err.getCause).getOrElse(err)
-            emit(IdeProtocol.chatGptLoginResult(ok = false, error = Some(Debug.message(cause))))
+            actions.offer(Action.ChatGptLoginCompleted(ok = false, email = None, error = Some(Debug.message(cause))))
           else if signIn != null then
-            emit(IdeProtocol.chatGptLoginResult(ok = true, email = signIn.email))
-            onSuccess()
+            actions.offer(Action.ChatGptLoginCompleted(ok = true, email = signIn.email, error = None))
       }
     catch
       case NonFatal(e) =>
         emit(IdeProtocol.chatGptLoginResult(ok = false, error = Some(Debug.message(e))))
 
-  private def pasteChatGptLogin(url: String, onSuccess: () => Unit): Unit =
+  private def pasteChatGptLogin(url: String): Unit =
     val loginOpt = chatGptLock.synchronized(activeChatGptLogin)
     loginOpt match
       case None =>
@@ -810,9 +965,14 @@ private[atc] final class IdeServer(
       case Some(login) =>
         login.paste(url) match
           case Right(signIn) =>
-            closeChatGptLogin()
-            emit(IdeProtocol.chatGptLoginResult(ok = true, email = signIn.email))
-            onSuccess()
+            val claimed = chatGptLock.synchronized:
+              val same = activeChatGptLogin.exists(_ eq login)
+              if same then activeChatGptLogin = None
+              same
+            try login.close()
+            catch case NonFatal(_) => ()
+            if claimed then
+              actions.offer(Action.ChatGptLoginCompleted(ok = true, email = signIn.email, error = None))
           case Left(why) =>
             emit(IdeProtocol.chatGptLoginResult(ok = false, error = Some(why)))
 
@@ -838,7 +998,9 @@ private[atc] final class IdeServer(
 
     val initial = loadConfig()
     val configuration =
-      ProjectTrust.pending(cwd, globalDir).filterNot(_ => args.approveAll) match
+      ProjectTrust.pending(cwd, globalDir)
+        .filterNot(_ => args.approveAll)
+        .filterNot(p => trustDeclinedRoots.contains(PlatformPath.canonical(p.root))) match
         case None => initial
         case Some(pending) =>
           val (what, file) =
@@ -862,7 +1024,7 @@ private[atc] final class IdeServer(
               "Key values and classified-model provider settings are not shown and may also have changed."
             ),
           ).flatten
-          val answer = requestBlocking(id =>
+          val answer = requestBlocking("trust_response")(id =>
             IdeProtocol.trustRequest(id, what, PlatformPath.display(file), pending.changed, rows, notes)
           )
           answer.flatMap(_.value.get("choice").flatMap(_.strOpt)).map(_.trim.toLowerCase(Locale.ROOT)) match
@@ -872,6 +1034,7 @@ private[atc] final class IdeServer(
             case Some("quit") =>
               throw App.Exit(0)
             case _ =>
+              trustDeclinedRoots += PlatformPath.canonical(pending.root)
               emit(IdeProtocol.info("Running without untrusted project grants; the agent asks for commands and hosts."))
               initial
 
@@ -893,12 +1056,22 @@ private[atc] final class IdeServer(
       emit(IdeProtocol.warn(s"$message. Classified data is not sent to any model until /classifiedmodel chooses one."))
     )
 
+    @volatile private var activeGeneration: Long = 0L
+    @volatile private var cachedClassifiedCatalog: ModelCatalog =
+      models.configuration.granting.catalog(ChatModel.listModels, models.lists)
+    @volatile private var cachedSkills: List[Skill] = Nil
+    private val stateExecutor: ExecutorService =
+      Executors.newSingleThreadExecutor(Threads.daemon("atc-ide-state")(_))
+    private val stateEmitPending = AtomicBoolean(false)
+
+    private def isTurnCancelled: Boolean = isCancelled(activeGeneration)
+
     val sandbox: SandboxRepl = SandboxRepl(
       config,
       policy,
       host,
       onStatus = text => emit(IdeProtocol.status(text)),
-      interrupted = () => interrupted.get(),
+      interrupted = () => isTurnCancelled,
       onError = msg => emit(IdeProtocol.error(msg)),
     )
 
@@ -929,7 +1102,9 @@ private[atc] final class IdeServer(
         req => ProjectRules.plan(cwd, req).map(plan => ProjectRules.displayTarget(cwd, plan.config)),
         (req, target) =>
           popupBlock:
-            requestBlocking(id => IdeProtocol.permissionRequest(id, req, target))
+            requestBlocking("permission_response", Some(activeGeneration))(id =>
+              IdeProtocol.permissionRequest(id, req, target)
+            )
               .map(IdeProtocol.parsePermissionDecision(_, allowAlwaysPermitted = target.isDefined))
               .getOrElse(Decision.Deny)
         ,
@@ -942,10 +1117,12 @@ private[atc] final class IdeServer(
       App.skillConfirmer(
         args,
         preview =>
-          popupBlock:
-            requestBlocking(id => IdeProtocol.skillRequest(id, preview))
+          val decision = popupBlock:
+            requestBlocking("skill_response", Some(activeGeneration))(id => IdeProtocol.skillRequest(id, preview))
               .map(IdeProtocol.parseSkillDecision)
-              .getOrElse(Decision.Deny),
+              .getOrElse(Decision.Deny)
+          if decision == Decision.AllowOnce then cachedSkills = loadSkills()
+          decision,
       )
 
     private val agentUi: IdeAgentUi = IdeAgentUi(emit, nextToolId)
@@ -963,21 +1140,21 @@ private[atc] final class IdeServer(
       override def whileCommandRuns[T](body: => T): T = withClockPaused(body)
       override def processStarted(id: Int, commandLine: String): Unit =
         emit(IdeProtocol.processEvent(s"$$ $commandLine  [p$id started]"))
-        emitState()
+        scheduleStateEmit()
       override def processInput(id: Int, text: String): Unit =
         emit(IdeProtocol.processEvent(s"p$id > ${text.stripSuffix("\n")}"))
       override def processExited(id: Int, exitCode: Int): Unit =
         emit(IdeProtocol.processEvent(s"[p$id exited $exitCode]"))
-        emitState()
+        scheduleStateEmit()
       override def monitorMessage(id: Int, name: String, text: String): Unit =
         agent.monitorMessage(id, name, text)
-        emitState()
-        if !monitorsHeld && !busy then actions.offer(Action.WakeMonitor)
+        scheduleStateEmit()
+        if !closing.get() && !monitorsHeld && !busy then actions.offer(Action.WakeMonitor)
       override def monitorEvent(id: Int, text: String): Unit =
         emit(IdeProtocol.processEvent(s"[m$id $text]"))
-        emitState()
+        scheduleStateEmit()
       override def backgroundChanged(processes: Int, monitors: Int): Unit =
-        emitState()
+        scheduleStateEmit()
 
     private val llm: HostLlm = new HostLlm:
       def chat(message: String): String =
@@ -998,7 +1175,9 @@ private[atc] final class IdeServer(
     private val hostUi: HostUi = new HostUi:
       def askUser(question: String, options: List[String], multiple: Boolean): Option[String] =
         popupBlock:
-          requestBlocking(id => IdeProtocol.askRequest(id, question, options, multiple))
+          requestBlocking("ask_response", Some(activeGeneration))(id =>
+            IdeProtocol.askRequest(id, question, options, multiple)
+          )
             .flatMap(_.value.get("answer").flatMap(_.strOpt))
             .filter(_.trim.nonEmpty)
       def showTodos(items: List[Todo]): Unit =
@@ -1054,8 +1233,7 @@ private[atc] final class IdeServer(
       val dir = Option(cwd.getFileName).fold(PlatformPath.display(cwd))(_.toString)
       customTitle.getOrElse(s"atc · $dir")
 
-    private def classifiedCatalog: ModelCatalog =
-      models.configuration.granting.catalog(ChatModel.listModels, models.lists)
+    private def classifiedCatalog: ModelCatalog = cachedClassifiedCatalog
 
     private def cwdReadable: Boolean =
       policy.effective(ScopeId.Base, PlatformPath.canonical(cwd)).canRead
@@ -1077,16 +1255,32 @@ private[atc] final class IdeServer(
         emit(IdeProtocol.info(s"$cmd was not run: commands run between turns. Cancel the turn first."))
       else
         agent.submit(line)
-        emitState()
+        scheduleStateEmit()
+
+    private def scheduleStateEmit(): Unit =
+      if !closing.get() && stateEmitPending.compareAndSet(false, true) then
+        try
+          val _ = stateExecutor.submit(new Runnable:
+            override def run(): Unit =
+              stateEmitPending.set(false)
+              if !closing.get() then
+                try emitState()
+                catch case NonFatal(e) => Debug.trace(e))
+        catch
+          case NonFatal(_) => stateEmitPending.set(false)
 
     def start(): Unit =
-      agentUi.onToolCompleted = () => emitState()
+      cachedSkills = loadSkills()
+      agentUi.onToolCompleted = () => scheduleStateEmit()
       agentUi.onConfirmMoreToolCalls = (used, budget) =>
         popupBlock:
-          requestBlocking(id => IdeProtocol.continueRequest(id, used, budget))
+          requestBlocking("continue_response", Some(activeGeneration))(id =>
+            IdeProtocol.continueRequest(id, used, budget)
+          )
             .flatMap(_.value.get("allow").flatMap(_.boolOpt))
             .getOrElse(false)
-      models.catalog.refresh()
+      models.catalog.refreshAsync(() => scheduleStateEmit())
+      cachedClassifiedCatalog.refreshAsync(() => scheduleStateEmit())
       sandbox.warm()
       emit(IdeProtocol.ready(Main.Version, PlatformPath.display(cwd), buildState()))
       if !cwdReadable then
@@ -1099,64 +1293,86 @@ private[atc] final class IdeServer(
 
     def loop(): Unit =
       var running = true
-      while running do
-        if hasPendingInput then afterTurn(runTurn("", "monitor"))
+      while running && !closing.get() do
+        if hasPendingInput then
+          val source = if agent.queuedInputCount > 0 then "steer" else "monitor"
+          afterTurn(runTurn("", source, cancelGeneration.get()))
         else
-          actions.take() match
-            case Action.Quit => running = false
-            case Action.Prompt(text) =>
-              val trimmed = text.trim
-              if trimmed.nonEmpty then
-                if SlashCommand.isCommandLine(trimmed) then running = runSlashCommand(trimmed)
-                else
-                  monitorsHeld = false
-                  afterTurn(runTurn(text, "user"))
-            case Action.RunScala(code) => runUserScala(code)
-            case Action.Command(line) => running = runSlashCommand(line.trim)
-            case Action.SetMode(mode) => switchMode(mode)
-            case Action.SetModel(ref, scope) => switchModel(ref, scope)
-            case Action.SetEffort(effort, scope) => switchEffort(effort, scope)
-            case Action.SetClassifiedModel(ref) => switchClassified(ref)
-            case probe: Action.ProbeProvider =>
-              handleProbeProvider(probe, models.configuration, Some(models.lists), inUseModels.map(_._1))
-            case save: Action.SaveProvider => saveProviderInSession(save)
-            case Action.ToggleProvider(name, enabled) => toggleProviderInSession(name, enabled)
-            case Action.ShortlistProviderModels(name, mode, selectedIds) =>
-              shortlistProviderModelsInSession(name, mode, selectedIds)
-            case cfg: Action.ConfigureModel => configureModelInSession(cfg)
-            case Action.ChatGptLoginStart(again) =>
-              startChatGptLogin(again, () => { reloadModels(); emitState() })
-            case Action.ChatGptLoginPaste(url) =>
-              pasteChatGptLogin(url, () => { reloadModels(); emitState() })
-            case Action.ChatGptLoginCancel => closeChatGptLogin()
-            case Action.WriteStarterConfig =>
-              try
-                val created = Config.ensureGlobal(globalPath)
-                if created.nonEmpty then
-                  reloadModels()
-                  emit(IdeProtocol.success(s"Wrote ${created.map(PlatformPath.display).mkString(" and ")}."))
+          val action = actions.take()
+          if closing.get() || action == Action.Quit then running = false
+          else
+            try
+              action match
+                case Action.Quit => running = false
+                case Action.Prompt(text, gen) =>
+                  if !isCancelled(gen) then
+                    val trimmed = text.trim
+                    if trimmed.nonEmpty then
+                      if SlashCommand.isCommandLine(trimmed) then running = runSlashCommand(trimmed, gen)
+                      else
+                        monitorsHeld = false
+                        afterTurn(runTurn(text, "user", gen))
+                case Action.RunScala(code, gen) =>
+                  if !isCancelled(gen) then runUserScala(code, gen)
+                case Action.Command(line, gen) =>
+                  if !isCancelled(gen) then running = runSlashCommand(line.trim, gen)
+                case Action.SetMode(mode) => switchMode(mode)
+                case Action.SetModel(ref, scope) => switchModel(ref, scope)
+                case Action.SetEffort(effort, scope) => switchEffort(effort, scope)
+                case Action.SetClassifiedModel(ref) => switchClassified(ref)
+                case probe: Action.ProbeProvider =>
+                  handleProbeProvider(probe, models.configuration, Some(models.lists), inUseModels.map(_._1))
+                case save: Action.SaveProvider => saveProviderInSession(save)
+                case Action.ToggleProvider(name, enabled) => toggleProviderInSession(name, enabled)
+                case Action.ShortlistProviderModels(name, mode, selectedIds) =>
+                  shortlistProviderModelsInSession(name, mode, selectedIds)
+                case cfg: Action.ConfigureModel => configureModelInSession(cfg)
+                case Action.ChatGptLoginStart(again) => startChatGptLogin(again)
+                case Action.ChatGptLoginPaste(url) => pasteChatGptLogin(url)
+                case Action.ChatGptLoginCancel => closeChatGptLogin()
+                case Action.ChatGptLoginCompleted(ok, email, err) =>
+                  emit(IdeProtocol.chatGptLoginResult(ok = ok, email = email, error = err))
+                  if ok then
+                    reloadModels()
+                    emitState()
+                case Action.WriteStarterConfig =>
+                  val created = Config.ensureGlobal(globalPath)
+                  if created.nonEmpty then
+                    reloadModels()
+                    emit(IdeProtocol.success(s"Wrote ${created.map(PlatformPath.display).mkString(" and ")}."))
+                    emitState()
+                  else emit(IdeProtocol.info(s"${PlatformPath.display(globalPath)} already exists."))
+                case Action.SkipSetup => ()
+                case Action.NewSession => newSession()
+                case Action.ResetRepl => resetRepl()
+                case Action.Compact(instructions, gen) =>
+                  if !isCancelled(gen) then compact(instructions, gen)
+                case Action.SaveSession(path) => saveSession(path)
+                case Action.ResumeSession(path) => resumeSession(path)
+                case Action.ListSessions => listSessions()
+                case Action.RevokeGrant(kind, target, access, index, all) =>
+                  revokeGrant(kind, target, access, index, all)
+                case Action.KillProcess(target) => killProcess(target)
+                case Action.StopMonitor(target) => stopMonitor(target)
+                case Action.InitProject => initProject()
+                case Action.GetState =>
+                  cachedSkills = loadSkills()
                   emitState()
-                else emit(IdeProtocol.info(s"${PlatformPath.display(globalPath)} already exists."))
-              catch case NonFatal(e) => emit(IdeProtocol.error(Debug.message(e)))
-            case Action.SkipSetup => ()
-            case Action.NewSession => newSession()
-            case Action.ResetRepl => resetRepl()
-            case Action.Compact(instructions) => compact(instructions)
-            case Action.SaveSession(path) => saveSession(path)
-            case Action.ResumeSession(path) => resumeSession(path)
-            case Action.ListSessions => listSessions()
-            case Action.RevokeGrant(index, all) => revokeGrant(index, all)
-            case Action.KillProcess(target) => killProcess(target)
-            case Action.StopMonitor(target) => stopMonitor(target)
-            case Action.InitProject => initProject()
-            case Action.GetState => emitState()
-            case Action.WakeMonitor =>
-              if hasPendingInput then afterTurn(runTurn("", "monitor"))
+                case Action.WakeMonitor =>
+                  if !closing.get() && hasPendingInput then
+                    val source = if agent.queuedInputCount > 0 then "steer" else "monitor"
+                    afterTurn(runTurn("", source, cancelGeneration.get()))
+            catch
+              case e: App.Exit => throw e
+              case NonFatal(e) =>
+                emit(IdeProtocol.error(Debug.message(e)))
+                Debug.trace(e)
 
     def shutdown(): Unit =
       def cleanup(action: => Unit): Unit =
         try action
         catch case NonFatal(e) => Debug.trace(e)
+      cleanup(stateExecutor.shutdownNow())
       cleanup(checkpoint())
       cleanup(predictor.invalidate())
       cleanup(sandbox.close())
@@ -1168,9 +1384,11 @@ private[atc] final class IdeServer(
     // ── state snapshot ──────────────────────────────────────────────
 
     private def buildState(): ujson.Obj =
-      val skills = loadSkills()
+      val skills = cachedSkills
       val activeModel = agent.model
-      val modelSpec = Try(models.catalog.find(activeModel.ref)).toOption
+      val catalog = models.catalog
+      val classifiedCat = classifiedCatalog
+      val modelSpec = Try(catalog.find(activeModel.ref)).toOption
       val efforts =
         if activeModel.efforts.isEmpty then Nil else activeModel.efforts :+ ModelConfig.DefaultEffort
       val modelObj = ujson.Obj(
@@ -1189,9 +1407,9 @@ private[atc] final class IdeServer(
           ujson.Obj("ref" -> m.ref, "label" -> models.label(m), "description" -> models.describe(m))
         case None => ujson.Null
 
-      val allModels = models.catalog.models.map(spec => IdeProtocol.modelSpecJson(spec, models.catalog.label(spec)))
+      val allModels = catalog.knownModels.map(spec => IdeProtocol.modelSpecJson(spec, catalog.label(spec)))
       val classifiedModels =
-        classifiedCatalog.models.map(spec => IdeProtocol.modelSpecJson(spec, classifiedCatalog.label(spec)))
+        classifiedCat.knownModels.map(spec => IdeProtocol.modelSpecJson(spec, classifiedCat.label(spec)))
 
       val runningProcs = host.runningProcessDetails
       val runningMons = host.runningMonitors
@@ -1207,8 +1425,9 @@ private[atc] final class IdeServer(
       )
       val configLayers = ujson.Arr.from(models.configuration.layers.map(_.describe))
       val inUseProviders = inUseModels.map(_._1.provider).toSet
-      val providersJson = buildProvidersJson(models.configuration, models.lists, inUseProviders)
-      val presetsJson = buildPresetsJson(models.configuration.keys, currentSettings.providers.keySet)
+      val email = chatGptEmailOpt
+      val providersJson = buildProvidersJson(models.configuration, models.lists, inUseProviders, email)
+      val presetsJson = buildPresetsJson(models.configuration.keys, currentSettings.providers.keySet, email)
 
       val stateObj = ujson.Obj(
         "type" -> "state",
@@ -1237,7 +1456,9 @@ private[atc] final class IdeServer(
         "processes" -> ujson.Obj(
           "count" -> runningProcs.size,
           "ids" -> ujson.Arr.from(runningProcs.map((id, _) => s"p$id")),
-          "items" -> ujson.Arr.from(runningProcs.map((id, cmd) => ujson.Obj("id" -> s"p$id", "command" -> cmd))),
+          "items" -> ujson.Arr.from(
+            runningProcs.map((id, cmd) => ujson.Obj("id" -> s"p$id", "command" -> PermissionRequest.visible(cmd)))
+          ),
           "summary" -> host.processSummary,
         ),
         "monitors" -> ujson.Obj(
@@ -1245,8 +1466,9 @@ private[atc] final class IdeServer(
           "ids" -> ujson.Arr.from(runningMons.map(m => s"m${m.id}")),
           "items" -> ujson.Arr.from(
             runningMons.map: m =>
-              val obj = ujson.Obj("id" -> s"m${m.id}", "name" -> m.name, "runs" -> m.runs)
-              m.lastError.foreach(err => obj("lastError") = err)
+              val obj =
+                ujson.Obj("id" -> s"m${m.id}", "name" -> PermissionRequest.visible(m.name), "runs" -> m.runs)
+              m.lastError.foreach(err => obj("lastError") = PermissionRequest.visible(err))
               obj
           ),
           "summary" -> host.monitorSummary,
@@ -1271,23 +1493,35 @@ private[atc] final class IdeServer(
       )
       currentSettings.model.foreach(m => stateObj("defaultModel") = m)
       currentSettings.effort.foreach(e => stateObj("defaultEffort") = e)
+      parentProjectConfigDisplay.foreach(p => stateObj("parentProjectConfig") = p)
       stateObj
 
     private def emitState(): Unit = emit(buildState())
 
     // ── turns & REPL ────────────────────────────────────────────────
 
-    private def runTurn(input: String, source: String): TurnOutcome =
+    private def discardQueuedSteering(): Unit =
+      val queued = agent.takeQueuedInput()
+      if queued.nonEmpty then emit(IdeProtocol.info(s"Discarded queued steering: ${queued.mkString("; ")}"))
+
+    private def runTurn(
+      input: String,
+      source: String,
+      generation: Long,
+      displayInput: Option[String] = None,
+    ): TurnOutcome =
+      if isCancelled(generation) then return TurnOutcome.Interrupted
       predictor.invalidate()
-      interrupted.set(false)
-      busy = true
-      emit(IdeProtocol.turnStart(input, source))
+      turnStateLock.synchronized:
+        activeGeneration = generation
+        busy = true
+      emit(IdeProtocol.turnStart(displayInput.getOrElse(input), source))
       emitState()
       val started = System.nanoTime()
       val (usageBefore, callsBefore) = (agent.usage, agent.toolCalls)
       var outcome = TurnOutcome.Failed
       try
-        outcome = agent.turn(sandbox.ensure(), input, () => interrupted.get())
+        outcome = agent.turn(sandbox.ensure(), input, () => isCancelled(generation))
         outcome
       catch
         case _: CancelledException | _: InterruptedException =>
@@ -1299,7 +1533,7 @@ private[atc] final class IdeServer(
           Debug.trace(e)
           TurnOutcome.Failed
       finally
-        busy = false
+        turnStateLock.synchronized { busy = false }
         val seconds = (System.nanoTime() - started) / 1e9
         val calls = agent.toolCalls - callsBefore
         val deltaUsage = TokenUsage(
@@ -1309,21 +1543,21 @@ private[atc] final class IdeServer(
         )
         emit(IdeProtocol.turnEnd(outcome, seconds, calls, deltaUsage, agent.contextUsage))
         emitState()
-        if outcome == TurnOutcome.Finished && !hasPendingInput then predictor.start()
+        if outcome == TurnOutcome.Finished && !hasPendingInput && !closing.get() then predictor.start()
 
     private def afterTurn(outcome: TurnOutcome): Unit =
       if outcome != TurnOutcome.Finished then monitorsHeld = true
-      if outcome == TurnOutcome.Interrupted then
-        val queued = agent.takeQueuedInput()
-        if queued.nonEmpty then emit(IdeProtocol.info(s"Discarded queued steering: ${queued.mkString("; ")}"))
+      if outcome == TurnOutcome.Interrupted then discardQueuedSteering()
+      cachedSkills = loadSkills()
       checkpoint()
       emitState()
 
-    private def runUserScala(code: String): Unit =
-      if code.trim.nonEmpty then
+    private def runUserScala(code: String, generation: Long): Unit =
+      if code.trim.nonEmpty && !isCancelled(generation) then
         predictor.invalidate()
-        interrupted.set(false)
-        busy = true
+        turnStateLock.synchronized:
+          activeGeneration = generation
+          busy = true
         emit(IdeProtocol.turnStart(s"/run $code", "run"))
         emitState()
         val started = System.nanoTime()
@@ -1332,9 +1566,9 @@ private[atc] final class IdeServer(
           val s = sandbox.ensure()
           agentUi.startUserRun(code)
           val (result, decisions) =
-            ScalaToolRunner.evaluate(s, policy, agentUi, code, Map.empty, () => interrupted.get())
+            ScalaToolRunner.evaluate(s, policy, agentUi, code, Map.empty, () => isCancelled(generation))
           agent.noteUserRan(code, result, decisions)
-          outcome = if interrupted.get() then TurnOutcome.Interrupted else TurnOutcome.Finished
+          outcome = if isCancelled(generation) then TurnOutcome.Interrupted else TurnOutcome.Finished
         catch
           case _: CancelledException | _: InterruptedException =>
             Thread.interrupted()
@@ -1344,7 +1578,9 @@ private[atc] final class IdeServer(
             emit(IdeProtocol.error(Debug.describe(e)))
             Debug.trace(e)
         finally
-          busy = false
+          turnStateLock.synchronized { busy = false }
+          if outcome != TurnOutcome.Finished then monitorsHeld = true
+          if outcome == TurnOutcome.Interrupted then discardQueuedSteering()
           val seconds = (System.nanoTime() - started) / 1e9
           emit(IdeProtocol.turnEnd(outcome, seconds, 1, TokenUsage(), agent.contextUsage))
           emitState()
@@ -1352,7 +1588,7 @@ private[atc] final class IdeServer(
     // ── slash commands & session actions ────────────────────────────
 
     /** Returns `false` when `/quit` ends the session. */
-    private def runSlashCommand(line: String): Boolean =
+    private def runSlashCommand(line: String, generation: Long): Boolean =
       import SlashCommand as Cmd
       SlashCommand.parse(line) match
         case Left(typed) =>
@@ -1362,7 +1598,7 @@ private[atc] final class IdeServer(
               val arg = if parts.length > 1 then parts(1).trim else ""
               emit(IdeProtocol.info(s"running skill ${skill.slashName}"))
               monitorsHeld = false
-              afterTurn(runTurn(skill.expand(arg), "skill"))
+              afterTurn(runTurn(skill.expand(arg), "skill", generation, displayInput = Some(line.trim)))
             case None =>
               emit(IdeProtocol.error(s"unknown command $typed (try /help)"))
           true
@@ -1402,10 +1638,10 @@ private[atc] final class IdeServer(
                 emit(IdeProtocol.outputBlock(title, ref, lang))
               case Cmd.Run =>
                 if arg.trim.isEmpty then emit(IdeProtocol.info("Usage: /run <scala code>"))
-                else runUserScala(arg)
+                else runUserScala(arg, generation)
               case Cmd.New => newSession()
               case Cmd.Reset => resetRepl()
-              case Cmd.Compact => compact(arg)
+              case Cmd.Compact => compact(arg, generation)
               case Cmd.Todos =>
                 emit(IdeProtocol.todos(host.currentTodos))
                 if host.currentTodos.isEmpty then emit(IdeProtocol.info("No TODO items tracked."))
@@ -1496,7 +1732,9 @@ private[atc] final class IdeServer(
     private def reloadModels(): Unit =
       models.reload()
       val next = models.catalog
-      val granted = classifiedCatalog
+      val granted = models.configuration.granting.catalog(ChatModel.listModels, models.lists)
+      cachedClassifiedCatalog = granted
+      cachedSkills = loadSkills()
       def moved(m: ChatModel, catalog: ModelCatalog): ChatModel =
         Try(catalog.find(m.ref)).toOption match
           case Some(spec) =>
@@ -1515,7 +1753,8 @@ private[atc] final class IdeServer(
         agent.model = nextAgent
         models.rememberLast(nextAgent.ref)
       agent.classifiedModel = agent.classifiedModel.map(moved(_, granted))
-      next.refresh()
+      next.refreshAsync(() => scheduleStateEmit())
+      granted.refreshAsync(() => scheduleStateEmit())
 
     private def switchModel(arg: String, scope: String): Unit =
       try
@@ -1523,7 +1762,7 @@ private[atc] final class IdeServer(
         val model = models.client(spec)
         model.effort = model.defaultEffort
         agent.model = model
-        models.rememberLast(spec.ref)
+        if !scope.trim.equalsIgnoreCase("session") then models.rememberLast(spec.ref)
         predictor.start()
         val saved = persistScopedTopLevel(
           List("model" -> Some(ujson.Str(models.catalog.label(spec))), "effort" -> None),
@@ -1827,6 +2066,7 @@ private[atc] final class IdeServer(
       if startOver() then
         try Files.deleteIfExists(autoSaveFile)
         catch case NonFatal(e) => Debug.trace(e)
+        cachedSkills = loadSkills()
         emit(IdeProtocol.sessionCleared())
         emit(IdeProtocol.success("new session: conversation, task notes and session grants cleared"))
         emitState()
@@ -1836,15 +2076,18 @@ private[atc] final class IdeServer(
         emit(IdeProtocol.success("REPL cleared; starts with the next tool call"))
         emitState()
 
-    private def compact(instructions: String): Unit =
+    private def compact(instructions: String, generation: Long): Unit =
+      if isCancelled(generation) then return
       predictor.invalidate()
-      interrupted.set(false)
-      busy = true
+      turnStateLock.synchronized:
+        activeGeneration = generation
+        busy = true
       emit(IdeProtocol.status("compacting context"))
       emitState()
       var finished = false
+      var wasCancelled = false
       try
-        agent.compact(instructions, () => interrupted.get()) match
+        agent.compact(instructions, () => isCancelled(generation)) match
           case Agent.CompactOutcome.Compacted(compacted, kept, before, after) =>
             emit(IdeProtocol.success(AgentMessages.compactedInfo(compacted, kept, before, after)))
           case Agent.CompactOutcome.NothingToCompact =>
@@ -1853,15 +2096,20 @@ private[atc] final class IdeServer(
             emit(IdeProtocol.warn("The summary was no smaller than the history it would replace; history unchanged."))
         finished = true
       catch
-        case _: CancelledException =>
+        case _: CancelledException | _: InterruptedException =>
+          Thread.interrupted()
+          wasCancelled = true
           emit(IdeProtocol.info("Compaction cancelled; history unchanged."))
         case NonFatal(e) =>
           emit(IdeProtocol.error(Debug.describe(e)))
           Debug.trace(e)
       finally
-        busy = false
+        turnStateLock.synchronized { busy = false }
+        if wasCancelled || isCancelled(generation) then
+          monitorsHeld = true
+          discardQueuedSteering()
         emitState()
-        if finished && !hasPendingInput then predictor.start()
+        if finished && !hasPendingInput && !closing.get() then predictor.start()
 
     private def currentSnapshot: SessionSnapshot =
       agent.snapshot.copy(cwd = Some(PlatformPath.display(cwd)))
@@ -1892,14 +2140,21 @@ private[atc] final class IdeServer(
       (if path.isAbsolute then path else cwd.resolve(path).nn).normalize.nn
 
     private def saveSession(arg: String): Unit =
-      val cleaned = SessionStore.unquotePath(arg)
-      val path = if cleaned.isEmpty then nextAutoSaveSibling() else sessionPath(cleaned)
       try
-        SessionStore.write(path, currentSnapshot)
-        emit(IdeProtocol.success(s"Saved conversation to ${PlatformPath.display(path)}"))
+        val cleaned = SessionStore.unquotePath(arg)
+        val path = if cleaned.isEmpty then nextAutoSaveSibling() else sessionPath(cleaned)
+        try
+          SessionStore.write(path, currentSnapshot)
+          emit(IdeProtocol.success(s"Saved conversation to ${PlatformPath.display(path)}"))
+        catch
+          case _: FileAlreadyExistsException =>
+            emit(
+              IdeProtocol.error(s"Save file already exists: ${PlatformPath.display(path)}. Choose another filename.")
+            )
       catch
-        case _: FileAlreadyExistsException =>
-          emit(IdeProtocol.error(s"Save file already exists: ${PlatformPath.display(path)}. Choose another filename."))
+        case NonFatal(e) =>
+          emit(IdeProtocol.error(s"Could not save session: ${Debug.describe(e)}"))
+          Debug.trace(e)
 
     private def listSessions(): Unit =
       val sessions = SessionStore.listSaved(autoSaveFile.getParent.nn)
@@ -1908,15 +2163,16 @@ private[atc] final class IdeServer(
       emit(IdeProtocol.sessionsList(ordered))
 
     private def resumeSession(arg: String): Unit =
-      val cleaned = SessionStore.unquotePath(arg)
-      val target = if cleaned.isEmpty then autoSaveFile else sessionPath(cleaned)
-      if !Files.exists(target) then
-        emit(IdeProtocol.info(if cleaned.isEmpty then "No saved session for this directory."
-        else s"Saved session not found: $cleaned"))
-      else
-        try
+      try
+        val cleaned = SessionStore.unquotePath(arg)
+        val target = if cleaned.isEmpty then autoSaveFile else sessionPath(cleaned)
+        if !Files.exists(target) then
+          emit(IdeProtocol.info(if cleaned.isEmpty then "No saved session for this directory."
+          else s"Saved session not found: $cleaned"))
+        else
           val saved = SessionStore.read(target)
           if startOver() then
+            cachedSkills = loadSkills()
             host.restoreTaskState(saved.task, saved.todos)
             agent.restore(saved)
             emit(IdeProtocol.historyRestored(saved))
@@ -1932,10 +2188,10 @@ private[atc] final class IdeServer(
               )
             )
             emitState()
-        catch
-          case NonFatal(e) =>
-            emit(IdeProtocol.error(s"Could not resume session: ${Debug.describe(e)}"))
-            Debug.trace(e)
+      catch
+        case NonFatal(e) =>
+          emit(IdeProtocol.error(s"Could not resume session: ${Debug.describe(e)}"))
+          Debug.trace(e)
 
     private def runPermsCommand(arg: String): Unit =
       SlashCommand.words(arg) match
@@ -1943,13 +2199,20 @@ private[atc] final class IdeServer(
           emitState()
           emit(IdeProtocol.openPanel("permissions"))
         case sub :: target :: Nil if sub.equalsIgnoreCase("revoke") && target.equalsIgnoreCase("all") =>
-          revokeGrant(None, all = true)
+          revokeGrant(None, None, None, None, all = true)
         case sub :: number :: Nil if sub.equalsIgnoreCase("revoke") =>
-          revokeGrant(number.toIntOption, all = false)
+          revokeGrant(None, None, None, number.toIntOption, all = false)
         case _ =>
           emit(IdeProtocol.error("Usage: /perms [revoke <number|all>]"))
 
-    private def revokeGrant(index: Option[Int], all: Boolean): Unit =
+    def revokeGrant(
+      kind: Option[String],
+      target: Option[String],
+      access: Option[String],
+      index: Option[Int],
+      all: Boolean,
+      asyncState: Boolean = false,
+    ): Unit =
       val grants = policy.sessionGrants
       def revokeOne(grant: SessionGrant): Unit =
         predictor.invalidate()
@@ -1960,28 +2223,71 @@ private[atc] final class IdeServer(
         if grants.isEmpty then emit(IdeProtocol.info("No session grants."))
         else grants.foreach(revokeOne)
       else
-        index.flatMap(n => grants.lift(n - 1)) match
+        val matched: Option[SessionGrant] = (kind.map(_.trim.toLowerCase(Locale.ROOT)), target) match
+          case (Some("file"), Some(t)) =>
+            val wantedAccess = access.map(_.trim.toLowerCase(Locale.ROOT))
+            grants.collectFirst:
+              case g @ SessionGrant.File(path, acc)
+                  if PlatformPath.portable(path) == t && wantedAccess.forall(_ == acc.label) => g
+          case (Some("command"), Some(t)) =>
+            grants.collectFirst { case g @ SessionGrant.Command(pat) if pat == t => g }
+          case (Some("host"), Some(t)) =>
+            grants.collectFirst { case g @ SessionGrant.Host(pat) if pat == t => g }
+          case _ =>
+            index.flatMap(n => grants.lift(n - 1))
+        matched match
           case Some(grant) => revokeOne(grant)
-          case None => emit(IdeProtocol.error("Unknown grant number. Run /perms to list current grants."))
-      emitState()
+          case None => emit(IdeProtocol.error("Session grant not found (it may already have been revoked)."))
+      if asyncState then scheduleStateEmit() else emitState()
 
-    private def killProcess(target: String): Unit =
+    def killProcess(target: String, asyncState: Boolean = false): Unit =
       val result = host.killProcess(target)
       result match
         case Right(msg) =>
           agent.noteProcessesKilled(msg)
           emit(IdeProtocol.success(msg))
         case Left(msg) => emit(IdeProtocol.info(msg))
-      emitState()
+      if asyncState then scheduleStateEmit() else emitState()
 
-    private def stopMonitor(target: String): Unit =
+    def stopMonitor(target: String, asyncState: Boolean = false): Unit =
       val result = host.stopMonitorsByUser(target)
       result match
         case Right(msg) =>
           agent.noteMonitorsStopped(msg)
           emit(IdeProtocol.success(msg))
         case Left(msg) => emit(IdeProtocol.info(msg))
-      emitState()
+      if asyncState then scheduleStateEmit() else emitState()
+
+    def checkPathPolicy(requestId: String, rawPath: String): Unit =
+      try
+        val parsed = PlatformPath.parse(rawPath.trim)
+        val resolved = (if parsed.isAbsolute then parsed else cwd.resolve(parsed).nn).normalize.nn
+        val canonical = PlatformPath.canonical(resolved)
+        val canonicalCwd = PlatformPath.canonical(cwd)
+        val perm = policy.effective(ScopeId.Base, canonical)
+        val within = PlatformPath.within(canonical, canonicalCwd)
+        emit(
+          IdeProtocol.pathPolicyResult(
+            requestId = requestId,
+            path = rawPath,
+            classified = perm.classified,
+            access = perm.access.label,
+            locked = perm.locked,
+            withinWorkspace = within,
+          )
+        )
+      catch
+        case NonFatal(_) =>
+          emit(
+            IdeProtocol.pathPolicyResult(
+              requestId = requestId,
+              path = rawPath,
+              classified = false,
+              access = "none",
+              locked = false,
+              withinWorkspace = false,
+            )
+          )
 
     private def runConfigCommand(arg: String): Unit =
       import ConfigCommands.Setting
@@ -2080,7 +2386,8 @@ private[atc] final class IdeServer(
           val created = ProjectTrust.initProject(cwd, globalDir).map(p => PlatformPath.portable(cwd.relativize(p)))
           emit(
             IdeProtocol.success(
-              s"Wrote ${created.mkString(" and ")}. Restart the ATC session to apply the new project permissions."
+              s"Wrote ${created.mkString(" and ")}. Restart the ATC session to apply the new project permissions.",
+              restartRequired = true,
             )
           )
           emitState()

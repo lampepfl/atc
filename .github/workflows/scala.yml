@@ -23,6 +23,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
     - name: Test the Unix wrapper script
       if: runner.os != 'Windows'
       shell: bash
@@ -101,11 +103,10 @@ jobs:
         retention-days: 14
 
   # Publishing a GitHub release (tag vX.Y.Z) builds the distribution jars and
-  # the compiled VS Code extension (.vsix), then attaches all three; the `atc`
-  # and `atc.ps1` wrappers download the jars and check them against the digests
-  # GitHub records. The build runs without write access; only the upload job,
-  # which runs no project code, has it.
-  build-release:
+  # the compiled VS Code extension (.vsix) in separate, cache-free jobs so npm
+  # packaging cannot touch the tested CLI jars. Only the upload job, which runs
+  # no project code, receives `contents: write`.
+  build-release-jars:
     if: github.event_name == 'release'
     needs: build
     runs-on: ubuntu-latest
@@ -120,12 +121,49 @@ jobs:
       with:
         java-version: '17'
         distribution: 'temurin'
+    - name: Check that the release tag matches Versions.atc
+      env:
+        TAG: ${{ github.event.release.tag_name }}
+      run: |
+        version=$(sed -nE 's/^ *val atc = "([^"]+)".*/\1/p' build.mill)
+        echo "tag: $TAG, Versions.atc: $version"
+        if [ "$TAG" != "v$version" ] && [ "$TAG" != "$version" ]; then
+          echo "::error::release tag '$TAG' does not match Versions.atc = \"$version\" in build.mill (atc --version would disagree with the tag); bump the version, move the tag and publish again"
+          exit 1
+        fi
+    - name: Build distribution
+      run: ./mill dist
+    - name: Run one turn with the built jars
+      run: |
+        printf '%s\n' '{"providers":{"echo":{"api":"echo","models":{"echo":{}}}},"model":"echo"}' > "$RUNNER_TEMP/echo.json"
+        java -Datc.lib.classpath=out/dist.dest/atc-lib.jar -jar out/dist.dest/atc.jar \
+          -c "$RUNNER_TEMP/echo.json" -C "$RUNNER_TEMP" -p 'run: 1 + 1' | tee "$RUNNER_TEMP/turn.txt"
+        grep -q 'res0: Int = 2' "$RUNNER_TEMP/turn.txt"
+    - name: Stage release jars
+      run: |
+        mkdir -p "$RUNNER_TEMP/release-jars"
+        cp out/dist.dest/atc.jar out/dist.dest/atc-lib.jar "$RUNNER_TEMP/release-jars/"
+        ls -lh "$RUNNER_TEMP/release-jars"
+    - uses: actions/upload-artifact@v4
+      with:
+        name: release-jars
+        path: ${{ runner.temp }}/release-jars/
+        if-no-files-found: error
+
+  build-release-vsix:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
     - name: Set up Node.js 22
       uses: actions/setup-node@v4
       with:
         node-version: '22'
-        cache: 'npm'
-        cache-dependency-path: 'vscode/package-lock.json'
     - name: Check that the release tag matches Versions.atc and vscode/package.json
       id: version
       env:
@@ -135,7 +173,7 @@ jobs:
         vscode_version=$(node -p "require('./vscode/package.json').version")
         echo "tag: $TAG, Versions.atc: $version, vscode/package.json: $vscode_version"
         if [ "$TAG" != "v$version" ] && [ "$TAG" != "$version" ]; then
-          echo "::error::release tag '$TAG' does not match Versions.atc = \"$version\" in build.mill (atc --version would disagree with the tag); bump the version, move the tag and publish again"
+          echo "::error::release tag '$TAG' does not match Versions.atc = \"$version\" in build.mill; bump the version, move the tag and publish again"
           exit 1
         fi
         if [ "$vscode_version" != "$version" ]; then
@@ -143,41 +181,31 @@ jobs:
           exit 1
         fi
         echo "version=$version" >> "$GITHUB_OUTPUT"
-    - name: Cache Mill and Coursier
-      uses: coursier/cache-action@v9
-    - name: Build distribution
-      run: ./mill dist
-    - name: Run one turn with the built jars
-      run: |
-        printf '%s\n' '{"providers":{"echo":{"api":"echo","models":{"echo":{}}}},"model":"echo"}' > "$RUNNER_TEMP/echo.json"
-        java -Datc.lib.classpath=out/dist.dest/atc-lib.jar -jar out/dist.dest/atc.jar \
-          -c "$RUNNER_TEMP/echo.json" -C "$RUNNER_TEMP" -p 'run: 1 + 1' | tee "$RUNNER_TEMP/turn.txt"
-        grep -q 'res0: Int = 2' "$RUNNER_TEMP/turn.txt"
     - name: Build, test, and package VS Code extension
       env:
         VERSION: ${{ steps.version.outputs.version }}
       run: |
         npm --prefix vscode ci
         npm --prefix vscode run typecheck
-        npm --prefix vscode run test
+        npm --prefix vscode run test:unit
         npm --prefix vscode run package
         test -f "vscode/atc-vscode-${VERSION}.vsix"
-    - name: Stage release assets
+    - name: Stage release VSIX
       env:
         VERSION: ${{ steps.version.outputs.version }}
       run: |
-        mkdir -p "$RUNNER_TEMP/release-assets"
-        cp out/dist.dest/atc.jar out/dist.dest/atc-lib.jar "vscode/atc-vscode-${VERSION}.vsix" "$RUNNER_TEMP/release-assets/"
-        ls -lh "$RUNNER_TEMP/release-assets"
+        mkdir -p "$RUNNER_TEMP/release-vsix"
+        cp "vscode/atc-vscode-${VERSION}.vsix" "$RUNNER_TEMP/release-vsix/"
+        ls -lh "$RUNNER_TEMP/release-vsix"
     - uses: actions/upload-artifact@v4
       with:
-        name: release-assets
-        path: ${{ runner.temp }}/release-assets/
+        name: release-vsix
+        path: ${{ runner.temp }}/release-vsix/
         if-no-files-found: error
 
   publish-release:
     if: github.event_name == 'release'
-    needs: build-release
+    needs: [build-release-jars, build-release-vsix]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -186,7 +214,11 @@ jobs:
     steps:
     - uses: actions/download-artifact@v4
       with:
-        name: release-assets
+        name: release-jars
+        path: assets
+    - uses: actions/download-artifact@v4
+      with:
+        name: release-vsix
         path: assets
     - name: Upload the jars and VS Code extension to the GitHub release
       env:
@@ -199,5 +231,5 @@ jobs:
           echo "::error::expected exactly one .vsix asset in assets/, found: ${vsix[*]}"
           exit 1
         fi
-        gh release upload "$TAG" assets/atc.jar assets/atc-lib.jar "${vsix[0]}" --clobber
+        gh release upload "$TAG" assets/atc.jar assets/atc-lib.jar "${vsix[0]}"
         gh release view "$TAG" --json assets --jq '.assets[] | "\(.name)\t\(.size) bytes"'

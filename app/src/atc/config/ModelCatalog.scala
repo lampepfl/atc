@@ -115,6 +115,16 @@ final class ModelCatalog(
   /** Start fetching every provider's list in the background; returns at once. */
   def refresh(): Unit = discoverable.foreach(fetching)
 
+  /** Start fetching every provider's list in the background and invoke `onDone` once when all finish. */
+  def refreshAsync(onDone: () => Unit): Unit =
+    val pending = discoverable.flatMap(fetching)
+    if pending.nonEmpty then
+      val _ = CompletableFuture.allOf(pending*).whenComplete((_, _) => onDone())
+
+  /** Every model known without waiting for network discovery: configured models plus each
+    * provider's newest fetched or previously cached list. */
+  def knownModels: List[ModelSpec] = available
+
   /** Every model, waiting up to `listWait` for the fetches of this session. A fetch that failed
     * or has not finished by then leaves the stored list; one that finishes later is used from then on. */
   def models: List[ModelSpec] =

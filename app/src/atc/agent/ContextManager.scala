@@ -8,7 +8,7 @@ import atc.llm.{ChatModel, Msg, NativeTurn, ToolCall}
 final class ContextManager:
   import ContextManager.*
 
-  private var tokenCalibration = 1.0
+  @volatile private var tokenCalibration = 1.0
   private var contextDropped = 0
   private var contextOverflowWarned = false
 

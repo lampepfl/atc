@@ -59,6 +59,7 @@ private[atc] object IdeProtocol:
     presets: ujson.Arr,
     providers: ujson.Arr,
     message: Option[String] = None,
+    parentProjectConfig: Option[String] = None,
   ): ujson.Obj =
     val obj = ujson.Obj(
       "type" -> "setup_required",
@@ -74,6 +75,7 @@ private[atc] object IdeProtocol:
       "providers" -> providers,
     )
     message.foreach(m => obj("message") = m)
+    parentProjectConfig.foreach(p => obj("parentProjectConfig") = p)
     obj
 
   def providerModelsResult(
@@ -176,7 +178,7 @@ private[atc] object IdeProtocol:
     ujson.Obj("type" -> "monitor_message", "text" -> text)
 
   def processEvent(text: String): ujson.Obj =
-    ujson.Obj("type" -> "process_event", "text" -> text)
+    ujson.Obj("type" -> "process_event", "text" -> PermissionRequest.visible(text))
 
   def todos(items: List[Todo]): ujson.Obj =
     ujson.Obj(
@@ -209,9 +211,33 @@ private[atc] object IdeProtocol:
     )
 
   def info(message: String): ujson.Obj = ujson.Obj("type" -> "info", "message" -> message)
-  def success(message: String): ujson.Obj = ujson.Obj("type" -> "success", "message" -> message)
+  def success(message: String, restartRequired: Boolean = false): ujson.Obj =
+    val obj = ujson.Obj("type" -> "success", "message" -> message)
+    if restartRequired then obj("restartRequired") = true
+    obj
   def warn(message: String): ujson.Obj = ujson.Obj("type" -> "warn", "message" -> message)
   def error(message: String): ujson.Obj = ujson.Obj("type" -> "error", "message" -> message)
+
+  def promptCancelled(ids: List[String], reason: String): ujson.Obj =
+    ujson.Obj("type" -> "prompt_cancelled", "ids" -> ujson.Arr.from(ids), "reason" -> reason)
+
+  def pathPolicyResult(
+    requestId: String,
+    path: String,
+    classified: Boolean,
+    access: String,
+    locked: Boolean,
+    withinWorkspace: Boolean,
+  ): ujson.Obj =
+    ujson.Obj(
+      "type" -> "path_policy",
+      "requestId" -> requestId,
+      "path" -> path,
+      "classified" -> classified,
+      "access" -> access,
+      "locked" -> locked,
+      "withinWorkspace" -> withinWorkspace,
+    )
 
   def outputBlock(title: String, content: String, language: String = "text"): ujson.Obj =
     ujson.Obj("type" -> "output_block", "title" -> title, "content" -> content, "language" -> language)
@@ -297,8 +323,8 @@ private[atc] object IdeProtocol:
     ujson.Obj(
       "type" -> "ask_request",
       "id" -> id,
-      "question" -> question,
-      "options" -> ujson.Arr.from(options),
+      "question" -> PermissionRequest.visible(question),
+      "options" -> ujson.Arr.from(options.map(PermissionRequest.visible)),
       "multiple" -> multiple,
     )
 
@@ -315,9 +341,9 @@ private[atc] object IdeProtocol:
           case DiffLineKind.Context => "context"
           case DiffLineKind.Added => "added"
           case DiffLineKind.Removed => "removed"
-        ujson.Obj("kind" -> kind, "text" -> l.text)
+        ujson.Obj("kind" -> kind, "text" -> PermissionRequest.visible(l.text))
       ujson.Obj(
-        "relativePath" -> f.relativePath,
+        "relativePath" -> PermissionRequest.visible(f.relativePath),
         "action" -> action,
         "addedLines" -> f.addedLines,
         "removedLines" -> f.removedLines,
@@ -326,12 +352,12 @@ private[atc] object IdeProtocol:
     ujson.Obj(
       "type" -> "skill_request",
       "id" -> id,
-      "name" -> preview.name,
+      "name" -> PermissionRequest.visible(preview.name),
       "isUpdate" -> preview.isUpdate,
-      "displayDir" -> preview.displayDir,
+      "displayDir" -> PermissionRequest.visible(preview.displayDir),
       "disableModelInvocation" -> preview.disableModelInvocation,
-      "reason" -> preview.reason,
-      "notes" -> ujson.Arr.from(preview.notes),
+      "reason" -> PermissionRequest.visible(preview.reason),
+      "notes" -> ujson.Arr.from(preview.notes.map(PermissionRequest.visible)),
       "files" -> ujson.Arr.from(files),
     )
 
@@ -357,10 +383,10 @@ private[atc] object IdeProtocol:
       "type" -> "trust_request",
       "id" -> id,
       "what" -> what,
-      "configPath" -> configPath,
+      "configPath" -> PermissionRequest.visible(configPath),
       "changed" -> changed,
       "diff" -> ujson.Arr.from(diffRows),
-      "notes" -> ujson.Arr.from(notes),
+      "notes" -> ujson.Arr.from(notes.map(PermissionRequest.visible)),
     )
 
   // ── structured state fragments ────────────────────────────────────

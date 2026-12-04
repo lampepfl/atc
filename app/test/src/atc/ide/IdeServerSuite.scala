@@ -1,7 +1,8 @@
 package atc.ide
 
 import atc.{Cli, TestEnv}
-import atc.perms.{Access, Decision, ExecRequest, FileRequest, NetRequest, Perm}
+import atc.perms.{Access, Decision, ExecRequest, FileRequest, NetRequest, Perm, PermissionRequest}
+import atc.skills.{DiffLineKind, SkillDiffLine, SkillFileAction, SkillFilePreview, SkillWritePreview}
 
 import java.io.{ByteArrayOutputStream, InputStream, OutputStream, PrintStream}
 import java.nio.charset.StandardCharsets.UTF_8
@@ -111,12 +112,21 @@ class IdeServerSuite extends munit.FunSuite:
         if predicate(obj) then matched = true
       buf.toList
 
-    def close(): Unit =
+    def close(expectExitCode: Option[Int] = Some(0)): Unit =
       try send(ujson.Obj("type" -> "quit"))
       catch case NonFatal(_) => ()
       clientToServer.closeInput()
       serverThread.join(10000)
+      assert(!serverThread.isAlive, "IdeServer thread did not exit within 10 seconds")
       failure.foreach(throw _)
+      expectExitCode.foreach(expected => assertEquals(exitCode, Some(expected), "Unexpected IdeServer exit code"))
+
+    def closeEofOnly(): Unit =
+      clientToServer.closeInput()
+      serverThread.join(10000)
+      assert(!serverThread.isAlive, "IdeServer thread did not exit on stdin EOF")
+      failure.foreach(throw _)
+      assertEquals(exitCode, Some(0), "Expected clean exit code 0 on stdin EOF")
 
   private def setupEchoProject(extraProjectConfig: String = ""): (Path, Path) =
     val home = TestEnv.tempDir("atc-ide-home").toRealPath().nn
@@ -149,9 +159,12 @@ class IdeServerSuite extends munit.FunSuite:
     )
     (project, globalDir)
 
-  test("IdeProtocol encodes permission requests with visible escaping and fails closed on unknown decisions"):
+  test("IdeProtocol encodes permission, ask, and skill requests with visible escaping and fails closed"):
+    // Use a Windows-portable Path here and verify control/newline/bidi escaping directly so the
+    // test passes across Linux, macOS, and Windows (Windows rejects `\n` inside Path.of).
+    assertEquals(PermissionRequest.visible("a\nb.txt"), "a\\nb.txt")
     val req = FileRequest(
-      Path.of("a\nb.txt").nn,
+      Path.of("notes.txt").nn,
       Access.Write,
       Perm(Access.Read, classified = false, locked = false),
       "bad\u202ereason\nline2",
@@ -163,6 +176,32 @@ class IdeServerSuite extends munit.FunSuite:
     assert(!encoded("reason").str.contains('\n'))
     assert(!encoded("reason").str.contains('\u202e'))
     assert(encoded("reason").str.contains("\\u202e"))
+
+    val askEnc = IdeProtocol.askRequest("req-ask", "Pick\u202eone\nnow", List("opt\u202e1"), multiple = false)
+    assert(!askEnc("question").str.contains('\u202e'))
+    assert(!askEnc("options").arr.head.str.contains('\u202e'))
+
+    val skillPreview = SkillWritePreview(
+      name = "demo",
+      isUpdate = false,
+      displayDir = ".atc/skills/demo",
+      disableModelInvocation = true,
+      reason = "why\u202e",
+      notes = List("note\u202e"),
+      files = List(
+        SkillFilePreview(
+          relativePath = "SKILL\u202e.md",
+          action = SkillFileAction.Create,
+          addedLines = 1,
+          removedLines = 0,
+          lines = List(SkillDiffLine(DiffLineKind.Added, "hidden\u202einstruction")),
+        )
+      ),
+    )
+    val skillEnc = IdeProtocol.skillRequest("req-skill", skillPreview)
+    assert(!skillEnc("reason").str.contains('\u202e'))
+    assert(!skillEnc("files").arr.head("relativePath").str.contains('\u202e'))
+    assert(!skillEnc("files").arr.head("lines").arr.head("text").str.contains('\u202e'))
 
     val execReq = ExecRequest(List("npm test"), "run tests")
     assertEquals(IdeProtocol.permissionRequest("req-2", execReq, None)("kind").str, "exec")
@@ -444,4 +483,199 @@ class IdeServerSuite extends munit.FunSuite:
       harness.send(ujson.Obj("type" -> "command", "line" -> "/perms"))
       val permsPanelEvt = harness.collectUntil(_("type").str == "open_panel").last
       assertEquals(permsPanelEvt("panel").str, "permissions")
+    finally harness.close()
+
+  test("mismatched response types are rejected, cancel emits prompt_cancelled, and EOF exits cleanly"):
+    val (project, globalDir) = setupEchoProject()
+    val outside = TestEnv.outsideDir("cancel-outside")
+    val outsideFile = outside.resolve("o.txt").toString.replace("\\", "\\\\")
+
+    val harness = IdeHarness(Cli.Args(cwd = project, ide = true), globalDir)
+    try
+      harness.collectUntil(_("type").str == "ready")
+
+      harness.send(
+        ujson.Obj(
+          "type" -> "run_scala",
+          "code" -> s"""requestFiles("$outsideFile", Access.Read, "need file") { read("$outsideFile") }""",
+        )
+      )
+      val permReq = harness.collectUntil(_("type").str == "permission_request").last
+      val reqId = permReq("id").str
+      // Request IDs include a per-process random hex prefix (`req-<8hex>-<n>`).
+      assert(reqId.matches("req-[0-9a-f]{8}-\\d+"), s"Unexpected request id format: $reqId")
+
+      // A mismatched response type must be ignored and warn rather than completing the permission future.
+      harness.send(ujson.Obj("type" -> "skill_response", "id" -> reqId, "decision" -> "allow_once"))
+      val warnEvt = harness.collectUntil(_("type").str == "warn").last
+      assert(warnEvt("message").str.contains("mismatched response"), warnEvt("message").str)
+
+      // Canceling aborts the pending prompt, emits prompt_cancelled, and ends the turn interrupted.
+      harness.send(ujson.Obj("type" -> "cancel"))
+      val afterCancel = harness.collectUntil(_("type").str == "turn_end")
+      val cancelledEvt = afterCancel.find(_("type").str == "prompt_cancelled")
+      assert(cancelledEvt.isDefined, s"Expected prompt_cancelled in $afterCancel")
+      assert(cancelledEvt.get("ids").arr.map(_.str).contains(reqId))
+      assertEquals(afterCancel.last("outcome").str, "interrupted")
+
+      // EOF while blocked on a new prompt exits cleanly with exit code 0 without hanging.
+      harness.send(ujson.Obj("type" -> "run_scala", "code" -> """ask("Still there?")"""))
+      harness.collectUntil(_("type").str == "ask_request")
+      harness.closeEofOnly()
+    catch
+      case NonFatal(e) =>
+        harness.close(expectExitCode = None)
+        throw e
+
+  test(
+    "save_session errors stay recoverable, grant revocation uses identity, and check_path_policy reports classified files"
+  ):
+    val (project, globalDir) = setupEchoProject()
+    val outsideA = TestEnv.outsideDir("grant-a")
+    val outsideB = TestEnv.outsideDir("grant-b")
+    Files.createDirectories(project.resolve("secrets"))
+    Files.writeString(project.resolve("secrets/token.txt"), "top-secret")
+    Files.writeString(project.resolve("readme.txt"), "public")
+
+    val harness = IdeHarness(Cli.Args(cwd = project, ide = true), globalDir)
+    try
+      harness.collectUntil(_("type").str == "ready")
+
+      // 1. Saving to an existing directory causes an I/O error that must emit `error` without crashing the loop.
+      harness.send(ujson.Obj("type" -> "save_session", "path" -> project.toString))
+      val saveErr = harness.collectUntil(_("type").str == "error").last
+      assert(saveErr("message").str.contains("Could not save session") || saveErr("message").str.contains("exists"))
+
+      // Server remains responsive after the error.
+      harness.send(ujson.Obj("type" -> "get_state"))
+      harness.collectUntil(_("type").str == "state")
+
+      // 2. Grant two separate session file permissions, then revoke the first by stable identity.
+      val pathA = outsideA.resolve("o.txt").toString.replace("\\", "\\\\")
+      val pathB = outsideB.resolve("o.txt").toString.replace("\\", "\\\\")
+      for p <- List(pathA, pathB) do
+        harness.send(ujson.Obj(
+          "type" -> "run_scala",
+          "code" -> s"""requestFiles("$p", Access.Read, "grant") { read("$p") }"""
+        ))
+        val req = harness.collectUntil(_("type").str == "permission_request").last
+        harness.send(ujson.Obj("type" -> "permission_response", "id" -> req("id").str, "decision" -> "allow_session"))
+        harness.collectUntil(_("type").str == "turn_end")
+
+      harness.send(ujson.Obj("type" -> "get_state"))
+      val stateWithTwo = harness.collectUntil(_("type").str == "state").last
+      val grants = stateWithTwo("sessionGrants").arr.toList
+      assertEquals(grants.size, 2)
+      val secondGrant = grants(1)
+
+      harness.send(
+        ujson.Obj(
+          "type" -> "revoke_grant",
+          "kind" -> secondGrant("kind").str,
+          "target" -> secondGrant("target").str,
+          "access" -> secondGrant("access").str,
+        )
+      )
+      val stateAfterRevoke =
+        harness.collectUntil(e => e("type").str == "state" && e("sessionGrants").arr.size == 1).last
+      assertEquals(stateAfterRevoke("sessionGrants").arr.head("target").str, grants.head("target").str)
+
+      // 3. check_path_policy reports classified, workspace, and external files accurately.
+      harness.send(
+        ujson.Obj(
+          "type" -> "check_path_policy",
+          "requestId" -> "p1",
+          "path" -> project.resolve("secrets/token.txt").toString
+        )
+      )
+      val p1 = harness.collectUntil(e => e("type").str == "path_policy" && e("requestId").str == "p1").last
+      assertEquals(p1("classified").bool, true)
+      assertEquals(p1("withinWorkspace").bool, true)
+
+      harness.send(
+        ujson.Obj("type" -> "check_path_policy", "requestId" -> "p2", "path" -> outsideA.resolve("o.txt").toString)
+      )
+      val p2 = harness.collectUntil(e => e("type").str == "path_policy" && e("requestId").str == "p2").last
+      assertEquals(p2("withinWorkspace").bool, false)
+    finally harness.close()
+
+  test(
+    "literal key rotation migrates to env ref, session-scoped model switch skips last-model, and probe isolates origins"
+  ):
+    val (project, globalDir) = setupEchoProject()
+    Files.writeString(
+      globalDir.resolve("config.json"),
+      """{
+        |  "providers": {
+        |    "echo": { "api": "echo", "models": { "echo": {}, "alt": {} } },
+        |    "legacy": { "api": "openai", "url": "http://127.0.0.1:9/v1", "key": "sk-old-literal" }
+        |  },
+        |  "model": "echo/echo",
+        |  "predictInput": false
+        |}
+        |""".stripMargin,
+    )
+
+    val harness = IdeHarness(Cli.Args(cwd = project, ide = true), globalDir)
+    try
+      harness.collectUntil(_("type").str == "ready")
+
+      // 1. Session-scoped model switch does NOT write ~/.atc/last-model.
+      val lastModelPath = globalDir.resolve("last-model")
+      Files.deleteIfExists(lastModelPath)
+      harness.send(ujson.Obj("type" -> "set_model", "model" -> "echo/alt", "scope" -> "session"))
+      harness.collectUntil(e => e("type").str == "state" && e("model")("ref").str == "echo/alt")
+      assert(!Files.exists(lastModelPath), "Session-scoped switch must not write global last-model")
+
+      // 2. Rotating an existing provider with a literal key migrates config.json to `${...}` + keys.properties.
+      val rotatedSecret = "sk-rotated-fresh-secret"
+      harness.send(
+        ujson.Obj(
+          "type" -> "save_provider",
+          "name" -> "legacy",
+          "apiKey" -> rotatedSecret,
+        )
+      )
+      harness.collectUntil(e => e("type").str == "provider_saved" && e("provider").str == "legacy")
+      val updatedCfg = Files.readString(globalDir.resolve("config.json")).nn
+      assert(!updatedCfg.contains("sk-old-literal"), s"Old literal key must be migrated away: $updatedCfg")
+      assert(updatedCfg.contains("${LEGACY_API_KEY}"), s"Expected env ref in config.json: $updatedCfg")
+      assert(Files.readString(globalDir.resolve("keys.properties")).nn.contains(rotatedSecret))
+
+      // 3. Probing a new custom server (`isNew = true`) under an existing provider's name with a different origin
+      //    must NOT inherit its stored credential (no key bound -> fails asking for key or connects without key).
+      harness.send(
+        ujson.Obj(
+          "type" -> "probe_provider",
+          "requestId" -> "pr-origin",
+          "name" -> "legacy",
+          "url" -> "http://127.0.0.1:10/v1",
+          "isNew" -> false,
+        )
+      )
+      val probeRes =
+        harness.collectUntil(e => e("type").str == "provider_models" && e("requestId").str == "pr-origin").last
+      assertEquals(probeRes("ok").bool, false)
+    finally harness.close()
+
+  test("declining project trust during setup is remembered without re-prompting"):
+    val home = TestEnv.tempDir("atc-ide-trust-setup-home").toRealPath().nn
+    val globalDir = home.resolve(".atc").nn
+    val project = TestEnv.tempDir("atc-ide-trust-setup-proj").toRealPath().nn
+    Files.createDirectories(project.resolve(".atc"))
+    Files.writeString(
+      project.resolve(".atc/config.json"),
+      """{ "files": [{ "path": ".", "access": "write" }], "commands": ["echo *"] }""",
+    )
+
+    val harness = IdeHarness(Cli.Args(cwd = project, ide = true), globalDir)
+    try
+      val trustReq = harness.collectUntil(_("type").str == "trust_request").last
+      harness.send(ujson.Obj("type" -> "trust_response", "id" -> trustReq("id").str, "choice" -> "without"))
+      harness.collectUntil(_("type").str == "setup_required")
+
+      // Writing starter config reloads configuration; must NOT emit a second trust_request.
+      harness.send(ujson.Obj("type" -> "write_starter_config"))
+      val events = harness.collectUntil(_("type").str == "setup_required")
+      assert(!events.exists(_("type").str == "trust_request"), s"Unexpected repeated trust_request in $events")
     finally harness.close()

@@ -41,6 +41,7 @@ const connectionBannerText = document.getElementById('connection-banner-text') a
 const connActionBtn = document.getElementById('conn-action-btn') as HTMLButtonElement;
 const connSettingsBtn = document.getElementById('conn-settings-btn') as HTMLButtonElement;
 
+const promptOverlay = document.getElementById('prompt-overlay') as HTMLDivElement;
 const onboardingView = document.getElementById('onboarding-view') as HTMLElement;
 const timeline = document.getElementById('timeline') as HTMLElement;
 const emptyState = document.getElementById('empty-state') as HTMLDivElement;
@@ -237,8 +238,81 @@ interface ActiveToolStep {
 
 let activeTurnRail: HTMLDivElement | undefined;
 let activeAssistant: ActiveAssistantBlock | undefined;
+let pendingAssistantRenderTimer: number | undefined;
 let activeThinking: ActiveThinkingBlock | undefined;
 let activeTool: ActiveToolStep | undefined;
+
+interface OpenPromptEntry {
+  kind: 'trust' | 'turn';
+  expire: (label: string) => void;
+}
+const openPromptCards = new Map<string, OpenPromptEntry>();
+
+function syncPromptOverlayVisibility(): void {
+  promptOverlay.classList.toggle('hidden', promptOverlay.childElementCount === 0);
+}
+
+function mountPromptCard(card: HTMLDivElement): void {
+  if (settingsUi.isOnboardingVisible) {
+    promptOverlay.appendChild(card);
+    syncPromptOverlayVisibility();
+    promptOverlay.scrollTop = promptOverlay.scrollHeight;
+  } else {
+    timeline.appendChild(card);
+    scrollToBottom(true);
+  }
+}
+
+function finishPromptOverlayCard(card: HTMLDivElement): void {
+  if (card.parentElement === promptOverlay) {
+    card.remove();
+    syncPromptOverlayVisibility();
+  }
+}
+
+function expirePromptCard(id: string, label: string): void {
+  const entry = openPromptCards.get(id);
+  if (entry) {
+    openPromptCards.delete(id);
+    entry.expire(label);
+  }
+}
+
+function expireAllOpenPrompts(label: string, includeTrust: boolean): void {
+  for (const [id, entry] of Array.from(openPromptCards.entries())) {
+    if (includeTrust || entry.kind !== 'trust') {
+      openPromptCards.delete(id);
+      entry.expire(label);
+    }
+  }
+}
+
+function hasActiveSelectionInside(container: HTMLElement): boolean {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+    return false;
+  }
+  const anchor = sel.anchorNode;
+  const focus = sel.focusNode;
+  return Boolean((anchor && container.contains(anchor)) || (focus && container.contains(focus)));
+}
+
+function flushAssistantMarkdown(force = false): void {
+  if (pendingAssistantRenderTimer !== undefined) {
+    window.clearTimeout(pendingAssistantRenderTimer);
+    pendingAssistantRenderTimer = undefined;
+  }
+  if (!activeAssistant) {
+    return;
+  }
+  if (!force && hasActiveSelectionInside(activeAssistant.container)) {
+    // Preserve the user's active text selection while streaming; retry shortly.
+    pendingAssistantRenderTimer = window.setTimeout(() => flushAssistantMarkdown(false), 180);
+    return;
+  }
+  activeAssistant.container.innerHTML = renderMarkdown(activeAssistant.markdown);
+  scrollToBottom();
+}
 
 type PopupKind = 'slash' | 'file' | null;
 interface PopupCandidate {
@@ -678,15 +752,15 @@ function renderCostSheet(state: StateEvent): void {
     const reserveRatio =
       outputReserve !== undefined ? Math.max(0, Math.min(0.5, outputReserve / windowSize)) : 0;
     const thresholdMarker = hasAutoCompact
-      ? `<span class="cost-bar-threshold" style="left:${(autoCompactVal * 100).toFixed(1)}%"
+      ? `<span class="cost-bar-threshold" data-bar-left="${(autoCompactVal * 100).toFixed(1)}"
            data-tip="Auto-compact threshold: ${Math.round(autoCompactVal * 100)}%"
            data-tip-sub="History compacts automatically when context reaches this share"></span>`
       : '';
     barHtml = `
       <div class="cost-bar-track" aria-label="Context window usage ${pct}%">
-        ${fixedRatio > 0 ? `<span class="cost-bar-seg is-fixed" style="width:${(fixedRatio * 100).toFixed(2)}%"></span>` : ''}
-        ${historyRatio > 0 ? `<span class="cost-bar-seg is-history ${levelCls}" style="width:${(historyRatio * 100).toFixed(2)}%"></span>` : ''}
-        ${reserveRatio > 0 ? `<span class="cost-bar-reserve" style="width:${(reserveRatio * 100).toFixed(2)}%"></span>` : ''}
+        ${fixedRatio > 0 ? `<span class="cost-bar-seg is-fixed" data-bar-width="${(fixedRatio * 100).toFixed(2)}"></span>` : ''}
+        ${historyRatio > 0 ? `<span class="cost-bar-seg is-history ${levelCls}" data-bar-width="${(historyRatio * 100).toFixed(2)}"></span>` : ''}
+        ${reserveRatio > 0 ? `<span class="cost-bar-reserve" data-bar-width="${(reserveRatio * 100).toFixed(2)}"></span>` : ''}
         ${thresholdMarker}
       </div>
     `;
@@ -813,6 +887,21 @@ function renderCostSheet(state: StateEvent): void {
     </div>
   `;
 
+  // Apply dynamic chart dimensions via DOM properties rather than inline `style="..."` HTML
+  // attributes so strict webview CSP (`style-src ${cspSource}`) never drops bar geometry.
+  for (const el of Array.from(costPanelBody.querySelectorAll<HTMLElement>('[data-bar-width]'))) {
+    const val = Number.parseFloat(el.dataset.barWidth ?? '');
+    if (Number.isFinite(val)) {
+      el.style.width = `${Math.max(0, Math.min(100, val))}%`;
+    }
+  }
+  for (const el of Array.from(costPanelBody.querySelectorAll<HTMLElement>('[data-bar-left]'))) {
+    const val = Number.parseFloat(el.dataset.barLeft ?? '');
+    if (Number.isFinite(val)) {
+      el.style.left = `${Math.max(0, Math.min(100, val))}%`;
+    }
+  }
+
   costPanelFooter.innerHTML = `
     <button type="button" class="btn btn-secondary btn-xs" data-cost-compact${state.busy ? ' disabled' : ''}
       data-tip="Compact conversation context (/compact)"
@@ -931,13 +1020,16 @@ function renderPermsSheet(state: StateEvent): void {
               ? '<span class="perm-kind-tag is-net">net</span>'
               : '<span class="perm-kind-tag">grant</span>';
       const label = g.target ?? g.description;
+      const kindAttr = g.kind ? ` data-revoke-kind="${escapeHtml(g.kind)}"` : '';
+      const targetAttr = g.target ? ` data-revoke-target="${escapeHtml(g.target)}"` : '';
+      const accessAttr = g.access ? ` data-revoke-access="${escapeHtml(g.access)}"` : '';
       return `<div class="perm-grant-row">
         <div class="perm-grant-main">
           ${kindTag}
           <span class="perm-mono-text" title="${escapeHtml(g.description)}">${escapeHtml(label)}</span>
         </div>
-        <button type="button" class="code-action-btn" data-revoke-grant="${g.index}"
-          data-tip="Revoke grant #${g.index}"
+        <button type="button" class="code-action-btn" data-revoke-grant="${g.index}"${kindAttr}${targetAttr}${accessAttr}
+          data-tip="Revoke grant"
           data-tip-sub="Removes ${escapeHtml(g.description)} for future tool calls">Revoke</button>
       </div>`;
     })
@@ -1228,6 +1320,11 @@ function applyConnection(status: ConnectionStatus, message?: string, launchInfo?
     lastLaunchInfo = launchInfo;
   }
 
+  if (status !== 'ready') {
+    expireAllOpenPrompts(status === 'error' ? 'Disconnected' : 'Expired', true);
+    updateBusyUI(false);
+  }
+
   if (status === 'ready') {
     connectionBanner.classList.add('hidden');
     settingsUi.setLaunchError(undefined);
@@ -1276,6 +1373,7 @@ function appendUserMessage(text: string, tag?: 'monitor' | 'steer' | 'skill' | '
   }
   hideEmptyState();
   finishThinking();
+  flushAssistantMarkdown(true);
   activeAssistant = undefined;
   activeTurnRail = undefined;
 
@@ -1311,6 +1409,7 @@ function appendMonitorMessage(raw: string): void {
   }
   hideEmptyState();
   finishThinking();
+  flushAssistantMarkdown(true);
   activeAssistant = undefined;
   activeTurnRail = undefined;
 
@@ -1374,7 +1473,7 @@ function appendMonitorMessage(raw: string): void {
   const rendered = document.createElement('div');
   rendered.className = 'monitor-rendered msg-assistant';
   rendered.innerHTML = parsed.body
-    ? renderMarkdown(parsed.body)
+    ? renderMarkdown(parsed.body, { scalaCodeAction: 'none' })
     : '<p class="md-p"><em>(empty monitor message)</em></p>';
   bodyWrap.appendChild(rendered);
 
@@ -1471,8 +1570,9 @@ function appendAssistantDelta(text: string): void {
     activeAssistant = { step, container, markdown: '' };
   }
   activeAssistant.markdown += text;
-  activeAssistant.container.innerHTML = renderMarkdown(activeAssistant.markdown);
-  scrollToBottom();
+  if (pendingAssistantRenderTimer === undefined) {
+    pendingAssistantRenderTimer = window.setTimeout(() => flushAssistantMarkdown(false), 60);
+  }
 }
 
 function startToolStep(
@@ -1483,6 +1583,7 @@ function startToolStep(
 ): void {
   hideEmptyState();
   finishThinking();
+  flushAssistantMarkdown(true);
   activeAssistant = undefined;
 
   const rail = ensureTurnRail();
@@ -1816,6 +1917,9 @@ function appendOutputBlock(title: string, content: string, language: 'text' | 's
 // ── Interactive Blocking Prompt Cards ───────────────────────────────
 
 function renderPermissionCard(ev: PermissionRequestEvent): void {
+  if (openPromptCards.has(ev.id)) {
+    return;
+  }
   hideEmptyState();
   const card = document.createElement('div');
   card.className = 'prompt-card kind-permission';
@@ -1840,9 +1944,7 @@ function renderPermissionCard(ev: PermissionRequestEvent): void {
   body.appendChild(kvList);
 
   const controls = document.createElement('div');
-  controls.style.display = 'flex';
-  controls.style.flexDirection = 'column';
-  controls.style.gap = '6px';
+  controls.className = 'prompt-controls';
 
   const primaryRow = document.createElement('div');
   primaryRow.className = 'action-grid';
@@ -1866,16 +1968,35 @@ function renderPermissionCard(ev: PermissionRequestEvent): void {
   reviseBox.appendChild(reviseInput);
   reviseBox.appendChild(reviseSend);
 
+  let settled = false;
+  const finalizeCard = (label: string, expired = false) => {
+    if (settled) {
+      return;
+    }
+    settled = true;
+    openPromptCards.delete(ev.id);
+    card.classList.add('resolved');
+    if (expired) {
+      card.classList.add('is-expired');
+    }
+    controls.remove();
+    (header.querySelector('.prompt-resolved-badge') as HTMLSpanElement).textContent = label;
+    finishPromptOverlayCard(card);
+  };
+
   const resolve = (
     decision: 'allow_once' | 'allow_session' | 'allow_always' | 'deny' | 'revise',
     label: string,
     instructions?: string
   ) => {
+    if (settled || lastConnectionStatus !== 'ready') {
+      return;
+    }
     sendAtc({ type: 'permission_response', id: ev.id, decision, instructions });
-    card.classList.add('resolved');
-    controls.remove();
-    (header.querySelector('.prompt-resolved-badge') as HTMLSpanElement).textContent = label;
+    finalizeCard(label);
   };
+
+  openPromptCards.set(ev.id, { kind: 'turn', expire: (label) => finalizeCard(label, true) });
 
   const makeBtn = (parent: HTMLElement, label: string, cls: string, onClick: () => void, tip?: string, tipSub?: string) => {
     const b = document.createElement('button');
@@ -1960,11 +2081,13 @@ function renderPermissionCard(ev: PermissionRequestEvent): void {
   controls.appendChild(reviseBox);
   body.appendChild(controls);
   card.appendChild(body);
-  timeline.appendChild(card);
-  scrollToBottom(true);
+  mountPromptCard(card);
 }
 
 function renderAskCard(ev: AskRequestEvent): void {
+  if (openPromptCards.has(ev.id)) {
+    return;
+  }
   hideEmptyState();
   const card = document.createElement('div');
   card.className = 'prompt-card kind-ask';
@@ -1978,13 +2101,31 @@ function renderAskCard(ev: AskRequestEvent): void {
   body.className = 'prompt-card-body';
 
   const selected = new Set<string>();
-  const resolve = (answer: string | null) => {
-    sendAtc({ type: 'ask_response', id: ev.id, answer });
+  let settled = false;
+  const finalizeCard = (label: string, expired = false) => {
+    if (settled) {
+      return;
+    }
+    settled = true;
+    openPromptCards.delete(ev.id);
     card.classList.add('resolved');
+    if (expired) {
+      card.classList.add('is-expired');
+    }
     body.remove();
-    (header.querySelector('.prompt-resolved-badge') as HTMLSpanElement).textContent =
-      answer !== null ? answer : 'Skipped';
+    (header.querySelector('.prompt-resolved-badge') as HTMLSpanElement).textContent = label;
+    finishPromptOverlayCard(card);
   };
+
+  const resolve = (answer: string | null) => {
+    if (settled || lastConnectionStatus !== 'ready') {
+      return;
+    }
+    sendAtc({ type: 'ask_response', id: ev.id, answer });
+    finalizeCard(answer !== null ? answer : 'Skipped');
+  };
+
+  openPromptCards.set(ev.id, { kind: 'turn', expire: (label) => finalizeCard(label, true) });
 
   if (ev.options.length > 0) {
     const optsWrap = document.createElement('div');
@@ -2061,14 +2202,16 @@ function renderAskCard(ev: AskRequestEvent): void {
   body.appendChild(skipRow);
 
   card.appendChild(body);
-  timeline.appendChild(card);
+  mountPromptCard(card);
   if (ev.options.length === 0) {
     input.focus();
   }
-  scrollToBottom(true);
 }
 
 function renderSkillCard(ev: SkillRequestEvent): void {
+  if (openPromptCards.has(ev.id)) {
+    return;
+  }
   hideEmptyState();
   const card = document.createElement('div');
   card.className = 'prompt-card kind-skill';
@@ -2082,11 +2225,18 @@ function renderSkillCard(ev: SkillRequestEvent): void {
   const body = document.createElement('div');
   body.className = 'prompt-card-body';
 
+  const invocationText = ev.disableModelInvocation
+    ? `Manual /${ev.name} only (disabled from model catalog)`
+    : `Manual /${ev.name} & model catalog`;
   const meta = document.createElement('div');
-  meta.style.fontSize = '11.5px';
-  meta.style.color = 'var(--atc-muted)';
+  meta.className = 'prompt-meta';
   meta.textContent = ev.reason ? `${ev.displayDir} · ${ev.reason}` : ev.displayDir;
   body.appendChild(meta);
+
+  const invRow = document.createElement('div');
+  invRow.className = 'skill-meta-row';
+  invRow.innerHTML = `<span class="prompt-kv-key">invocation</span><span class="prompt-kv-val">${escapeHtml(invocationText)}</span>`;
+  body.appendChild(invRow);
 
   if (ev.notes.length > 0) {
     const ul = document.createElement('ul');
@@ -2103,26 +2253,36 @@ function renderSkillCard(ev: SkillRequestEvent): void {
     fWrap.className = 'file-diff-item';
     const fHead = document.createElement('div');
     fHead.className = 'file-change-header';
-    fHead.innerHTML = `<span style="font-family:var(--atc-mono);font-size:11.5px">${escapeHtml(file.relativePath)}</span><span class="diff-stat"><span class="diff-stat-add">+${file.addedLines}</span><span class="diff-stat-del">-${file.removedLines}</span></span>`;
+    const actionBadge = `<span class="skill-action-tag is-${escapeHtml(file.action)}">${escapeHtml(file.action)}</span>`;
+    const expandBtnHtml =
+      file.lines.length > 40
+        ? `<button type="button" class="code-action-btn" data-toggle-skill-diff>Full height (${file.lines.length}L)</button>`
+        : '';
+    fHead.innerHTML = `<span class="skill-file-head-left">${actionBadge}<span class="skill-file-path">${escapeHtml(file.relativePath)}</span></span><span class="skill-file-head-right">${expandBtnHtml}<span class="diff-stat"><span class="diff-stat-add">+${file.addedLines}</span><span class="diff-stat-del">-${file.removedLines}</span></span></span>`;
     fWrap.appendChild(fHead);
 
+    // Render the complete diff inside a scrollable box so persistent skill instructions are never hidden.
     const diffBody = document.createElement('div');
-    diffBody.className = 'diff-body';
+    diffBody.className = 'diff-body is-skill-diff';
     diffBody.innerHTML = file.lines
-      .slice(0, 80)
       .map((l) => {
         const prefix = l.kind === 'added' ? '+ ' : l.kind === 'removed' ? '- ' : l.kind === 'context' ? '  ' : '';
         return `<div class="diff-line diff-${l.kind}">${escapeHtml(prefix + l.text)}</div>`;
       })
       .join('');
+    const toggleBtn = fHead.querySelector<HTMLButtonElement>('[data-toggle-skill-diff]');
+    if (toggleBtn) {
+      toggleBtn.addEventListener('click', () => {
+        const expanded = diffBody.classList.toggle('is-expanded');
+        toggleBtn.textContent = expanded ? 'Collapse' : `Full height (${file.lines.length}L)`;
+      });
+    }
     fWrap.appendChild(diffBody);
     body.appendChild(fWrap);
   }
 
   const controls = document.createElement('div');
-  controls.style.display = 'flex';
-  controls.style.flexDirection = 'column';
-  controls.style.gap = '6px';
+  controls.className = 'prompt-controls';
 
   const actionGrid = document.createElement('div');
   actionGrid.className = 'action-grid';
@@ -2143,12 +2303,31 @@ function renderSkillCard(ev: SkillRequestEvent): void {
   reviseBox.appendChild(reviseInput);
   reviseBox.appendChild(reviseSend);
 
-  const resolve = (decision: 'allow_once' | 'deny' | 'revise', label: string, instructions?: string) => {
-    sendAtc({ type: 'skill_response', id: ev.id, decision, instructions });
+  let settled = false;
+  const finalizeCard = (label: string, expired = false) => {
+    if (settled) {
+      return;
+    }
+    settled = true;
+    openPromptCards.delete(ev.id);
     card.classList.add('resolved');
+    if (expired) {
+      card.classList.add('is-expired');
+    }
     controls.remove();
     (header.querySelector('.prompt-resolved-badge') as HTMLSpanElement).textContent = label;
+    finishPromptOverlayCard(card);
   };
+
+  const resolve = (decision: 'allow_once' | 'deny' | 'revise', label: string, instructions?: string) => {
+    if (settled || lastConnectionStatus !== 'ready') {
+      return;
+    }
+    sendAtc({ type: 'skill_response', id: ev.id, decision, instructions });
+    finalizeCard(label);
+  };
+
+  openPromptCards.set(ev.id, { kind: 'turn', expire: (label) => finalizeCard(label, true) });
 
   const approveBtn = document.createElement('button');
   approveBtn.type = 'button';
@@ -2196,11 +2375,13 @@ function renderSkillCard(ev: SkillRequestEvent): void {
   controls.appendChild(reviseBox);
   body.appendChild(controls);
   card.appendChild(body);
-  timeline.appendChild(card);
-  scrollToBottom(true);
+  mountPromptCard(card);
 }
 
 function renderContinueCard(ev: ContinueRequestEvent): void {
+  if (openPromptCards.has(ev.id)) {
+    return;
+  }
   hideEmptyState();
   const card = document.createElement('div');
   card.className = 'prompt-card kind-permission';
@@ -2216,14 +2397,31 @@ function renderContinueCard(ev: ContinueRequestEvent): void {
   const grid = document.createElement('div');
   grid.className = 'action-grid';
 
-  const resolve = (allow: boolean) => {
-    sendAtc({ type: 'continue_response', id: ev.id, allow });
+  let settled = false;
+  const finalizeCard = (label: string, expired = false) => {
+    if (settled) {
+      return;
+    }
+    settled = true;
+    openPromptCards.delete(ev.id);
     card.classList.add('resolved');
+    if (expired) {
+      card.classList.add('is-expired');
+    }
     body.remove();
-    (header.querySelector('.prompt-resolved-badge') as HTMLSpanElement).textContent = allow
-      ? `+${ev.budget} calls`
-      : 'Stopped';
+    (header.querySelector('.prompt-resolved-badge') as HTMLSpanElement).textContent = label;
+    finishPromptOverlayCard(card);
   };
+
+  const resolve = (allow: boolean) => {
+    if (settled || lastConnectionStatus !== 'ready') {
+      return;
+    }
+    sendAtc({ type: 'continue_response', id: ev.id, allow });
+    finalizeCard(allow ? `+${ev.budget} calls` : 'Stopped');
+  };
+
+  openPromptCards.set(ev.id, { kind: 'turn', expire: (label) => finalizeCard(label, true) });
 
   const allowBtn = document.createElement('button');
   allowBtn.type = 'button';
@@ -2241,11 +2439,13 @@ function renderContinueCard(ev: ContinueRequestEvent): void {
   grid.appendChild(stopBtnEl);
   body.appendChild(grid);
   card.appendChild(body);
-  timeline.appendChild(card);
-  scrollToBottom(true);
+  mountPromptCard(card);
 }
 
 function renderTrustCard(ev: TrustRequestEvent): void {
+  if (openPromptCards.has(ev.id)) {
+    return;
+  }
   hideEmptyState();
   const card = document.createElement('div');
   card.className = 'prompt-card kind-trust';
@@ -2260,7 +2460,7 @@ function renderTrustCard(ev: TrustRequestEvent): void {
   body.className = 'prompt-card-body';
 
   const sub = document.createElement('div');
-  sub.style.fontSize = '12px';
+  sub.className = 'prompt-sub';
   sub.innerHTML = `<code class="inline-code">${escapeHtml(ev.configPath)}</code> has ${stateWord}. It:`;
   body.appendChild(sub);
 
@@ -2284,19 +2484,36 @@ function renderTrustCard(ev: TrustRequestEvent): void {
   }
 
   const controls = document.createElement('div');
-  controls.style.display = 'flex';
-  controls.style.flexDirection = 'column';
-  controls.style.gap = '6px';
+  controls.className = 'prompt-controls';
 
   const grid = document.createElement('div');
   grid.className = 'action-grid';
 
-  const resolve = (choice: 'trust' | 'without' | 'quit', label: string) => {
-    sendAtc({ type: 'trust_response', id: ev.id, choice });
+  let settled = false;
+  const finalizeCard = (label: string, expired = false) => {
+    if (settled) {
+      return;
+    }
+    settled = true;
+    openPromptCards.delete(ev.id);
     card.classList.add('resolved');
+    if (expired) {
+      card.classList.add('is-expired');
+    }
     controls.remove();
     (header.querySelector('.prompt-resolved-badge') as HTMLSpanElement).textContent = label;
+    finishPromptOverlayCard(card);
   };
+
+  const resolve = (choice: 'trust' | 'without' | 'quit', label: string) => {
+    if (settled) {
+      return;
+    }
+    sendAtc({ type: 'trust_response', id: ev.id, choice });
+    finalizeCard(label);
+  };
+
+  openPromptCards.set(ev.id, { kind: 'trust', expire: (label) => finalizeCard(label, true) });
 
   const withoutBtn = document.createElement('button');
   withoutBtn.type = 'button';
@@ -2326,17 +2543,18 @@ function renderTrustCard(ev: TrustRequestEvent): void {
   controls.appendChild(cancelRow);
   body.appendChild(controls);
   card.appendChild(body);
-  timeline.appendChild(card);
-  scrollToBottom(true);
+  mountPromptCard(card);
 }
 
 // ── History Restore / Clear ─────────────────────────────────────────
 
 function clearTimeline(): void {
   finishThinking();
+  flushAssistantMarkdown(true);
   activeAssistant = undefined;
   activeTool = undefined;
   activeTurnRail = undefined;
+  expireAllOpenPrompts('Cleared', false);
   for (const child of Array.from(timeline.children)) {
     if (child !== emptyState) {
       child.remove();
@@ -2377,6 +2595,7 @@ function renderRestoredHistory(messages: RestoredMessage[]): void {
       }
       if (m.text && m.text.trim().length > 0) {
         appendAssistantDelta(m.text);
+        flushAssistantMarkdown(true);
         activeAssistant = undefined;
       }
     }
@@ -2462,6 +2681,7 @@ function handleServerEvent(ev: ServerEvent): void {
       break;
     case 'assistant_end':
       finishThinking();
+      flushAssistantMarkdown(true);
       activeAssistant = undefined;
       break;
     case 'tool_start':
@@ -2510,7 +2730,9 @@ function handleServerEvent(ev: ServerEvent): void {
       break;
     case 'turn_end': {
       finishThinking();
+      flushAssistantMarkdown(true);
       activeAssistant = undefined;
+      expireAllOpenPrompts('Expired', false);
       updateBusyUI(false);
       if (ev.outcome !== 'finished') {
         const note = document.createElement('div');
@@ -2521,11 +2743,16 @@ function handleServerEvent(ev: ServerEvent): void {
       }
       break;
     }
+    case 'prompt_cancelled':
+      for (const id of ev.ids) {
+        expirePromptCard(id, ev.reason === 'closed' ? 'Disconnected' : 'Cancelled');
+      }
+      break;
     case 'info':
       appendNotice('info', ev.message);
       break;
     case 'success':
-      if (ev.message.includes('.atc/config.json') && ev.message.includes('Restart')) {
+      if (ev.restartRequired) {
         if (autoRestartAfterProjectInit) {
           autoRestartAfterProjectInit = false;
           vscode.postMessage({ type: 'restart_backend' });
@@ -2574,6 +2801,7 @@ function handleServerEvent(ev: ServerEvent): void {
       break;
     case 'title':
     case 'sessions_list':
+    case 'path_policy':
       break;
   }
 }
@@ -2968,8 +3196,13 @@ permsPanel.addEventListener('click', (e) => {
   const target = e.target as HTMLElement;
   const revokeBtn = target.closest<HTMLButtonElement>('[data-revoke-grant]');
   if (revokeBtn?.dataset.revokeGrant) {
+    const kind = revokeBtn.dataset.revokeKind as 'file' | 'command' | 'host' | undefined;
+    const grantTarget = revokeBtn.dataset.revokeTarget;
+    const access = revokeBtn.dataset.revokeAccess;
     const idx = Number.parseInt(revokeBtn.dataset.revokeGrant, 10);
-    if (Number.isFinite(idx)) {
+    if (kind && grantTarget) {
+      sendAtc({ type: 'revoke_grant', kind, target: grantTarget, access });
+    } else if (Number.isFinite(idx)) {
       sendAtc({ type: 'revoke_grant', index: idx });
     }
     return;
@@ -3097,6 +3330,20 @@ timeline.addEventListener('click', (e) => {
           copyOutBtn.textContent = prev;
         }, 1200);
       });
+    }
+    return;
+  }
+
+  const insertBtn = target.closest<HTMLButtonElement>('[data-insert-code]');
+  if (insertBtn && insertBtn.dataset.insertCode) {
+    e.stopPropagation();
+    const code = decodeURIComponent(insertBtn.dataset.insertCode).trim();
+    if (code) {
+      promptInput.value = code.includes('\n') ? `/run\n${code}` : `/run ${code}`;
+      autoResizeInput();
+      syncPlaceholderAndSuggestion();
+      syncComposerButtons();
+      promptInput.focus();
     }
     return;
   }

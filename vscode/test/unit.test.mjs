@@ -3,11 +3,34 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import { JsonlLineSplitter } from '../dist/test-lib/src/atcClient.js';
-import { buildLaunchSpec, resolveAtcExecutable } from '../dist/test-lib/src/launcher.js';
+import {
+  isAllowedChatGptLoginUrl,
+  isAllowedWebviewCommand,
+  isLikelySensitiveFile,
+  isPathAllowedForOpen,
+  sanitizeUiText,
+} from '../dist/test-lib/src/hostSecurity.js';
+import { buildLaunchSpec, hasApproveAllArg, resolveAtcExecutable } from '../dist/test-lib/src/launcher.js';
+import { createBackendLifecycle } from '../dist/test-lib/src/starter.js';
 import { highlightScala, parseDiffStartLine, renderDiffHtml } from '../dist/test-lib/webview/highlight.js';
 import { parseMonitorMessage, renderMarkdown } from '../dist/test-lib/webview/markdown.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const extensionPkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8'));
+
+describe('package.json manifest security', () => {
+  it('declares untrustedWorkspaces unsupported and machine-scopes launch settings', () => {
+    assert.equal(extensionPkg.capabilities?.untrustedWorkspaces?.supported, false);
+    const props = extensionPkg.contributes?.configuration?.properties ?? {};
+    for (const key of ['atc.executablePath', 'atc.configPath', 'atc.extraArgs', 'atc.jvmMaxHeap', 'atc.useCheckoutLauncher']) {
+      assert.equal(props[key]?.scope, 'machine', `Expected ${key} to have scope: "machine"`);
+    }
+    assert.equal(props['atc.useCheckoutLauncher']?.default, false);
+  });
+});
 
 describe('JsonlLineSplitter', () => {
   it('handles chunked UTF-8 lines, CRLF endings, and trailing buffer flush', () => {
@@ -18,6 +41,14 @@ describe('JsonlLineSplitter', () => {
       '{"type":"delta","text":"hi"}',
     ]);
     assert.deepEqual(splitter.flush(), ['{"type":"en']);
+  });
+
+  it('drops oversized unterminated lines and resumes framing subsequent lines', () => {
+    const overflows = [];
+    const splitter = new JsonlLineSplitter(32, (dropped) => overflows.push(dropped));
+    assert.deepEqual(splitter.push('x'.repeat(25)), []);
+    assert.deepEqual(splitter.push('y'.repeat(25) + '\n{"type":"ok"}\n'), ['{"type":"ok"}']);
+    assert.deepEqual(overflows, [50]);
   });
 });
 
@@ -52,8 +83,9 @@ describe('launcher', () => {
     }
   });
 
-  it('auto-detects ATC checkout start.sh when dist jar exists', () => {
+  it('ignores workspace checkout start.sh unless useCheckoutLauncher is explicitly enabled', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'atc-vscode-checkout-'));
+    const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atc-vscode-bin-'));
     try {
       fs.writeFileSync(path.join(tmp, 'build.mill'), '');
       fs.writeFileSync(path.join(tmp, 'start.sh'), '#!/bin/sh\n', { mode: 0o755 });
@@ -61,15 +93,203 @@ describe('launcher', () => {
       fs.writeFileSync(path.join(tmp, 'out', 'dist.dest', 'atc.jar'), '');
       fs.writeFileSync(path.join(tmp, 'out', 'dist.dest', 'atc-lib.jar'), '');
 
-      const found = resolveAtcExecutable({ workspaceRoot: tmp, platform: 'darwin', env: { PATH: '' } });
-      assert.equal(found, path.join(tmp, 'start.sh'));
+      const installedAtc = path.join(binDir, 'atc');
+      fs.writeFileSync(installedAtc, '#!/bin/sh\n', { mode: 0o755 });
 
-      const spec = buildLaunchSpec({ workspaceRoot: tmp, platform: 'darwin', env: { PATH: '' } });
+      // Default (opt-out): prefers installed binary on PATH over workspace checkout files.
+      const defaultFound = resolveAtcExecutable({
+        workspaceRoot: tmp,
+        platform: 'darwin',
+        env: { PATH: binDir },
+      });
+      assert.equal(defaultFound, installedAtc);
+
+      // Explicit opt-in: uses checkout start.sh and sets ATC_SKIP_BUILD=1.
+      const optInFound = resolveAtcExecutable({
+        workspaceRoot: tmp,
+        useCheckoutLauncher: true,
+        platform: 'darwin',
+        env: { PATH: binDir },
+      });
+      assert.equal(optInFound, path.join(tmp, 'start.sh'));
+
+      const spec = buildLaunchSpec({
+        workspaceRoot: tmp,
+        useCheckoutLauncher: true,
+        platform: 'darwin',
+        env: { PATH: binDir },
+      });
       assert.equal(spec.command, path.join(tmp, 'start.sh'));
       assert.equal(spec.env.ATC_SKIP_BUILD, '1');
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
+      fs.rmSync(binDir, { recursive: true, force: true });
     }
+  });
+
+  it('on win32 ignores extensionless shims, prefers .ps1 over .cmd, and wraps .cmd via cmd.exe', () => {
+    const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atc-vscode-win-bin-'));
+    const cmdOnlyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atc-vscode-win-cmd-'));
+    try {
+      fs.writeFileSync(path.join(binDir, 'atc'), '#!/bin/sh\n');
+      fs.writeFileSync(path.join(binDir, 'atc.cmd'), '@echo off\r\n');
+      fs.writeFileSync(path.join(binDir, 'atc.ps1'), 'Write-Output hi\r\n');
+
+      const found = resolveAtcExecutable({
+        workspaceRoot: binDir,
+        platform: 'win32',
+        env: { PATH: binDir },
+      });
+      assert.equal(found, path.join(binDir, 'atc.ps1'));
+
+      const psSpec = buildLaunchSpec({
+        workspaceRoot: binDir,
+        platform: 'win32',
+        env: { PATH: binDir },
+      });
+      assert.equal(psSpec.command, 'powershell.exe');
+      assert.ok(psSpec.args.includes('-File'));
+      assert.ok(psSpec.args.includes(path.join(binDir, 'atc.ps1')));
+
+      // When only .cmd exists, wrap with cmd.exe /d /s /c so Node spawn never throws EINVAL.
+      const cmdFile = path.join(cmdOnlyDir, 'atc.cmd');
+      fs.writeFileSync(cmdFile, '@echo off\r\n');
+      const cmdSpec = buildLaunchSpec({
+        executablePath: cmdFile,
+        workspaceRoot: cmdOnlyDir,
+        platform: 'win32',
+        env: { PATH: '' },
+      });
+      assert.equal(cmdSpec.command, 'cmd.exe');
+      assert.deepEqual(cmdSpec.args.slice(0, 4), ['/d', '/s', '/c', cmdFile]);
+    } finally {
+      fs.rmSync(binDir, { recursive: true, force: true });
+      fs.rmSync(cmdOnlyDir, { recursive: true, force: true });
+    }
+  });
+
+  it('detects --approve-all in extraArgs', () => {
+    assert.equal(hasApproveAllArg(['--mode', 'local']), false);
+    assert.equal(hasApproveAllArg(['--approve-all']), true);
+    assert.equal(hasApproveAllArg([' --approve-all ']), true);
+  });
+});
+
+describe('createBackendLifecycle', () => {
+  it('restarts cleanly after first launch and recovers after a failed launch', async () => {
+    let running = false;
+    let startCount = 0;
+    let stopCount = 0;
+    let shouldFail = true;
+
+    const fakeClient = {
+      get isRunning() {
+        return running;
+      },
+      start(opts) {
+        startCount++;
+        if (shouldFail) {
+          throw new Error('binary not found');
+        }
+        running = true;
+        return { command: 'atc', args: ['--ide'], cwd: opts.workspaceRoot, env: {}, description: 'atc' };
+      },
+      async stop() {
+        stopCount++;
+        running = false;
+      },
+    };
+
+    const errors = [];
+    const lifecycle = createBackendLifecycle({
+      client: fakeClient,
+      resolveLaunchOptions: async () => ({ workspaceRoot: '/tmp/ws' }),
+      confirmApproveAll: async () => true,
+      onLaunchError: (msg) => errors.push(msg),
+    });
+
+    // 1. First launch fails, clearing in-flight slot for subsequent retry.
+    await assert.rejects(() => lifecycle.ensureStarted(), /binary not found/);
+    assert.equal(startCount, 1);
+    assert.equal(errors.length, 1);
+
+    // 2. Retry succeeds.
+    shouldFail = false;
+    await lifecycle.ensureStarted();
+    assert.equal(startCount, 2);
+    assert.equal(running, true);
+
+    // 3. Restart stops and launches a fresh backend (regression test for stale startPromise).
+    await lifecycle.restart();
+    assert.equal(stopCount, 1);
+    assert.equal(startCount, 3);
+    assert.equal(running, true);
+  });
+
+  it('requires confirmation before launching with --approve-all', async () => {
+    let startCount = 0;
+    let confirmed = false;
+    const lifecycle = createBackendLifecycle({
+      client: {
+        isRunning: false,
+        start(opts) {
+          startCount++;
+          return { command: 'atc', args: [], cwd: opts.workspaceRoot, env: {}, description: 'atc' };
+        },
+        async stop() {},
+      },
+      resolveLaunchOptions: async () => ({ workspaceRoot: '/tmp/ws', extraArgs: ['--approve-all'] }),
+      confirmApproveAll: async () => confirmed,
+    });
+
+    await lifecycle.ensureStarted();
+    assert.equal(startCount, 0);
+
+    confirmed = true;
+    await lifecycle.ensureStarted();
+    assert.equal(startCount, 1);
+  });
+});
+
+describe('hostSecurity', () => {
+  it('allowlists only the required VS Code commands and OpenAI OAuth origins', () => {
+    assert.equal(isAllowedWebviewCommand('atc.openConfig'), true);
+    assert.equal(isAllowedWebviewCommand('workbench.action.openSettings'), true);
+    assert.equal(isAllowedWebviewCommand('workbench.action.terminal.new'), false);
+    assert.equal(isAllowedWebviewCommand(123), false);
+
+    assert.equal(isAllowedChatGptLoginUrl('https://auth.openai.com/oauth/authorize?client_id=1'), true);
+    assert.equal(isAllowedChatGptLoginUrl('http://auth.openai.com/oauth/authorize'), false);
+    assert.equal(isAllowedChatGptLoginUrl('https://evil.example/oauth'), false);
+  });
+
+  it('rejects parent traversal and symlink escapes in isPathAllowedForOpen', () => {
+    const ws = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'atc-sec-ws-')));
+    const ext = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'atc-sec-ext-')));
+    try {
+      const inside = path.join(ws, 'src.scala');
+      const outside = path.join(ext, 'secret.txt');
+      fs.writeFileSync(inside, '');
+      fs.writeFileSync(outside, '');
+      const escapeLink = path.join(ws, 'escape.txt');
+      fs.symlinkSync(outside, escapeLink);
+
+      assert.equal(isPathAllowedForOpen(inside, [ws]), true);
+      assert.equal(isPathAllowedForOpen(outside, [ws]), false);
+      assert.equal(isPathAllowedForOpen(escapeLink, [ws]), false);
+      assert.equal(isPathAllowedForOpen(outside, [ws], new Set([outside])), true);
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+      fs.rmSync(ext, { recursive: true, force: true });
+    }
+  });
+
+  it('sanitizes control and bidi characters and identifies sensitive filenames', () => {
+    assert.equal(sanitizeUiText('hello\u202eworld\nline2'), 'hello world line2');
+    assert.equal(isLikelySensitiveFile('/repo/.env'), true);
+    assert.equal(isLikelySensitiveFile('/repo/.env.local'), true);
+    assert.equal(isLikelySensitiveFile('/repo/secrets/token.txt'), true);
+    assert.equal(isLikelySensitiveFile('/repo/src/Main.scala'), false);
   });
 });
 
@@ -82,13 +302,19 @@ describe('markdown and highlight', () => {
     assert.ok(html.includes('href="https://example.com"'), html);
   });
 
-  it('renders clickable workspace file links and Scala syntax-highlighted fences', () => {
+  it('renders clickable workspace file links, Insert action on assistant Scala, and no run action on untrusted Markdown', () => {
     const md = 'See `app/src/atc/Main.scala:42`:\n```scala\nval x: FileSystem = fs\n```';
     const html = renderMarkdown(md);
     assert.ok(html.includes('data-open-file="app/src/atc/Main.scala"'), html);
     assert.ok(html.includes('data-line="42"'), html);
     assert.ok(html.includes('tok-kw'), html);
     assert.ok(html.includes('tok-type'), html);
+    assert.ok(html.includes('data-insert-code='), html);
+    assert.ok(!html.includes('data-rerun-code='), html);
+
+    const untrusted = renderMarkdown(md, { scalaCodeAction: 'none' });
+    assert.ok(!untrusted.includes('data-insert-code='), untrusted);
+    assert.ok(!untrusted.includes('data-rerun-code='), untrusted);
   });
 
   it('parses diff line headers and highlights +/- lines', () => {

@@ -104,25 +104,40 @@ export class AtcStatusBar implements vscode.Disposable {
       this.item.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
     }
 
+    // Restrict trusted command URIs strictly to the three actions below and append all dynamic
+    // strings as plain text so project-defined aliases cannot inject Markdown command links.
     const md = new vscode.MarkdownString();
-    md.isTrusted = true;
-    md.appendMarkdown(`**ATC ${this.client.version ?? ''}**\n\n`);
-    md.appendMarkdown(`- **Mode:** \`${state.mode}\` — ${state.modeDescription}\n`);
-    md.appendMarkdown(`- **Model:** \`${state.model.ref}\`${state.model.effort !== 'default' ? ` (${state.model.effort})` : ''}\n`);
+    md.isTrusted = { enabledCommands: ['atc.openChat', 'atc.switchMode', 'atc.switchModel'] };
+    md.appendMarkdown('**ATC');
+    if (this.client.version) {
+      md.appendText(` ${this.client.version}`);
+    }
+    md.appendMarkdown('**\n\n- **Mode:** ');
+    md.appendText(`${state.mode} — ${state.modeDescription}`);
+    md.appendMarkdown('\n- **Model:** ');
+    md.appendText(
+      state.model.effort !== 'default' ? `${state.model.ref} (${state.model.effort})` : state.model.ref
+    );
     if (state.classifiedModel) {
-      md.appendMarkdown(`- **Classified Model:** \`${state.classifiedModel.ref}\`\n`);
+      md.appendMarkdown('\n- **Classified Model:** ');
+      md.appendText(state.classifiedModel.ref);
     }
     if (state.context.tokens > 0) {
       const win = state.context.window ? ` / ${formatCompactTokens(state.context.window)}` : '';
-      md.appendMarkdown(`- **Context:** ${formatCompactTokens(state.context.tokens)}${win} tokens\n`);
+      md.appendMarkdown('\n- **Context:** ');
+      md.appendText(`${formatCompactTokens(state.context.tokens)}${win} tokens`);
     }
     if (state.sessionGrants.length > 0) {
-      md.appendMarkdown(`- **Session Grants:** ${state.sessionGrants.length}\n`);
+      md.appendMarkdown('\n- **Session Grants:** ');
+      md.appendText(String(state.sessionGrants.length));
     }
     if (state.processes.count > 0 || state.monitors.count > 0) {
-      md.appendMarkdown(`- **Background:** ${state.processes.count} process(es), ${state.monitors.count} monitor(s)\n`);
+      md.appendMarkdown('\n- **Background:** ');
+      md.appendText(`${state.processes.count} process(es), ${state.monitors.count} monitor(s)`);
     }
-    md.appendMarkdown('\n[Open Chat](command:atc.openChat) · [Switch Mode](command:atc.switchMode) · [Switch Model](command:atc.switchModel)');
+    md.appendMarkdown(
+      '\n\n[Open Chat](command:atc.openChat) · [Switch Mode](command:atc.switchMode) · [Switch Model](command:atc.switchModel)'
+    );
     this.item.tooltip = md;
   }
 

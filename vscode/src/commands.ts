@@ -5,6 +5,7 @@ import * as vscode from 'vscode';
 import { AtcClient } from './atcClient';
 import { AtcChatViewProvider, BackendStarter } from './chatViewProvider';
 import { buildLaunchSpec, LaunchOptions } from './launcher';
+import { confirmEditorContentAccess } from './pathPolicyGuard';
 import { ModeArg, SavedSessionSummary, ServerEvent } from './protocol';
 
 export interface CommandDeps {
@@ -12,12 +13,43 @@ export interface CommandDeps {
   chatView: AtcChatViewProvider;
   starter: BackendStarter;
   outputChannel: vscode.OutputChannel;
-  getLaunchOptions: () => LaunchOptions;
+  getLaunchOptions: () => Promise<LaunchOptions | undefined>;
+  setResumeCommandAwaiting?: (waiting: boolean) => void;
+}
+
+/** Shared QuickPick flow for both `ATC: Resume Saved Session` and `/resume` typed in chat. */
+export async function showSavedSessionsQuickPick(
+  sessions: SavedSessionSummary[],
+  client: AtcClient,
+  chatView: AtcChatViewProvider
+): Promise<void> {
+  if (sessions.length === 0) {
+    void vscode.window.showInformationMessage('No saved ATC sessions found.');
+    return;
+  }
+
+  const picked = await vscode.window.showQuickPick(
+    sessions.map((s) => ({
+      label: `${s.isCurrentDirectory ? '$(folder-active) [this workspace] ' : ''}${s.preview || '(no request)'}`,
+      description: `${s.age} · ${s.messages} msgs · ${s.model}`,
+      detail: s.cwd ?? s.path,
+      rawPath: s.rawPath,
+    })),
+    {
+      title: 'ATC: Resume Saved Session',
+      matchOnDescription: true,
+      matchOnDetail: true,
+    }
+  );
+  if (picked) {
+    await chatView.reveal();
+    client.send({ type: 'resume_session', path: picked.rawPath });
+  }
 }
 
 /** Register all native VS Code commands contributed by the ATC extension. */
 export function registerCommands(context: vscode.ExtensionContext, deps: CommandDeps): void {
-  const { client, chatView, starter, outputChannel, getLaunchOptions } = deps;
+  const { client, chatView, starter, outputChannel, getLaunchOptions, setResumeCommandAwaiting } = deps;
 
   const ensureReady = async (): Promise<boolean> => {
     if (!client.isRunning) {
@@ -32,7 +64,9 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
 
   const formatEditorSelection = (editor: vscode.TextEditor): { label: string; block: string; rawCode: string } => {
     const root = starter.getWorkspaceRoot();
-    const rel = path.relative(root, editor.document.uri.fsPath).replace(/\\/g, '/');
+    const rel = root
+      ? path.relative(root, editor.document.uri.fsPath).replace(/\\/g, '/')
+      : editor.document.uri.fsPath;
     const sel = editor.selection;
     const startLine = sel.start.line + 1;
     const endLine = sel.end.line + 1;
@@ -47,7 +81,11 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
     vscode.commands.registerCommand('atc.openChat', async () => {
       await chatView.reveal();
       if (!client.isRunning) {
-        await starter.ensureStarted();
+        try {
+          await starter.ensureStarted();
+        } catch {
+          // Error already surfaced via notification.
+        }
       }
     }),
 
@@ -55,6 +93,15 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
       const editor = vscode.window.activeTextEditor;
       if (!editor || editor.selection.isEmpty) {
         void vscode.window.showInformationMessage('Select some code first to send to ATC.');
+        return;
+      }
+      const allowed = await confirmEditorContentAccess(
+        client,
+        starter.getWorkspaceRoot(),
+        editor.document.uri,
+        'Send Selection to Chat'
+      );
+      if (!allowed) {
         return;
       }
       const { block } = formatEditorSelection(editor);
@@ -68,11 +115,21 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
         void vscode.window.showInformationMessage('Select some code first to explain.');
         return;
       }
-      const { block } = formatEditorSelection(editor);
       await chatView.reveal();
-      if (await ensureReady()) {
-        client.send({ type: 'prompt', text: `Explain this code in ${block}` });
+      if (!(await ensureReady())) {
+        return;
       }
+      const allowed = await confirmEditorContentAccess(
+        client,
+        starter.getWorkspaceRoot(),
+        editor.document.uri,
+        'Explain Selection'
+      );
+      if (!allowed) {
+        return;
+      }
+      const { block } = formatEditorSelection(editor);
+      client.send({ type: 'prompt', text: `Explain this code in ${block}` });
     }),
 
     vscode.commands.registerCommand('atc.fixDiagnostics', async () => {
@@ -89,7 +146,9 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
         return;
       }
       const root = starter.getWorkspaceRoot();
-      const rel = path.relative(root, editor.document.uri.fsPath).replace(/\\/g, '/');
+      const rel = root
+        ? path.relative(root, editor.document.uri.fsPath).replace(/\\/g, '/')
+        : editor.document.uri.fsPath;
       const formatted = diagnostics
         .slice(0, 20)
         .map((d) => {
@@ -347,44 +406,37 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
       if (!(await ensureReady())) {
         return;
       }
-      const sessions = await new Promise<SavedSessionSummary[]>((resolve) => {
-        const timeout = setTimeout(() => {
-          client.off('event', listener);
-          resolve([]);
-        }, 5000);
-        const listener = (ev: ServerEvent) => {
-          if (ev.type === 'sessions_list') {
+      setResumeCommandAwaiting?.(true);
+      let sessions: SavedSessionSummary[] | undefined;
+      try {
+        sessions = await new Promise<SavedSessionSummary[] | undefined>((resolve) => {
+          const timeout = setTimeout(() => {
+            client.off('event', listener);
+            resolve(undefined);
+          }, 5000);
+          const listener = (ev: ServerEvent) => {
+            if (ev.type === 'sessions_list') {
+              clearTimeout(timeout);
+              client.off('event', listener);
+              resolve(ev.sessions);
+            }
+          };
+          client.on('event', listener);
+          if (!client.send({ type: 'list_sessions' })) {
             clearTimeout(timeout);
             client.off('event', listener);
-            resolve(ev.sessions);
+            resolve(undefined);
           }
-        };
-        client.on('event', listener);
-        client.send({ type: 'list_sessions' });
-      });
+        });
+      } finally {
+        setResumeCommandAwaiting?.(false);
+      }
 
-      if (sessions.length === 0) {
-        void vscode.window.showInformationMessage('No saved ATC sessions found.');
+      if (sessions === undefined) {
+        void vscode.window.showWarningMessage('Timed out waiting for saved sessions from ATC.');
         return;
       }
-
-      const picked = await vscode.window.showQuickPick(
-        sessions.map((s) => ({
-          label: `${s.isCurrentDirectory ? '$(folder-active) [this workspace] ' : ''}${s.preview || '(no request)'}`,
-          description: `${s.age} · ${s.messages} msgs · ${s.model}`,
-          detail: s.cwd ?? s.path,
-          rawPath: s.rawPath,
-        })),
-        {
-          title: 'ATC: Resume Saved Session',
-          matchOnDescription: true,
-          matchOnDetail: true,
-        }
-      );
-      if (picked) {
-        await chatView.reveal();
-        client.send({ type: 'resume_session', path: picked.rawPath });
-      }
+      await showSavedSessionsQuickPick(sessions, client, chatView);
     }),
 
     vscode.commands.registerCommand('atc.managePermissions', async () => {
@@ -451,16 +503,20 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
 
     vscode.commands.registerCommand('atc.openConfig', async () => {
       const root = starter.getWorkspaceRoot();
-      const projectCfg = path.join(root, '.atc', 'config.json');
+      const projectCfg = root ? path.join(root, '.atc', 'config.json') : undefined;
       const globalCfg = path.join(os.homedir(), '.atc', 'config.json');
       const choices: Array<vscode.QuickPickItem & { filePath: string }> = [];
-      if (fs.existsSync(projectCfg)) {
+      if (projectCfg && fs.existsSync(projectCfg)) {
         choices.push({ label: '$(folder) Project Config', description: '.atc/config.json', filePath: projectCfg });
       }
       if (fs.existsSync(globalCfg)) {
         choices.push({ label: '$(home) Global Config', description: '~/.atc/config.json', filePath: globalCfg });
       }
       if (choices.length === 0) {
+        if (!root) {
+          void vscode.window.showInformationMessage('No global ~/.atc/config.json found yet. Open a workspace folder to initialize a project config.');
+          return;
+        }
         const create = await vscode.window.showInformationMessage(
           'No ATC config file found yet. Create a starter .atc/config.json in this workspace?',
           'Create Project Config'
@@ -480,9 +536,13 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
       }
     }),
 
-    vscode.commands.registerCommand('atc.openInTerminal', () => {
+    vscode.commands.registerCommand('atc.openInTerminal', async () => {
       try {
-        const spec = buildLaunchSpec(getLaunchOptions(), false);
+        const opts = await getLaunchOptions();
+        if (!opts) {
+          return;
+        }
+        const spec = buildLaunchSpec(opts, false);
         const terminal = vscode.window.createTerminal({
           name: 'ATC',
           cwd: spec.cwd,
@@ -497,7 +557,11 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
     }),
 
     vscode.commands.registerCommand('atc.restart', async () => {
-      await starter.restart();
+      try {
+        await starter.restart();
+      } catch {
+        // Launch error already logged and notified.
+      }
     }),
 
     vscode.commands.registerCommand('atc.showLogs', () => {

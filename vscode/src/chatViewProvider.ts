@@ -3,9 +3,23 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { AtcClient } from './atcClient';
 import {
+  canonicalizePath,
+  isAllowedChatGptLoginUrl,
+  isAllowedWebviewCommand,
+  isPathAllowedForOpen,
+  sanitizeUiText,
+} from './hostSecurity';
+import { confirmEditorContentAccess } from './pathPolicyGuard';
+import {
+  AskRequestEvent,
   ConnectionStatus,
+  ContinueRequestEvent,
   HostToWebviewMessage,
+  PermissionRequestEvent,
+  SavedSessionSummary,
   ServerEvent,
+  SkillRequestEvent,
+  TrustRequestEvent,
   WebviewToHostMessage,
   WorkspaceFileMatch,
 } from './protocol';
@@ -13,7 +27,33 @@ import {
 export interface BackendStarter {
   ensureStarted(): Promise<void>;
   restart(): Promise<void>;
-  getWorkspaceRoot(): string;
+  getWorkspaceRoot(): string | undefined;
+}
+
+export interface ChatViewCallbacks {
+  onSessionsList?(sessions: SavedSessionSummary[]): void;
+}
+
+type BlockingPromptEvent =
+  | PermissionRequestEvent
+  | AskRequestEvent
+  | SkillRequestEvent
+  | ContinueRequestEvent
+  | TrustRequestEvent;
+
+function isBlockingPromptEvent(event: ServerEvent): event is BlockingPromptEvent {
+  return (
+    event.type === 'permission_request' ||
+    event.type === 'ask_request' ||
+    event.type === 'skill_request' ||
+    event.type === 'continue_request' ||
+    event.type === 'trust_request'
+  );
+}
+
+/** Escape glob metacharacters so user `@` queries stay literal inside `RelativePattern`. */
+function escapeGlobLiteral(input: string): string {
+  return input.replace(/([*?{}[\]()\\!])/g, '[$1]');
 }
 
 /** WebviewViewProvider for the ATC sidebar chat, tool blocks, diffs, and interactive approvals. */
@@ -24,14 +64,24 @@ export class AtcChatViewProvider implements vscode.WebviewViewProvider, vscode.D
   private webviewReady = false;
   private readonly pendingMessages: HostToWebviewMessage[] = [];
   private readonly pendingEvents: ServerEvent[] = [];
+  private readonly openPrompts = new Map<string, BlockingPromptEvent>();
+  private readonly approvedChangedFiles = new Set<string>();
+  private awaitingChatGptLogin = false;
   private readonly disposables: vscode.Disposable[] = [];
 
   constructor(
     private readonly extensionUri: vscode.Uri,
     private readonly client: AtcClient,
-    private readonly starter: BackendStarter
+    private readonly starter: BackendStarter,
+    private readonly callbacks?: ChatViewCallbacks
   ) {
     const onStatus = (status: ConnectionStatus, message?: string) => {
+      if (status === 'stopped' || status === 'error' || status === 'starting') {
+        this.openPrompts.clear();
+        this.pendingEvents.length = 0;
+        this.approvedChangedFiles.clear();
+        this.awaitingChatGptLogin = false;
+      }
       this.postToWebview({
         type: 'connection',
         status,
@@ -88,7 +138,7 @@ export class AtcChatViewProvider implements vscode.WebviewViewProvider, vscode.D
     );
 
     const autoStart = vscode.workspace.getConfiguration('atc').get<boolean>('autoStart', true);
-    if (autoStart && !this.client.isRunning && this.client.status === 'stopped') {
+    if (autoStart && this.starter.getWorkspaceRoot() && !this.client.isRunning && this.client.status === 'stopped') {
       void this.starter.ensureStarted();
     }
   }
@@ -120,44 +170,75 @@ export class AtcChatViewProvider implements vscode.WebviewViewProvider, vscode.D
   private handleServerEvent(event: ServerEvent): void {
     // Update the view title badge when ATC sets a custom session title.
     if (event.type === 'title' && this.view) {
-      this.view.title = event.title;
+      this.view.title = sanitizeUiText(event.title, 80);
+    }
+
+    if (event.type === 'file_changed' && event.path) {
+      const root = this.starter.getWorkspaceRoot();
+      const abs = path.isAbsolute(event.path)
+        ? event.path
+        : root
+          ? path.resolve(root, event.path)
+          : undefined;
+      if (abs) {
+        this.approvedChangedFiles.add(canonicalizePath(abs));
+      }
     }
 
     if (event.type === 'chatgpt_login_started') {
-      this.openSafeExternalUrl(event.url);
+      if (this.awaitingChatGptLogin && isAllowedChatGptLoginUrl(event.url)) {
+        this.openSafeExternalUrl(event.url);
+      }
+    } else if (event.type === 'chatgpt_login_result') {
+      this.awaitingChatGptLogin = false;
     }
 
-    // Notify the user when ATC blocks on an interactive prompt and the sidebar is hidden.
-    const isBlockingPrompt =
-      event.type === 'permission_request' ||
-      event.type === 'ask_request' ||
-      event.type === 'skill_request' ||
-      event.type === 'continue_request' ||
-      event.type === 'trust_request';
+    if (event.type === 'sessions_list') {
+      this.callbacks?.onSessionsList?.(event.sessions);
+    }
 
-    if (isBlockingPrompt && (!this.view || !this.view.visible)) {
-      const promptLabel =
-        event.type === 'permission_request'
-          ? `ATC permission request: ${event.title}`
-          : event.type === 'ask_request'
-            ? `ATC question: ${event.question}`
-            : event.type === 'skill_request'
-              ? `ATC skill approval: /${event.name}`
-              : event.type === 'trust_request'
-                ? `ATC needs project trust confirmation for ${event.configPath}`
-                : `ATC reached ${event.used} tool calls — allow ${event.budget} more?`;
-      void vscode.window.showInformationMessage(promptLabel, 'Focus ATC').then((choice) => {
-        if (choice === 'Focus ATC') {
-          void this.reveal();
+    if (event.type === 'prompt_cancelled') {
+      for (const id of event.ids) {
+        this.openPrompts.delete(id);
+      }
+    } else if (event.type === 'turn_end') {
+      for (const [id, prompt] of this.openPrompts) {
+        if (prompt.type !== 'trust_request') {
+          this.openPrompts.delete(id);
         }
-      });
+      }
+    }
+
+    if (isBlockingPromptEvent(event)) {
+      this.openPrompts.set(event.id, event);
+
+      // Notify the user when ATC blocks on an interactive prompt and the sidebar is hidden.
+      if (!this.view || !this.view.visible) {
+        const promptLabel =
+          event.type === 'permission_request'
+            ? `ATC permission request: ${sanitizeUiText(event.title, 120)}`
+            : event.type === 'ask_request'
+              ? `ATC question: ${sanitizeUiText(event.question, 120)}`
+              : event.type === 'skill_request'
+                ? `ATC skill approval: /${sanitizeUiText(event.name, 80)}`
+                : event.type === 'trust_request'
+                  ? `ATC needs project trust confirmation for ${sanitizeUiText(event.configPath, 120)}`
+                  : `ATC reached ${event.used} tool calls — allow ${event.budget} more?`;
+        void vscode.window.showInformationMessage(promptLabel, 'Focus ATC').then((choice) => {
+          if (choice === 'Focus ATC') {
+            void this.reveal();
+          }
+        });
+      }
     }
 
     if (!this.webviewReady) {
-      // Queue critical early events (like trust_request or ready) until webview mounts.
-      this.pendingEvents.push(event);
-      if (this.pendingEvents.length > 200) {
-        this.pendingEvents.shift();
+      // Blocking prompts live in `openPrompts` so high-volume streaming events can never evict them.
+      if (!isBlockingPromptEvent(event)) {
+        this.pendingEvents.push(event);
+        if (this.pendingEvents.length > 200) {
+          this.pendingEvents.shift();
+        }
       }
       return;
     }
@@ -177,6 +258,9 @@ export class AtcChatViewProvider implements vscode.WebviewViewProvider, vscode.D
   }
 
   private async handleWebviewMessage(msg: WebviewToHostMessage): Promise<void> {
+    if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') {
+      return;
+    }
     switch (msg.type) {
       case 'webview_ready': {
         this.webviewReady = true;
@@ -193,28 +277,58 @@ export class AtcChatViewProvider implements vscode.WebviewViewProvider, vscode.D
         for (const event of this.pendingEvents.splice(0)) {
           this.postToWebview({ type: 'atc_event', event });
         }
+        // Replay every unresolved blocking prompt after state/setup so the card is never lost.
+        for (const prompt of this.openPrompts.values()) {
+          this.postToWebview({ type: 'atc_event', event: prompt });
+        }
         for (const queued of this.pendingMessages.splice(0)) {
           this.postToWebview(queued);
         }
         break;
       }
       case 'send_atc': {
+        if (!msg.payload || typeof msg.payload !== 'object' || typeof msg.payload.type !== 'string') {
+          return;
+        }
+        if (msg.payload.type === 'chatgpt_login_start') {
+          this.awaitingChatGptLogin = true;
+        } else if (msg.payload.type === 'chatgpt_login_cancel') {
+          this.awaitingChatGptLogin = false;
+        } else if (
+          msg.payload.type === 'permission_response' ||
+          msg.payload.type === 'ask_response' ||
+          msg.payload.type === 'skill_response' ||
+          msg.payload.type === 'continue_response' ||
+          msg.payload.type === 'trust_response'
+        ) {
+          this.openPrompts.delete(msg.payload.id);
+        }
         if (!this.client.isRunning) {
-          await this.starter.ensureStarted();
+          try {
+            await this.starter.ensureStarted();
+          } catch {
+            return;
+          }
         }
         this.client.send(msg.payload);
         break;
       }
       case 'open_file': {
-        await this.openWorkspaceFile(msg.path, msg.line);
+        if (typeof msg.path === 'string') {
+          await this.openWorkspaceFile(msg.path, typeof msg.line === 'number' ? msg.line : undefined);
+        }
         break;
       }
       case 'open_diff': {
-        await this.openFileDiff(msg.path);
+        if (typeof msg.path === 'string') {
+          await this.openFileDiff(msg.path);
+        }
         break;
       }
       case 'open_external_url': {
-        this.openSafeExternalUrl(msg.url);
+        if (typeof msg.url === 'string') {
+          this.openSafeExternalUrl(msg.url);
+        }
         break;
       }
       case 'browse_executable': {
@@ -233,38 +347,78 @@ export class AtcChatViewProvider implements vscode.WebviewViewProvider, vscode.D
         break;
       }
       case 'search_files': {
-        await this.searchWorkspaceFiles(msg.query);
+        if (typeof msg.query === 'string') {
+          await this.searchWorkspaceFiles(msg.query);
+        }
         break;
       }
       case 'attach_active_editor': {
-        this.attachActiveEditorContext();
+        await this.attachActiveEditorContext();
         break;
       }
       case 'run_vscode_command': {
-        await vscode.commands.executeCommand(msg.command);
+        if (isAllowedWebviewCommand(msg.command)) {
+          await vscode.commands.executeCommand(msg.command);
+        }
         break;
       }
       case 'start_backend': {
-        await this.starter.ensureStarted();
+        try {
+          await this.starter.ensureStarted();
+        } catch {
+          // Error already surfaced via status & notification.
+        }
         break;
       }
       case 'restart_backend': {
-        await this.starter.restart();
+        try {
+          await this.starter.restart();
+        } catch {
+          // Error already surfaced via status & notification.
+        }
         break;
       }
     }
   }
 
-  private resolveWorkspaceUri(filePath: string): vscode.Uri {
+  private getAllowedWorkspaceRoots(): string[] {
+    const roots: string[] = [];
+    const bound = this.starter.getWorkspaceRoot();
+    if (bound) {
+      roots.push(bound);
+    }
+    for (const folder of vscode.workspace.workspaceFolders ?? []) {
+      if (!roots.includes(folder.uri.fsPath)) {
+        roots.push(folder.uri.fsPath);
+      }
+    }
+    return roots;
+  }
+
+  private resolveAllowedWorkspaceUri(filePath: string): vscode.Uri | undefined {
     const cleaned = filePath.trim();
+    if (!cleaned) {
+      return undefined;
+    }
     const root = this.starter.getWorkspaceRoot();
-    const abs = path.isAbsolute(cleaned) ? cleaned : path.resolve(root, cleaned);
+    if (!path.isAbsolute(cleaned) && !root) {
+      return undefined;
+    }
+    const abs = path.isAbsolute(cleaned) ? cleaned : path.resolve(root!, cleaned);
+    const roots = this.getAllowedWorkspaceRoots();
+    if (!isPathAllowedForOpen(abs, roots, this.approvedChangedFiles)) {
+      return undefined;
+    }
     return vscode.Uri.file(abs);
   }
 
   private async openWorkspaceFile(filePath: string, line?: number): Promise<void> {
     try {
-      const uri = this.resolveWorkspaceUri(filePath);
+      const uri = this.resolveAllowedWorkspaceUri(filePath);
+      if (!uri) {
+        void vscode.window.showWarningMessage(`Blocked opening path outside the active workspace: ${sanitizeUiText(filePath, 120)}`);
+        return;
+      }
       const doc = await vscode.workspace.openTextDocument(uri);
       const editor = await vscode.window.showTextDocument(doc, { preview: true });
       if (line && line > 0) {
@@ -274,12 +428,16 @@ export class AtcChatViewProvider implements vscode.WebviewViewProvider, vscode.D
         editor.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);
       }
     } catch (err) {
-      void vscode.window.showWarningMessage(`Could not open ${filePath}: ${String(err)}`);
+      void vscode.window.showWarningMessage(`Could not open ${sanitizeUiText(filePath, 120)}: ${String(err)}`);
     }
   }
 
   private async openFileDiff(filePath: string): Promise<void> {
-    const uri = this.resolveWorkspaceUri(filePath);
+    const uri = this.resolveAllowedWorkspaceUri(filePath);
+    if (!uri) {
+      void vscode.window.showWarningMessage(`Blocked opening diff outside the active workspace: ${sanitizeUiText(filePath, 120)}`);
+      return;
+    }
     try {
       await vscode.commands.executeCommand('git.openChange', uri);
     } catch {
@@ -288,36 +446,78 @@ export class AtcChatViewProvider implements vscode.WebviewViewProvider, vscode.D
   }
 
   private async searchWorkspaceFiles(query: string): Promise<void> {
-    const q = query.trim().toLowerCase();
-    const uris = await vscode.workspace.findFiles(
-      '**/*',
-      '**/{node_modules,.git,out,target,dist,.bloop,.metals}/**',
-      300
-    );
     const root = this.starter.getWorkspaceRoot();
+    if (!root) {
+      this.postToWebview({ type: 'file_matches', query, files: [] });
+      return;
+    }
+    const q = query.trim();
+    const qLower = q.toLowerCase();
+    const exclude = '**/{node_modules,.git,out,target,dist,.bloop,.metals}/**';
+
+    // Scope searches strictly to the session's bound workspace root and filter during search
+    // so large or multi-root workspaces do not drop exact matches or produce `../` paths.
+    let uris: vscode.Uri[] = [];
+    if (q.length > 0) {
+      const safe = escapeGlobLiteral(q);
+      uris = await vscode.workspace.findFiles(new vscode.RelativePattern(root, `**/*${safe}*`), exclude, 200);
+    }
+    if (uris.length < 20) {
+      const broad = await vscode.workspace.findFiles(new vscode.RelativePattern(root, '**/*'), exclude, 500);
+      const seen = new Set(uris.map((u) => u.fsPath));
+      for (const u of broad) {
+        if (!seen.has(u.fsPath)) {
+          seen.add(u.fsPath);
+          uris.push(u);
+        }
+      }
+    }
+
     const matches: WorkspaceFileMatch[] = [];
     for (const uri of uris) {
       const rel = path.relative(root, uri.fsPath).replace(/\\/g, '/');
-      if (!q || rel.toLowerCase().includes(q)) {
+      if (rel.startsWith('..') || path.isAbsolute(rel)) {
+        continue;
+      }
+      if (!qLower || rel.toLowerCase().includes(qLower)) {
         matches.push({ relativePath: rel, label: path.basename(rel) });
       }
-      if (matches.length >= 20) {
-        break;
-      }
     }
-    matches.sort((a, b) => a.relativePath.length - b.relativePath.length || a.relativePath.localeCompare(b.relativePath));
-    this.postToWebview({ type: 'file_matches', query, files: matches });
+    matches.sort((a, b) => {
+      if (qLower) {
+        const aExact = a.label.toLowerCase() === qLower ? 0 : a.label.toLowerCase().startsWith(qLower) ? 1 : 2;
+        const bExact = b.label.toLowerCase() === qLower ? 0 : b.label.toLowerCase().startsWith(qLower) ? 1 : 2;
+        if (aExact !== bExact) {
+          return aExact - bExact;
+        }
+      }
+      return a.relativePath.length - b.relativePath.length || a.relativePath.localeCompare(b.relativePath);
+    });
+    this.postToWebview({ type: 'file_matches', query, files: matches.slice(0, 20) });
   }
 
-  private attachActiveEditorContext(): void {
+  private async attachActiveEditorContext(): Promise<void> {
     const editor = vscode.window.activeTextEditor;
     if (!editor) {
       void vscode.window.showInformationMessage('No active editor to attach.');
       return;
     }
     const root = this.starter.getWorkspaceRoot();
-    const rel = path.relative(root, editor.document.uri.fsPath).replace(/\\/g, '/');
     const sel = editor.selection;
+    if (!sel.isEmpty) {
+      const allowed = await confirmEditorContentAccess(
+        this.client,
+        root,
+        editor.document.uri,
+        'Attach Editor Selection'
+      );
+      if (!allowed) {
+        return;
+      }
+    }
+    const rel = root
+      ? path.relative(root, editor.document.uri.fsPath).replace(/\\/g, '/')
+      : editor.document.uri.fsPath;
     if (!sel.isEmpty) {
       const startLine = sel.start.line + 1;
       const endLine = sel.end.line + 1;
@@ -370,6 +570,9 @@ export class AtcChatViewProvider implements vscode.WebviewViewProvider, vscode.D
         <button id="conn-settings-btn" class="btn btn-secondary btn-xs">Settings</button>
       </div>
     </div>
+
+    <!-- Blocking Prompt Overlay (ensures trust/approval prompts remain visible even during onboarding) -->
+    <div id="prompt-overlay" class="prompt-overlay hidden" aria-live="assertive"></div>
 
     <!-- Guided First-Run / Missing-Binary Onboarding Surface -->
     <section id="onboarding-view" class="onboarding-view hidden" aria-label="ATC Setup"></section>

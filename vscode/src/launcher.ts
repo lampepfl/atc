@@ -4,6 +4,7 @@ import * as path from 'node:path';
 
 export interface LaunchOptions {
   executablePath?: string;
+  useCheckoutLauncher?: boolean;
   workspaceRoot: string;
   model?: string;
   mode?: string;
@@ -12,6 +13,14 @@ export interface LaunchOptions {
   extraArgs?: string[];
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
+}
+
+/** True when `extraArgs` passes `--approve-all`, which bypasses ATC's trust and permission prompts. */
+export function hasApproveAllArg(extraArgs?: string[]): boolean {
+  return (extraArgs ?? []).some((arg) => {
+    const trimmed = arg.trim();
+    return trimmed === '--approve-all' || trimmed.startsWith('--approve-all=');
+  });
 }
 
 export interface LaunchSpec {
@@ -43,9 +52,11 @@ function isExecutableFile(filePath: string, platform: NodeJS.Platform): boolean 
 function findOnPath(binaryName: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string | undefined {
   const pathValue = env.PATH ?? env.Path ?? '';
   const dirs = pathValue.split(path.delimiter).filter(Boolean);
+  // On Windows, ignore extensionless scripts (e.g. Unix shell wrappers) and prefer native/PowerShell
+  // launchers ahead of `.cmd` wrappers, which Node's shell-free `spawn` cannot run directly.
   const candidates =
     platform === 'win32'
-      ? [binaryName, `${binaryName}.cmd`, `${binaryName}.exe`, `${binaryName}.ps1`]
+      ? [`${binaryName}.exe`, `${binaryName}.ps1`, `${binaryName}.cmd`, `${binaryName}.bat`]
       : [binaryName];
   for (const dir of dirs) {
     for (const candidate of candidates) {
@@ -91,7 +102,8 @@ export function resolveAtcExecutable(options: LaunchOptions): string | undefined
     return undefined;
   }
 
-  // 1. Check an ATC source checkout directly in the workspace (ideal when developing ATC).
+  // 1. Optional ATC source checkout in the workspace (opt-in only so workspace files cannot
+  //    shadow an installed ATC binary unexpectedly).
   const checkoutDistJar = path.join(options.workspaceRoot, 'out', 'dist.dest', 'atc.jar');
   const checkoutStart =
     platform === 'win32'
@@ -101,7 +113,8 @@ export function resolveAtcExecutable(options: LaunchOptions): string | undefined
     platform === 'win32'
       ? path.join(options.workspaceRoot, 'atc.ps1')
       : path.join(options.workspaceRoot, 'atc');
-  const hasBuildMill = fs.existsSync(path.join(options.workspaceRoot, 'build.mill'));
+  const hasBuildMill =
+    options.useCheckoutLauncher === true && fs.existsSync(path.join(options.workspaceRoot, 'build.mill'));
   if (hasBuildMill && fs.existsSync(checkoutDistJar) && fs.existsSync(checkoutStart)) {
     return checkoutStart;
   }
@@ -112,12 +125,12 @@ export function resolveAtcExecutable(options: LaunchOptions): string | undefined
     return onPath;
   }
 
-  // 3. Default `atc setup` install location (~/.local/bin/atc or %USERPROFILE%\.atc\bin\atc.cmd).
+  // 3. Default `atc setup` install location (~/.local/bin/atc or %USERPROFILE%\.atc\bin\atc.ps1).
   const defaultInstalled =
     platform === 'win32'
       ? [
-          path.join(home, '.atc', 'bin', 'atc.cmd'),
           path.join(home, '.atc', 'bin', 'atc.ps1'),
+          path.join(home, '.atc', 'bin', 'atc.cmd'),
         ]
       : [path.join(home, '.local', 'bin', 'atc')];
   for (const candidate of defaultInstalled) {
@@ -126,7 +139,7 @@ export function resolveAtcExecutable(options: LaunchOptions): string | undefined
     }
   }
 
-  // 4. Fallback to checkout wrapper or cached release JARs directly.
+  // 4. Optional checkout wrapper (only when opt-in) or cached release JARs directly.
   if (hasBuildMill && isExecutableFile(checkoutWrapper, platform)) {
     return checkoutWrapper;
   }
@@ -202,6 +215,16 @@ export function buildLaunchSpec(options: LaunchOptions, ideMode = true): LaunchS
     };
   }
 
+  // For `start.sh` / `start.ps1` inside a repo checkout, skip rebuilding during IDE startup if JARs
+  // already exist unless the user explicitly overrides ATC_SKIP_BUILD.
+  const baseName = path.basename(executable).toLowerCase();
+  if ((baseName === 'start.sh' || baseName === 'start.ps1') && env.ATC_SKIP_BUILD === undefined) {
+    const distDir = path.join(path.dirname(executable), 'out', 'dist.dest');
+    if (fs.existsSync(path.join(distDir, 'atc.jar')) && fs.existsSync(path.join(distDir, 'atc-lib.jar'))) {
+      env.ATC_SKIP_BUILD = '1';
+    }
+  }
+
   if (lower.endsWith('.ps1')) {
     const psArgs = [
       '-NoProfile',
@@ -221,6 +244,17 @@ export function buildLaunchSpec(options: LaunchOptions, ideMode = true): LaunchS
     };
   }
 
+  if (platform === 'win32' && (lower.endsWith('.cmd') || lower.endsWith('.bat'))) {
+    // Node's shell-free `spawn` rejects `.cmd`/`.bat` directly (CVE-2024-27980); invoke via cmd.exe.
+    return {
+      command: env.ComSpec || 'cmd.exe',
+      args: ['/d', '/s', '/c', executable, ...(heapFlag ? [heapFlag] : []), ...atcArgs],
+      cwd: options.workspaceRoot,
+      env,
+      description: executable,
+    };
+  }
+
   if (lower.endsWith('.sh') && !isExecutableFile(executable, platform)) {
     return {
       command: 'sh',
@@ -229,15 +263,6 @@ export function buildLaunchSpec(options: LaunchOptions, ideMode = true): LaunchS
       env,
       description: executable,
     };
-  }
-
-  // For `start.sh` inside a repo checkout, skip rebuilding during IDE startup if JARs already exist
-  // unless user overrides ATC_SKIP_BUILD explicitly; avoids blocking IDE connection on Mill build.
-  if (path.basename(executable) === 'start.sh' && env.ATC_SKIP_BUILD === undefined) {
-    const distDir = path.join(path.dirname(executable), 'out', 'dist.dest');
-    if (fs.existsSync(path.join(distDir, 'atc.jar')) && fs.existsSync(path.join(distDir, 'atc-lib.jar'))) {
-      env.ATC_SKIP_BUILD = '1';
-    }
   }
 
   return {
