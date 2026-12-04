@@ -1335,6 +1335,30 @@ pre code {
   color: var(--atc-fg);
 }
 
+.notice-step > .rail-dot {
+  top: 10px;
+}
+
+.notice-step::before {
+  top: 17px;
+}
+
+.notice-step-info > .rail-dot {
+  background: var(--atc-accent);
+}
+
+.notice-step-success > .rail-dot {
+  background: var(--atc-green);
+}
+
+.notice-step-warn > .rail-dot {
+  background: var(--atc-yellow);
+}
+
+.notice-step-error > .rail-dot {
+  background: var(--atc-red);
+}
+
 .msg-note {
   color: var(--atc-muted);
   font-size: 11.5px;
@@ -1388,28 +1412,66 @@ pre code {
   box-shadow: none;
 }
 
-.prompt-card.outcome-allow {
+.prompt-card.outcome-allow,
+.prompt-step.outcome-allow {
   --prompt-outcome: var(--atc-green);
 }
 
-.prompt-card.outcome-allow-session {
+.prompt-card.outcome-allow-session,
+.prompt-step.outcome-allow-session {
   --prompt-outcome: var(--atc-teal);
 }
 
-.prompt-card.outcome-allow-always {
+.prompt-card.outcome-allow-always,
+.prompt-step.outcome-allow-always {
   --prompt-outcome: var(--atc-purple);
 }
 
-.prompt-card.outcome-deny {
+.prompt-card.outcome-deny,
+.prompt-step.outcome-deny {
   --prompt-outcome: var(--atc-red);
 }
 
-.prompt-card.outcome-revise {
+.prompt-card.outcome-revise,
+.prompt-step.outcome-revise {
   --prompt-outcome: var(--atc-accent);
 }
 
-.prompt-card.outcome-caution {
+.prompt-card.outcome-caution,
+.prompt-step.outcome-caution {
   --prompt-outcome: var(--atc-yellow);
+}
+
+.prompt-step > .rail-dot {
+  top: 11px;
+}
+
+.prompt-step::before {
+  top: 18px;
+}
+
+.prompt-step.is-pending > .rail-dot {
+  animation: dot-pulse 1.1s ease-in-out infinite;
+}
+
+.prompt-step.kind-permission.is-pending > .rail-dot {
+  background: var(--atc-yellow);
+}
+
+.prompt-step.kind-ask.is-pending > .rail-dot {
+  background: var(--atc-accent);
+}
+
+.prompt-step.kind-skill.is-pending > .rail-dot {
+  background: var(--atc-purple);
+}
+
+.prompt-step.kind-trust.is-pending > .rail-dot {
+  background: var(--atc-red);
+}
+
+.prompt-step[class*='outcome-'] > .rail-dot {
+  background: var(--prompt-outcome);
 }
 
 .prompt-card.resolved[class*='outcome-'] {

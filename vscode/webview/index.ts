@@ -264,6 +264,23 @@ function mountPromptCard(card: HTMLDivElement): void {
     promptOverlay.appendChild(card);
     syncPromptOverlayVisibility();
     promptOverlay.scrollTop = promptOverlay.scrollHeight;
+  } else if (activeTurnRail) {
+    // Keep interactive prompts inline inside the turn rail right after the step that requested them,
+    // rather than appending to the outer timeline where subsequent turn steps would render above them.
+    finishThinking();
+    flushAssistantMarkdown(true);
+    activeAssistant = undefined;
+
+    const kindCls = Array.from(card.classList).find((c) => c.startsWith('kind-')) ?? '';
+    const step = document.createElement('div');
+    step.className = `rail-step prompt-step is-pending${kindCls ? ` ${kindCls}` : ''}`;
+
+    const dot = document.createElement('span');
+    dot.className = 'rail-dot';
+    step.appendChild(dot);
+    step.appendChild(card);
+    activeTurnRail.appendChild(step);
+    scrollToBottom(true);
   } else {
     timeline.appendChild(card);
     scrollToBottom(true);
@@ -1640,7 +1657,17 @@ function appendNotice(kind: 'info' | 'success' | 'warn' | 'error', message: stri
   const el = document.createElement('div');
   el.className = `notice notice-${kind}`;
   el.textContent = message;
-  timeline.appendChild(el);
+  if (activeTurnRail) {
+    const step = document.createElement('div');
+    step.className = `rail-step notice-step notice-step-${kind}`;
+    const dot = document.createElement('span');
+    dot.className = 'rail-dot';
+    step.appendChild(dot);
+    step.appendChild(el);
+    activeTurnRail.appendChild(step);
+  } else {
+    timeline.appendChild(el);
+  }
   scrollToBottom();
 }
 
@@ -2137,6 +2164,13 @@ function applyPromptOutcome(
   card.classList.add('resolved');
   if (outcome !== 'muted') {
     card.classList.add(`outcome-${outcome}`);
+  }
+  const parentStep = card.parentElement;
+  if (parentStep?.classList.contains('prompt-step')) {
+    parentStep.classList.remove('is-pending');
+    if (outcome !== 'muted') {
+      parentStep.classList.add(`outcome-${outcome}`);
+    }
   }
   const badge = header.querySelector<HTMLSpanElement>('.prompt-resolved-badge');
   if (badge) {
@@ -2925,6 +2959,7 @@ function renderRestoredHistory(messages: RestoredMessage[]): void {
       }
     }
   }
+  activeTurnRail = undefined;
   scrollToBottom(true);
 }
 
@@ -3068,6 +3103,7 @@ function handleServerEvent(ev: ServerEvent): void {
         (activeTurnRail ?? timeline).appendChild(note);
         scrollToBottom();
       }
+      activeTurnRail = undefined;
       break;
     }
     case 'prompt_cancelled':
