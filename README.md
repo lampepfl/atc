@@ -109,8 +109,9 @@ chmod +x atc
 ./atc setup      # installs ~/.local/bin/atc, puts it on PATH, downloads the latest release
 ```
 
-Once installed, `atc` runs in the current directory and offers to upgrade whenever a newer
-release is published. Run `atc help` to list wrapper commands (`update`, `uninstall`, and
+In a terminal, `setup` and `update` light up ATC's watch tower level by level as they go;
+set `ATC_NO_ANIMATION=1` for plain progress lines. Once installed, `atc` runs in the current
+directory and offers to upgrade whenever a newer release is published. Run `atc help` to list wrapper commands (`update`, `uninstall`, and
 more). To build and run from a source checkout instead, see
 [doc/development.md](doc/development.md#building-and-running).
 

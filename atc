@@ -77,7 +77,8 @@ Environment:
   ATC_STARTUP_CACHE=0  run without the JVM startup cache (AOT cache on Java 25+,
                        class-data-sharing archive on Java 19-24)
   ATC_CHECK_UPDATES=0  skip the release and wrapper checks on interactive startup
-  GITHUB_TOKEN         raises the GitHub API rate limit for release checks and the
+  ATC_NO_ANIMATION=1   print plain progress lines in setup and update instead of the tower
+  GITHUB_TOKEN        raises the GitHub API rate limit for release checks and the
                        wrapper's own download
 
 Examples:
@@ -104,6 +105,15 @@ EOF
 }
 
 fail() {
+  local stage="$TOWER_STAGE"
+  # A tower first shows what failed and puts the terminal back.
+  if tower_abort; then
+    echo "${TOWER_INDENT}Error: $*" >&2
+    case "$stage" in
+      download|verify) echo "${TOWER_INDENT}The release was not installed. Run 'atc ${TOWER_KIND}' again to retry." >&2 ;;
+    esac
+    exit 1
+  fi
   echo "Error: $*" >&2
   exit 1
 }
@@ -294,6 +304,69 @@ extract_assets_grep() {
     "$LIB_JAR_NAME" "$lib_url" "$lib_digest"
 }
 
+# One "name<TAB>size" line per required jar with a size in the metadata, for the progress
+# the tower and the plain lines show; nothing when the sizes are missing.
+extract_asset_sizes() {
+  if command -v jq >/dev/null 2>&1; then
+    extract_asset_sizes_jq "$1"
+  else
+    extract_asset_sizes_grep "$1"
+  fi
+}
+
+extract_asset_sizes_jq() {
+  printf '%s' "$1" | jq -r --arg app "$APP_JAR_NAME" --arg lib "$LIB_JAR_NAME" '
+    [ .assets[]? | select((.name == $app or .name == $lib) and (.size | type) == "number")
+      | "\(.name)\t\(.size)" ] | unique | .[]' 2>/dev/null || true
+}
+
+# As extract_assets_grep: a size follows its asset's name, and the first one wins.
+extract_asset_sizes_grep() {
+  local json="$1" current_name="" token app_size="" lib_size=""
+  while IFS= read -r token; do
+    if [[ "$token" =~ \"name\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then
+      current_name="${BASH_REMATCH[1]}"
+    elif [[ "$token" =~ \"size\"[[:space:]]*:[[:space:]]*([0-9]+) ]]; then
+      case "$current_name" in
+        "$APP_JAR_NAME") [[ -n "$app_size" ]] || app_size="${BASH_REMATCH[1]}" ;;
+        "$LIB_JAR_NAME") [[ -n "$lib_size" ]] || lib_size="${BASH_REMATCH[1]}" ;;
+      esac
+      current_name=""
+    fi
+  done < <(printf '%s' "$json" | grep -oE '"name"[[:space:]]*:[[:space:]]*"[^"]+"|"size"[[:space:]]*:[[:space:]]*[0-9]+')
+  [[ -z "$app_size" ]] || printf '%s\t%s\n' "$APP_JAR_NAME" "$app_size"
+  [[ -z "$lib_size" ]] || printf '%s\t%s\n' "$LIB_JAR_NAME" "$lib_size"
+}
+
+# The size of one jar from extract_asset_sizes' lines; empty when unknown.
+asset_size_of() {
+  local name size
+  while IFS=$'\t' read -r name size; do
+    [[ "$name" != "$2" ]] || { printf '%s\n' "$size"; return 0; }
+  done <<< "$1"
+}
+
+# The bytes of both jars, or 0 when a size is unknown (the tower then shows no fraction).
+sum_asset_sizes() {
+  local app lib
+  app="$(asset_size_of "$1" "$APP_JAR_NAME")"
+  lib="$(asset_size_of "$1" "$LIB_JAR_NAME")"
+  if [[ "$app" =~ ^[0-9]+$ && "$lib" =~ ^[0-9]+$ ]]; then echo $(( app + lib )); else echo 0; fi
+}
+
+# Megabytes with one decimal: 196141622 -> 196.1.
+format_mb() {
+  local tenths=$(( ($1 + 50000) / 100000 ))
+  printf '%d.%d\n' $(( tenths / 10 )) $(( tenths % 10 ))
+}
+
+file_size() {
+  local size
+  size="$(wc -c < "$1" 2>/dev/null)" || size=0
+  size="${size//[!0-9]/}"
+  printf '%s\n' "${size:-0}"
+}
+
 # ---------------------------------------------------------------------------
 # Checksums
 # ---------------------------------------------------------------------------
@@ -330,8 +403,11 @@ verify_jar() {
     || fail "unrecognised digest format '${digest}' for ${name}; expected 'sha256:' followed by 64 hex characters."
   actual="$(sha256_of "$file")" \
     || fail "cannot verify ${name}: no sha256 tool found. Install coreutils (sha256sum) or use macOS shasum."
-  [[ "$actual" == "$expected" ]] || fail "Checksum mismatch for ${name}: expected ${expected}, got ${actual}"
-  echo "  ${name}: verified (sha256)"
+  if [[ "$actual" != "$expected" ]]; then
+    tower_set fail_label "${name} checksum mismatch"
+    fail "Checksum mismatch for ${name}: expected ${expected}, got ${actual}"
+  fi
+  info "  ${name}: verified (sha256)"
 }
 
 cached_release_matches() {
@@ -360,12 +436,781 @@ cached_jars_match_digests() {
 }
 
 # ---------------------------------------------------------------------------
+# The setup tower
+# ---------------------------------------------------------------------------
+
+# While setup or update works, the tower of ATC's start-up banner (Banner.tower in
+# app/src/atc/ui/Banner.scala) lights up one part per stage, each with a label on its row:
+#
+#      . * .  ....  ready                  the beacon: the release is installed
+#   +====+====+
+#   \ :|:#:| / .    verify checksums       the cab: the checksums
+#    '==+=+=='
+#       | |
+#       |:| .....   download atc v0.2.3    the shaft: the download, a column of light rising
+#       | |         118.4 / 206.4 MB       with the bytes
+#   ====+=+==== .   Java 21 - ... - PATH   the base: setup's checks (update: what is installed)
+#
+# The steps record what happened in a state file (tower_set), and a background renderer
+# draws from it about 20 times a second, so no step ever waits for a frame. A part that is
+# not lit yet is drawn with the thin twin of its glyphs, so lit and unlit differ without
+# colour too. The last frame of a successful run is the banner's tower. Only a run with
+# stdout and stderr on a terminal gets the tower, and a terminal under 54 columns gets
+# status lines instead; TERM=dumb, CI or ATC_NO_ANIMATION=1 get the plain lines a log gets.
+# Frames go to stderr, which a step's command substitution never captures.
+TOWER_MODE=plain
+TOWER_KIND=""
+TOWER_DIR=""
+TOWER_PID=""
+TOWER_OWNER=""
+# The indent of the lines below the tower, which line up with it.
+TOWER_INDENT=""
+# What the run is doing, for the messages after a failure or an interruption: base,
+# release, download or verify.
+TOWER_STAGE=""
+# What update_profile_path did: updated, configured, fish or unwritable.
+PATH_STATE=""
+
+# Progress lines: printed in a plain run, drawn by the tower otherwise.
+info() {
+  [[ -n "$TOWER_PID" ]] || printf '%s\n' "$*"
+}
+
+# Lines worth keeping either way: printed now in a plain run, below the tower otherwise.
+info_after() {
+  if [[ -n "$TOWER_PID" && -d "$TOWER_DIR" ]]; then printf '%s\n' "$*" >> "${TOWER_DIR}/after"; else printf '%s\n' "$*"; fi
+}
+
+warn() {
+  if [[ -n "$TOWER_PID" && -d "$TOWER_DIR" ]]; then printf '%s\n' "$*" >> "${TOWER_DIR}/warnings"; else printf '%s\n' "$*" >&2; fi
+}
+
+tower_columns() {
+  local size cols=""
+  size="$(stty size 2>/dev/null < /dev/tty)" && cols="${size##* }"
+  [[ "$cols" =~ ^[0-9]+$ && "$cols" -gt 0 ]] || cols="$(tput cols 2>/dev/null)" || cols=""
+  [[ "$cols" =~ ^[0-9]+$ && "$cols" -gt 0 ]] || cols="${COLUMNS:-80}"
+  [[ "$cols" =~ ^[0-9]+$ ]] || cols=80
+  printf '%s\n' "$cols"
+}
+
+# Sets TOWER_MODE: full (the tower), narrow (status lines) or plain (the lines of a log).
+# Not run in a command substitution, whose stdout is never a terminal.
+tower_mode() {
+  local cols
+  TOWER_MODE=plain
+  [[ -t 1 && -t 2 ]] || return 0
+  [[ "${TERM:-dumb}" != dumb && -z "${CI:-}" ]] || return 0
+  [[ -z "${ATC_NO_ANIMATION:-}" || "${ATC_NO_ANIMATION}" == 0 ]] || return 0
+  cols="$(tower_columns)"
+  if (( cols >= 54 )); then TOWER_MODE=full; elif (( cols >= 24 )); then TOWER_MODE=narrow; fi
+}
+
+# ~/... for a path under the home directory.
+tower_home_path() {
+  case "$1" in
+    "$HOME"/*) printf '~/%s\n' "${1#"$HOME"/}" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
+# Starts the tower for `setup` or `update` when the terminal allows it, and takes over
+# INT, TERM and HUP to put the terminal back on an interruption.
+tower_start() {
+  local rows=8 base i
+  TOWER_KIND="$1"
+  tower_mode
+  [[ "$TOWER_MODE" != plain ]] || return 0
+  if [[ "$TOWER_MODE" == full ]]; then TOWER_INDENT="  "; else TOWER_INDENT=""; fi
+  TOWER_DIR="$(mktemp -d "${TMPDIR:-/tmp}/atc-tower.XXXXXX" 2>/dev/null)" || { TOWER_MODE=plain; TOWER_DIR=""; return 0; }
+  if [[ "$1" == update ]]; then
+    base="$(cat "$RELEASE_MARKER" 2>/dev/null)" || base=""
+    case "$base" in
+      [0-9]*"|"*) base="installed $(release_tag_of_key "$base")" ;;
+      "${DEV_MARKER_PREFIX}"*) base="a local build is installed" ;;
+      *) base="nothing installed yet" ;;
+    esac
+    [[ "$TOWER_MODE" == full ]] || rows=1
+  else
+    base=""
+    [[ "$TOWER_MODE" == full ]] || rows=4
+  fi
+  printf 'kind=%s\ncols=%s\nbase_label=%s\nwrapper_label=%s\n' \
+    "$1" "$(tower_columns)" "$base" "$(tower_home_path "$INSTALL_PATH")" > "${TOWER_DIR}/state"
+  # The renderer stops when the shell that started it is gone. Bash 3.2 has no BASHPID; a
+  # shell exec'd from a command substitution reports this shell as its parent.
+  TOWER_OWNER="${BASHPID:-$(exec sh -c 'echo "$PPID"')}"
+  printf '\033[?25l' >&2
+  for ((i = 0; i < rows; i++)); do printf '\n' >&2; done
+  ( exec 3>&2 2>/dev/null; tower_render ) < /dev/null &
+  TOWER_PID=$!
+  trap 'tower_interrupt' INT TERM HUP
+}
+
+# Records key=value pairs for the renderer, in one write so it never sees half of them.
+tower_set() {
+  [[ -n "$TOWER_DIR" && -d "$TOWER_DIR" ]] || return 0
+  local lines=""
+  while [[ $# -ge 2 ]]; do
+    lines+="$1=${2//$'\n'/ }"$'\n'
+    shift 2
+  done
+  printf '%s' "$lines" >> "${TOWER_DIR}/state"
+}
+
+# Waits for the renderer to draw its last frame. The tower may have been started by another
+# shell, so this polls rather than calling wait.
+tower_wait() {
+  local i=0
+  while (( i < 100 )) && [[ ! -e "${TOWER_DIR}/done" ]] && kill -0 "$TOWER_PID" 2>/dev/null; do
+    sleep 0.05 2>/dev/null || sleep 1
+    i=$((i + 1))
+  done
+  kill "$TOWER_PID" 2>/dev/null || true
+}
+
+# Puts the terminal back and prints what waited below the tower. The terminal may be gone
+# (a hangup): writing to it must not stop the clean-up.
+tower_close() {
+  printf '\033[?25h' >&2 2>/dev/null || true
+  if [[ -d "$TOWER_DIR" ]]; then
+    # Lines below the tower line up with it.
+    [[ ! -s "${TOWER_DIR}/warnings" ]] || sed "s/^/${TOWER_INDENT}/" "${TOWER_DIR}/warnings" >&2 2>/dev/null || true
+    [[ ! -s "${TOWER_DIR}/after" ]] || sed "s/^/${TOWER_INDENT}/" "${TOWER_DIR}/after" 2>/dev/null || true
+    rm -rf -- "$TOWER_DIR"
+  fi
+  TOWER_PID=""
+  TOWER_DIR=""
+  trap - INT TERM HUP
+}
+
+# After the run has recorded ready (or nothing more to show): the finale, then the lines below.
+tower_finish() {
+  [[ -n "$TOWER_PID" ]] || return 0
+  tower_wait
+  tower_close
+}
+
+# On a failure: the failed part turns red, the lights go out, and the terminal is put back
+# before the error is printed. Returns non-zero when no tower was drawn.
+tower_abort() {
+  [[ -n "$TOWER_PID" && -d "${TOWER_DIR:-}" ]] || { TOWER_PID=""; return 1; }
+  tower_set fail 1
+  tower_wait
+  tower_close
+}
+
+tower_interrupt() {
+  local note=""
+  trap - INT TERM HUP
+  if [[ -n "$TOWER_PID" && -d "${TOWER_DIR:-}" ]]; then
+    tower_set stop 1
+    tower_wait
+    tower_close
+  fi
+  case "$TOWER_STAGE" in release|download|verify) note=" The release was not installed." ;; esac
+  printf '%sInterrupted.%s\n' "$TOWER_INDENT" "$note" >&2 2>/dev/null || true
+  exit 130
+}
+
+# ---- the renderer: runs in the background, draws from the state file ----
+
+tower_render() {
+  set +eu
+  local frame=0
+  _tw_glyphs
+  TW_STAT=""
+  if stat -c %s "${TOWER_DIR}/state" >/dev/null 2>&1; then TW_STAT=gnu
+  elif stat -f %z "${TOWER_DIR}/state" >/dev/null 2>&1; then TW_STAT=bsd; fi
+  _tw_reset
+  while :; do
+    kill -0 "$TOWER_OWNER" 2>/dev/null || { TW_FROZEN=1; TW_GONE=1; }
+    _tw_frame
+    _tw_flush
+    [[ -z "$TW_FROZEN" ]] || break
+    ! _tw_finished || break
+    sleep 0.05 2>/dev/null || sleep 1
+    frame=$((frame + 1))
+  done
+  # Nobody is left to put the cursor back.
+  [[ -z "$TW_GONE" ]] || printf '\033[?25h' >&3
+  : > "${TOWER_DIR}/done" 2>/dev/null
+}
+
+_tw_reset() {
+  TW_PREV=() TW_ROWS=()
+  TW_TICK=$SECONDS TW_TICK_BYTES=0 TW_TICKS=0 TW_RATE=""
+  TW_FROZEN="" TW_FAILSTAGE="" TW_FAIL_E=0 TW_GONE=""
+}
+
+# Draws frame $frame into TW_ROWS from the state file.
+_tw_frame() {
+  _tw_read_state
+  [[ -z "$TS_stop" ]] || TW_FROZEN=1
+  _tw_events
+  _tw_measure
+  _tw_stages
+  TW_ROWS=()
+  if [[ "$TOWER_MODE" == full ]]; then _tw_full; else _tw_narrow; fi
+}
+
+_tw_glyphs() {
+  local loc="${LC_ALL:-${LC_CTYPE:-${LANG:-}}}"
+  case "$loc" in
+    *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*)
+      TG_HEAVY=$'\xe2\x94\x81' TG_LIGHT=$'\xe2\x94\x80' TG_VHEAVY=$'\xe2\x94\x83' TG_VLIGHT=$'\xe2\x94\x82'
+      TG_ROOF_L=$'\xe2\x94\x8f' TG_ROOF_R=$'\xe2\x94\x93' TG_ROOF_M=$'\xe2\x94\xbb'
+      TG_ROOF_UL=$'\xe2\x94\x8c' TG_ROOF_UR=$'\xe2\x94\x90' TG_ROOF_UM=$'\xe2\x94\xb4'
+      TG_FLOOR_L=$'\xe2\x94\x97' TG_FLOOR_R=$'\xe2\x94\x9b' TG_FLOOR_M=$'\xe2\x94\xb3'
+      TG_FLOOR_UL=$'\xe2\x94\x94' TG_FLOOR_UR=$'\xe2\x94\x98' TG_FLOOR_UM=$'\xe2\x94\xac'
+      TG_BACK=$'\xe2\x95\xb2' TG_FWD=$'\xe2\x95\xb1' TG_PANE=$'\xe2\x96\x91' TG_PANE2=$'\xe2\x96\x92'
+      TG_SCAN=$'\xe2\x96\x93' TG_FULL=$'\xe2\x96\x88'
+      TG_DOT=$'\xc2\xb7' TG_LAMP=$'\xe2\x80\xa2' TG_LAMP_OFF=$'\xe2\x97\xa6'
+      TG_DONE=$'\xe2\x9c\x93' TG_FAILED=$'\xe2\x9c\x97' TG_ACTIVE=$'\xe2\x80\xba' TG_ELLIPSIS=$'\xe2\x80\xa6'
+      TG_SEP=$' \xc2\xb7 '
+      TG_FILL=(' ' $'\xe2\x96\x81' $'\xe2\x96\x82' $'\xe2\x96\x83' $'\xe2\x96\x84' $'\xe2\x96\x85' $'\xe2\x96\x86' $'\xe2\x96\x87')
+      ;;
+    *)
+      # The banner's ASCII tower: '=' where it is lit, '-' where it is not.
+      TG_HEAVY='=' TG_LIGHT='-' TG_VHEAVY='|' TG_VLIGHT='|'
+      TG_ROOF_L='+' TG_ROOF_R='+' TG_ROOF_M='+' TG_ROOF_UL='+' TG_ROOF_UR='+' TG_ROOF_UM='+'
+      TG_FLOOR_L="'" TG_FLOOR_R="'" TG_FLOOR_M='+' TG_FLOOR_UL="'" TG_FLOOR_UR="'" TG_FLOOR_UM='+'
+      TG_BACK='\' TG_FWD='/' TG_PANE=':' TG_PANE2='#' TG_SCAN='#' TG_FULL='#'
+      TG_DOT='.' TG_LAMP='*' TG_LAMP_OFF='.' TG_DONE='+' TG_FAILED='x' TG_ACTIVE='>' TG_ELLIPSIS='...'
+      TG_SEP=' - '
+      TG_FILL=(' ' '.' '.' '.' ':' ':' ':' ':')
+      ;;
+  esac
+  # SGR parameters, as Banner.scala colours the tower. NO_COLOR keeps bold and dim.
+  if [[ -z "${NO_COLOR:-}" ]]; then
+    S_CB='1;36' S_C='36' S_CD='2;36' S_Y='33' S_YB='1;33' S_YD='2;33' S_R='31' S_RB='1;31' S_RD='2;31' S_G='32'
+  else
+    S_CB='1' S_C='' S_CD='2' S_Y='' S_YB='1' S_YD='2' S_R='' S_RB='1' S_RD='2' S_G=''
+  fi
+  S_D='2' S_B='1'
+  local h="$TG_HEAVY" l="$TG_LIGHT"
+  TW_ROOF_LIT="${TG_ROOF_L}${h}${h}${h}${h}${TG_ROOF_M}${h}${h}${h}${h}${TG_ROOF_R}"
+  TW_ROOF_UN="${TG_ROOF_UL}${l}${l}${l}${l}${TG_ROOF_UM}${l}${l}${l}${l}${TG_ROOF_UR}"
+  TW_FLOOR_LIT="${TG_FLOOR_L}${h}${h}${TG_FLOOR_M}${h}${TG_FLOOR_M}${h}${h}${TG_FLOOR_R}"
+  TW_FLOOR_UN="${TG_FLOOR_UL}${l}${l}${TG_FLOOR_UM}${l}${TG_FLOOR_UM}${l}${l}${TG_FLOOR_UR}"
+  TW_BASE_SIDE_LIT="${h}${h}${h}${h}" TW_BASE_SIDE_UN="${l}${l}${l}${l}"
+  TW_BASE_MID_LIT="${TG_ROOF_M}${h}${TG_ROOF_M}" TW_BASE_MID_UN="${TG_ROOF_UM}${l}${TG_ROOF_UM}"
+  TW_CAB_G=("$TG_BACK" ' ' "$TG_PANE" "$TG_VHEAVY" "$TG_PANE" "$TG_PANE2" "$TG_PANE" "$TG_VHEAVY" "$TG_PANE" ' ' "$TG_FWD")
+  TW_CAB_S=("$S_CB" '' "$S_Y" "$S_CB" "$S_Y" "$S_YB" "$S_Y" "$S_CB" "$S_Y" '' "$S_CB")
+  TW_CAB_U=("$TG_BACK" ' ' ' ' "$TG_VLIGHT" ' ' ' ' ' ' "$TG_VLIGHT" ' ' ' ' "$TG_FWD")
+  TW_SPACES='                    '
+}
+
+_tw_read_state() {
+  local k v
+  [[ -f "${TOWER_DIR}/state" ]] || return 0
+  while IFS='=' read -r k v; do
+    case "$k" in ''|*[!a-z_]*) continue ;; esac
+    printf -v "TS_$k" '%s' "$v"
+  done < "${TOWER_DIR}/state"
+}
+
+# The frame each event was first seen in (TF_<key>), which the animations count from.
+_tw_events() {
+  local k v f
+  for k in java wrapper path tag dl_done have verify verify_done ready fail; do
+    v="TS_$k" f="TF_$k"
+    if [[ -n "${!v}" ]]; then
+      [[ -n "${!f}" ]] || printf -v "$f" '%s' "$frame"
+    else
+      printf -v "$f" '%s' ""
+    fi
+  done
+}
+
+_tw_measure() {
+  local size="" k f
+  if [[ -n "$TS_dl_file" && -f "$TS_dl_file" ]]; then
+    case "$TW_STAT" in
+      gnu) size="$(stat -c %s "$TS_dl_file" 2>/dev/null)" ;;
+      bsd) size="$(stat -f %z "$TS_dl_file" 2>/dev/null)" ;;
+      *) size="$(wc -c < "$TS_dl_file" 2>/dev/null)" ;;
+    esac
+    size="${size//[!0-9]/}"
+  fi
+  TW_BYTES=$(( ${TS_dl_base:-0} + ${size:-0} ))
+  # The rate is the bytes between whole seconds; the first, partial second is not shown.
+  if (( SECONDS != TW_TICK )); then
+    if [[ -n "$TS_tag" && -z "$TS_dl_done" ]]; then
+      TW_TICKS=$((TW_TICKS + 1))
+      (( TW_TICKS < 2 )) || TW_RATE=$(( (TW_BYTES - TW_TICK_BYTES) / (SECONDS - TW_TICK) ))
+    fi
+    TW_TICK=$SECONDS TW_TICK_BYTES=$TW_BYTES
+  fi
+  # The light in the shaft, in eighths of a row over its three rows: 0 to 24. A release
+  # already downloaded fills it in five frames.
+  if [[ -n "$TF_have" ]]; then TW_E=$(( (frame - TF_have) * 24 / 5 ))
+  elif [[ -n "$TS_dl_done" ]]; then TW_E=24
+  elif (( ${TS_total:-0} > 0 )); then TW_E=$(( TW_BYTES * 24 / TS_total ))
+  else TW_E=0; fi
+  (( TW_E <= 24 )) || TW_E=24
+  for k in 0 1 2; do
+    f="TF_row$k"
+    if (( TW_E >= 8 * (k + 1) )); then
+      [[ -n "${!f}" ]] || printf -v "$f" '%s' "$frame"
+    else
+      printf -v "$f" '%s' ""
+    fi
+  done
+  if [[ -n "$TF_have" ]]; then TW_SHAFT_F=$(( TF_have + 5 )); else TW_SHAFT_F="$TF_dl_done"; fi
+  # The parts light in order, bottom up, however fast the steps behind them were: the
+  # roof once the cab floor is on, the beacon once the roof is.
+  TW_VDONE_F="$TF_verify_done"
+  if [[ -n "$TW_VDONE_F" && -n "$TW_SHAFT_F" ]] && (( TW_VDONE_F < TW_SHAFT_F + 6 )); then TW_VDONE_F=$(( TW_SHAFT_F + 6 )); fi
+  TW_READY_F="$TF_ready"
+  if [[ -n "$TW_READY_F" && -n "$TW_VDONE_F" ]] && (( TW_READY_F < TW_VDONE_F + 2 )); then TW_READY_F=$(( TW_VDONE_F + 2 )); fi
+}
+
+_tw_stages() {
+  TW_BASE_DONE="" TW_SHAFT_DONE="" TW_CAB_DONE=""
+  [[ "$TS_kind" != update && -z "$TS_path" ]] || TW_BASE_DONE=1
+  [[ -z "$TW_SHAFT_F" ]] || (( frame < TW_SHAFT_F )) || TW_SHAFT_DONE=1
+  [[ -z "$TW_VDONE_F" ]] || (( frame < TW_VDONE_F )) || TW_CAB_DONE=1
+  TW_READY=""
+  [[ -z "$TW_READY_F" ]] || (( frame < TW_READY_F )) || TW_READY=1
+  if [[ -z "$TW_BASE_DONE" ]]; then TW_CUR=base
+  elif [[ -z "$TW_SHAFT_DONE" ]]; then TW_CUR=shaft
+  elif [[ -z "$TW_CAB_DONE" ]]; then TW_CUR=cab
+  elif [[ -z "$TW_READY" ]]; then TW_CUR=beacon
+  else TW_CUR=""; fi
+  if [[ -n "$TF_fail" && -z "$TW_FAILSTAGE" ]]; then
+    TW_FAILSTAGE="${TW_CUR:-beacon}"
+    TW_FAIL_E=$TW_E
+  fi
+  # The base's first check still to pass.
+  TW_BASE_NEXT=""
+  if [[ "$TS_kind" != update ]]; then
+    if [[ -z "$TS_java" ]]; then TW_BASE_NEXT=java
+    elif [[ -z "$TS_wrapper" ]]; then TW_BASE_NEXT=wrapper
+    elif [[ -z "$TS_path" ]]; then TW_BASE_NEXT=path; fi
+  fi
+}
+
+_tw_finished() {
+  if [[ "$TOWER_MODE" == full ]]; then
+    [[ -n "$TW_READY_F" ]] && (( frame >= TW_READY_F + 20 )) && return 0
+    [[ -n "$TF_fail" ]] && (( frame >= TF_fail + 18 )) && return 0
+  else
+    [[ -n "$TW_READY" || -n "$TF_fail" ]] && return 0
+  fi
+  return 1
+}
+
+# ---- drawing: a row is built in TW_LINE, one styled run at a time ----
+
+_tw_begin() { TW_LINE="" _TW_SGR=""; }
+_tw_end() { [[ -z "$_TW_SGR" ]] || TW_LINE+=$'\033[0m'; TW_ROWS+=("$TW_LINE"); }
+
+_tw_put() { # SGR parameters, text
+  local s="$1"
+  [[ -z "$TW_FROZEN" || -z "$s" ]] || s="$S_D"
+  if [[ "$s" != "$_TW_SGR" ]]; then
+    TW_LINE+=$'\033[0'"${s:+;$s}m"
+    _TW_SGR="$s"
+  fi
+  TW_LINE+="$2"
+}
+
+_tw_sp() { _tw_put "" "${TW_SPACES:0:$1}"; }
+
+# A lamp warming up, from the frame it was switched on ($1, plus a delay $2): half, off,
+# bright, half, on. Sets TW_ST.
+_tw_ignite() {
+  if [[ -z "$1" ]]; then TW_ST=unlit; return 0; fi
+  local dt=$(( frame - $1 - ${2:-0} ))
+  case "$dt" in
+    -*) TW_ST=unlit ;;
+    0|3) TW_ST=half ;;
+    1) TW_ST=unlit ;;
+    2) TW_ST=bright ;;
+    *) TW_ST=lit ;;
+  esac
+}
+
+# A part switched on at frame $1 (+ $2) on row $3: after a failure, what was lit goes out
+# from the top row down, and nothing lights any more.
+_tw_part() {
+  _tw_ignite "$1" "$2"
+  [[ -n "$TF_fail" ]] || return 0
+  if [[ -z "$1" ]] || (( $1 + ${2:-0} >= TF_fail )); then TW_ST=unlit; return 0; fi
+  local out=$(( TF_fail + 9 + $3 ))
+  if (( frame > out )); then TW_ST=unlit; elif (( frame == out )); then TW_ST=half; fi
+}
+
+_tw_bright() { local s="${1#2;}"; s="${s#1;}"; [[ "$s" != 1 && "$s" != 2 ]] || s=""; _TW_S="1${s:+;$s}"; }
+_tw_half() { local s="${1#2;}"; s="${s#1;}"; [[ "$s" != 1 && "$s" != 2 ]] || s=""; _TW_S="2${s:+;$s}"; }
+
+_tw_cell() { # state, lit style, lit glyph, unlit glyph
+  case "$1" in
+    lit) _tw_put "$2" "$3" ;;
+    bright) _tw_bright "$2"; _tw_put "$_TW_S" "$3" ;;
+    half) _tw_half "$2"; _tw_put "$_TW_S" "$3" ;;
+    red) _tw_put "$S_R" "$3" ;;
+    redb) _tw_put "$S_RB" "$3" ;;
+    blank) _tw_put "" " " ;;
+    *) _tw_put "$S_D" "$4" ;;
+  esac
+}
+
+# Text runs (style, text, ...) clipped to the TW_ROOM columns left on the row.
+_tw_text() {
+  local room=$TW_ROOM s
+  while [[ $# -ge 2 ]]; do
+    s="$2"
+    (( ${#s} <= room )) || s="${s:0:$(( room > 0 ? room : 0 ))}"
+    [[ -z "$s" ]] || _tw_put "$1" "$s"
+    room=$(( room - ${#s} ))
+    shift 2
+  done
+}
+
+# The leader dots from a part to its label; on the active one a brighter dot runs toward the
+# label, whatever the download does. Index $3 is drawn as ')' in style $4 (a beacon ripple).
+_tw_leader() {
+  local n=$1 status=$2 ripple=${3:--1} i head=-1
+  [[ "$status" != active ]] || head=$(( frame % (n + 2) ))
+  for ((i = 0; i < n; i++)); do
+    if (( i == ripple )); then _tw_put "$4" ")"
+    elif (( i == head )); then _tw_put "$S_C" "$TG_LAMP"
+    elif [[ "$status" == fail ]]; then _tw_put "$S_RD" "$TG_DOT"
+    else _tw_put "$S_D" "$TG_DOT"; fi
+  done
+}
+
+_tw_mark() { # status: the column before the label
+  _tw_put "" " "
+  case "$1" in
+    active) _tw_put "$S_CB" "$TG_ACTIVE" ;;
+    done) _tw_put "$S_G" "$TG_DONE" ;;
+    fail) _tw_put "$S_RB" "$TG_FAILED" ;;
+    *) _tw_put "" " " ;;
+  esac
+  _tw_put "" " "
+}
+
+_tw_status() { # stage, whether it is done; sets TW_STATUS
+  if [[ "$TW_FAILSTAGE" == "$1" ]]; then TW_STATUS=fail
+  elif [[ -n "$2" ]]; then TW_STATUS=done
+  elif [[ "$TW_CUR" == "$1" && -z "$TF_fail" ]]; then TW_STATUS=active
+  else TW_STATUS=pending; fi
+}
+
+_tw_mb() { # variable, bytes: megabytes with one decimal
+  local tenths=$(( ($2 + 50000) / 100000 ))
+  printf -v "$1" '%d.%d' $(( tenths / 10 )) $(( tenths % 10 ))
+}
+
+_tw_label_tone() { # status: the style of a label
+  case "$1" in
+    active) TW_TONE=$S_B ;;
+    fail) TW_TONE=$S_R ;;
+    pending) TW_TONE=$S_D ;;
+    *) TW_TONE="" ;;
+  esac
+}
+
+_tw_ready_label() {
+  if [[ -n "$TS_have" ]]; then TW_LABEL="atc${TS_tag:+ $TS_tag} is already up to date"
+  else TW_LABEL="atc${TS_tag:+ $TS_tag} is ready"; fi
+}
+
+_tw_full() {
+  local d k i start rl=-1 rr=-1 rs="" mode scan=-1 e settle verb sub ss a b r
+  TW_ROOM=$(( ${TS_cols:-80} - 19 ))
+
+  # Row 0, the beacon: on when the release is installed, then two radio ripples.
+  if [[ -n "$TW_READY" && -z "$TF_fail" ]]; then
+    d=$(( frame - TW_READY_F ))
+    for start in 6 12; do
+      k=$(( d - start ))
+      if (( k >= 0 && k <= 5 )); then
+        k=$(( k / 2 )) rl=$(( 2 - k )) rr=$(( 8 + k )) rs=$S_R
+        (( k < 2 )) || rs=$S_RD
+      fi
+    done
+  fi
+  _tw_begin
+  _tw_sp 2
+  for i in 0 1 2; do if (( i == rl )); then _tw_put "$rs" "("; else _tw_put "" " "; fi; done
+  _tw_part "$TW_READY_F" 2 0; _tw_cell "$TW_ST" "$S_RD" "$TG_DOT" "$TG_DOT"
+  _tw_put "" " "
+  _tw_part "$TW_READY_F" 0 0; _tw_cell "$TW_ST" "$S_RB" "$TG_LAMP" "$TG_LAMP_OFF"
+  _tw_put "" " "
+  _tw_part "$TW_READY_F" 2 0; _tw_cell "$TW_ST" "$S_RD" "$TG_DOT" "$TG_DOT"
+  if (( rr == 8 )); then _tw_put "$rs" ")"; else _tw_put "" " "; fi
+  _tw_status beacon "$TW_READY"
+  _tw_leader 4 "$TW_STATUS" $(( rr - 9 )) "$rs"
+  _tw_mark "$TW_STATUS"
+  case "$TW_STATUS" in
+    done) _tw_ready_label; _tw_text "$S_CB" "$TW_LABEL" ;;
+    fail) _tw_text "$S_R" "${TS_fail_label:-ready}" ;;
+    *) _tw_text "$S_D" "ready" ;;
+  esac
+  _tw_end
+
+  # Row 1, the roof: on when the checksums pass.
+  _tw_begin
+  _tw_sp 2
+  _tw_part "$TW_VDONE_F" 0 1; _tw_cell "$TW_ST" "$S_CB" "$TW_ROOF_LIT" "$TW_ROOF_UN"
+  _tw_end
+
+  # Row 2, the cab: a scan sweeps its windows while the checksums are computed.
+  if [[ "$TW_FAILSTAGE" == cab ]]; then mode=fail
+  elif [[ -n "$TW_CAB_DONE" ]]; then mode=done
+  elif [[ -n "$TF_verify" && -n "$TW_SHAFT_DONE" ]]; then
+    start=$TF_verify
+    (( TW_SHAFT_F <= start )) || start=$TW_SHAFT_F
+    scan=$(( (frame - start) % 13 )) mode=scan
+  else mode=off; fi
+  _tw_begin
+  _tw_sp 2
+  for ((i = 0; i <= 10; i++)); do
+    case "$mode" in
+      fail)
+        if (( i == 0 || i == 10 )); then TW_ST=unlit
+        elif (( i == 1 || i == 9 )); then TW_ST=blank
+        else
+          d=$(( frame - TF_fail ))
+          if (( d < 16 && (d / 2) % 2 == 0 )); then TW_ST=redb; else TW_ST=red; fi
+        fi ;;
+      done) _tw_part "$TW_VDONE_F" -4 2 ;;
+      scan)
+        if (( i < scan )); then TW_ST=lit
+        elif (( i == scan )); then
+          if (( i == 0 || i == 3 || i == 7 || i == 10 )); then _tw_put "$S_YB" "${TW_CAB_G[i]}"; else _tw_put "$S_YB" "$TG_SCAN"; fi
+          continue
+        else TW_ST=unlit; fi ;;
+      *) TW_ST=unlit ;;
+    esac
+    _tw_cell "$TW_ST" "${TW_CAB_S[i]}" "${TW_CAB_G[i]}" "${TW_CAB_U[i]}"
+  done
+  _tw_put "" " "
+  _tw_status cab "$TW_CAB_DONE"
+  _tw_leader 1 "$TW_STATUS"
+  _tw_mark "$TW_STATUS"
+  _tw_label_tone "$TW_STATUS"
+  case "$TW_STATUS" in
+    done) if [[ "$TS_verify_done" == skip ]]; then _tw_text "" "checksums not re-checked"; else _tw_text "" "checksums verified"; fi ;;
+    fail) _tw_text "$S_R" "${TS_fail_label:-verify checksums}" ;;
+    *) _tw_text "$TW_TONE" "verify checksums" ;;
+  esac
+  _tw_end
+
+  # Row 3, the cab floor: on once the light has risen out of the shaft.
+  _tw_begin
+  _tw_sp 3
+  _tw_part "$TW_SHAFT_F" 6 3; _tw_cell "$TW_ST" "$S_C" "$TW_FLOOR_LIT" "$TW_FLOOR_UN"
+  _tw_end
+
+  # Rows 4 to 6, the shaft: the light rises with the bytes (bottom row k = 0), each pair of
+  # walls lights as the light fills its row, and at the end the light rises into the cab.
+  for r in 4 5 6; do
+    k=$(( 6 - r ))
+    _tw_begin
+    _tw_sp 6
+    # walls
+    if [[ "$TW_FAILSTAGE" == shaft ]] && (( TW_FAIL_E > 8 * k && TW_FAIL_E < 8 * (k + 1) )); then TW_ST=red
+    else f="TF_row$k"; _tw_part "${!f}" 0 "$r"; fi
+    a=$TW_ST
+    if (( r == 6 )); then b=$S_CD; else b=$S_C; fi
+    _tw_cell "$a" "$b" "$TG_VHEAVY" "$TG_VLIGHT"
+    # inside
+    if [[ "$TW_FAILSTAGE" == shaft ]]; then
+      d=$(( frame - TF_fail - 2 ))
+      (( d > 0 )) || d=0
+      e=$(( TW_FAIL_E - 2 * d - 8 * k ))
+      (( e > 0 )) || e=0
+      (( e < 8 )) || e=8
+      if (( e == 8 )); then _tw_put "$S_RD" "$TG_FULL"; elif (( e > 0 )); then _tw_put "$S_RD" "${TG_FILL[e]}"; else _tw_put "" " "; fi
+    elif [[ -n "$TW_SHAFT_F" ]] && (( frame >= TW_SHAFT_F )); then
+      settle=$(( TW_SHAFT_F + 2 * k ))
+      if (( frame < settle )); then _tw_put "$S_YD" "$TG_FULL"
+      elif (( r == 5 )); then _tw_part "$settle" 0 5; _tw_cell "$TW_ST" "$S_YD" "$TG_PANE" " "
+      else _tw_put "" " "; fi
+    else
+      e=$(( TW_E - 8 * k ))
+      (( e > 0 )) || e=0
+      (( e < 8 )) || e=8
+      if (( e == 8 )); then _tw_put "$S_YD" "$TG_FULL"; elif (( e > 0 )); then _tw_put "$S_YD" "${TG_FILL[e]}"; else _tw_put "" " "; fi
+    fi
+    _tw_cell "$a" "$b" "$TG_VHEAVY" "$TG_VLIGHT"
+    if (( r == 5 )); then
+      _tw_put "" " "
+      _tw_status shaft "$TW_SHAFT_DONE"
+      _tw_leader 5 "$TW_STATUS"
+      _tw_mark "$TW_STATUS"
+      if [[ -n "$TS_have" ]]; then verb="have "; else verb="download "; fi
+      _tw_label_tone "$TW_STATUS"
+      case "$TW_STATUS" in
+        active) _tw_text "" "$verb" "$S_B" "atc${TS_tag:+ $TS_tag}" ;;
+        fail) _tw_text "$S_R" "${TS_fail_label:-${verb}atc${TS_tag:+ $TS_tag}}" ;;
+        *) _tw_text "$TW_TONE" "${verb}atc${TS_tag:+ $TS_tag}" ;;
+      esac
+    elif (( r == 6 )); then
+      sub="" ss=$S_D
+      if [[ "$TW_FAILSTAGE" == shaft ]]; then
+        if (( TW_BYTES > 0 )); then
+          _tw_mb a "$TW_BYTES"; sub="stopped at $a MB"
+          if (( ${TS_total:-0} > 0 )); then _tw_mb b "$TS_total"; sub="stopped at $a / $b MB"; fi
+        fi
+        ss=$S_RD
+      elif [[ -n "$TW_SHAFT_DONE" ]]; then
+        if [[ -n "$TS_have" ]]; then sub="already downloaded"
+        else _tw_mb a "$(( ${TS_total:-0} > 0 ? TS_total : TW_BYTES ))"; sub="$a MB"; fi
+      elif [[ "$TW_CUR" == shaft && -z "$TF_fail" ]]; then
+        if [[ -n "$TS_have" ]]; then sub="already downloaded"
+        elif [[ -z "$TS_tag" ]]; then sub="finding the latest release${TG_ELLIPSIS}"
+        else
+          _tw_mb a "$TW_BYTES"; sub="$a"
+          if (( ${TS_total:-0} > 0 )); then _tw_mb b "$TS_total"; sub+=" / $b"; fi
+          sub+=" MB"
+          if [[ -n "$TW_RATE" ]]; then _tw_mb b "$TW_RATE"; sub+="${TG_SEP}$b MB/s"; fi
+        fi
+      fi
+      if [[ -n "$sub" ]]; then _tw_sp 9; _tw_text "$ss" "$sub"; fi
+    fi
+    _tw_end
+  done
+
+  # Row 7, the base: setup's three checks, one segment each, or the release update replaces.
+  _tw_begin
+  _tw_sp 2
+  if [[ "$TS_kind" == update ]]; then
+    _tw_part 0 0 7; _tw_cell "$TW_ST" "$S_D" "$TW_BASE_SIDE_LIT" "$TW_BASE_SIDE_UN"
+    _tw_cell "$TW_ST" "$S_CD" "$TW_BASE_MID_LIT" "$TW_BASE_MID_UN"
+    _tw_cell "$TW_ST" "$S_D" "$TW_BASE_SIDE_LIT" "$TW_BASE_SIDE_UN"
+  else
+    for k in java wrapper path; do
+      f="TF_$k"
+      if [[ "$TW_FAILSTAGE" == base && "$TW_BASE_NEXT" == "$k" ]]; then TW_ST=red; else _tw_part "${!f}" 0 7; fi
+      case "$k" in
+        wrapper) _tw_cell "$TW_ST" "$S_CD" "$TW_BASE_MID_LIT" "$TW_BASE_MID_UN" ;;
+        *) _tw_cell "$TW_ST" "$S_D" "$TW_BASE_SIDE_LIT" "$TW_BASE_SIDE_UN" ;;
+      esac
+    done
+  fi
+  _tw_put "" " "
+  _tw_status base "$TW_BASE_DONE"
+  _tw_leader 1 "$TW_STATUS"
+  _tw_mark "$TW_STATUS"
+  if [[ "$TS_kind" == update ]]; then
+    _tw_text "" "$TS_base_label"
+  else
+    _tw_base_item java "Java${TS_java:+ $TS_java}"; a=$TW_TONE; b=$TW_LABEL
+    _tw_base_item wrapper "$TS_wrapper_label"; d=$TW_TONE; e=$TW_LABEL
+    _tw_base_item path "PATH"
+    _tw_text "$a" "$b" "$S_D" "$TG_SEP" "$d" "$e" "$S_D" "$TG_SEP" "$TW_TONE" "$TW_LABEL"
+  fi
+  _tw_end
+}
+
+_tw_base_item() { # key, label: sets TW_TONE and TW_LABEL
+  local v="TS_$1"
+  TW_LABEL=$2
+  if [[ -n "${!v}" ]]; then TW_TONE=""
+  elif [[ "$TW_BASE_NEXT" == "$1" && "$TW_FAILSTAGE" == base ]]; then TW_TONE=$S_R
+  elif [[ "$TW_BASE_NEXT" == "$1" && -z "$TF_fail" ]]; then TW_TONE=$S_B
+  else TW_TONE=$S_D; fi
+}
+
+# Under 54 columns: setup's checks as lines, then one line for the release, whose download
+# shows as the shaft one row tall.
+_tw_narrow() {
+  local k v status a b e
+  TW_ROOM=$(( ${TS_cols:-40} - 3 ))
+  if [[ "$TS_kind" != update ]]; then
+    for k in java wrapper path; do
+      v="TS_$k"
+      if [[ -n "${!v}" ]]; then status=done
+      elif [[ "$TW_BASE_NEXT" == "$k" && "$TW_FAILSTAGE" == base ]]; then status=fail
+      elif [[ "$TW_BASE_NEXT" == "$k" && -z "$TF_fail" ]]; then status=active
+      else status=pending; fi
+      _tw_label_tone "$status"
+      _tw_begin
+      _tw_narrow_mark "$status"
+      case "$k" in
+        java) _tw_text "$TW_TONE" "Java${TS_java:+ $TS_java}" ;;
+        wrapper) _tw_text "$TW_TONE" "$TS_wrapper_label" ;;
+        path) _tw_text "$TW_TONE" "PATH" ;;
+      esac
+      _tw_end
+    done
+  fi
+  _tw_begin
+  if [[ -n "$TW_FAILSTAGE" && "$TW_FAILSTAGE" != base ]]; then
+    _tw_narrow_mark fail
+    case "$TW_FAILSTAGE" in
+      shaft) _tw_text "$S_R" "${TS_fail_label:-download atc${TS_tag:+ $TS_tag}}" ;;
+      cab) _tw_text "$S_R" "${TS_fail_label:-verify checksums}" ;;
+      *) _tw_text "$S_R" "${TS_fail_label:-install atc${TS_tag:+ $TS_tag}}" ;;
+    esac
+  else
+    case "$TW_CUR" in
+      base) _tw_narrow_mark pending; _tw_text "$S_D" "download atc" ;;
+      shaft)
+        if [[ -z "$TS_tag" ]]; then
+          _tw_narrow_mark active; _tw_text "" "finding the latest release${TG_ELLIPSIS}"
+        else
+          e=$(( TW_E / 3 ))
+          _tw_put "$S_C" "$TG_VHEAVY"
+          if (( e >= 8 )); then _tw_put "$S_YD" "$TG_FULL"; else _tw_put "$S_YD" "${TG_FILL[e]}"; fi
+          _tw_put "$S_C" "$TG_VHEAVY"
+          _tw_put "" " "
+          _tw_mb a "$TW_BYTES"
+          if (( ${TS_total:-0} > 0 )); then _tw_mb b "$TS_total"; a+="/$b"; fi
+          TW_ROOM=$(( ${TS_cols:-40} - 5 ))
+          _tw_text "$S_B" "atc $TS_tag" "" " " "$S_D" "$a MB"
+        fi ;;
+      cab) _tw_narrow_mark active; _tw_text "" "verifying checksums${TG_ELLIPSIS}" ;;
+      *) _tw_narrow_mark done; _tw_ready_label; _tw_text "$S_CB" "$TW_LABEL" ;;
+    esac
+  fi
+  _tw_end
+}
+
+_tw_narrow_mark() {
+  case "$1" in
+    active) _tw_put "$S_CB" "$TG_ACTIVE" ;;
+    done) _tw_put "$S_G" "$TG_DONE" ;;
+    fail) _tw_put "$S_RB" "$TG_FAILED" ;;
+    *) _tw_put "" " " ;;
+  esac
+  _tw_put "" " "
+}
+
+# Rewrites the rows that changed since the last frame, from the top of the block.
+_tw_flush() {
+  local i n=${#TW_ROWS[@]} out="" changed=""
+  for ((i = 0; i < n; i++)); do
+    if [[ "${TW_ROWS[i]}" != "${TW_PREV[i]-}" ]]; then
+      out+=$'\r\033[2K'"${TW_ROWS[i]}"
+      changed=1
+    fi
+    out+=$'\n'
+  done
+  [[ -n "$changed" ]] || return 0
+  printf '\033[%dA%s' "$n" "$out" >&3
+  TW_PREV=("${TW_ROWS[@]}")
+}
+
+# ---------------------------------------------------------------------------
 # Download
 # ---------------------------------------------------------------------------
 
 download_latest_release() (
-  local json release_key assets_info tmp_dir name url _digest digest
+  local json release_key assets_info tmp_dir name url _digest digest tag sizes total size done_bytes=0 started=""
 
+  # Setup has its tower up already; an update (or the startup offer) raises its own.
+  if [[ -z "$TOWER_PID" ]]; then
+    tower_start update
+    started=1
+  fi
+  TOWER_STAGE=release
   mkdir -p "$CACHE_DIR" || fail "cannot create the cache directory ${CACHE_DIR}."
   # Startup passes the metadata the user approved, avoiding a second release lookup.
   json="${1:-}"
@@ -375,27 +1220,37 @@ download_latest_release() (
   release_key="$(release_key_from_json "$json")" || fail "failed to parse release metadata."
   assets_info="$(extract_assets "$json")" ||
     fail "the latest release has no jars yet; they are attached when its build finishes. Try again in a few minutes."
+  tag="$(release_tag_of_key "$release_key")"
+  sizes="$(extract_asset_sizes "$json")"
+  total="$(sum_asset_sizes "$sizes")"
+  tower_set tag "$tag" total "$total"
 
   if cached_release_matches "$release_key"; then
     local verify_status
+    tower_set have 1 verify 1
     if cached_jars_match_digests "$assets_info"; then
       verify_status=0
     else
       verify_status=$?
     fi
     if [[ $verify_status -eq 0 ]]; then
-      echo "ATC $(release_tag_of_key "$release_key") is already up to date in ${CACHE_DIR}."
+      info "ATC ${tag} is already up to date in ${CACHE_DIR}."
+      tower_set verify_done 1 ready 1
+      [[ -z "$started" ]] || tower_finish
       return 0
     elif [[ $verify_status -eq 2 ]]; then
       # Cannot re-verify (no sha256 tool, or a digest is missing). The cached jars
       # already match this release; keep them rather than deleting a working install
       # only to fail the re-download's own verification for the same reason.
-      echo "Cannot re-verify the cached ATC jars (no sha256 tool, or a digest is missing);" >&2
-      echo "keeping the existing install in ${CACHE_DIR}. Install coreutils (sha256sum) or" >&2
-      echo "macOS shasum to enable verification." >&2
+      warn "Cannot re-verify the cached ATC jars (no sha256 tool, or a digest is missing);"
+      warn "keeping the existing install in ${CACHE_DIR}. Install coreutils (sha256sum) or"
+      warn "macOS shasum to enable verification."
+      tower_set verify_done skip ready 1
+      [[ -z "$started" ]] || tower_finish
       return 0
     fi
-    echo "Cached ATC jars failed checksum verification; downloading again."
+    info_after "Cached ATC jars failed checksum verification; downloading again."
+    tower_set have "" verify ""
     # Invalidate first: if the download fails, 'atc run' must not keep using
     # jars that just failed verification.
     rm -f "$RELEASE_MARKER" "$APP_JAR" "$LIB_JAR" || fail "cannot remove the invalid cached release."
@@ -409,24 +1264,45 @@ download_latest_release() (
   DOWNLOAD_TMP_DIR="$tmp_dir"
   trap '[[ -z "$DOWNLOAD_TMP_DIR" ]] || rm -rf -- "$DOWNLOAD_TMP_DIR"' EXIT
 
-  echo "Downloading ATC $(release_tag_of_key "$release_key") to ${CACHE_DIR}"
+  info "Downloading ATC ${tag} to ${CACHE_DIR}"
+  TOWER_STAGE=download
   while IFS=$'\t' read -r name url _digest; do
     [[ -n "$name" && -n "$url" ]] || continue
     case "$url" in
       https://*) ;;
       *) fail "refusing a non-https download URL for ${name}: ${url}" ;;
     esac
-    echo "- ${name}"
-    curl -fL --proto =https --proto-redir =https "$url" -o "${tmp_dir}/${name}" \
-      || fail "failed to download ${name} from ${url}."
+    size="$(asset_size_of "$sizes" "$name")"
+    info "- ${name}${size:+ ($(format_mb "$size") MB)}"
+    tower_set dl_file "${tmp_dir}/${name}"
+    if [[ -n "$TOWER_PID" ]]; then
+      # The tower counts the bytes; curl's own meter and messages would draw over it.
+      curl -fsSL --proto =https --proto-redir =https "$url" -o "${tmp_dir}/${name}" 2> "${TOWER_DIR}/curl.err" || {
+        [[ ! -s "${TOWER_DIR}/curl.err" ]] || warn "$(cat "${TOWER_DIR}/curl.err")"
+        fail "failed to download ${name} from ${url}."
+      }
+    elif [[ -t 2 ]]; then
+      curl -fL --proto =https --proto-redir =https "$url" -o "${tmp_dir}/${name}" \
+        || fail "failed to download ${name} from ${url}."
+    else
+      # A log gets no progress meter.
+      curl -fsSL --proto =https --proto-redir =https "$url" -o "${tmp_dir}/${name}" \
+        || fail "failed to download ${name} from ${url}."
+    fi
+    done_bytes=$(( done_bytes + $(file_size "${tmp_dir}/${name}") ))
+    tower_set dl_base "$done_bytes" dl_file ""
   done <<< "$assets_info"
+  tower_set dl_done 1
 
-  echo "Verifying checksums..."
+  info "Verifying checksums..."
+  TOWER_STAGE=verify
+  tower_set verify 1
   while IFS=$'\t' read -r name url digest; do
     [[ -n "$name" ]] || continue
     [[ -f "${tmp_dir}/${name}" ]] || fail "${name} was not downloaded."
     verify_jar "${tmp_dir}/${name}" "$digest"
   done <<< "$assets_info"
+  tower_set verify_done 1 fail_label "could not install atc ${tag}"
 
   # Write each marker in the private temp directory first, then rename it: a
   # pre-existing release.txt symlink must never redirect this write.
@@ -443,9 +1319,11 @@ download_latest_release() (
   DOWNLOAD_TMP_DIR=""
   rmdir "$tmp_dir" 2>/dev/null || true
 
-  echo "ATC $(release_tag_of_key "$release_key") is ready:"
-  echo "- ${APP_JAR}"
-  echo "- ${LIB_JAR}"
+  info "ATC ${tag} is ready:"
+  info "- ${APP_JAR}"
+  info "- ${LIB_JAR}"
+  tower_set ready 1
+  [[ -z "$started" ]] || tower_finish
 )
 
 # ---------------------------------------------------------------------------
@@ -559,7 +1437,8 @@ update_profile_path() {
     export PATH="${INSTALL_DIR}:${PATH}"
   fi
   if [[ "$(basename "${SHELL:-}")" == fish ]]; then
-    echo "To put ${INSTALL_DIR} on PATH in fish, run: fish_add_path $(printf '%q' "$INSTALL_DIR")"
+    PATH_STATE=fish
+    info "To put ${INSTALL_DIR} on PATH in fish, run: fish_add_path $(printf '%q' "$INSTALL_DIR")"
     return 0
   fi
 
@@ -576,17 +1455,21 @@ update_profile_path() {
           "$content" == *"\$HOME/${INSTALL_DIR#"${HOME}/"}"* ]]; then
       configured=true
     elif printf '\n%s\n' "$snippet" 2>/dev/null >> "$file"; then
-      echo "Updated ${file} to put ${INSTALL_DIR} on PATH."
+      info "Updated ${file} to put ${INSTALL_DIR} on PATH."
       updated=true
     else
-      echo "Warning: could not write ${file}; add ${INSTALL_DIR} to PATH yourself." >&2
+      warn "Warning: could not write ${file}; add ${INSTALL_DIR} to PATH yourself."
     fi
   done
 
   if [[ "$updated" == true ]]; then
-    echo "Open a new shell or source your profile to pick up PATH changes."
+    PATH_STATE=updated
+    info "Open a new shell or source your profile to pick up PATH changes."
   elif [[ "$configured" == true ]]; then
-    echo "${INSTALL_DIR} is already on PATH in your shell profile."
+    PATH_STATE=configured
+    info "${INSTALL_DIR} is already on PATH in your shell profile."
+  else
+    PATH_STATE=unwritable
   fi
 }
 
@@ -642,7 +1525,7 @@ install_self() (
     tmp_path=""
   fi
   chmod +x "$INSTALL_PATH"
-  echo "Installed atc to ${INSTALL_PATH}"
+  info "Installed atc to ${INSTALL_PATH}"
 )
 
 download_latest_self() { # $1 = output path, then extra curl arguments
@@ -731,10 +1614,34 @@ install_dev_build() (
 # ---------------------------------------------------------------------------
 
 cmd_setup() {
+  local on_path=false
+  [[ ":$PATH:" != *":${INSTALL_DIR}:"* ]] || on_path=true
+  tower_start setup
+  TOWER_STAGE=base
   ensure_java
+  tower_set java "$JAVA_MAJOR"
+  info "Java ${JAVA_MAJOR} found."
   install_self
+  tower_set wrapper 1
   update_profile_path
+  tower_set path 1
+  TOWER_STAGE=release
   download_latest_release
+  # The tower stands for the lines the steps print in a plain run; what is left for the
+  # user to do goes below it.
+  if [[ -n "$TOWER_PID" ]]; then
+    if [[ "$PATH_STATE" == fish ]]; then
+      info_after "To put ${INSTALL_DIR} on PATH in fish, run: fish_add_path $(printf '%q' "$INSTALL_DIR")"
+      info_after "Then run atc."
+    elif [[ "$on_path" == true ]]; then
+      info_after "Run atc."
+    elif [[ "$PATH_STATE" == unwritable ]]; then
+      info_after "Put ${INSTALL_DIR} on PATH, then run atc."
+    else
+      info_after "Open a new shell, then run atc."
+    fi
+  fi
+  tower_finish
 }
 
 cmd_update() {
