@@ -235,3 +235,24 @@ class ProjectRulesSuite extends munit.FunSuite:
     val cfg = project.resolve(".atc/config.json").nn
     assertEquals(ProjectRules.displayTarget(project, cfg), ".atc/config.json")
     assert(ProjectRules.displayTarget(sub, cfg).endsWith("/.atc/config.json"))
+
+  test("MemoryRequest saves project memory rules and rejects global or capped-below requests"):
+    val (project, global) = dirs()
+    val noPerm = Perm(Access.None, classified = false)
+    val projReq = MemoryRequest("project/notes", Access.Write, noPerm, "store project notes")
+    val globalReq = MemoryRequest("global/prefs", Access.Read, noPerm, "read global prefs")
+    val cappedReq = MemoryRequest("project/ro", Access.Write, Perm(Access.Read, false), "capped", ceiling = Access.Read)
+
+    assert(ProjectRules.plan(project, projReq, global).isDefined)
+    assertEquals(ProjectRules.plan(project, globalReq, global), None)
+    assertEquals(ProjectRules.plan(project, cappedReq, global), None)
+
+    val note = ProjectRules.save(project, projReq, global)
+    assert(note.contains("saved to "), note)
+    assertEquals(
+      json(project)("memory").arr.toList,
+      List(ujson.Obj("pattern" -> "project/notes", "access" -> "write")),
+    )
+    // Saving a project memory rule does not trigger ProjectTrust (stays project-scoped).
+    assertEquals(ProjectTrust.pending(project, global), None)
+    assertEquals(ProjectRules.plan(project, projReq, global), None)

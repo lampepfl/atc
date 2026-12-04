@@ -2,7 +2,7 @@ package atc.agent
 
 import atc.{Debug, TextFiles}
 import atc.config.Config
-import atc.lib.{TaskNotes, Todo}
+import atc.lib.{MemoryKind, MemoryMeta, TaskNotes, Todo}
 import atc.llm.*
 import atc.perms.{Decision, Policy}
 import atc.sandbox.{ExecutionResult, ReplSession}
@@ -35,6 +35,8 @@ final class Agent(
   projectConventions: List[(String, String)] = Nil,
   /** Discovered user/project skills; model-visible entries are summarized in the system prompt. */
   skills: () => List[Skill] = () => Nil,
+  /** Accessible unclassified persistent memories summarized in the system prompt. */
+  memories: () => List[MemoryMeta] = () => Nil,
 ):
   @volatile private var currentModel = initialModel
   private val conversation = Conversation()
@@ -179,11 +181,13 @@ final class Agent(
     compactReference: Boolean,
     tools: List[ToolSpec],
     skills: List[(String, String, Skill.Source, Int)],
+    memories: List[(String, MemoryKind, String, List[String])],
   )
   @volatile private var cachedPrompt: Option[(PromptKey, SystemPrompt, Long)] = None
 
   private def promptAndFixedTokens: (SystemPrompt, Long) =
     val modelSkills = skills().filter(_.modelInvocable)
+    val plainMemories = memories().filterNot(_.classified)
     val key = PromptKey(
       policy.mode,
       classifiedModel.isDefined,
@@ -192,6 +196,7 @@ final class Agent(
       config.apiReference.equalsIgnoreCase("compact"),
       tools,
       modelSkills.map(s => (s.name, s.description, s.source, s.resourceFiles.size)),
+      plainMemories.map(m => (m.key, m.kind, m.summary, m.tags)),
     )
     cachedPrompt match
       case Some((k, p, tokens)) if k == key => (p, tokens)
@@ -206,6 +211,7 @@ final class Agent(
           extraInstructions,
           projectConventions,
           modelSkills,
+          plainMemories,
         )
         val tokens = ContextManager.estimateTokens(p) +
           key.tools.map(tool => ContextManager.estimateTokens(tool.description + tool.parametersJson)).sum

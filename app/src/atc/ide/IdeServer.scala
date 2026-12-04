@@ -12,7 +12,7 @@ import atc.agent.{
   SessionStore,
   TurnOutcome,
 }
-import atc.commands.{ConfigCommands, SkillCommands, SlashCommand}
+import atc.commands.{ConfigCommands, MemoryCommands, SkillCommands, SlashCommand}
 import atc.config.{
   Config,
   Configuration,
@@ -32,9 +32,10 @@ import atc.config.{
   Tokens,
 }
 import atc.host.{FileChange, Host, HostLlm, HostOutput, HostUi}
-import atc.lib.{TaskNotes, Todo}
+import atc.lib.{MemoryOptions, TaskNotes, Todo}
 import atc.llm.{CancelledException, ChatGPTAuth, ChatModel, TokenUsage}
-import atc.perms.{Decision, GitIgnore, Mode, PermissionRequest, Policy, ScopeId, SessionGrant}
+import atc.memory.MemoryStore
+import atc.perms.{Decision, GitIgnore, MemoryKey, MemoryScope, Mode, PermissionRequest, Policy, ScopeId, SessionGrant}
 import atc.platform.PlatformPath
 import atc.sandbox.{ExecutionResult, ReplSession}
 import atc.skills.{Skill, SkillManager, SkillWritePreview, Skills}
@@ -1091,6 +1092,7 @@ private[atc] final class IdeServer(
         config.denyHosts,
         configuration.environmentRules,
         config.denyEnv,
+        configuration.memoryRules,
       )
     policy.mode = args.mode.orElse(config.mode.map(Mode.parse)).getOrElse(Mode.Full)
     models.useMode(policy.mode)
@@ -1196,6 +1198,7 @@ private[atc] final class IdeServer(
       override def confirmSkill(preview: SkillWritePreview): Decision = confirmSkillProposal(preview)
 
     private def projectSkillsRoot: Path = Skills.projectRoot(cwd, globalDir)
+    private val memoryStore: MemoryStore = MemoryStore(globalDir, projectSkillsRoot)
     private def loadAllSkills(): List[Skill] =
       Skills.loadAll(globalDir, Some(projectSkillsRoot), SlashCommand.reservedNames)
     private def loadSkills(): List[Skill] = Skills.active(loadAllSkills())
@@ -1218,6 +1221,7 @@ private[atc] final class IdeServer(
       () => Some(projectSkillsRoot),
       globalDir,
       SlashCommand.reservedNames,
+      Some(memoryStore),
     )
 
     private val conventions: List[(String, String)] = ProjectConventions.load(cwd, policy)
@@ -1233,6 +1237,7 @@ private[atc] final class IdeServer(
       () => (host.currentTaskNotes, host.currentTodos),
       projectConventions = conventions,
       skills = () => loadSkills(),
+      memories = () => memoryStore.promptIndex(policy),
     )
 
     val predictor: InputPredictor = InputPredictor(
@@ -1689,6 +1694,7 @@ private[atc] final class IdeServer(
                   IdeProtocol.info("Tool outputs are shown inline in the chat view (expand any tool block to inspect).")
                 )
               case Cmd.Task => showTask()
+              case Cmd.Memory => runMemoryCommand(arg)
               case Cmd.Save => saveSession(arg)
               case Cmd.Resume =>
                 if arg.isEmpty then listSessions() else resumeSession(arg)
@@ -2337,6 +2343,11 @@ private[atc] final class IdeServer(
             grants.collectFirst:
               case g @ SessionGrant.File(path, acc)
                   if PlatformPath.portable(path) == t && wantedAccess.forall(_ == acc.label) => g
+          case (Some("memory"), Some(t)) =>
+            val wantedAccess = access.map(_.trim.toLowerCase(Locale.ROOT))
+            grants.collectFirst:
+              case g @ SessionGrant.Memory(ns, acc)
+                  if ns == t && wantedAccess.forall(_ == acc.label) => g
           case (Some("command"), Some(t)) =>
             grants.collectFirst { case g @ SessionGrant.Command(pat) if pat == t => g }
           case (Some("host"), Some(t)) =>
@@ -2484,6 +2495,72 @@ private[atc] final class IdeServer(
             sb.append(s"$label:\n")
             values.foreach(v => sb.append(s"  - $v\n"))
         emit(IdeProtocol.outputBlock("Task Notes", sb.toString.trim))
+
+    private def runMemoryCommand(arg: String): Unit =
+      val trimmed = arg.trim
+      if trimmed.isEmpty then
+        val all = memoryStore.allForUser()
+        if all.isEmpty then emit(IdeProtocol.info(MemoryCommands.EmptyMessage))
+        else emit(IdeProtocol.outputBlock("Memories", MemoryCommands.formatList(all, policy)))
+      else
+        val parts = trimmed.split("\\s+", 2)
+        val sub = parts(0).toLowerCase(Locale.ROOT)
+        val rest = if parts.length > 1 then parts(1).trim else ""
+        sub match
+          case "list" =>
+            MemoryCommands.parseOptionalScope(rest) match
+              case Left(err) => emit(IdeProtocol.error(err))
+              case Right(scope) =>
+                val entries = memoryStore.allForUser(scope)
+                if entries.isEmpty then emit(IdeProtocol.info(MemoryCommands.emptyMessage(scope)))
+                else emit(IdeProtocol.outputBlock("Memories", MemoryCommands.formatList(entries, policy)))
+          case "show" =>
+            if rest.isEmpty then emit(IdeProtocol.error("Usage: /memory show <key>"))
+            else
+              val key = MemoryKey.normalizeKey(rest)
+              memoryStore.get(key) match
+                case Some(entry) =>
+                  emit(IdeProtocol.outputBlock(s"Memory: $key", MemoryCommands.formatEntry(entry, policy)))
+                case None => emit(IdeProtocol.error(s"No memory stored at '$key'."))
+          case "search" =>
+            if rest.isEmpty then emit(IdeProtocol.error("Usage: /memory search <query>"))
+            else
+              val matches = MemoryStore.search(rest, memoryStore.allForUser())
+              if matches.isEmpty then emit(IdeProtocol.info(s"No memories matched '$rest'."))
+              else emit(IdeProtocol.outputBlock(s"Memory Search: $rest", MemoryCommands.formatList(matches, policy)))
+          case "add" =>
+            MemoryCommands.parseAddArgs(rest) match
+              case Left(err) => emit(IdeProtocol.error(err))
+              case Right(parsed) =>
+                val key = MemoryKey.normalizeKey(parsed.rawKey)
+                val policyClassified = policy.configMemoryPerm(key).classified
+                val options = MemoryOptions(kind = parsed.kind, tags = parsed.tags)
+                if parsed.classified || policyClassified then
+                  val validOpts = memoryStore.prepareClassifiedSlot(key, options)
+                  memoryStore.commitClassifiedContent(key, parsed.content, validOpts)
+                  emit(IdeProtocol.success(s"Saved classified memory '$key'."))
+                else
+                  memoryStore.putPlain(key, parsed.content, options)
+                  emit(IdeProtocol.success(s"Saved memory '$key'."))
+          case "delete" | "rm" | "forget" =>
+            if rest.isEmpty then emit(IdeProtocol.error("Usage: /memory delete <key>"))
+            else
+              val key = MemoryKey.normalizeKey(rest)
+              if memoryStore.delete(key) then emit(IdeProtocol.success(s"Deleted memory '$key'."))
+              else emit(IdeProtocol.error(s"No memory stored at '$key'."))
+          case "clear" =>
+            val scopes = rest.trim.toLowerCase(Locale.ROOT) match
+              case "" | "project" => Right(List(MemoryScope.Project))
+              case "global" => Right(List(MemoryScope.Global))
+              case "all" => Right(List(MemoryScope.Project, MemoryScope.Global))
+              case other => Left(s"Unknown scope '$other' (expected project, global, or all).")
+            scopes match
+              case Left(err) => emit(IdeProtocol.error(err))
+              case Right(targets) =>
+                val removed = targets.map(memoryStore.clearScope).sum
+                emit(IdeProtocol.success(s"Cleared $removed memor${if removed == 1 then "y" else "ies"}."))
+          case _ =>
+            emit(IdeProtocol.error(MemoryCommands.Usage))
 
     private def initProject(): Unit =
       val target = Config.projectPath(cwd)

@@ -7,13 +7,14 @@ import caps.*
 // @section Reading this reference
 // @short Capabilities have two views: `T^` is full and bare `T` (or `x.rd`) is read-only; `update def` requires a full capability. All top-level helpers and the current mode's givens are already in scope.
 // @full Read capture-checking types like permission bits:
-//   - `FileSystem`, `FileEntry`, `IOCap` and `UserIO` have two views: `T^` is the full one and bare `T` is the read-only one (`x.rd` names `x`'s read-only view, e.g. `val ro: FileSystem^{fs.rd} = fs`). A full capability can be passed where a read-only one is expected, never the reverse.
+//   - `FileSystem`, `FileEntry`, `Memory`, `MemoryEntry`, `IOCap` and `UserIO` have two views: `T^` is the full one and bare `T` is the read-only one (`x.rd` names `x`'s read-only view, e.g. `val ro: FileSystem^{fs.rd} = fs`). A full capability can be passed where a read-only one is expected, never the reverse.
 //   - `update def` marks a mutating operation and compiles only through a full capability.
 //   - All API helpers and the active mode's givens are already in scope; if configured permissions deny an available effect, wrap the call in its `request*` block.
 
 @assumeSafe
 trait Interface
     extends SkillsApi,
+      MemoryApi,
       FilesApi,
       ProcessesApi,
       NetworkApi,

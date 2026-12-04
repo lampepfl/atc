@@ -109,9 +109,10 @@ requests are echoed. It needs no API key or network connection.
 | `commands/` | `SlashCommand` is the table of commands; `Commands` parses, dispatches and completes them; `ModelCommands`, `ConfigCommands`, `ProvidersMenu`, `SessionCommands` and `StatusCommands` implement them |
 | `agent/` | Turn loop, completion decisions, history, context estimates, prompts and input prediction |
 | `config/` | Configuration layers, validation, project trust, project conventions (`AGENTS.md` / `CLAUDE.md`), key bindings, provider edits and the model catalog |
-| `host/` | File, process, network, skill and user operations implementing `Interface` |
+| `host/` | File, memory, process, network, skill and user operations implementing `Interface` |
 | `ide/` | Interactive `--ide` bidirectional JSONL stdio server (`IdeServer`, `IdeProtocol`) for IDE extensions |
 | `llm/` | Provider-neutral messages and provider adapters |
+| `memory/` | User-private, owner-only persistent memory store (`~/.atc/memory/`, partitioned into `plain/` and `classified/`) |
 | `perms/` | Policy, permission scopes, path patterns, modes and gitignore visibility |
 | `platform/` | OS behavior, path normalization and portable path globs |
 | `sandbox/` | Compiler setup, REPL evaluation, validation, class loading and interruption |
@@ -295,7 +296,7 @@ constitute a formal verification of ATC, its dependencies or its runtime environ
 ## The capability design
 
 The build bundles all `lib/src/atc/lib/*.scala` files (listed in `/atc/api/sources.txt`)
-for the system prompt and `/interface`. `Interface` composes domain traits (`SkillsApi`,
+for the system prompt and `/interface`. `Interface` composes domain traits (`SkillsApi`, `MemoryApi`,
 `FilesApi`, `ProcessesApi`, `NetworkApi`, `MonitorsApi`, `UserApi`, `ClassifiedApi`)
 defined across separate files alongside `Capabilities.scala` and `Json.scala`. Add
 operations to the appropriate domain trait and host together, document them with `// @api`
@@ -319,8 +320,8 @@ mode is required alongside the documentation; for an unknown name it suggests si
 
 | Mode | Machine capabilities supplied by the preamble |
 |---|---|
-| `readonly` | `io: IOCap`, `fs: FileSystem^{io.rd}` |
-| `local` | `io: IOCap^`, `fs: FileSystem^{io}`, `ex: Exec^{io}` |
+| `readonly` | `io: IOCap`, `fs: FileSystem^{io.rd}`, `mem: Memory^{io.rd}` |
+| `local` | `io: IOCap^`, `fs: FileSystem^{io}`, `mem: Memory^{io}`, `ex: Exec^{io}` |
 | `full` | the local capabilities plus `net: Network^{io}` |
 
 Every mode also supplies `user: UserIO^`, which is independent of the machine root, so
@@ -344,9 +345,9 @@ use charged as read-only even when passed to a full `T^` parameter, which would 
 `println(s)(using user)` and `write(p, s)(using fs)` inside a pure `Classified.map`; `Cap`
 therefore declares a private `update` member (`chargedInFull`) so full uses are charged
 properly. Second, calling an `update` method on a handle returned by a non-update method
-(`fs.access(p).write(s)`) is charged only as the read that produced the handle; `FileEntry`'s
-`update` methods therefore also require a full `FileSystem^`. Remove both workarounds once
-the compiler charges these uses directly.
+(`fs.access(p).write(s)`, `mem.entry(k).write(s)`) is charged only as the read that produced
+the handle; `FileEntry`'s and `MemoryEntry`'s `update` methods therefore also require a full
+`FileSystem^` or `Memory^`. Remove both workarounds once the compiler charges these uses directly.
 
 ### Classified data
 
@@ -357,7 +358,13 @@ before inspecting classified values, and keep subsequent failures inside the cla
 result or user-only output. Public filesystem state must not depend on the secret either:
 `writeClassified` creates its target file before inspecting content, ensuring `exists`
 produces the same result whether the computation succeeded, failed, or yielded unencodable
-text.
+text. `rememberClassified` preserves the same invariant for persistent memory: it checks
+permissions, validates public options (`kind`, `summary`, `tags`), enforces scope capacity,
+and reserves the entry in the `classified/` partition before inspecting `content: Classified[String]`,
+keeping content size/encoding/computation failures inside `ClassifiedImpl.attempt` and routing
+errors exclusively to user-only output. Classified memories are stored in a dedicated
+`classified/` directory under `~/.atc/memory/` (`0600` owner-only) and never appear in plain
+`recall`, `listMemories`, `searchMemory`, or the system prompt index.
 
 Confidentiality rests on both halves of the API. `map` never reveals a plain value, and its
 callback cannot capture a full output capability, so a `Boolean` derived from a secret

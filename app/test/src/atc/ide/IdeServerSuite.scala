@@ -1,7 +1,7 @@
 package atc.ide
 
 import atc.{Cli, TestEnv}
-import atc.perms.{Access, Decision, ExecRequest, FileRequest, NetRequest, Perm, PermissionRequest}
+import atc.perms.{Access, Decision, ExecRequest, FileRequest, MemoryRequest, NetRequest, Perm, PermissionRequest}
 import atc.skills.{DiffLineKind, SkillDiffLine, SkillFileAction, SkillFilePreview, SkillWritePreview}
 
 import java.io.{ByteArrayOutputStream, InputStream, OutputStream, PrintStream}
@@ -207,6 +207,11 @@ class IdeServerSuite extends munit.FunSuite:
     assertEquals(IdeProtocol.permissionRequest("req-2", execReq, None)("kind").str, "exec")
     val netReq = NetRequest(List("example.com"), "fetch docs")
     assertEquals(IdeProtocol.permissionRequest("req-3", netReq, None)("kind").str, "network")
+    val memReq = MemoryRequest("global/prefs", Access.Read, Perm(Access.None, false), "read\u202eprefs")
+    val memEnc = IdeProtocol.permissionRequest("req-4", memReq, None)
+    assertEquals(memEnc("kind").str, "memory")
+    assertEquals(memEnc("memory")("namespace").str, "global/prefs")
+    assert(!memEnc("reason").str.contains('\u202e'))
 
     assertEquals(IdeProtocol.parsePermissionDecision(ujson.Obj("decision" -> "allow_once"), true), Decision.AllowOnce)
     assertEquals(

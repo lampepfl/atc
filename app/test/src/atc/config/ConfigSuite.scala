@@ -560,7 +560,15 @@ class ConfigSuite extends munit.FunSuite:
     val start = ConfigLayer.bundled.config
     assertEquals(start.mode, Some(Mode.Full.label), "the mode an unset one stands for")
     val shown =
-      start.copy(providers = Map.empty, files = Nil, denyCommands = Nil, denyHosts = Nil, denyEnv = Nil, mode = None)
+      start.copy(
+        providers = Map.empty,
+        files = Nil,
+        memory = Nil,
+        denyCommands = Nil,
+        denyHosts = Nil,
+        denyEnv = Nil,
+        mode = None,
+      )
     assertEquals(shown, Config())
 
   // ── editing a config in place (`/model` remembers the choice) ───

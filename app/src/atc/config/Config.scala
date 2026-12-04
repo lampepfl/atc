@@ -185,6 +185,14 @@ final case class FileRuleConfig(
   locked: Boolean = false,
 ) derives ReadWriter
 
+/** One memory-permission rule. See `atc.perms.MemoryPattern` and `atc.perms.Policy`. */
+final case class MemoryRuleConfig(
+  pattern: String,
+  access: Option[String] = None,
+  classified: Option[Boolean] = None,
+  locked: Boolean = false,
+) derives ReadWriter
+
 final case class Config(
   /** The agent's model: a model alias, or `provider/alias` when two providers
     * use the same alias. Unset: the model last chosen with `/model` while it still
@@ -200,6 +208,7 @@ final case class Config(
   /** LLM endpoints by name, each with its own models. */
   providers: Map[String, ProviderConfig] = Map.empty,
   files: List[FileRuleConfig] = Nil,
+  memory: List[MemoryRuleConfig] = Nil,
   /** Command-line patterns the agent may run without asking (`*` wildcard;
     * a pattern without `*` also matches by word prefix). */
   commands: List[String] = Nil,

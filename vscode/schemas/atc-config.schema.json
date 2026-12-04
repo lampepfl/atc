@@ -33,6 +33,13 @@
         "$ref": "#/definitions/fileRule"
       }
     },
+    "memory": {
+      "type": "array",
+      "description": "Persistent memory permission rules over `project/...` and `global/...` namespaces. Effective access is the strictest matching ceiling; unmatched namespaces receive no access.",
+      "items": {
+        "$ref": "#/definitions/memoryRule"
+      }
+    },
     "commands": {
       "type": "array",
       "description": "Command-line patterns pre-approved without prompting (`*` is a wildcard; patterns without `*` match by word prefix).",
@@ -184,6 +191,32 @@
           "type": "boolean",
           "default": false,
           "description": "Prevent interactive `requestFiles` prompts from widening access to this path."
+        }
+      }
+    },
+    "memoryRule": {
+      "type": "object",
+      "required": ["pattern"],
+      "additionalProperties": false,
+      "properties": {
+        "pattern": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Memory namespace/key pattern (`project`, `global`, root-anchored glob with `/`, or bare component glob such as `secrets`)."
+        },
+        "access": {
+          "type": ["string", "null"],
+          "enum": ["none", "read", "write", null],
+          "description": "Maximum access level for matching memory namespaces."
+        },
+        "classified": {
+          "type": ["boolean", "null"],
+          "description": "Mark matching memory namespaces confidential (`Classified` tracking)."
+        },
+        "locked": {
+          "type": "boolean",
+          "default": false,
+          "description": "Prevent interactive `requestMemory` prompts from widening access to matching namespaces."
         }
       }
     },

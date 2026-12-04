@@ -1,7 +1,9 @@
 package atc.config
 
 import atc.TextFiles
-import atc.perms.{ExecRequest, FileRequest, NetRequest, PathPattern, PermissionRequest}
+import atc.perms.{
+  ExecRequest, FileRequest, MemoryKey, MemoryPattern, MemoryRequest, NetRequest, PathPattern, PermissionRequest
+}
 import atc.platform.{OwnerOnlyFiles, PlatformPath}
 
 import java.nio.file.{Files, LinkOption, Path, StandardOpenOption}
@@ -78,7 +80,7 @@ object ProjectRules:
         case Outcome.Ineligible =>
           throw IllegalStateException("this grant cannot be saved to the project config")
         case Outcome.AlreadyPresent(_, key) =>
-          if trusted || key == "files" then s"already in $shown"
+          if trusted || key == "files" || key == "memory" then s"already in $shown"
           else s"already in $shown; its commands and hosts apply in later sessions once you trust the project"
         case Outcome.Add(p) =>
           val updatedText = ObjectText.withAppended(
@@ -88,10 +90,13 @@ object ProjectRules:
             after = afterFor(p.key),
             where = config.toString,
           )
-          // Validate schema, types and file rules in memory before touching disk.
+          // Validate schema, types and file/memory rules in memory before touching disk.
           val afterObj = ConfigLayer.parse(updatedText, config.toString)
           val afterConfig = ConfigLayer.settings(afterObj, config.toString)
           afterConfig.files.foreach(rule => ConfigValidation.validateRule(LayeredRule(rule, Some(root))))
+          afterConfig.memory.foreach(rule =>
+            ConfigValidation.validateMemoryRule(LayeredMemoryRule(rule, projectOnly = true))
+          )
           val updatedBytes = TextFiles.strictUtf8(updatedText)
           var createdAtc = false
           var createdConfig = false
@@ -114,7 +119,7 @@ object ProjectRules:
             else
               OwnerOnlyFiles.replace(config, updatedBytes, keepPermissions = true)
               wroteConfig = true
-            if trusted && p.key != "files" then ProjectTrust.trust(root, afterObj, keys, globalDir)
+            if trusted && p.key != "files" && p.key != "memory" then ProjectTrust.trust(root, afterObj, keys, globalDir)
           catch
             case NonFatal(e) =>
               def restoring(step: => Unit): Unit =
@@ -129,7 +134,7 @@ object ProjectRules:
                 if createdConfig then restoring(Files.deleteIfExists(config))
                 if createdAtc then restoring(Files.deleteIfExists(atc))
               throw e
-          if trusted || p.key == "files" then s"saved to $shown"
+          if trusted || p.key == "files" || p.key == "memory" then s"saved to $shown"
           else s"saved to $shown; its commands and hosts apply in later sessions once you trust the project"
 
   /** Resolve the project root for saving grants: prefers an enclosing project config distinct
@@ -181,6 +186,33 @@ object ProjectRules:
     request match
       case req: ExecRequest => strings("commands", req.commands)
       case req: NetRequest => strings("hosts", req.hosts)
+      case req: MemoryRequest =>
+        if existing.value.get("memory").exists(_.arrOpt.isEmpty) then Outcome.Ineligible
+        else
+          val ns =
+            try Some(MemoryKey.normalizeNamespace(req.namespace))
+            catch case NonFatal(_) => None
+          ns match
+            case Some(pattern) if MemoryKey.isProject(pattern) && req.ceiling >= req.access =>
+              val safeLiteral =
+                !pattern.exists(c => GlobChars.contains(c) || c.isControl) &&
+                  (try MemoryPattern(pattern).matches(pattern)
+                  catch case NonFatal(_) => false)
+              if !safeLiteral then Outcome.Ineligible
+              else
+                val already = existing.value.get("memory").flatMap(_.arrOpt).exists: items =>
+                  items.exists: item =>
+                    item.objOpt.exists: obj =>
+                      obj.get("pattern").contains(ujson.Str(pattern)) &&
+                        obj.get("access").contains(ujson.Str(req.access.label))
+                if already then Outcome.AlreadyPresent(config, "memory")
+                else
+                  Outcome.Add(Plan(
+                    config,
+                    "memory",
+                    List(ujson.Obj("pattern" -> pattern, "access" -> req.access.label))
+                  ))
+            case _ => Outcome.Ineligible
       case req: FileRequest =>
         if existing.value.get("files").exists(_.arrOpt.isEmpty) then Outcome.Ineligible
         else
@@ -212,6 +244,7 @@ object ProjectRules:
 
   private def afterFor(key: String): List[String] = key match
     case "files" => Nil
-    case "commands" => List("files")
-    case "hosts" => List("denyCommands", "commands", "files")
-    case _ => List("files", "commands")
+    case "memory" => List("files")
+    case "commands" => List("memory", "files")
+    case "hosts" => List("denyCommands", "commands", "memory", "files")
+    case _ => List("files", "memory", "commands")

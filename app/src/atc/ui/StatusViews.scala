@@ -2,7 +2,7 @@ package atc.ui
 
 import atc.agent.ContextManager
 import atc.llm.TokenUsage
-import atc.perms.{Access, FileRule, Mode, PermissionRequest, Policy, SessionGrant}
+import atc.perms.{Access, FileRule, MemoryRule, Mode, PermissionRequest, Policy, SessionGrant}
 import atc.platform.PlatformPath
 
 import Ansi.{Bold, Cyan, Dim, Green, Magenta, Red, Yellow}
@@ -359,6 +359,39 @@ private[ui] object StatusViews:
         out ++= wrapGuttered(screen, label.stripTrailing, "  ", "  ")
         out ++= wrapGuttered(screen, styled(patterns, Dim), "    ", "    ")
 
+    // 2b. Memory (when configured)
+    if snapshot.memoryRules.nonEmpty || snapshot.classifiedMemoryPatterns.nonEmpty then
+      out += blankGutter(screen)
+      val memHead =
+        s"${styled("Memory", Bold)}  ${styled(s"strictest match wins ${g.dot} unmatched namespaces require approval", Dim)}"
+      out ++= wrapGuttered(screen, memHead)
+      if snapshot.memoryRules.isEmpty then
+        out ++= wrapGuttered(screen, styled("(no explicit memory rules)", Dim), "  ", "  ")
+      else
+        val cleanRules = snapshot.memoryRules.map(r => r -> cleanInline(r.pattern.toString))
+        val maxCol = (bodyRoom * 45 / 100).max(10).min(34)
+        val colWidth = cleanRules.map((_, p) => Screen.displayWidth(p)).filter(_ <= maxCol).maxOption.getOrElse(0)
+        cleanRules.foreach: (rule, pattern) =>
+          val badges = formatMemoryBadges(screen, rule)
+          val patW = Screen.displayWidth(pattern)
+          val badgeW = Screen.displayWidth(badges)
+          if colWidth > 0 && patW <= colWidth && 2 + colWidth + 2 + badgeW <= bodyRoom then
+            val pad = " " * (colWidth - patW + 2)
+            out ++= wrapGuttered(screen, s"$pattern$pad$badges", "  ", "    ")
+          else if 2 + patW + 2 + badgeW <= bodyRoom then
+            out ++= wrapGuttered(screen, s"$pattern  $badges", "  ", "    ")
+          else
+            out ++= wrapGuttered(screen, pattern, "  ", "    ")
+            out ++= wrapGuttered(screen, badges, "    ", "    ")
+      if snapshot.classifiedMemoryPatterns.nonEmpty then
+        val patterns = snapshot.classifiedMemoryPatterns.map(cleanInline).mkString(", ")
+        val label = styled(s"classified (${snapshot.classifiedMemoryPatterns.size}):", Magenta) + " "
+        if 2 + Screen.displayWidth(label) + 18 <= bodyRoom then
+          out ++= wrapLabeled(screen, label, styled(patterns, Dim), "  ", "    ")
+        else
+          out ++= wrapGuttered(screen, label.stripTrailing, "  ", "  ")
+          out ++= wrapGuttered(screen, styled(patterns, Dim), "    ", "    ")
+
     out += blankGutter(screen)
 
     // 3. Commands
@@ -408,6 +441,13 @@ private[ui] object StatusViews:
         val label = s"[${access.label}]"
         val padded = styled(label, color) + " " * (7 - label.length).max(0)
         (padded, cleanInline(PlatformPath.portable(path)))
+      case SessionGrant.Memory(namespace, access) =>
+        val color = access match
+          case Access.Read => Green
+          case Access.Write => Cyan
+          case Access.None => Red
+        val label = s"[mem:${access.label}]"
+        (styled(label, color), cleanInline(namespace))
       case SessionGrant.Command(pattern) =>
         (styled("[cmd]", Cyan) + "  ", cleanInline(pattern))
       case SessionGrant.Host(pattern) =>
@@ -426,6 +466,21 @@ private[ui] object StatusViews:
     if rule.locked then badges += styled("[locked]", Yellow)
     rule.grantsWithin.filter(_ => rule.access.exists(_ != Access.None)).foreach: _ =>
       badges += styled("project", Dim)
+    val built = badges.result()
+    if built.isEmpty then styled("(no constraint)", Dim) else built.mkString(" ")
+
+  private def formatMemoryBadges(screen: Screen, rule: MemoryRule): String =
+    import screen.styled
+    val badges = List.newBuilder[String]
+    rule.access.foreach: a =>
+      val color = a match
+        case Access.Write => Cyan
+        case Access.Read => Green
+        case Access.None => Red
+      badges += styled(s"[${a.label}]", color)
+    if rule.classified.contains(true) then badges += styled("[classified]", Magenta)
+    if rule.locked then badges += styled("[locked]", Yellow)
+    if rule.projectOnly && rule.access.exists(_ != Access.None) then badges += styled("project", Dim)
     val built = badges.result()
     if built.isEmpty then styled("(no constraint)", Dim) else built.mkString(" ")
 

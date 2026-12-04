@@ -56,8 +56,9 @@ class ModeSuite extends munit.FunSuite, ReplAssertions:
     val rooted =
       """val root: IOCap^ = io
         |val files: FileSystem^{io} = fs
+        |val memory: Memory^{io} = mem
         |val commands: Exec^{io} = ex
-        |files.access("a.txt").read().length + commands.hashCode + root.hashCode""".stripMargin
+        |files.access("a.txt").read().length + memory.hashCode + commands.hashCode + root.hashCode""".stripMargin
     assertOk(full.run(rooted))
     assertOk(local.run(rooted))
     assertOk(full.run("""val network: Network^{io} = net; network.hashCode"""))
@@ -66,7 +67,8 @@ class ModeSuite extends munit.FunSuite, ReplAssertions:
     assertOk(readOnly.run(
       """val root: IOCap^{io.rd} = io
         |val files: FileSystem^{io.rd} = fs
-        |files.access("a.txt").read().length + root.hashCode""".stripMargin
+        |val memory: Memory^{io.rd} = mem
+        |files.access("a.txt").read().length + memory.hashCode + root.hashCode""".stripMargin
     ))
     assertFails(readOnly.run("""val root: IOCap^ = io; root.hashCode"""), "read-only")
 
@@ -78,6 +80,7 @@ class ModeSuite extends munit.FunSuite, ReplAssertions:
     for chunks <- List(fullChunks, localChunks) do
       assert(chunks.contains("@assumeSafe implicit val io: IOCap^ = atc.lib.Runtime.rootIO"))
       assert(chunks.contains("@assumeSafe implicit val fs: FileSystem^{io} = atc.lib.Runtime.fileSystem"))
+      assert(chunks.contains("@assumeSafe implicit val mem: Memory^{io} = atc.lib.Runtime.memory"))
       assert(chunks.contains("@assumeSafe implicit val ex: Exec^{io} = atc.lib.Runtime.processes"))
     assert(fullChunks.contains("@assumeSafe implicit val net: Network^{io} = atc.lib.Runtime.network"))
     assert(!localChunks.exists(_.contains("val net:")))
@@ -85,6 +88,9 @@ class ModeSuite extends munit.FunSuite, ReplAssertions:
     assert(readOnlyChunks.contains("@assumeSafe implicit val io: IOCap = atc.lib.Runtime.rootIO"))
     assert(readOnlyChunks.contains(
       "@assumeSafe implicit val fs: FileSystem^{io.rd} = atc.lib.Runtime.readOnlyFileSystem"
+    ))
+    assert(readOnlyChunks.contains(
+      "@assumeSafe implicit val mem: Memory^{io.rd} = atc.lib.Runtime.readOnlyMemory"
     ))
     assert(!readOnlyChunks.exists(chunk => chunk.contains("val ex:") || chunk.contains("val net:")))
 
@@ -99,6 +105,12 @@ class ModeSuite extends munit.FunSuite, ReplAssertions:
     onlyIn(allModes.toSet, """Json.obj("k" -> Json.Str("v"), "n" -> Json.Num(1)).render.length""")
     onlyIn(allModes.toSet, """Json.parse("[1]")(5).isNull""")
     onlyIn(allModes.toSet, """ls(".").size + walk(".").size + grepRecursive(".", "hello").size""")
+    onlyIn(allModes.toSet, """listMemories().size + searchMemory("x").size""")
+    onlyIn(
+      allModes.toSet,
+      """recall("project/absent").isEmpty && recallClassified("project/absent").toString.nonEmpty"""
+    )
+    onlyIn(allModes.toSet, """memoryEntry("project/absent").exists == false""")
 
   test("talking to the user works in every mode"):
     // `user: UserIO^` is handed out by every mode, so the agent can always report.
@@ -124,6 +136,10 @@ class ModeSuite extends munit.FunSuite, ReplAssertions:
     onlyIn(rw, """sed("a.txt", quote("i!"), quoteReplacement("$!"))""")
     onlyIn(rw, """mkdir("sub")""")
     onlyIn(rw, """access("a.txt").write("x")""")
+    onlyIn(rw, """remember("project/mode-note", "ok")""")
+    onlyIn(rw, """rememberClassified("project/secrets/mode-secret", classify("shh"))""")
+    onlyIn(rw, """memoryEntry("project/mode-note").write("ok2")""")
+    onlyIn(rw, """forget("project/mode-note")""")
 
   test("read-only mode: the ambient fs is read-only, so its entries cannot be mutated"):
     assertFails(readOnly.run("""fs.access("a.txt").write("y")"""), "read-only")
@@ -181,6 +197,11 @@ class ModeSuite extends munit.FunSuite, ReplAssertions:
     // for reading, and only where writing is allowed for writing.
     onlyIn(allModes.toSet, """requestFiles("/tmp") { 1 }""")
     onlyIn(Set(Mode.Local, Mode.Full), """requestFiles("/tmp", Access.Write) { write("/tmp/atc-mode.txt", "x"); 1 }""")
+    onlyIn(allModes.toSet, """requestMemory("global") { 1 }""")
+    onlyIn(
+      Set(Mode.Local, Mode.Full),
+      """requestMemory("global/mode", Access.Write) { remember("global/mode/k", "v"); 1 }"""
+    )
 
   test("read-only mode: requestFiles can still ask for more read access"):
     val outside = TestEnv.outsideDir("outside-secret")
@@ -197,9 +218,11 @@ class ModeSuite extends munit.FunSuite, ReplAssertions:
     val p = e.host.canonical("a.txt")
     e.policy.mode = Mode.ReadOnly
     assertEquals(e.policy.effective(ScopeId.Base, p).access, Access.Read)
+    assertEquals(e.policy.effectiveMemory(ScopeId.Base, "project/a").access, Access.Read)
     for m <- List(Mode.Local, Mode.Full) do
       e.policy.mode = m
       assertEquals(e.policy.effective(ScopeId.Base, p).access, Access.Write, s"in ${m.label}")
+      assertEquals(e.policy.effectiveMemory(ScopeId.Base, "project/a").access, Access.Write, s"in ${m.label}")
 
   test("policy refuses writes, commands and hosts that the mode forbids"):
     val e = TestEnv(commands = List("echo"), hosts = List("example.com"), prefix = "atc-mode-policy2")
@@ -209,6 +232,7 @@ class ModeSuite extends munit.FunSuite, ReplAssertions:
     assert(!e.policy.commandAllowed(ScopeId.Base, "echo hi"))
     assert(!e.policy.hostAllowed(ScopeId.Base, "example.com"))
     intercept[SecurityException](e.policy.requestFile(ScopeId.Base, p, Access.Write, "why"))
+    intercept[SecurityException](e.policy.requestMemory(ScopeId.Base, "project", Access.Write, "why"))
     intercept[SecurityException](e.policy.requestExec(ScopeId.Base, List("ls"), "why"))
     intercept[SecurityException](e.policy.requestNet(ScopeId.Base, List("x.com"), "why"))
     e.policy.mode = Mode.Local
@@ -239,7 +263,15 @@ class ModeSuite extends munit.FunSuite, ReplAssertions:
     val later = "Schedule(everyMs = 60000, delayMs = 60000)"
     try
       onlyIn(allModes.toSet, s"""addMonitor("reads", $later) { () => send => send(read("a.txt")) }""")
+      onlyIn(
+        allModes.toSet,
+        s"""addMonitor("mem-reads", $later) { () => send => recall("project/a").foreach(r => send(r.content)) }"""
+      )
       onlyIn(Set(Mode.Local, Mode.Full), s"""addMonitor("writes", $later) { () => send => write("b.txt", "x") }""")
+      onlyIn(
+        Set(Mode.Local, Mode.Full),
+        s"""addMonitor("mem-writes", $later) { () => send => remember("project/m", "x") }"""
+      )
       onlyIn(Set(Mode.Local, Mode.Full), s"""addMonitor("runs", $later) { () => send => send(execOutput("echo")) }""")
       onlyIn(Set(Mode.Full), s"""addMonitor("fetches", $later) { () => send => send(httpGet("http://example.com")) }""")
     finally allModes.foreach(of(_).env.host.stopMonitors())

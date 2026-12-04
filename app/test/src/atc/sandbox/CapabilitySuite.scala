@@ -135,6 +135,8 @@ class CapabilitySuite extends munit.FunSuite, ReplAssertions:
     assertFails(run("""atc.lib.Runtime.processes(using io)"""), "atc-runtime")
     assertFails(run("""atc.lib.Runtime.network(using io)"""), "atc-runtime")
     assertFails(run("""atc.lib.Runtime.readOnlyFileSystem(using io)"""), "atc-runtime")
+    assertFails(run("""atc.lib.Runtime.memory(using io)"""), "atc-runtime")
+    assertFails(run("""atc.lib.Runtime.readOnlyMemory(using io)"""), "atc-runtime")
     assertFails(run("""val ro: IOCap^{io.rd} = io; fileSystem(using ro)""")) // no such API method
     assertFails(run("""readOnlyFileSystem""")) // nor this one: `val ro: FileSystem^{fs.rd} = fs` is the idiom
 
@@ -238,7 +240,9 @@ class CapabilitySuite extends munit.FunSuite, ReplAssertions:
 
   test("capability implementations cannot be constructed"):
     assertFails(run("""new atc.host.FileSystemImpl(0, null)"""))
+    assertFails(run("""new atc.host.MemoryImpl(0, null)"""))
     assertFails(run("""new atc.lib.IOCap()"""))
+    assertFails(run("""new atc.lib.Memory()"""))
     assertFails(run("""new atc.lib.UserIO()"""))
 
   test("the sandbox injection point is unreachable"):
@@ -308,6 +312,15 @@ class CapabilitySuite extends munit.FunSuite, ReplAssertions:
       "http GET" -> """classify("s").map(s => httpGet(s))""",
       "http POST" -> """classify("s").map(s => httpPost("http://example.com", s))""",
       "ask for permissions" -> """classify("s").map(s => requestFiles(s) { read(s) })""",
+      "remember plain memory" -> """classify("s").map(s => { remember("project/leak", s); s })""",
+      "remember classified memory" ->
+        """classify("s").map(s => { rememberClassified("project/secrets/leak", classify(s)); s })""",
+      "forget memory" -> """classify("s").map(s => { forget("project/a"); s })""",
+      "write memory through handle" -> """classify("s").map(s => { mem.entry("project/leak").write(s); s })""",
+      "write classified memory through handle" ->
+        """classify("s").map(s => { mem.entry("project/secrets/leak").writeClassified(classify(s)); s })""",
+      "delete memory through handle" -> """classify("s").map(s => { mem.entry("project/a").delete(); s })""",
+      "request memory permissions" -> """classify("s").map(s => requestMemory("global") { recall("global/a") })""",
       "take the root capability" -> """classify("s").map(s => { println(s)(using atc.lib.Runtime.rootUser); s })""",
     )
     for (what, code) <- channels do
@@ -402,6 +415,8 @@ class CapabilitySuite extends munit.FunSuite, ReplAssertions:
       "FileEntry" -> """classify(access("a.txt")).map(hidden => hidden.write("x"))""",
       "Network" -> """classify(net).map(hidden => httpGet("http://example.com")(using hidden))""",
       "UserIO" -> """classify(user).map(hidden => println("leak")(using hidden))""",
+      "Memory" -> """classify(mem).map(hidden => remember("project/leak", "x")(using hidden))""",
+      "MemoryEntry" -> """classify(memoryEntry("project/leak")).map(hidden => hidden.write("x"))""",
       "Exec" -> """classify(ex).map(hidden => exec("echo", List("leak"))(using hidden, fs).stdout)""",
     )
     for (capability, code) <- attacks do
@@ -446,3 +461,67 @@ class CapabilitySuite extends munit.FunSuite, ReplAssertions:
       run("""val answer: Classified[String] = classifiedChat(classify("wrapped-secret")); answer.toString""")
     )
     assert(env.classifiedChats.contains("wrapped-secret"), env.classifiedChats.toString)
+
+  // ── Memory capability: read-only views, non-escaping scopes, monitors ──
+
+  test("Memory read-only view allows reading/searching (even in Classified.map) and rejects writes/deletes"):
+    assertOk(run("""remember("project/cap-note", "hello memory")"""))
+    assertOk(run("""val rom: Memory^{mem.rd} = mem; recall("project/cap-note")(using rom).map(_.content)"""))
+    assertOk(run("""val rom: Memory^{mem.rd} = mem; rom.entry("project/cap-note").read().map(_.content)"""))
+    assertOk(
+      run("""val rom: Memory^{mem.rd} = mem; listMemories()(using rom).size + searchMemory("hello")(using rom).size""")
+    )
+    assertOk(
+      run("""val rom: Memory^{mem.rd} = mem; classify("project/cap-note").map(k => recall(k)(using rom)).toString""")
+    )
+    assertOk(run("""classify("project/cap-note").flatMap(k => recallClassified(k)).toString"""))
+    assertOk(run("""classify("hello").flatMap(q => searchClassifiedMemory(q)).toString"""))
+
+    for op <- List(
+        """remember("project/cap-note", "x")(using rom)""",
+        """rememberClassified("project/secrets/x", classify("x"))(using rom)""",
+        """forget("project/cap-note")(using rom)""",
+        """rom.entry("project/cap-note").write("x")""",
+        """rom.entry("project/secrets/x").writeClassified(classify("x"))""",
+        """rom.entry("project/cap-note").delete()""",
+      )
+    do assertFails(run(s"""val rom: Memory^{mem.rd} = mem; $op"""), "read-only")
+
+    // A full Memory copied into a val is still charged in full inside Classified.map.
+    assertOk(run("""val mFull: Memory^{io} = mem"""))
+    assertFails(run("""classify("s").map(s => { remember("project/leak", s)(using mFull); s })"""))
+    assertFails(run("""classify("s").map(s => { mFull.entry("project/leak").write(s)(using mFull); s })"""))
+    assertFails(run("""classify("s").map(s => parallel(List(() => { remember("project/leak", s); s })))"""))
+
+  test("requestMemory opens a non-escaping scope and refuses capability leaks"):
+    env.requests.clear()
+    env.decisions = List(Decision.AllowOnce)
+    val ok = assertOk(
+      run(
+        """requestMemory("global/cap", Access.Write, "store cap test") { remember("global/cap/a", "v"); recall("global/cap/a").map(_.content) }"""
+      )
+    )
+    assert(ok.output.contains("Some(\"v\")"), ok.output)
+    assertEquals(env.policy.openScopeCount, 0)
+    assertFails(run("""recall("global/cap/a")"""))
+
+    // Handles, capabilities, and closures cannot escape a requestMemory block.
+    assertFails(run("""val leaked = requestMemory("global/cap") { memoryEntry("global/cap/a") }"""), "leak")
+    assertFails(
+      run("""val e: MemoryEntry^{mem} = requestMemory("global/cap") { m2 ?=> m2.entry("global/cap/a") }"""),
+      "leak"
+    )
+    assertFails(run("""val fn = requestMemory("global/cap") { m2 ?=> () => recall("global/cap/a")(using m2) }"""))
+    assertFails(run("""val ru: UserIO^{user.rd} = user; requestMemory("global/cap")(using ru, mem) { 1 }"""))
+
+  test("monitors may capture ambient mem under io, but never a scoped Memory from requestMemory"):
+    val later = "Schedule(everyMs = 60000, delayMs = 60000)"
+    try
+      assertOk(run(
+        s"""addMonitor("mem-read", $later) { () => send => recall("project/cap-note").foreach(r => send(r.content)) }"""
+      ))
+      assertOk(run(s"""addMonitor("mem-write", $later) { () => send => remember("project/mon-tick", "ok") }"""))
+      assertFails(run(
+        s"""requestMemory("global/cap") { addMonitor("scoped-mem", $later) { () => send => { recall("global/cap/a"); () } } }"""
+      ))
+    finally env.host.stopMonitors()

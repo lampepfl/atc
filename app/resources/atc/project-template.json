@@ -5,6 +5,10 @@
     { "path": "./secrets", "classified": true }
   ],
 
+  "memory": [
+    { "pattern": "project", "access": "write" }
+  ],
+
   "commands": [
     "git status", "git log", "git show",
     "git branch --list", "git rev-parse", "git ls-files", "git stash list"

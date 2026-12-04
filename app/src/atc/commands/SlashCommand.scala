@@ -33,6 +33,12 @@ enum SlashCommand(val usage: String, val help: String, val aliases: String*):
   case Cost extends SlashCommand("/cost", "show token usage and context", "/usage", "/context")
   case Output extends SlashCommand("/output [number|last] [line]", "inspect retained tool output and file changes")
   case Task extends SlashCommand("/task", "show the task goal, constraints and progress")
+  case Memory
+      extends SlashCommand(
+        "/memory [list|show|add|search|delete|clear]",
+        "inspect, add, or delete persistent memories",
+        "/mem"
+      )
   case Save extends SlashCommand("/save [file]", "save conversation and task notes to a new file")
   case Resume extends SlashCommand("/resume [file]", "restore the last session or a saved file")
   case Quit extends SlashCommand("/quit", "save the session and exit", "/exit", "/q")
@@ -45,7 +51,7 @@ enum SlashCommand(val usage: String, val help: String, val aliases: String*):
   def section: SlashCommand.Section = this match
     case Model | ClassifiedModel | Models | Providers | Effort | Config | Skills | Title =>
       SlashCommand.Section.ModelsConfig
-    case New | Reset | Compact | Save | Resume | Task | Cost | Quit => SlashCommand.Section.SessionContext
+    case New | Reset | Compact | Save | Resume | Task | Memory | Cost | Quit => SlashCommand.Section.SessionContext
     case Mode | Perms | Interface => SlashCommand.Section.SandboxPerms
     case Run | Output | Todos | Ps | Kill | Monitors | Help => SlashCommand.Section.ToolsBackground
 

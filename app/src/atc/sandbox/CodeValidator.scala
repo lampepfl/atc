@@ -81,13 +81,13 @@ object CodeValidator:
     // Sandbox internals
     Forbidden(
       "atc-host",
-      raw"atc\.(host|agent|sandbox|perms|config|llm|ui|commands|platform)\b".r,
+      raw"atc\.(host|agent|sandbox|perms|config|llm|ui|commands|platform|skills|memory|ide)\b".r,
       "application internals are not accessible"
     ),
     Forbidden(
       "atc-runtime",
       raw"\b(?:atc\.lib\.)?Runtime\b".r,
-      "Runtime.current/rootIO/rootUser/install/fileSystem/readOnlyFileSystem/processes/network are internal to the sandbox"
+      "Runtime.current/rootIO/rootUser/install/fileSystem/readOnlyFileSystem/memory/readOnlyMemory/processes/network are internal to the sandbox"
     ),
     // Reflection
     Forbidden("reflect-method", raw"getDeclaredMethod".r, "Reflective access is forbidden"),

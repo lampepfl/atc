@@ -1,7 +1,7 @@
 package atc.host
 
 import atc.lib.*
-import atc.perms.{Perm, ScopeId}
+import atc.perms.{MemoryKey, Perm, ScopeId}
 import atc.platform.PlatformPath
 
 import java.io.{InputStream, InputStreamReader}
@@ -26,6 +26,43 @@ final class FileSystemImpl(val scope: ScopeId, val host: Host) extends FileSyste
 final class ExecImpl(val scope: ScopeId, val env: Map[String, String] = Map.empty) extends Exec, Scoped
 
 final class NetworkImpl(val scope: ScopeId) extends Network, Scoped
+
+final class MemoryImpl(val scope: ScopeId, val host: Host) extends Memory, Scoped:
+  def entry(key: String): MemoryEntry = MemoryEntryImpl(this, MemoryKey.normalizeKey(key))
+
+/** Capability-bound handle to one persistent memory key. Re-checks policy and scope on
+  * every operation, inheriting the read-only/full view of its originating [[MemoryImpl]]. */
+final class MemoryEntryImpl(mem: MemoryImpl, normalizedKey: String) extends MemoryEntry:
+  private def host: Host = mem.host
+  private def scope: ScopeId = mem.scope
+
+  def key: String = normalizedKey
+
+  def exists: Boolean = host.checkMemoryExists(scope, normalizedKey)
+
+  def isClassified: Boolean = host.checkMemoryClassified(scope, normalizedKey)
+
+  def read(): Option[MemoryRecord] = host.readPlainMemory(scope, normalizedKey)
+
+  def readClassified(): Classified[Option[MemoryRecord]] = host.readClassifiedMemory(scope, normalizedKey)
+
+  def write(content: String)(using caller: Memory): Unit =
+    write(content, MemoryOptions())
+
+  def write(content: String, options: MemoryOptions)(using caller: Memory): Unit =
+    host.policy.requireScopeOpen(host.scopeOf(caller))
+    host.writePlainMemory(scope, normalizedKey, content, options)
+
+  def writeClassified(content: Classified[String])(using caller: Memory): Unit =
+    writeClassified(content, MemoryOptions())
+
+  def writeClassified(content: Classified[String], options: MemoryOptions)(using caller: Memory): Unit =
+    host.policy.requireScopeOpen(host.scopeOf(caller))
+    host.writeClassifiedMemory(scope, normalizedKey, ClassifiedImpl.unwrap(content), options)
+
+  def delete()(using caller: Memory): Boolean =
+    host.policy.requireScopeOpen(host.scopeOf(caller))
+    host.deleteMemory(scope, normalizedKey)
 
 /** `at` is the path the handle names: canonical when the handle was made, or a link's own path
   * under its canonical parent. Each operation resolves it again and checks and acts on the
