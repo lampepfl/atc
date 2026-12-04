@@ -15,7 +15,16 @@ import scala.util.control.NonFatal
   * model generation rather than stalling the first tool call, and replaces the session
   * on mode changes or resets. `policy` and `host` are by-name to break circular
   * initialization with host ports. */
-final class SandboxRepl(config: Config, policy: => Policy, host: => Host, tui: Tui):
+final class SandboxRepl(
+  config: Config,
+  policy: => Policy,
+  host: => Host,
+  onStatus: String => Unit,
+  interrupted: () => Boolean,
+  onError: String => Unit,
+):
+  def this(config: Config, policy: => Policy, host: => Host, tui: Tui) =
+    this(config, policy, host, tui.status, () => tui.isInterrupted, tui.error)
   @volatile private var live: Option[ReplSession] = None
 
   /** Background pre-warming task adopted by [[ensure]] or discarded by [[discardWarming]];
@@ -65,7 +74,7 @@ final class SandboxRepl(config: Config, policy: => Policy, host: => Host, tui: T
     val created = warming match
       case Some(task) =>
         warming = None
-        if !task.isDone then tui.status(s"starting sandbox (${policy.mode.label} mode)")
+        if !task.isDone then onStatus(s"starting sandbox (${policy.mode.label} mode)")
         try task.get()
         catch
           case e: ExecutionException => throw Option(e.getCause).getOrElse(e)
@@ -73,10 +82,10 @@ final class SandboxRepl(config: Config, policy: => Policy, host: => Host, tui: T
             discardTask(task)
             throw CancelledException()
       case None =>
-        tui.status(s"starting sandbox (${policy.mode.label} mode)")
+        onStatus(s"starting sandbox (${policy.mode.label} mode)")
         try start()
         catch case _: InterruptedException => throw CancelledException()
-    if tui.isInterrupted then
+    if interrupted() then
       created.close()
       throw CancelledException()
     live = Some(created)
@@ -94,7 +103,7 @@ final class SandboxRepl(config: Config, policy: => Policy, host: => Host, tui: T
       true
     catch
       case NonFatal(e) =>
-        tui.error(s"$failure: ${Debug.message(e)}")
+        onError(s"$failure: ${Debug.message(e)}")
         Debug.trace(e)
         false
 

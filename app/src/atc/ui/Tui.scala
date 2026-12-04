@@ -1,8 +1,9 @@
 package atc.ui
 
 import atc.{Debug, ProcessEnvironment, TextFiles}
-import atc.agent.{AgentUI, TurnOutcome}
+import atc.agent.{AgentUI, ContextManager, TurnOutcome}
 import atc.lib.{Todo, TodoStatus}
+import atc.llm.TokenUsage
 import atc.perms.*
 import atc.host.FileChange
 import atc.sandbox.ExecutionResult
@@ -339,6 +340,35 @@ final class Tui private (
     screen.stopSpinner()
     blankLine()
     Banner.render(screen, title, version, subtitle, rows, hints).foreach(line => write(line + "\n"))
+
+  /** Structured `/cost` display: context usage gauge, session tokens, and per-purpose breakdown. */
+  def showCost(
+    modelRef: String,
+    byPurpose: List[(String, TokenUsage)],
+    toolCalls: Int,
+    breakdown: ContextManager.ContextBreakdown,
+    autoCompactThreshold: Double,
+  ): Unit = frame:
+    screen.stopSpinner()
+    thinking.detach()
+    tool.endOutput()
+    blankLine()
+    StatusViews.renderCost(screen, modelRef, byPurpose, toolCalls, breakdown, autoCompactThreshold)
+      .foreach(line => write(line + "\n"))
+
+  /** Structured `/perms` display: sandbox mode, session grants, file/command/host/env rules. */
+  def showPermissions(
+    mode: Mode,
+    snapshot: Policy.Snapshot,
+    grants: List[SessionGrant],
+    approveAll: Boolean = false,
+  ): Unit = frame:
+    screen.stopSpinner()
+    thinking.detach()
+    tool.endOutput()
+    blankLine()
+    StatusViews.renderPermissions(screen, mode, snapshot, grants, approveAll)
+      .foreach(line => write(line + "\n"))
 
   // ── model output: reasoning and prose ─────────────────────────────
 

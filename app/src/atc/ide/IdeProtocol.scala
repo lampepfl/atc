@@ -1,0 +1,643 @@
+package atc.ide
+
+import atc.agent.{ContextManager, SessionSnapshot, SessionStore, TurnOutcome}
+import atc.commands.SlashCommand
+import atc.config.{
+  KeyBindings,
+  ModelConfig,
+  ModelSpec,
+  ProjectTrust,
+  ProviderConfig,
+  ProviderEdits,
+  ProviderPreset,
+  Tokens,
+}
+import atc.host.FileChange
+import atc.lib.{TaskNotes, Todo}
+import atc.llm.{Msg, SdkJson, TokenUsage}
+import atc.perms.{Decision, ExecRequest, FileRequest, NetRequest, PermissionRequest, Policy, SessionGrant}
+import atc.platform.PlatformPath
+import atc.sandbox.ExecutionResult
+import atc.skills.{DiffLineKind, Skill, SkillFileAction, SkillWritePreview}
+
+import java.io.PrintStream
+import java.time.Instant
+import java.util.Locale
+
+/** Wire encoding and decoding for ATC's interactive `--ide` JSONL stdio protocol.
+  *
+  * Every message in either direction is a single UTF-8 JSON object terminated by `\n`,
+  * carrying a string `"type"` discriminator. Server-to-client blocking prompts carry
+  * a unique `"id"` matched by the client's corresponding `*_response` message. */
+private[atc] object IdeProtocol:
+  val ProtocolVersion: Int = 1
+
+  /** Write one JSONL message to `out` atomically and flush immediately. */
+  def writeLine(out: PrintStream, obj: ujson.Obj): Unit = out.synchronized:
+    out.println(ujson.write(obj))
+    out.flush()
+
+  // ── server -> client events ───────────────────────────────────────
+
+  def ready(version: String, cwd: String, state: ujson.Obj): ujson.Obj =
+    ujson.Obj(
+      "type" -> "ready",
+      "protocolVersion" -> ProtocolVersion,
+      "version" -> version,
+      "cwd" -> cwd,
+      "state" -> state,
+    )
+
+  def setupRequired(
+    version: String,
+    cwd: String,
+    reason: String,
+    globalConfigExists: Boolean,
+    projectConfigExists: Boolean,
+    cwdReadable: Boolean,
+    canSkip: Boolean,
+    presets: ujson.Arr,
+    providers: ujson.Arr,
+    message: Option[String] = None,
+    parentProjectConfig: Option[String] = None,
+  ): ujson.Obj =
+    val obj = ujson.Obj(
+      "type" -> "setup_required",
+      "protocolVersion" -> ProtocolVersion,
+      "version" -> version,
+      "cwd" -> cwd,
+      "reason" -> reason,
+      "globalConfigExists" -> globalConfigExists,
+      "projectConfigExists" -> projectConfigExists,
+      "cwdReadable" -> cwdReadable,
+      "canSkip" -> canSkip,
+      "presets" -> presets,
+      "providers" -> providers,
+    )
+    message.foreach(m => obj("message") = m)
+    parentProjectConfig.foreach(p => obj("parentProjectConfig") = p)
+    obj
+
+  def providerModelsResult(
+    requestId: String,
+    provider: String,
+    ok: Boolean,
+    choices: ujson.Arr,
+    error: Option[String] = None,
+  ): ujson.Obj =
+    val obj = ujson.Obj(
+      "type" -> "provider_models",
+      "requestId" -> requestId,
+      "provider" -> provider,
+      "ok" -> ok,
+      "choices" -> choices,
+    )
+    error.foreach(e => obj("error") = e)
+    obj
+
+  def providerSaved(provider: String, modelRef: Option[String], createdGlobal: Boolean): ujson.Obj =
+    val obj = ujson.Obj(
+      "type" -> "provider_saved",
+      "provider" -> provider,
+      "createdGlobal" -> createdGlobal,
+    )
+    modelRef.foreach(r => obj("modelRef") = r)
+    obj
+
+  def chatGptLoginStarted(url: String): ujson.Obj =
+    ujson.Obj("type" -> "chatgpt_login_started", "url" -> url)
+
+  def chatGptLoginResult(ok: Boolean, email: Option[String] = None, error: Option[String] = None): ujson.Obj =
+    val obj = ujson.Obj("type" -> "chatgpt_login_result", "ok" -> ok)
+    email.foreach(e => obj("email") = e)
+    error.foreach(e => obj("error") = e)
+    obj
+
+  def openPanel(panel: String): ujson.Obj =
+    ujson.Obj("type" -> "open_panel", "panel" -> panel)
+
+  def turnStart(input: String, source: String): ujson.Obj =
+    ujson.Obj("type" -> "turn_start", "input" -> input, "source" -> source)
+
+  def status(text: String): ujson.Obj =
+    ujson.Obj("type" -> "status", "text" -> text)
+
+  def thinking(delta: String): ujson.Obj =
+    ujson.Obj("type" -> "thinking", "delta" -> delta)
+
+  def delta(text: String): ujson.Obj =
+    ujson.Obj("type" -> "delta", "text" -> text)
+
+  def note(text: String): ujson.Obj =
+    ujson.Obj("type" -> "note", "text" -> text)
+
+  def assistantEnd(): ujson.Obj =
+    ujson.Obj("type" -> "assistant_end")
+
+  def toolStart(id: Int, title: String, code: String, texts: List[(String, String)]): ujson.Obj =
+    ujson.Obj(
+      "type" -> "tool_start",
+      "id" -> id,
+      "title" -> title,
+      "code" -> code,
+      "texts" -> ujson.Arr.from(texts.map((name, value) => ujson.Obj("name" -> name, "chars" -> value.length))),
+    )
+
+  def toolPrint(text: String, classified: Boolean): ujson.Obj =
+    ujson.Obj("type" -> "tool_print", "text" -> text, "classified" -> classified)
+
+  def commandRunning(command: String): ujson.Obj =
+    ujson.Obj("type" -> "command_running", "command" -> command)
+
+  def commandOutput(text: String): ujson.Obj =
+    ujson.Obj("type" -> "command_output", "text" -> text)
+
+  def fileChanged(change: FileChange): ujson.Obj =
+    ujson.Obj(
+      "type" -> "file_changed",
+      "path" -> change.path,
+      "summary" -> change.summary,
+      "preview" -> change.preview,
+    )
+
+  def toolEnd(id: Int, result: ExecutionResult, millis: Long): ujson.Obj =
+    val obj = ujson.Obj(
+      "type" -> "tool_end",
+      "id" -> id,
+      "success" -> result.success,
+      "millis" -> ujson.Num(millis.toDouble),
+      "output" -> result.output,
+    )
+    result.error.foreach(err => obj("error") = err)
+    obj
+
+  def inputAccepted(text: String): ujson.Obj =
+    ujson.Obj("type" -> "input_accepted", "text" -> text)
+
+  def monitorMessage(text: String): ujson.Obj =
+    ujson.Obj("type" -> "monitor_message", "text" -> text)
+
+  def processEvent(text: String): ujson.Obj =
+    ujson.Obj("type" -> "process_event", "text" -> PermissionRequest.visible(text))
+
+  def todos(items: List[Todo]): ujson.Obj =
+    ujson.Obj(
+      "type" -> "todos",
+      "items" -> ujson.Arr.from(items.map(t => ujson.Obj("text" -> t.text, "status" -> t.status.toString))),
+    )
+
+  def title(value: String): ujson.Obj =
+    ujson.Obj("type" -> "title", "title" -> value)
+
+  def suggestion(text: Option[String]): ujson.Obj =
+    ujson.Obj("type" -> "suggestion", "text" -> text.fold[ujson.Value](ujson.Null)(ujson.Str(_)))
+
+  def turnEnd(
+    outcome: TurnOutcome,
+    durationSeconds: Double,
+    toolCalls: Int,
+    usage: TokenUsage,
+    context: ContextManager.ContextUsage,
+  ): ujson.Obj =
+    ujson.Obj(
+      "type" -> "turn_end",
+      "outcome" -> outcome.toString.toLowerCase(Locale.ROOT),
+      "label" -> outcome.label,
+      "exitCode" -> outcome.exitCode,
+      "durationSeconds" -> durationSeconds,
+      "toolCalls" -> toolCalls,
+      "usage" -> usageJson(usage),
+      "context" -> contextJson(context),
+    )
+
+  def info(message: String): ujson.Obj = ujson.Obj("type" -> "info", "message" -> message)
+  def success(message: String, restartRequired: Boolean = false): ujson.Obj =
+    val obj = ujson.Obj("type" -> "success", "message" -> message)
+    if restartRequired then obj("restartRequired") = true
+    obj
+  def warn(message: String): ujson.Obj = ujson.Obj("type" -> "warn", "message" -> message)
+  def error(message: String): ujson.Obj = ujson.Obj("type" -> "error", "message" -> message)
+
+  def promptCancelled(ids: List[String], reason: String): ujson.Obj =
+    ujson.Obj("type" -> "prompt_cancelled", "ids" -> ujson.Arr.from(ids), "reason" -> reason)
+
+  def pathPolicyResult(
+    requestId: String,
+    path: String,
+    classified: Boolean,
+    access: String,
+    locked: Boolean,
+    withinWorkspace: Boolean,
+  ): ujson.Obj =
+    ujson.Obj(
+      "type" -> "path_policy",
+      "requestId" -> requestId,
+      "path" -> path,
+      "classified" -> classified,
+      "access" -> access,
+      "locked" -> locked,
+      "withinWorkspace" -> withinWorkspace,
+    )
+
+  def outputBlock(title: String, content: String, language: String = "text"): ujson.Obj =
+    ujson.Obj("type" -> "output_block", "title" -> title, "content" -> content, "language" -> language)
+
+  def sessionCleared(): ujson.Obj = ujson.Obj("type" -> "session_cleared")
+
+  /** Serialize restored conversation messages for display in the IDE after `/resume`. */
+  def historyRestored(snapshot: SessionSnapshot): ujson.Obj =
+    val entries = snapshot.history.map:
+      case Msg.User(text) => ujson.Obj("role" -> "user", "text" -> text)
+      case Msg.Continuation(text) => ujson.Obj("role" -> "continuation", "text" -> text)
+      case Msg.Monitor(text) => ujson.Obj("role" -> "monitor", "text" -> text)
+      case Msg.Assistant(text, calls, _) =>
+        val callObjs = calls.map: c =>
+          val args = SdkJson.parseObject(c.arguments)
+          val code = args.value.get("code").flatMap(_.strOpt).getOrElse(c.arguments)
+          ujson.Obj("id" -> c.id, "name" -> c.name, "code" -> code)
+        ujson.Obj("role" -> "assistant", "text" -> text, "calls" -> ujson.Arr.from(callObjs))
+      case Msg.ToolResults(results) =>
+        val resObjs = results.map: r =>
+          ujson.Obj("callId" -> r.callId, "output" -> r.output, "isError" -> r.isError)
+        ujson.Obj("role" -> "tools", "results" -> ujson.Arr.from(resObjs))
+    ujson.Obj(
+      "type" -> "history_restored",
+      "model" -> snapshot.model,
+      "messages" -> ujson.Arr.from(entries),
+    )
+
+  def sessionsList(
+    sessions: List[(SessionStore.Summary, Boolean)],
+    now: Instant = Instant.now().nn,
+  ): ujson.Obj =
+    val items = sessions.map: (summary, isCurrentDir) =>
+      val obj = ujson.Obj(
+        "path" -> PlatformPath.display(summary.path),
+        "rawPath" -> summary.path.toAbsolutePath.nn.normalize.nn.toString,
+        "savedAt" -> summary.savedAt.toString,
+        "age" -> SessionStore.formatRelativeAge(summary.savedAt, now),
+        "model" -> summary.model,
+        "messages" -> summary.messages,
+        "preview" -> summary.preview,
+        "isCurrentDirectory" -> isCurrentDir,
+      )
+      summary.cwd.foreach(dir => obj("cwd") = dir)
+      obj
+    ujson.Obj("type" -> "sessions_list", "sessions" -> ujson.Arr.from(items))
+
+  // ── server -> client blocking prompts ─────────────────────────────
+
+  /** Encode a permission prompt using [[PermissionRequest.visible]] on every model-supplied
+    * string so control characters, line breaks or bidi overrides cannot spoof UI fields. */
+  def permissionRequest(id: String, request: PermissionRequest, saveTarget: Option[String]): ujson.Obj =
+    val kind = request match
+      case _: FileRequest => "file"
+      case _: ExecRequest => "exec"
+      case _: NetRequest => "network"
+    val obj = ujson.Obj(
+      "type" -> "permission_request",
+      "id" -> id,
+      "kind" -> kind,
+      "title" -> request.title,
+      "reason" -> PermissionRequest.visible(request.reason.replaceAll("\\s+", " ").trim),
+      "details" -> ujson.Arr.from(request.details),
+      "saveTarget" -> saveTarget.fold[ujson.Value](ujson.Null)(ujson.Str(_)),
+    )
+    request match
+      case f: FileRequest =>
+        obj("file") = ujson.Obj(
+          "path" -> PermissionRequest.visible(PlatformPath.portable(f.path)),
+          "access" -> f.access.label,
+          "current" -> f.current.describe,
+          "alsoChanges" -> ujson.Arr.from(f.alsoChanges.map(PermissionRequest.visible)),
+        )
+      case e: ExecRequest =>
+        obj("commands") = ujson.Arr.from(e.commands.map(PermissionRequest.visible))
+        if e.stages.nonEmpty then obj("stages") = ujson.Arr.from(e.stages.map(PermissionRequest.visible))
+        if e.environment.nonEmpty then obj("environment") = ujson.Arr.from(e.environment.map(PermissionRequest.visible))
+      case n: NetRequest =>
+        obj("hosts") = ujson.Arr.from(n.hosts.map(PermissionRequest.visible))
+    obj
+
+  def askRequest(id: String, question: String, options: List[String], multiple: Boolean): ujson.Obj =
+    ujson.Obj(
+      "type" -> "ask_request",
+      "id" -> id,
+      "question" -> PermissionRequest.visible(question),
+      "options" -> ujson.Arr.from(options.map(PermissionRequest.visible)),
+      "multiple" -> multiple,
+    )
+
+  def skillRequest(id: String, preview: SkillWritePreview): ujson.Obj =
+    val files = preview.files.map: f =>
+      val action = f.action match
+        case SkillFileAction.Create => "create"
+        case SkillFileAction.Update => "update"
+        case SkillFileAction.Delete => "delete"
+        case SkillFileAction.Unchanged => "unchanged"
+      val lines = f.lines.map: l =>
+        val kind = l.kind match
+          case DiffLineKind.Hunk => "hunk"
+          case DiffLineKind.Context => "context"
+          case DiffLineKind.Added => "added"
+          case DiffLineKind.Removed => "removed"
+        ujson.Obj("kind" -> kind, "text" -> PermissionRequest.visible(l.text))
+      ujson.Obj(
+        "relativePath" -> PermissionRequest.visible(f.relativePath),
+        "action" -> action,
+        "addedLines" -> f.addedLines,
+        "removedLines" -> f.removedLines,
+        "lines" -> ujson.Arr.from(lines),
+      )
+    ujson.Obj(
+      "type" -> "skill_request",
+      "id" -> id,
+      "name" -> PermissionRequest.visible(preview.name),
+      "isUpdate" -> preview.isUpdate,
+      "displayDir" -> PermissionRequest.visible(preview.displayDir),
+      "disableModelInvocation" -> preview.disableModelInvocation,
+      "reason" -> PermissionRequest.visible(preview.reason),
+      "notes" -> ujson.Arr.from(preview.notes.map(PermissionRequest.visible)),
+      "files" -> ujson.Arr.from(files),
+    )
+
+  def continueRequest(id: String, used: Int, budget: Int): ujson.Obj =
+    ujson.Obj("type" -> "continue_request", "id" -> id, "used" -> used, "budget" -> budget)
+
+  def trustRequest(
+    id: String,
+    what: String,
+    configPath: String,
+    changed: Boolean,
+    diff: List[List[ProjectTrust.DiffPart]],
+    notes: List[String],
+  ): ujson.Obj =
+    val diffRows = diff.map: row =>
+      ujson.Arr.from(row.map:
+        case ProjectTrust.DiffPart.Plain(v) => ujson.Obj("kind" -> "plain", "text" -> PermissionRequest.visible(v))
+        case ProjectTrust.DiffPart.Added(v) =>
+          ujson.Obj("kind" -> "added", "text" -> PermissionRequest.visible("+ " + v))
+        case ProjectTrust.DiffPart.Removed(v) =>
+          ujson.Obj("kind" -> "removed", "text" -> PermissionRequest.visible("- " + v)))
+    ujson.Obj(
+      "type" -> "trust_request",
+      "id" -> id,
+      "what" -> what,
+      "configPath" -> PermissionRequest.visible(configPath),
+      "changed" -> changed,
+      "diff" -> ujson.Arr.from(diffRows),
+      "notes" -> ujson.Arr.from(notes.map(PermissionRequest.visible)),
+    )
+
+  // ── structured state fragments ────────────────────────────────────
+
+  def usageJson(usage: TokenUsage): ujson.Obj =
+    ujson.Obj(
+      "input" -> ujson.Num(usage.input.toDouble),
+      "output" -> ujson.Num(usage.output.toDouble),
+      "cacheRead" -> ujson.Num(usage.cacheRead.toDouble),
+    )
+
+  def contextJson(context: ContextManager.ContextUsage): ujson.Obj =
+    val ctx = ujson.Obj("tokens" -> ujson.Num(context.tokens.toDouble))
+    context.window.foreach(w => ctx("window") = w)
+    ctx
+
+  def contextBreakdownJson(breakdown: ContextManager.ContextBreakdown): ujson.Obj =
+    val ctx = ujson.Obj(
+      "tokens" -> ujson.Num(breakdown.tokens.toDouble),
+      "fixedTokens" -> ujson.Num(breakdown.fixedTokens.toDouble),
+      "historyTokens" -> ujson.Num(breakdown.historyTokens.toDouble),
+      "calibration" -> ujson.Num(breakdown.calibration),
+    )
+    breakdown.window.foreach(w => ctx("window") = w)
+    breakdown.outputReserve.foreach(r => ctx("outputReserve") = ujson.Num(r.toDouble))
+    ctx
+
+  def usageByPurposeJson(entries: List[(String, TokenUsage)]): ujson.Arr =
+    ujson.Arr.from(
+      entries.map: (purpose, u) =>
+        ujson.Obj(
+          "purpose" -> purpose,
+          "input" -> ujson.Num(u.input.toDouble),
+          "output" -> ujson.Num(u.output.toDouble),
+          "cacheRead" -> ujson.Num(u.cacheRead.toDouble),
+        )
+    )
+
+  def modelSpecJson(spec: ModelSpec, label: String): ujson.Obj =
+    val obj = ujson.Obj(
+      "ref" -> spec.ref,
+      "label" -> label,
+      "provider" -> spec.provider,
+      "alias" -> spec.alias,
+      "modelId" -> spec.modelId,
+    )
+    spec.displayName.foreach(d => obj("displayName") = d)
+    spec.settings.reasoning.foreach(r => obj("reasoning") = r)
+    spec.settings.efforts.foreach(es => obj("efforts") = ujson.Arr.from(es))
+    spec.settings.contextWindow.foreach(cw => obj("contextWindow") = Tokens.format(cw))
+    spec.settings.webSearch.foreach(ws => obj("webSearch") = ws)
+    obj
+
+  def providerPresetJson(
+    preset: ProviderPreset,
+    keys: KeyBindings,
+    configuredNames: Set[String],
+    chatGptEmail: Option[String],
+  ): ujson.Obj =
+    val canonical = ProviderConfig.canonicalApi(preset.api).getOrElse(preset.api)
+    val isChatGpt = canonical == "chatgpt"
+    val keyBound = preset.keyVariable.exists(keys.get(_).isDefined)
+    val obj = ujson.Obj(
+      "name" -> preset.name,
+      "label" -> preset.label,
+      "api" -> preset.api,
+      "canonicalApi" -> canonical,
+      "keyBound" -> keyBound,
+      "configured" -> configuredNames.contains(preset.name),
+      "isChatGPT" -> isChatGpt,
+      "requiresKey" -> preset.keyVariable.isDefined,
+    )
+    preset.url.foreach(u => obj("url") = u)
+    preset.keyVariable.foreach(v => obj("keyVariable") = v)
+    preset.keyUrl.foreach(u => obj("keyUrl") = u)
+    if isChatGpt then chatGptEmail.foreach(e => obj("chatGPTEmail") = e)
+    obj
+
+  def configuredModelJson(alias: String, model: ModelConfig): ujson.Obj =
+    val obj = ujson.Obj(
+      "alias" -> alias,
+      "modelId" -> model.name.getOrElse(alias),
+      "enabled" -> model.enabled,
+    )
+    model.displayName.foreach(d => obj("displayName") = d)
+    model.reasoning.foreach(r => obj("reasoning") = r)
+    model.efforts.foreach(es => obj("efforts") = ujson.Arr.from(es))
+    model.contextWindow.foreach(cw => obj("contextWindow") = Tokens.format(cw))
+    model.webSearch.foreach(ws => obj("webSearch") = ws)
+    obj
+
+  def providerSummaryJson(
+    name: String,
+    provider: ProviderConfig,
+    keys: KeyBindings,
+    inUse: Boolean,
+    offeredSummary: String,
+    chatGptEmail: Option[String],
+  ): ujson.Obj =
+    val api = provider.api.getOrElse("")
+    val canonical = ProviderConfig.canonicalApi(api).getOrElse(api)
+    val isChatGpt = canonical == "chatgpt"
+    val preset = ProviderPreset.all.find(_.name == name)
+    val keyVar =
+      provider.key.flatMap(KeyBindings.envRefName).orElse(provider.keyEnv).orElse(preset.flatMap(_.keyVariable))
+    val keyBound = keys.apiKey(provider).isDefined || keyVar.exists(keys.get(_).isDefined)
+    val obj = ujson.Obj(
+      "name" -> name,
+      "api" -> api,
+      "canonicalApi" -> canonical,
+      "enabled" -> provider.enabled,
+      "keyBound" -> keyBound,
+      "requiresKey" -> (provider.key.isDefined || provider.keyEnv.isDefined || preset.exists(_.keyVariable.isDefined)),
+      "isChatGPT" -> isChatGpt,
+      "inUse" -> inUse,
+      "offeredSummary" -> offeredSummary,
+      "hasExplicitModels" -> provider.models.nonEmpty,
+      "models" -> ujson.Arr.from(
+        provider.models.toList.sortBy(_._1).map((alias, cfg) => configuredModelJson(alias, cfg))
+      ),
+    )
+    provider.url.foreach(u => obj("url") = u)
+    keyVar.foreach(v => obj("keyVariable") = v)
+    preset.flatMap(_.keyUrl).foreach(u => obj("keyUrl") = u)
+    if isChatGpt then chatGptEmail.foreach(e => obj("chatGPTEmail") = e)
+    obj
+
+  def providerChoiceJson(choice: ProviderEdits.Choice, inUse: Boolean): ujson.Obj = choice match
+    case ProviderEdits.Choice.Configured(alias, m) =>
+      val obj = configuredModelJson(alias, m)
+      obj("id") = alias
+      obj("configured") = true
+      obj("inUse") = inUse
+      obj
+    case ProviderEdits.Choice.Listed(spec) =>
+      val obj = ujson.Obj(
+        "id" -> spec.modelId,
+        "alias" -> spec.alias,
+        "modelId" -> spec.modelId,
+        "enabled" -> inUse,
+        "configured" -> false,
+        "inUse" -> inUse,
+      )
+      spec.displayName.foreach(d => obj("displayName") = d)
+      spec.settings.reasoning.foreach(r => obj("reasoning") = r)
+      spec.settings.efforts.foreach(es => obj("efforts") = ujson.Arr.from(es))
+      spec.settings.contextWindow.foreach(cw => obj("contextWindow") = Tokens.format(cw))
+      obj
+
+  def taskJson(task: TaskNotes): ujson.Obj =
+    ujson.Obj(
+      "goal" -> task.goal,
+      "constraints" -> ujson.Arr.from(task.constraints),
+      "completed" -> ujson.Arr.from(task.completed),
+      "remaining" -> ujson.Arr.from(task.remaining),
+    )
+
+  def grantsJson(grants: List[SessionGrant]): ujson.Arr =
+    ujson.Arr.from(
+      grants.zipWithIndex.map: (g, i) =>
+        val obj = ujson.Obj(
+          "index" -> (i + 1),
+          "description" -> g.describe,
+        )
+        g match
+          case SessionGrant.File(path, access) =>
+            obj("kind") = "file"
+            obj("target") = PlatformPath.portable(path)
+            obj("access") = access.label
+          case SessionGrant.Command(pattern) =>
+            obj("kind") = "command"
+            obj("target") = pattern
+          case SessionGrant.Host(pattern) =>
+            obj("kind") = "host"
+            obj("target") = pattern
+        obj
+    )
+
+  def policyJson(snapshot: Policy.Snapshot): ujson.Obj =
+    val fileRules = snapshot.fileRules.map: r =>
+      val obj = ujson.Obj(
+        "pattern" -> r.pattern.toString,
+        "classified" -> r.classified.contains(true),
+        "locked" -> r.locked,
+      )
+      r.access.foreach(a => obj("access") = a.label)
+      r.grantsWithin.filter(_ => r.access.exists(_ != atc.perms.Access.None)).foreach: root =>
+        obj("projectScoped") = PlatformPath.portable(root)
+      obj
+    val obj = ujson.Obj(
+      "fileRules" -> ujson.Arr.from(fileRules),
+      "classifiedPatterns" -> ujson.Arr.from(snapshot.classifiedPatterns),
+      "commands" -> ujson.Arr.from(snapshot.commands),
+      "denyCommands" -> ujson.Arr.from(snapshot.denyCommands),
+      "hosts" -> ujson.Arr.from(snapshot.hosts),
+      "denyHosts" -> ujson.Arr.from(snapshot.denyHosts),
+      "denyEnvironment" -> ujson.Arr.from(snapshot.denyEnvironment),
+      "openScopes" -> snapshot.openScopes,
+    )
+    snapshot.environment.foreach(e => obj("environment") = e)
+    obj
+
+  def skillsJson(skills: List[Skill]): ujson.Arr =
+    ujson.Arr.from(skills.map: s =>
+      ujson.Obj(
+        "name" -> s.name,
+        "slashName" -> s.slashName,
+        "usage" -> s.usage,
+        "description" -> s.helpDescription,
+        "source" -> (if s.source == Skill.Source.Project then "project" else "user"),
+      ))
+
+  def commandsJson(skills: List[Skill]): ujson.Arr =
+    val builtIn = SlashCommand.values.toList.map: c =>
+      ujson.Obj(
+        "name" -> c.name,
+        "usage" -> c.usage,
+        "help" -> c.help,
+        "aliases" -> ujson.Arr.from(c.aliases.toList),
+        "isSkill" -> false,
+      )
+    val skillCmds = skills.map: s =>
+      ujson.Obj(
+        "name" -> s.slashName,
+        "usage" -> s.usage,
+        "help" -> s.helpDescription,
+        "aliases" -> ujson.Arr(),
+        "isSkill" -> true,
+      )
+    ujson.Arr.from(builtIn ++ skillCmds)
+
+  // ── client -> server decoding ─────────────────────────────────────
+
+  /** Decode a permission response; unrecognized decisions fail closed to [[Decision.Deny]]. */
+  def parsePermissionDecision(obj: ujson.Obj, allowAlwaysPermitted: Boolean): Decision =
+    val raw = obj.value.get("decision").flatMap(_.strOpt).getOrElse("deny").trim.toLowerCase(Locale.ROOT)
+    raw match
+      case "allow_once" => Decision.AllowOnce
+      case "allow_session" => Decision.AllowSession
+      case "allow_always" => if allowAlwaysPermitted then Decision.AllowAlways else Decision.AllowSession
+      case "revise" =>
+        val text = obj.value.get("instructions").flatMap(_.strOpt).map(_.trim).getOrElse("")
+        if text.isEmpty then Decision.Deny else Decision.Revise(text)
+      case _ => Decision.Deny
+
+  /** Decode a skill approval response; skill creation never permits session-wide approval. */
+  def parseSkillDecision(obj: ujson.Obj): Decision =
+    val raw = obj.value.get("decision").flatMap(_.strOpt).getOrElse("deny").trim.toLowerCase(Locale.ROOT)
+    raw match
+      case "allow_once" => Decision.AllowOnce
+      case "revise" =>
+        val text = obj.value.get("instructions").flatMap(_.strOpt).map(_.trim).getOrElse("")
+        if text.isEmpty then Decision.Deny else Decision.Revise(text)
+      case _ => Decision.Deny

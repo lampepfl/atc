@@ -102,7 +102,7 @@ object KeyBindings:
     * `name` (including any backslash-continued lines) is replaced and every other
     * line is kept. The file is replaced atomically and is readable by its owner
     * only afterwards. */
-  def bind(path: Path, name: String, value: String): Unit =
+  def bind(path: Path, name: String, value: String): Unit = synchronized:
     require(BindingName.matches(name), s"invalid key variable name '$name'")
     require(!value.exists(c => c == '\n' || c == '\r'), "a key must be a single line")
     val line = s"$name=${value.replace("\\", "\\\\")}"
@@ -113,16 +113,31 @@ object KeyBindings:
     else
       val existing = TextFiles.stripBom(Files.readString(path).nn)
       val split = TextFiles.splitLines(existing)
-      val binds = s"^\\s*${Pattern.quote(name)}\\s*[=:\\s]".r
-      val kept = List.newBuilder[String]
-      var skippingContinuation = false
-      for current <- split.lines do
-        if skippingContinuation then skippingContinuation = endsWithOddBackslashes(current)
-        else if binds.findFirstIn(current + " ").isDefined then skippingContinuation = endsWithOddBackslashes(current)
-        else kept += current
+      val kept = withoutBinding(split.lines, name)
       val eol = split.lineEnding
-      val text = (kept.result() :+ line).mkString("", eol, eol)
+      val text = (kept :+ line).mkString("", eol, eol)
       OwnerOnlyFiles.replace(path.toRealPath().nn, TextFiles.strictUtf8(text), keepPermissions = false)
+
+  /** Remove any binding of `name` from `path` while preserving all other bindings and comments. */
+  def unbind(path: Path, name: String): Unit = synchronized:
+    require(BindingName.matches(name), s"invalid key variable name '$name'")
+    if Files.exists(path) then
+      val existing = TextFiles.stripBom(Files.readString(path).nn)
+      val split = TextFiles.splitLines(existing)
+      val kept = withoutBinding(split.lines, name)
+      val eol = split.lineEnding
+      val text = if kept.isEmpty then "" else kept.mkString("", eol, eol)
+      OwnerOnlyFiles.replace(path.toRealPath().nn, TextFiles.strictUtf8(text), keepPermissions = false)
+
+  private def withoutBinding(lines: List[String], name: String): List[String] =
+    val binds = s"^\\s*${Pattern.quote(name)}\\s*[=:\\s]".r
+    val kept = List.newBuilder[String]
+    var skippingContinuation = false
+    for current <- lines do
+      if skippingContinuation then skippingContinuation = endsWithOddBackslashes(current)
+      else if binds.findFirstIn(current + " ").isDefined then skippingContinuation = endsWithOddBackslashes(current)
+      else kept += current
+    kept.result()
 
   private def endsWithOddBackslashes(line: String): Boolean =
     var count = 0

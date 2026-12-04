@@ -1,0 +1,334 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/lampepfl/atc/schemas/atc-config.schema.json",
+  "title": "ATC Configuration",
+  "description": "Configuration for ATC (Agent with Tracked Capabilities): providers, models, permission rules, and session settings.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "model": {
+      "type": ["string", "null"],
+      "description": "Default agent model alias or provider/alias (e.g. `claude` or `openai/gpt-5`)."
+    },
+    "classifiedModel": {
+      "type": ["string", "null"],
+      "description": "Isolated, effect-free model trusted for `classifiedChat`. Leave null/unset so classified data is never sent to any model."
+    },
+    "effort": {
+      "type": ["string", "null"],
+      "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "default", null],
+      "description": "Initial reasoning effort override for the agent model (`default` sends no effort)."
+    },
+    "providers": {
+      "type": "object",
+      "description": "LLM endpoints keyed by provider name.",
+      "additionalProperties": {
+        "$ref": "#/definitions/provider"
+      }
+    },
+    "files": {
+      "type": "array",
+      "description": "File permission rules. Effective access is the strictest matching ceiling; unmatched paths receive no access.",
+      "items": {
+        "$ref": "#/definitions/fileRule"
+      }
+    },
+    "commands": {
+      "type": "array",
+      "description": "Command-line patterns pre-approved without prompting (`*` is a wildcard; patterns without `*` match by word prefix).",
+      "items": {
+        "type": "string"
+      }
+    },
+    "hosts": {
+      "type": "array",
+      "description": "Hostname glob patterns pre-approved for outbound HTTP requests.",
+      "items": {
+        "type": "string"
+      }
+    },
+    "denyCommands": {
+      "type": "array",
+      "description": "Command-line patterns unconditionally refused, overriding allow rules, session grants, open scopes, and --approve-all.",
+      "items": {
+        "type": "string"
+      }
+    },
+    "denyHosts": {
+      "type": "array",
+      "description": "Hostname patterns unconditionally refused, overriding allow rules, session grants, open scopes, and --approve-all.",
+      "items": {
+        "type": "string"
+      }
+    },
+    "env": {
+      "type": "object",
+      "description": "Pre-approved child-process environment variable overrides keyed by variable-name glob (`*` wildcard).",
+      "additionalProperties": {
+        "oneOf": [
+          { "type": "string" },
+          {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string" }
+          }
+        ]
+      }
+    },
+    "denyEnv": {
+      "type": "array",
+      "description": "Environment variable name globs whose overrides are always refused.",
+      "items": {
+        "type": "string"
+      }
+    },
+    "respectGitignore": {
+      "type": "boolean",
+      "default": true,
+      "description": "Hide `.gitignore`-matched paths (and `.git`) from listings and searches."
+    },
+    "safeMode": {
+      "type": "boolean",
+      "default": true,
+      "description": "Compile agent Scala code with `import language.experimental.safe`. Cannot be disabled by a project config."
+    },
+    "mode": {
+      "type": ["string", "null"],
+      "enum": ["readonly", "read-only", "local", "full", null],
+      "description": "Initial sandbox mode: `readonly` (read files only), `local` (files + commands), or `full` (+ network)."
+    },
+    "executionTimeoutMs": {
+      "type": ["integer", "null"],
+      "minimum": 1,
+      "default": 300000,
+      "description": "Wall-clock timeout in milliseconds per REPL snippet (excluding user prompts and foreground commands). `null` disables timeout."
+    },
+    "maxToolCalls": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 200,
+      "description": "Maximum tool calls per user turn before asking the user to continue."
+    },
+    "maxToolOutputChars": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 40000,
+      "description": "Maximum characters of tool output returned to the model."
+    },
+    "webSearch": {
+      "type": ["boolean", "null"],
+      "description": "Default provider-hosted web search toggle for models that do not set `webSearch` explicitly."
+    },
+    "instructions": {
+      "type": ["string", "null"],
+      "description": "Additional instructions appended to the system prompt."
+    },
+    "apiReference": {
+      "type": "string",
+      "enum": ["compact", "full"],
+      "default": "compact",
+      "description": "Verbosity of the bundled sandbox API reference in the system prompt."
+    },
+    "predictInput": {
+      "type": "boolean",
+      "default": true,
+      "description": "Suggest the next user request after each completed turn."
+    },
+    "autoCompactThreshold": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "default": 0.8,
+      "description": "Fraction of the model context window that triggers automatic compaction (0 disables)."
+    },
+    "compactKeepRatio": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "default": 0.2,
+      "description": "Fraction of the context window kept verbatim during compaction."
+    },
+    "notifications": {
+      "type": "string",
+      "enum": ["auto", "system", "terminal", "bell", "off"],
+      "default": "auto",
+      "description": "How ATC notifies when a turn finishes or awaits input."
+    },
+    "terminalTitle": {
+      "type": "boolean",
+      "default": true,
+      "description": "Update the terminal tab and tmux window title with session status."
+    }
+  },
+  "definitions": {
+    "fileRule": {
+      "type": "object",
+      "required": ["path"],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Gitignore-style path pattern (bare name matches any path component; pattern with `/` resolves relative to project root/cwd)."
+        },
+        "access": {
+          "type": ["string", "null"],
+          "enum": ["none", "read", "write", null],
+          "description": "Maximum access level for this path and its subtree."
+        },
+        "classified": {
+          "type": ["boolean", "null"],
+          "description": "Mark matching paths confidential (`Classified[String]` tracking)."
+        },
+        "locked": {
+          "type": "boolean",
+          "default": false,
+          "description": "Prevent interactive `requestFiles` prompts from widening access to this path."
+        }
+      }
+    },
+    "provider": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "api": {
+          "type": ["string", "null"],
+          "enum": [
+            "anthropic",
+            "claude",
+            "openai",
+            "openai-chat",
+            "chat",
+            "openai-responses",
+            "responses",
+            "chatgpt",
+            "claude-code",
+            "antigravity",
+            "agy",
+            "echo",
+            null
+          ],
+          "description": "Wire protocol / adapter for this provider."
+        },
+        "url": {
+          "type": ["string", "null"],
+          "description": "Optional base URL override."
+        },
+        "key": {
+          "type": ["string", "null"],
+          "description": "API key literal or `${VAR}` reference resolved from keys.properties / environment."
+        },
+        "keyEnv": {
+          "type": ["string", "null"],
+          "description": "Environment / keys.properties variable name holding the API key."
+        },
+        "headers": {
+          "type": "object",
+          "description": "Extra HTTP headers sent with every request (`${VAR}` and `${ATC_SESSION}` supported).",
+          "additionalProperties": { "type": "string" }
+        },
+        "reasoningStyle": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "description": "Custom reasoning request/tag format for OpenAI Chat Completions endpoints.",
+          "properties": {
+            "request": {
+              "type": ["object", "null"],
+              "description": "JSON fragment merged into reasoning requests (`{effort}` placeholder supported)."
+            },
+            "requestOff": {
+              "type": ["object", "null"],
+              "description": "JSON fragment merged into non-reasoning side calls."
+            },
+            "tags": {
+              "type": ["array", "null"],
+              "minItems": 2,
+              "maxItems": 2,
+              "items": { "type": "string", "minLength": 1 },
+              "description": "Opening and closing tags wrapping inline reasoning text."
+            }
+          }
+        },
+        "models": {
+          "type": "object",
+          "description": "Configured models keyed by alias.",
+          "additionalProperties": {
+            "$ref": "#/definitions/model"
+          }
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Set false to hide this provider and its models."
+        }
+      }
+    },
+    "model": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": ["string", "null"],
+          "description": "Provider model ID (defaults to the alias)."
+        },
+        "displayName": {
+          "type": ["string", "null"],
+          "description": "Optional human-readable display name."
+        },
+        "webSearch": {
+          "type": ["boolean", "null"],
+          "description": "Enable provider-hosted web search for this model."
+        },
+        "reasoning": {
+          "type": ["string", "null"],
+          "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", null],
+          "description": "Default reasoning effort."
+        },
+        "efforts": {
+          "type": ["array", "null"],
+          "items": {
+            "type": "string",
+            "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+          },
+          "description": "Allowed reasoning effort choices (`[]` means no effort setting)."
+        },
+        "thinking": {
+          "type": ["boolean", "null"],
+          "description": "Enable/disable provider thinking mode."
+        },
+        "reasoningSummary": {
+          "type": ["string", "null"],
+          "enum": ["auto", "concise", "detailed", null],
+          "description": "OpenAI Responses reasoning summary verbosity."
+        },
+        "maxTokens": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "description": "Maximum output tokens per completion."
+        },
+        "contextWindow": {
+          "oneOf": [
+            { "type": "integer", "minimum": 1 },
+            { "type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?[kKmM]?$" },
+            { "type": "null" }
+          ],
+          "description": "Context window size in tokens (e.g. `200000`, `\"256k\"`, `\"1m\"`)."
+        },
+        "temperature": {
+          "type": ["number", "null"],
+          "description": "Sampling temperature."
+        },
+        "webSearchVersion": {
+          "type": ["string", "null"],
+          "enum": ["20250305", "20260209", null],
+          "description": "Anthropic web search tool version."
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Set false to hide this model while keeping its configuration."
+        }
+      }
+    }
+  }
+}

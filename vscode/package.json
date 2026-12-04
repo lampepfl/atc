@@ -1,0 +1,372 @@
+{
+  "name": "atc-vscode",
+  "displayName": "ATC — Agent with Tracked Capabilities",
+  "description": "VS Code extension for ATC: interactive Scala 3 REPL coding agent with capability tracking, confidential data isolation, and scoped permission approvals.",
+  "version": "0.2.4",
+  "publisher": "lampepfl",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lampepfl/atc"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "AI",
+    "Programming Languages",
+    "Other"
+  ],
+  "keywords": [
+    "atc",
+    "agent",
+    "scala",
+    "capabilities",
+    "repl",
+    "ai",
+    "coding-agent"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "ATC runs a local Scala 3 REPL and configured tools inside your workspace, so workspace trust is required."
+    }
+  },
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "atc",
+          "title": "ATC",
+          "icon": "media/atc-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "atc": [
+        {
+          "type": "webview",
+          "id": "atc.chatView",
+          "name": "ATC Agent",
+          "icon": "media/atc-icon.svg",
+          "contextualTitle": "ATC"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "atc.openChat",
+        "title": "Open Chat",
+        "category": "ATC",
+        "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "atc.sendSelection",
+        "title": "Send Selection to Chat",
+        "category": "ATC"
+      },
+      {
+        "command": "atc.explainSelection",
+        "title": "Explain Selection",
+        "category": "ATC"
+      },
+      {
+        "command": "atc.fixDiagnostics",
+        "title": "Fix Diagnostics in File",
+        "category": "ATC"
+      },
+      {
+        "command": "atc.runSelectionInRepl",
+        "title": "Run Selection in ATC Scala REPL",
+        "category": "ATC"
+      },
+      {
+        "command": "atc.switchMode",
+        "title": "Switch Sandbox Mode",
+        "category": "ATC",
+        "icon": "$(shield)"
+      },
+      {
+        "command": "atc.switchModel",
+        "title": "Switch Model",
+        "category": "ATC",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "atc.switchEffort",
+        "title": "Switch Reasoning Effort",
+        "category": "ATC"
+      },
+      {
+        "command": "atc.switchClassifiedModel",
+        "title": "Switch Classified Model",
+        "category": "ATC"
+      },
+      {
+        "command": "atc.manageProviders",
+        "title": "Manage Providers, Models & Effort",
+        "category": "ATC",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "atc.configureSettings",
+        "title": "Configure Session / Project Settings (/config)",
+        "category": "ATC"
+      },
+      {
+        "command": "atc.newSession",
+        "title": "New Session",
+        "category": "ATC",
+        "icon": "$(add)"
+      },
+      {
+        "command": "atc.resetRepl",
+        "title": "Reset Scala REPL",
+        "category": "ATC",
+        "icon": "$(debug-restart)"
+      },
+      {
+        "command": "atc.compact",
+        "title": "Compact Context",
+        "category": "ATC"
+      },
+      {
+        "command": "atc.resumeSession",
+        "title": "Resume Saved Session",
+        "category": "ATC",
+        "icon": "$(history)"
+      },
+      {
+        "command": "atc.saveSession",
+        "title": "Save Session",
+        "category": "ATC",
+        "icon": "$(save)"
+      },
+      {
+        "command": "atc.managePermissions",
+        "title": "Inspect / Revoke Session Permissions",
+        "category": "ATC",
+        "icon": "$(lock)"
+      },
+      {
+        "command": "atc.manageBackground",
+        "title": "Inspect Background Processes & Monitors",
+        "category": "ATC",
+        "icon": "$(pulse)"
+      },
+      {
+        "command": "atc.initProject",
+        "title": "Initialize Project Config (.atc/config.json)",
+        "category": "ATC"
+      },
+      {
+        "command": "atc.openConfig",
+        "title": "Open ATC Configuration",
+        "category": "ATC",
+        "icon": "$(settings-gear)"
+      },
+      {
+        "command": "atc.openInTerminal",
+        "title": "Open ATC in Integrated Terminal",
+        "category": "ATC",
+        "icon": "$(terminal)"
+      },
+      {
+        "command": "atc.restart",
+        "title": "Restart ATC Session",
+        "category": "ATC",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "atc.showLogs",
+        "title": "Show ATC Output Logs",
+        "category": "ATC",
+        "icon": "$(output)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "atc.newSession",
+          "when": "view == atc.chatView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "atc.resumeSession",
+          "when": "view == atc.chatView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "atc.managePermissions",
+          "when": "view == atc.chatView",
+          "group": "navigation@3"
+        },
+        {
+          "command": "atc.manageProviders",
+          "when": "view == atc.chatView",
+          "group": "1_actions@1"
+        },
+        {
+          "command": "atc.openConfig",
+          "when": "view == atc.chatView",
+          "group": "1_actions@2"
+        },
+        {
+          "command": "atc.openInTerminal",
+          "when": "view == atc.chatView",
+          "group": "1_actions@3"
+        },
+        {
+          "command": "atc.configureSettings",
+          "when": "view == atc.chatView",
+          "group": "1_actions@3"
+        },
+        {
+          "command": "atc.switchClassifiedModel",
+          "when": "view == atc.chatView",
+          "group": "1_actions@4"
+        },
+        {
+          "command": "atc.restart",
+          "when": "view == atc.chatView",
+          "group": "2_lifecycle@1"
+        },
+        {
+          "command": "atc.showLogs",
+          "when": "view == atc.chatView",
+          "group": "2_lifecycle@2"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "atc.sendSelection",
+          "when": "editorHasSelection",
+          "group": "atc@1"
+        },
+        {
+          "command": "atc.explainSelection",
+          "when": "editorHasSelection",
+          "group": "atc@2"
+        },
+        {
+          "command": "atc.fixDiagnostics",
+          "group": "atc@3"
+        },
+        {
+          "command": "atc.runSelectionInRepl",
+          "when": "editorHasSelection && editorLangId == scala",
+          "group": "atc@4"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "atc.openChat",
+        "key": "ctrl+alt+a",
+        "mac": "cmd+alt+a"
+      },
+      {
+        "command": "atc.sendSelection",
+        "key": "ctrl+alt+l",
+        "mac": "cmd+alt+l",
+        "when": "editorTextFocus && editorHasSelection"
+      }
+    ],
+    "configuration": {
+      "title": "ATC",
+      "properties": {
+        "atc.executablePath": {
+          "type": "string",
+          "scope": "machine",
+          "default": "",
+          "description": "Path to the `atc` launcher, `start.sh` / `start.ps1`, or `atc.jar`. Leave empty to auto-detect `atc` from PATH or ~/.local/bin/atc (~/.atc/bin on Windows)."
+        },
+        "atc.useCheckoutLauncher": {
+          "type": "boolean",
+          "scope": "machine",
+          "default": false,
+          "description": "Prefer a workspace ATC source checkout (`start.sh`/`start.ps1` with built `out/dist.dest/atc.jar`) over an installed `atc` binary. Intended only for developing ATC itself."
+        },
+        "atc.model": {
+          "type": "string",
+          "default": "",
+          "description": "Optional initial model override (`-m <ref>`), e.g. `claude` or `openai/gpt-5`."
+        },
+        "atc.mode": {
+          "type": "string",
+          "enum": [
+            "",
+            "readonly",
+            "local",
+            "full"
+          ],
+          "enumDescriptions": [
+            "Use the mode configured in .atc/config.json (default: full)",
+            "Read files, print output, ask questions only",
+            "Read/write files and run permitted commands (no network)",
+            "Read/write files, run commands, and reach permitted hosts"
+          ],
+          "default": "",
+          "description": "Initial sandbox mode override (`--mode`)."
+        },
+        "atc.configPath": {
+          "type": "string",
+          "scope": "machine",
+          "default": "",
+          "description": "Optional extra config file (`-c <file>`) merged over ~/.atc/config.json and .atc/config.json."
+        },
+        "atc.jvmMaxHeap": {
+          "type": "string",
+          "scope": "machine",
+          "default": "",
+          "description": "Optional JVM maximum heap size passed to the launcher, e.g. `2g` or `4g`."
+        },
+        "atc.extraArgs": {
+          "type": "array",
+          "scope": "machine",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Additional command-line arguments passed to ATC."
+        },
+        "atc.autoStart": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically start the ATC backend process when the ATC Chat view is opened."
+        }
+      }
+    },
+    "jsonValidation": [
+      {
+        "fileMatch": [
+          "**/.atc/config.json",
+          ".atc/config.json"
+        ],
+        "url": "./schemas/atc-config.schema.json"
+      }
+    ]
+  },
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "test:unit": "npm run build && node --test test/unit.test.mjs",
+    "test": "npm run build && node --test test/unit.test.mjs test/integration.test.mjs",
+    "package": "npm run build && vsce package --no-dependencies"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2"
+  },
+  "overrides": {
+    "minimatch": "^11.0.10"
+  }
+}

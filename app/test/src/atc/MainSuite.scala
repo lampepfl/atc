@@ -168,3 +168,22 @@ class MainSuite extends munit.FunSuite:
 
     val badFmt = intercept[IllegalArgumentException](parse("--output", "yaml"))
     assert(badFmt.getMessage.nn.contains("Unknown output format"), badFmt.getMessage)
+
+  test("parses and validates --ide flag constraints"):
+    val parsed = parse("--ide", "--mode", "local")
+    assert(parsed.ide)
+    assertEquals(parsed.mode, Some(Mode.Local))
+    val cwd = TestEnv.tempDir("atc-main-ide")
+    Cli.validate(Cli.Args(cwd = cwd, ide = true))
+    val withPrompt = intercept[IllegalArgumentException](
+      Cli.validate(Cli.Args(cwd = cwd, ide = true, prompt = Some("hi")))
+    )
+    assert(withPrompt.getMessage.nn.contains("--ide cannot be used with -p"), withPrompt.getMessage)
+    val withJson = intercept[IllegalArgumentException](
+      Cli.validate(Cli.Args(cwd = cwd, ide = true, output = Cli.OutputFormat.Json))
+    )
+    assert(withJson.getMessage.nn.contains("--ide cannot be used with --output json"), withJson.getMessage)
+    val withInit = intercept[IllegalArgumentException](
+      Cli.validate(Cli.Args(cwd = cwd, ide = true, init = true))
+    )
+    assert(withInit.getMessage.nn.contains("--ide cannot be used with --init"), withInit.getMessage)

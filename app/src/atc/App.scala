@@ -22,6 +22,7 @@ import scala.util.control.NonFatal
   * slash commands. */
 final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None):
   val cwd: Path = args.cwd
+  val approveAll: Boolean = args.approveAll
   private val agentUi: AgentUI = json.getOrElse(tui)
 
   /** Every configuration layer in force (global ← project ← `-c`), after the

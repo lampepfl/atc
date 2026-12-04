@@ -25,6 +25,7 @@ private[atc] object Cli:
     mode: Option[Mode] = None,
     prompt: Option[String] = None,
     output: OutputFormat = OutputFormat.Text,
+    ide: Boolean = false,
     approveAll: Boolean = false,
     init: Boolean = false,
     initGlobal: Boolean = false,
@@ -59,6 +60,7 @@ private[atc] object Cli:
     case ("-p" | "--prompt") :: value :: rest => parseRaw(rest, current.copy(prompt = Some(value)))
     case "--mode" :: value :: rest => parseRaw(rest, current.copy(mode = Some(Mode.parse(value))))
     case "--output" :: value :: rest => parseRaw(rest, current.copy(output = OutputFormat.parse(value)))
+    case "--ide" :: rest => parseRaw(rest, current.copy(ide = true))
     case "--approve-all" :: rest => parseRaw(rest, current.copy(approveAll = true))
     case "--init" :: rest => parseRaw(rest, current.copy(init = true))
     case "--init-global" :: rest => parseRaw(rest, current.copy(initGlobal = true))
@@ -81,6 +83,12 @@ private[atc] object Cli:
         if !Files.isDirectory(args.cwd) then
           throw IllegalArgumentException(s"Working directory is not a directory: ${args.cwd}")
       if args.prompt.exists(_.trim.isEmpty) then throw IllegalArgumentException("-p needs a request (try --help)")
+      if args.ide && args.prompt.isDefined then
+        throw IllegalArgumentException("--ide cannot be used with -p / --prompt (try --help)")
+      if args.ide && args.outputJson then
+        throw IllegalArgumentException("--ide cannot be used with --output json (try --help)")
+      if args.ide && (args.init || args.initGlobal) then
+        throw IllegalArgumentException("--ide cannot be used with --init or --init-global (try --help)")
       if args.outputJson && args.prompt.isEmpty then
         throw IllegalArgumentException("--output json requires -p / --prompt (try --help)")
       if !args.init && !args.initGlobal then

@@ -117,7 +117,7 @@ object Notifier:
       .mkString(" ")
 
   /** The text as one line with single spaces, without control characters or anything past [[MaxChars]]. */
-  private[ui] def clean(text: String): String =
+  private[atc] def clean(text: String): String =
     val line = Spaces.replaceAllIn(Ansi.sanitize(text), " ").trim
     if line.length <= MaxChars then line else TextFiles.takeChars(line, MaxChars - 1) + "…"
 

@@ -55,7 +55,7 @@ final class Agent(
     * ([[Agent.Turns]], [[Agent.Chat]], ...) in order of first use. Access is
     * synchronized because next-input prediction records usage on another thread. */
   private val usageBy = mutable.LinkedHashMap[String, TokenUsage]()
-  private var toolCallCount = 0
+  @volatile private var toolCallCount = 0
 
   /** Calibrated context usage below which an automatic compaction is not repeated
     * after one that produced nothing smaller or failed. Reset by a successful
