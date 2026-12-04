@@ -11,6 +11,7 @@ import {
   RestoredMessage,
   SandboxMode,
   ServerEvent,
+  SkillInfo,
   SkillRequestEvent,
   StateEvent,
   TodoItem,
@@ -66,6 +67,10 @@ const permsPanel = document.getElementById('perms-panel') as HTMLElement;
 const permsModeTag = document.getElementById('perms-mode-tag') as HTMLSpanElement;
 const permsPanelBody = document.getElementById('perms-panel-body') as HTMLDivElement;
 const permsPanelFooter = document.getElementById('perms-panel-footer') as HTMLDivElement;
+const skillsPanel = document.getElementById('skills-panel') as HTMLElement;
+const skillsCountTag = document.getElementById('skills-count-tag') as HTMLSpanElement;
+const skillsPanelBody = document.getElementById('skills-panel-body') as HTMLDivElement;
+const skillsPanelFooter = document.getElementById('skills-panel-footer') as HTMLDivElement;
 
 const todosPanel = document.getElementById('todos-panel') as HTMLElement;
 const todosProgress = document.getElementById('todos-progress') as HTMLSpanElement;
@@ -107,13 +112,14 @@ const DEFAULT_PLACEHOLDER = 'Ask ATC… (/ commands, @ files)';
 const BUSY_PLACEHOLDER = 'Steer ATC mid-turn, or Esc to stop…';
 const RING_CIRCUMFERENCE = 37.7;
 
-type SheetKind = 'config' | 'model' | 'effort' | 'cost' | 'mode' | 'perms' | 'todos' | 'bg' | null;
+type SheetKind = 'config' | 'model' | 'effort' | 'cost' | 'mode' | 'perms' | 'skills' | 'todos' | 'bg' | null;
 
 let currentState: StateEvent | undefined;
 let currentSuggestion: string | null = null;
 let isBusy = false;
 let expandedView = false;
 let activeSheet: SheetKind = null;
+let pendingDeleteSkillKey: string | null = null;
 let lastLaunchInfo = '';
 let lastConnectionStatus: ConnectionStatus = 'stopped';
 let autoRestartAfterProjectInit = false;
@@ -202,6 +208,7 @@ timeline.addEventListener('scroll', hideTooltip, { passive: true });
 configPanelBody.addEventListener('scroll', hideTooltip, { passive: true });
 costPanelBody.addEventListener('scroll', hideTooltip, { passive: true });
 permsPanelBody.addEventListener('scroll', hideTooltip, { passive: true });
+skillsPanelBody.addEventListener('scroll', hideTooltip, { passive: true });
 
 // ── Timeline Active Turn Tracking ───────────────────────────────────
 
@@ -497,12 +504,16 @@ function setActiveSheet(next: SheetKind): void {
     hidePopup();
   }
   activeSheet = next;
+  if (activeSheet !== 'skills') {
+    pendingDeleteSkillKey = null;
+  }
   configPanel.classList.toggle('hidden', activeSheet !== 'config');
   modelPanel.classList.toggle('hidden', activeSheet !== 'model');
   effortPanel.classList.toggle('hidden', activeSheet !== 'effort');
   costPanel.classList.toggle('hidden', activeSheet !== 'cost');
   modePanel.classList.toggle('hidden', activeSheet !== 'mode');
   permsPanel.classList.toggle('hidden', activeSheet !== 'perms');
+  skillsPanel.classList.toggle('hidden', activeSheet !== 'skills');
   todosPanel.classList.toggle('hidden', activeSheet !== 'todos');
   bgPanel.classList.toggle('hidden', activeSheet !== 'bg');
 
@@ -536,6 +547,11 @@ function setActiveSheet(next: SheetKind): void {
   } else if (activeSheet === 'perms') {
     if (currentState) {
       renderPermsSheet(currentState);
+    }
+    sendAtc({ type: 'get_state' });
+  } else if (activeSheet === 'skills') {
+    if (currentState) {
+      renderSkillsSheet(currentState);
     }
     sendAtc({ type: 'get_state' });
   }
@@ -583,6 +599,7 @@ function renderPlusMenu(): void {
     },
     { action: 'cost', label: 'Usage & context breakdown', key: '/cost' },
     { action: 'perms', label: 'Permissions & session grants', key: '/perms' },
+    { action: 'skills', label: 'Manage skills', key: '/skills' },
   ];
   plusMenu.innerHTML = items
     .map(
@@ -713,6 +730,8 @@ function applyState(state: StateEvent): void {
     renderModeSheet(state);
   } else if (activeSheet === 'perms') {
     renderPermsSheet(state);
+  } else if (activeSheet === 'skills') {
+    renderSkillsSheet(state);
   }
   settingsUi.setState(state);
   syncTrayVisibility();
@@ -1188,6 +1207,139 @@ function renderPermsSheet(state: StateEvent): void {
     <button type="button" class="btn btn-secondary btn-xs" data-perms-open-config
       data-tip="Open .atc/config.json or ~/.atc/config.json"
       data-tip-sub="Edit persistent file, command, and host rules">Open config.json</button>
+  `;
+}
+
+function skillKey(skill: Pick<SkillInfo, 'source' | 'name'>): string {
+  return `${skill.source}:${skill.name}`;
+}
+
+function renderSkillsSheet(state: StateEvent): void {
+  const skills = state.skills ?? [];
+  const enabledCount = skills.filter((s) => s.enabled).length;
+  const disabledCount = skills.length - enabledCount;
+  if (skills.length === 0) {
+    skillsCountTag.textContent = '0';
+  } else if (disabledCount > 0) {
+    skillsCountTag.textContent = `${enabledCount} on · ${disabledCount} off`;
+  } else {
+    skillsCountTag.textContent = `${enabledCount}`;
+  }
+
+  if (pendingDeleteSkillKey && !skills.some((s) => skillKey(s) === pendingDeleteSkillKey)) {
+    pendingDeleteSkillKey = null;
+  }
+
+  const renderGroup = (title: string, subtitle: string, items: SkillInfo[]): string => {
+    const rows = items
+      .map((s) => {
+        const key = skillKey(s);
+        const confirming = pendingDeleteSkillKey === key;
+        const badges: string[] = [];
+        if (!s.enabled) {
+          badges.push('<span class="skill-pill is-off">disabled</span>');
+        }
+        if (s.disableModelInvocation) {
+          badges.push(
+            '<span class="skill-pill is-manual" data-tip="Manual only" data-tip-sub="Hidden from agent catalog; invoke explicitly via slash command">manual</span>'
+          );
+        }
+        if (s.shadowed) {
+          badges.push(
+            '<span class="skill-pill is-warn" data-tip="Shadowed" data-tip-sub="An enabled user skill with the same name takes precedence">shadowed</span>'
+          );
+        }
+        if (s.resourceCount && s.resourceCount > 0) {
+          const n = s.resourceCount;
+          badges.push(`<span class="skill-pill">+${n} file${n === 1 ? '' : 's'}</span>`);
+        }
+
+        const nameHtml = s.enabled
+          ? `<button type="button" class="skill-name-btn" data-skill-run="${escapeHtml(s.slashName)}"
+               data-tip="Use ${escapeHtml(s.slashName)}"
+               data-tip-sub="Inserts ${escapeHtml(s.slashName)} into the prompt composer">${escapeHtml(s.slashName)}</button>`
+          : `<span class="skill-name-text">${escapeHtml(s.slashName)}</span>`;
+
+        const controlsHtml = confirming
+          ? `<span class="skill-confirm-group">
+               <button type="button" class="btn btn-danger btn-xs"
+                 data-skill-delete-confirm data-skill-name="${escapeHtml(s.name)}" data-skill-source="${escapeHtml(s.source)}">Delete</button>
+               <button type="button" class="code-action-btn" data-skill-delete-cancel>Cancel</button>
+             </span>`
+          : `<button type="button" class="config-toggle${s.enabled ? ' is-on' : ''}" role="switch"
+               aria-checked="${s.enabled ? 'true' : 'false'}"
+               aria-label="${s.enabled ? 'Disable' : 'Enable'} ${escapeHtml(s.slashName)}"
+               data-skill-toggle data-skill-name="${escapeHtml(s.name)}" data-skill-source="${escapeHtml(s.source)}"
+               data-skill-enabled="${s.enabled ? 'true' : 'false'}"
+               data-tip="${s.enabled ? 'Disable skill' : 'Enable skill'}"
+               data-tip-sub="${s.enabled ? 'Hides from / commands and the agent catalog' : 'Re-enables this skill in / commands and catalog'}"></button>
+             <button type="button" class="code-action-btn skill-delete-btn"
+               data-skill-delete-arm="${escapeHtml(key)}"
+               data-tip="Delete ${escapeHtml(s.slashName)}"
+               data-tip-sub="Removes ${escapeHtml(s.location ?? s.name)} from disk">Delete</button>`;
+
+        const locHtml = s.location
+          ? s.source === 'project'
+            ? `<button type="button" class="skill-loc-link" data-skill-open-file="${escapeHtml(s.location)}"
+                 title="Open ${escapeHtml(s.location)}">${escapeHtml(s.location)}</button>`
+            : `<span class="skill-loc-text" title="${escapeHtml(s.location)}">${escapeHtml(s.location)}</span>`
+          : '';
+
+        return `<div class="skill-item-row${s.enabled ? '' : ' is-disabled'}${confirming ? ' is-confirming' : ''}">
+          <div class="skill-item-top">
+            <div class="skill-item-title">
+              ${nameHtml}
+              ${badges.join('')}
+            </div>
+            <div class="skill-item-actions">${controlsHtml}</div>
+          </div>
+          <div class="skill-item-desc">${escapeHtml(s.description)}</div>
+          ${locHtml ? `<div class="skill-item-foot">${locHtml}</div>` : ''}
+        </div>`;
+      })
+      .join('');
+
+    return `
+      <div class="cost-card">
+        <div class="cost-section-head">
+          <span class="cost-section-title">${escapeHtml(title)} <span class="sheet-count">(${items.length})</span></span>
+          <span class="config-key-tag">${escapeHtml(subtitle)}</span>
+        </div>
+        <div class="skill-item-list">${rows}</div>
+      </div>
+    `;
+  };
+
+  if (skills.length === 0) {
+    skillsPanelBody.innerHTML = `
+      <div class="cost-card">
+        <div class="cost-section-head">
+          <span class="cost-section-title">No skills found</span>
+        </div>
+        <p class="field-help">
+          Add Markdown skills in <code class="inline-code">.atc/skills/&lt;name&gt;/SKILL.md</code> (project)
+          or <code class="inline-code">~/.atc/skills/&lt;name&gt;/SKILL.md</code> (user), or ask ATC to create one.
+        </p>
+      </div>
+    `;
+  } else {
+    const projectSkills = skills.filter((s) => s.source === 'project');
+    const userSkills = skills.filter((s) => s.source === 'user');
+    const blocks: string[] = [];
+    if (projectSkills.length > 0) {
+      blocks.push(renderGroup('Project Skills', '.atc/skills', projectSkills));
+    }
+    if (userSkills.length > 0) {
+      blocks.push(renderGroup('User Skills', '~/.atc/skills', userSkills));
+    }
+    skillsPanelBody.innerHTML = blocks.join('');
+  }
+
+  skillsPanelFooter.innerHTML = `
+    <span class="skills-footer-hint">Toggle to enable/disable; click a project path to open</span>
+    <button type="button" class="btn btn-secondary btn-xs" data-skills-refresh
+      data-tip="Rescan skills"
+      data-tip-sub="Reload .atc/skills and ~/.atc/skills from disk">Refresh</button>
   `;
 }
 
@@ -2807,6 +2959,8 @@ function handleServerEvent(ev: ServerEvent): void {
         setActiveSheet('cost');
       } else if (ev.panel === 'permissions') {
         setActiveSheet('perms');
+      } else if (ev.panel === 'skills') {
+        setActiveSheet('skills');
       }
       break;
     case 'state':
@@ -3311,6 +3465,9 @@ plusMenu.addEventListener('click', (e) => {
     case 'perms':
       setActiveSheet('perms');
       break;
+    case 'skills':
+      setActiveSheet('skills');
+      break;
   }
 });
 
@@ -3396,6 +3553,65 @@ permsPanel.addEventListener('click', (e) => {
   if (target.closest('[data-perms-open-config]')) {
     setActiveSheet(null);
     vscode.postMessage({ type: 'run_vscode_command', command: 'atc.openConfig' });
+  }
+});
+
+skillsPanel.addEventListener('click', (e) => {
+  const target = e.target as HTMLElement;
+
+  const toggleBtn = target.closest<HTMLButtonElement>('[data-skill-toggle]');
+  if (toggleBtn?.dataset.skillName && toggleBtn.dataset.skillSource) {
+    const enabled = toggleBtn.dataset.skillEnabled !== 'true';
+    const source = toggleBtn.dataset.skillSource === 'project' ? 'project' : 'user';
+    pendingDeleteSkillKey = null;
+    sendAtc({ type: 'toggle_skill', name: toggleBtn.dataset.skillName, source, enabled });
+    return;
+  }
+
+  const armBtn = target.closest<HTMLButtonElement>('[data-skill-delete-arm]');
+  if (armBtn?.dataset.skillDeleteArm) {
+    pendingDeleteSkillKey = armBtn.dataset.skillDeleteArm;
+    if (currentState) {
+      renderSkillsSheet(currentState);
+    }
+    return;
+  }
+
+  if (target.closest('[data-skill-delete-cancel]')) {
+    pendingDeleteSkillKey = null;
+    if (currentState) {
+      renderSkillsSheet(currentState);
+    }
+    return;
+  }
+
+  const confirmBtn = target.closest<HTMLButtonElement>('[data-skill-delete-confirm]');
+  if (confirmBtn?.dataset.skillName && confirmBtn.dataset.skillSource) {
+    const source = confirmBtn.dataset.skillSource === 'project' ? 'project' : 'user';
+    pendingDeleteSkillKey = null;
+    sendAtc({ type: 'delete_skill', name: confirmBtn.dataset.skillName, source });
+    return;
+  }
+
+  const runBtn = target.closest<HTMLButtonElement>('[data-skill-run]');
+  if (runBtn?.dataset.skillRun) {
+    setActiveSheet(null);
+    promptInput.value = `${runBtn.dataset.skillRun} `;
+    promptInput.focus();
+    autoResizeInput();
+    syncPlaceholderAndSuggestion();
+    syncComposerButtons();
+    return;
+  }
+
+  const openFileBtn = target.closest<HTMLButtonElement>('[data-skill-open-file]');
+  if (openFileBtn?.dataset.skillOpenFile) {
+    vscode.postMessage({ type: 'open_file', path: openFileBtn.dataset.skillOpenFile });
+    return;
+  }
+
+  if (target.closest('[data-skills-refresh]')) {
+    sendAtc({ type: 'get_state' });
   }
 });
 
@@ -3556,6 +3772,8 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
         setActiveSheet('cost');
       } else if (msg.panel === 'permissions') {
         setActiveSheet('perms');
+      } else if (msg.panel === 'skills') {
+        setActiveSheet('skills');
       } else {
         openConfigTab(msg.panel);
       }

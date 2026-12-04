@@ -122,11 +122,15 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
     def setTitle(title: String): Unit = tui.nameTab(title)
     override def confirmSkill(preview: SkillWritePreview): Decision = confirmSkillProposal(preview)
   /** Project root used for discovering and writing `.atc/skills`. */
-  private def projectSkillsRoot: Path = Skills.projectRoot(cwd, Config.globalDir)
+  private[atc] def projectSkillsRoot: Path = Skills.projectRoot(cwd, Config.globalDir)
 
-  /** Discover global (`~/.atc/skills`) and project (`.atc/skills`) skills dynamically. */
+  /** Discover active (enabled) global (`~/.atc/skills`) and project (`.atc/skills`) skills dynamically. */
   def loadSkills(): List[Skill] =
     Skills.load(Config.globalDir, Some(projectSkillsRoot), SlashCommand.reservedNames)
+
+  /** Discover all global and project skills (enabled and disabled) for `/skills` management. */
+  def loadAllSkills(): List[Skill] =
+    Skills.loadAll(Config.globalDir, Some(projectSkillsRoot), SlashCommand.reservedNames)
 
   /** Listings hide what git ignores unless the config turns that off. */
   private val gitIgnore: GitIgnore = if config.respectGitignore then GitIgnore(cwd, policy) else GitIgnore.Disabled

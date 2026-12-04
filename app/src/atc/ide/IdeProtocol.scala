@@ -18,9 +18,10 @@ import atc.llm.{Msg, SdkJson, TokenUsage}
 import atc.perms.{Decision, ExecRequest, FileRequest, NetRequest, PermissionRequest, Policy, SessionGrant}
 import atc.platform.PlatformPath
 import atc.sandbox.ExecutionResult
-import atc.skills.{DiffLineKind, Skill, SkillFileAction, SkillWritePreview}
+import atc.skills.{DiffLineKind, Skill, SkillFileAction, SkillWritePreview, Skills}
 
 import java.io.PrintStream
+import java.nio.file.Path
 import java.time.Instant
 import java.util.Locale
 
@@ -589,14 +590,19 @@ private[atc] object IdeProtocol:
     snapshot.environment.foreach(e => obj("environment") = e)
     obj
 
-  def skillsJson(skills: List[Skill]): ujson.Arr =
+  def skillsJson(skills: List[Skill], cwd: Path): ujson.Arr =
     ujson.Arr.from(skills.map: s =>
       ujson.Obj(
         "name" -> s.name,
         "slashName" -> s.slashName,
         "usage" -> s.usage,
-        "description" -> s.helpDescription,
-        "source" -> (if s.source == Skill.Source.Project then "project" else "user"),
+        "description" -> PermissionRequest.visible(s.description),
+        "source" -> s.source.label,
+        "enabled" -> s.enabled,
+        "disableModelInvocation" -> s.disableModelInvocation,
+        "shadowed" -> Skills.isShadowed(s, skills),
+        "location" -> Skills.displayLocation(s, cwd),
+        "resourceCount" -> s.resourceFiles.size,
       ))
 
   def commandsJson(skills: List[Skill]): ujson.Arr =

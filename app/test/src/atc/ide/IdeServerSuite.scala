@@ -687,3 +687,85 @@ class IdeServerSuite extends munit.FunSuite:
       val events = harness.collectUntil(_("type").str == "setup_required")
       assert(!events.exists(_("type").str == "trust_request"), s"Unexpected repeated trust_request in $events")
     finally harness.close()
+
+  test("IDE /skills command, toggle_skill, and delete_skill manage user and project skills"):
+    val globalDir = TestEnv.tempDir("atc-ide-skills-global").toRealPath().nn
+    val project = TestEnv.tempDir("atc-ide-skills-proj").toRealPath().nn
+    Files.writeString(
+      globalDir.resolve("config.json"),
+      """{
+        |  "providers": { "echo": { "api": "echo", "models": { "echo": {} } } },
+        |  "model": "echo/echo",
+        |  "predictInput": false
+        |}
+        |""".stripMargin,
+    )
+    val projSkills = Files.createDirectories(project.resolve(".atc/skills")).nn
+    val bumpDir = Files.createDirectories(projSkills.resolve("bump")).nn
+    Files.writeString(
+      bumpDir.resolve("SKILL.md"),
+      "---\nname: bump\ndescription: Bump version\n---\n\nBump it.\n",
+    )
+    Files.writeString(
+      projSkills.resolve("temp.md"),
+      "---\ndescription: Temporary skill\ndisable-model-invocation: true\n---\n\nDo temp task.\n",
+    )
+
+    val harness = IdeHarness(Cli.Args(cwd = project, ide = true), globalDir)
+    try
+      val ready = harness.collectUntil(_("type").str == "ready").last
+      val initialSkills = ready("state")("skills").arr.toList
+      assertEquals(initialSkills.map(_("name").str), List("bump", "temp"))
+      assertEquals(initialSkills.map(_("enabled").bool), List(true, true))
+      assertEquals(initialSkills.find(_("name").str == "temp").get("disableModelInvocation").bool, true)
+
+      // 1. `/skills` opens the native skills panel; `/skills list` emits an output block.
+      harness.send(ujson.Obj("type" -> "command", "line" -> "/skills"))
+      val openEv = harness.collectUntil(_("type").str == "open_panel").last
+      assertEquals(openEv("panel").str, "skills")
+
+      harness.send(ujson.Obj("type" -> "command", "line" -> "/skills list"))
+      val listEv = harness.collectUntil(_("type").str == "output_block").last
+      assertEquals(listEv("title").str, "Skills")
+      assert(listEv("content").str.contains("/bump"), listEv("content").str)
+      assert(listEv("content").str.contains("manual only"), listEv("content").str)
+
+      // 2. Disabling `bump` via `toggle_skill` removes it from `commands` and blocks `/bump`.
+      harness.send(ujson.Obj("type" -> "toggle_skill", "name" -> "bump", "source" -> "project", "enabled" -> false))
+      val afterDisable = harness.collectUntil(e =>
+        e("type").str == "state" &&
+          e("skills").arr.exists(s => s("name").str == "bump" && !s("enabled").bool)
+      ).last
+      assert(!afterDisable("commands").arr.exists(_("name").str == "/bump"))
+
+      harness.send(ujson.Obj("type" -> "command", "line" -> "/bump"))
+      val disabledErr = harness.collectUntil(_("type").str == "error").last
+      assert(disabledErr("message").str.contains("disabled"), disabledErr("message").str)
+
+      // 3. Re-enabling via `/skills enable bump` restores it to `commands`.
+      harness.send(ujson.Obj("type" -> "command", "line" -> "/skills enable bump"))
+      val afterEnable = harness.collectUntil(e =>
+        e("type").str == "state" &&
+          e("skills").arr.exists(s => s("name").str == "bump" && s("enabled").bool)
+      ).last
+      assert(afterEnable("commands").arr.exists(_("name").str == "/bump"))
+
+      // 4. `/skills delete temp` asks confirmation via ask_request, then removes the file on "Delete".
+      harness.send(ujson.Obj("type" -> "command", "line" -> "/skills delete temp"))
+      val askEv = harness.collectUntil(_("type").str == "ask_request").last
+      assert(askEv("question").str.contains("/temp"), askEv("question").str)
+      harness.send(ujson.Obj("type" -> "ask_response", "id" -> askEv("id").str, "answer" -> "Delete"))
+      val afterAskDelete = harness.collectUntil(e =>
+        e("type").str == "state" && !e("skills").arr.exists(_("name").str == "temp")
+      ).last
+      assert(!Files.exists(projSkills.resolve("temp.md")))
+      assertEquals(afterAskDelete("skills").arr.map(_("name").str).toList, List("bump"))
+
+      // 5. `delete_skill` (used after inline panel confirmation) deletes `bump` directory directly.
+      harness.send(ujson.Obj("type" -> "delete_skill", "name" -> "bump", "source" -> "project"))
+      val afterDirectDelete = harness.collectUntil(e =>
+        e("type").str == "state" && e("skills").arr.isEmpty
+      ).last
+      assert(!Files.exists(bumpDir))
+      assertEquals(afterDirectDelete("skills").arr.size, 0)
+    finally harness.close()

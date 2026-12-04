@@ -88,6 +88,28 @@ class SlashCommandSuite extends munit.FunSuite:
     assertEquals(complete("/monitors", "stop", ""), List("all", "m2"))
     assertEquals(complete("/output", ""), List("last", "3", "2"))
 
+  test("/skills parses and completes subcommands and skill targets"):
+    assertEquals(parse("/skills"), Right((Skills, "")))
+    assertEquals(parse("/skills disable review"), Right((Skills, "disable review")))
+    def complete(words: String*) = Commands.complete(
+      words.toList,
+      labels = Nil,
+      efforts = Nil,
+      classifiedLabels = Nil,
+      scopes = Nil,
+      skillTargets = {
+        case "enable" => List("off-skill")
+        case "disable" => List("on-skill")
+        case "delete" => List("off-skill", "on-skill")
+        case _ => Nil
+      },
+    )
+    assertEquals(complete("/skills", ""), List("list", "enable", "disable", "delete"))
+    assertEquals(complete("/skills", "enable", ""), List("off-skill"))
+    assertEquals(complete("/skills", "disable", ""), List("on-skill"))
+    assertEquals(complete("/skills", "delete", ""), List("off-skill", "on-skill"))
+    assertEquals(complete("/skills", "list", ""), Nil)
+
   test("StatusCommands.formatUsage includes cache hit percentage and SessionCommands.formatEntry formats picker rows"):
     assertEquals(
       StatusCommands.formatUsage(atc.llm.TokenUsage(input = 1000, output = 200, cacheRead = 750)),

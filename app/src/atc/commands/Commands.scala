@@ -20,6 +20,7 @@ final class Commands(app: App):
   private val statusCommands = StatusCommands(app)
   private val providersMenu = ProvidersMenu(app, modelCommands)
   private val configCommands = ConfigCommands(app)
+  private val skillCommands = SkillCommands(app)
   /** Also used at the start and end of an interactive run, to resume and save the session. */
   val sessionCommands: SessionCommands = SessionCommands(app)
 
@@ -43,6 +44,7 @@ final class Commands(app: App):
       "all" :: host.runningProcessIds,
       "all" :: host.runningMonitorIds,
       "last" :: tui.outputHistory.ids.map(_.toString),
+      skillTargets = skillCommands.targetsFor,
     )
 
   /** Handle a slash command line; returns [[Commands.Action]] indicating whether to continue,
@@ -57,7 +59,11 @@ final class Commands(app: App):
             tui.info(s"running skill ${skill.slashName}")
             Commands.Action.SendPrompt(skill.expand(arg))
           case None =>
-            tui.error(s"unknown command $typed (try /help)")
+            app.loadAllSkills().find(s => s.slashName == typed && !s.enabled) match
+              case Some(disabled) =>
+                tui.error(s"Skill ${disabled.slashName} is disabled. Run /skills enable ${disabled.name} to enable it.")
+              case None =>
+                tui.error(s"unknown command $typed (try /help)")
             Commands.Action.Continue
       case Right((Cmd.Quit, _)) => Commands.Action.Quit
       case Right((cmd, arg)) =>
@@ -78,6 +84,7 @@ final class Commands(app: App):
     case Cmd.Mode => sessionCommands.switchMode(arg)
     case Cmd.Perms => statusCommands.permissions(arg)
     case Cmd.Config => configCommands.run(arg)
+    case Cmd.Skills => skillCommands.run(arg)
     case Cmd.Interface =>
       val ref =
         if arg.isEmpty then atc.ApiReference.full(app.policy.mode)
@@ -138,6 +145,7 @@ object Commands:
     processIds: => List[String] = Nil,
     monitorIds: => List[String] = Nil,
     outputIds: => List[String] = Nil,
+    skillTargets: String => List[String] = _ => Nil,
   ): List[String] = words match
     case typed :: Nil =>
       val lower = typed.toLowerCase(Locale.ROOT)
@@ -157,6 +165,10 @@ object Commands:
           case (Cmd.Mode, _ :: Nil) => Mode.values.toList.map(_.label)
           case (Cmd.Perms, _ :: Nil) => List("revoke")
           case (Cmd.Perms, sub :: _ :: Nil) if sub.toLowerCase(Locale.ROOT) == "revoke" => grantTargets
+          case (Cmd.Skills, _ :: Nil) => SkillCommands.Subcommands
+          case (Cmd.Skills, sub :: _ :: Nil)
+              if Set("enable", "disable", "delete")(sub.toLowerCase(Locale.ROOT)) =>
+            skillTargets(sub)
           case (Cmd.Kill, _ :: Nil) => processIds
           case (Cmd.Monitors, _ :: Nil) => List("stop")
           case (Cmd.Monitors, sub :: _ :: Nil) if sub.toLowerCase(Locale.ROOT) == "stop" => monitorIds

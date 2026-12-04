@@ -157,6 +157,11 @@ export interface SkillInfo {
   usage: string;
   description: string;
   source: 'user' | 'project';
+  enabled: boolean;
+  disableModelInvocation: boolean;
+  shadowed?: boolean;
+  location?: string;
+  resourceCount?: number;
 }
 
 export interface CommandEntry {
@@ -283,7 +288,7 @@ export interface ChatGptLoginResultEvent {
 
 export interface OpenPanelEvent {
   type: 'open_panel';
-  panel: 'general' | 'providers' | 'models' | 'cost' | 'permissions' | string;
+  panel: 'general' | 'providers' | 'models' | 'cost' | 'permissions' | 'skills' | string;
 }
 
 export interface PermissionRequestEvent {
@@ -543,6 +548,8 @@ export type ClientMessage =
     }
   | { type: 'kill_process'; target: string }
   | { type: 'stop_monitor'; target: string }
+  | { type: 'toggle_skill'; name: string; source: 'user' | 'project'; enabled: boolean }
+  | { type: 'delete_skill'; name: string; source: 'user' | 'project' }
   | { type: 'check_path_policy'; requestId: string; path: string }
   | { type: 'init_project' }
   | { type: 'get_state' }
@@ -560,7 +567,7 @@ export type HostToWebviewMessage =
   | { type: 'connection'; status: ConnectionStatus; message?: string; launchInfo?: string }
   | { type: 'atc_event'; event: ServerEvent }
   | { type: 'insert_input'; text: string; submit?: boolean }
-  | { type: 'open_panel'; panel: 'general' | 'providers' | 'models' | 'cost' | 'permissions' }
+  | { type: 'open_panel'; panel: 'general' | 'providers' | 'models' | 'cost' | 'permissions' | 'skills' }
   | { type: 'file_matches'; query: string; files: WorkspaceFileMatch[] }
   | { type: 'active_editor_context'; label: string; snippet: string };
 

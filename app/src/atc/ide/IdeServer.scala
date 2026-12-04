@@ -12,7 +12,7 @@ import atc.agent.{
   SessionStore,
   TurnOutcome,
 }
-import atc.commands.{ConfigCommands, SlashCommand}
+import atc.commands.{ConfigCommands, SkillCommands, SlashCommand}
 import atc.config.{
   Config,
   Configuration,
@@ -37,7 +37,7 @@ import atc.llm.{CancelledException, ChatGPTAuth, ChatModel, TokenUsage}
 import atc.perms.{Decision, GitIgnore, Mode, PermissionRequest, Policy, ScopeId, SessionGrant}
 import atc.platform.PlatformPath
 import atc.sandbox.{ExecutionResult, ReplSession}
-import atc.skills.{Skill, SkillWritePreview, Skills}
+import atc.skills.{Skill, SkillManager, SkillWritePreview, Skills}
 import atc.ui.{Format, Notifier, ToolBlock}
 
 import upickle.default.writeJs
@@ -146,6 +146,8 @@ private[atc] final class IdeServer(
     )
     case KillProcess(target: String)
     case StopMonitor(target: String)
+    case ToggleSkill(name: String, source: String, enabled: Boolean)
+    case DeleteSkill(name: String, source: String)
     case InitProject
     case GetState
     case WakeMonitor
@@ -461,6 +463,10 @@ private[atc] final class IdeServer(
                 PlatformPath.within(PlatformPath.canonical(resolved), PlatformPath.canonical(cwd))
               catch case NonFatal(_) => false
             emit(IdeProtocol.pathPolicyResult(reqId, path, classified = false, access = "none", locked = false, within))
+      case "toggle_skill" =>
+        actions.offer(Action.ToggleSkill(str("name"), str("source"), bool("enabled")))
+      case "delete_skill" =>
+        actions.offer(Action.DeleteSkill(str("name"), str("source")))
       case "init_project" => actions.offer(Action.InitProject)
       case "get_state" => actions.offer(Action.GetState)
       case "quit" => initiateShutdown()
@@ -1059,7 +1065,7 @@ private[atc] final class IdeServer(
     @volatile private var activeGeneration: Long = 0L
     @volatile private var cachedClassifiedCatalog: ModelCatalog =
       models.configuration.granting.catalog(ChatModel.listModels, models.lists)
-    @volatile private var cachedSkills: List[Skill] = Nil
+    @volatile private var cachedAllSkills: List[Skill] = Nil
     private val stateExecutor: ExecutorService =
       Executors.newSingleThreadExecutor(Threads.daemon("atc-ide-state")(_))
     private val stateEmitPending = AtomicBoolean(false)
@@ -1121,7 +1127,7 @@ private[atc] final class IdeServer(
             requestBlocking("skill_response", Some(activeGeneration))(id => IdeProtocol.skillRequest(id, preview))
               .map(IdeProtocol.parseSkillDecision)
               .getOrElse(Decision.Deny)
-          if decision == Decision.AllowOnce then cachedSkills = loadSkills()
+          if decision == Decision.AllowOnce then refreshSkills()
           decision,
       )
 
@@ -1190,7 +1196,13 @@ private[atc] final class IdeServer(
       override def confirmSkill(preview: SkillWritePreview): Decision = confirmSkillProposal(preview)
 
     private def projectSkillsRoot: Path = Skills.projectRoot(cwd, globalDir)
-    private def loadSkills(): List[Skill] = Skills.load(globalDir, Some(projectSkillsRoot), SlashCommand.reservedNames)
+    private def loadAllSkills(): List[Skill] =
+      Skills.loadAll(globalDir, Some(projectSkillsRoot), SlashCommand.reservedNames)
+    private def loadSkills(): List[Skill] = Skills.active(loadAllSkills())
+    private def refreshSkills(): List[Skill] =
+      val all = loadAllSkills()
+      cachedAllSkills = all
+      all
 
     private val gitIgnore: GitIgnore = if config.respectGitignore then GitIgnore(cwd, policy) else GitIgnore.Disabled
 
@@ -1272,7 +1284,7 @@ private[atc] final class IdeServer(
           case NonFatal(_) => stateEmitPending.set(false)
 
     def start(): Unit =
-      cachedSkills = loadSkills()
+      refreshSkills()
       agentUi.onToolCompleted = () => scheduleStateEmit()
       agentUi.onConfirmMoreToolCalls = (used, budget) =>
         popupBlock:
@@ -1356,9 +1368,11 @@ private[atc] final class IdeServer(
                   revokeGrant(kind, target, access, index, all)
                 case Action.KillProcess(target) => killProcess(target)
                 case Action.StopMonitor(target) => stopMonitor(target)
+                case Action.ToggleSkill(name, source, enabled) => toggleSkillInSession(name, source, enabled)
+                case Action.DeleteSkill(name, source) => deleteSkillInSession(name, source)
                 case Action.InitProject => initProject()
                 case Action.GetState =>
-                  cachedSkills = loadSkills()
+                  refreshSkills()
                   emitState()
                 case Action.WakeMonitor =>
                   if !closing.get() && hasPendingInput then
@@ -1386,7 +1400,8 @@ private[atc] final class IdeServer(
     // ── state snapshot ──────────────────────────────────────────────
 
     private def buildState(): ujson.Obj =
-      val skills = cachedSkills
+      val allSkills = cachedAllSkills
+      val activeSkills = Skills.active(allSkills)
       val activeModel = agent.model
       val catalog = models.catalog
       val classifiedCat = classifiedCatalog
@@ -1481,8 +1496,8 @@ private[atc] final class IdeServer(
         "settings" -> settingsObj,
         "sandboxConfig" -> sandboxObj,
         "configLayers" -> configLayers,
-        "skills" -> IdeProtocol.skillsJson(skills),
-        "commands" -> IdeProtocol.commandsJson(skills),
+        "skills" -> IdeProtocol.skillsJson(allSkills, cwd),
+        "commands" -> IdeProtocol.commandsJson(activeSkills),
         "conventions" -> ujson.Arr.from(conventions.map(_._1)),
         "cwdReadable" -> cwdReadable,
         "projectConfigExists" -> projectConfigExists,
@@ -1550,7 +1565,7 @@ private[atc] final class IdeServer(
     private def afterTurn(outcome: TurnOutcome): Unit =
       if outcome != TurnOutcome.Finished then monitorsHeld = true
       if outcome == TurnOutcome.Interrupted then discardQueuedSteering()
-      cachedSkills = loadSkills()
+      refreshSkills()
       checkpoint()
       emitState()
 
@@ -1594,7 +1609,8 @@ private[atc] final class IdeServer(
       import SlashCommand as Cmd
       SlashCommand.parse(line) match
         case Left(typed) =>
-          loadSkills().find(_.slashName == typed) match
+          val all = refreshSkills()
+          Skills.active(all).find(_.slashName == typed) match
             case Some(skill) =>
               val parts = line.trim.split("\\s+", 2)
               val arg = if parts.length > 1 then parts(1).trim else ""
@@ -1602,7 +1618,11 @@ private[atc] final class IdeServer(
               monitorsHeld = false
               afterTurn(runTurn(skill.expand(arg), "skill", generation, displayInput = Some(line.trim)))
             case None =>
-              emit(IdeProtocol.error(s"unknown command $typed (try /help)"))
+              all.find(s => s.slashName == typed && !s.enabled) match
+                case Some(disabled) =>
+                  emit(IdeProtocol.error(s"Skill ${disabled.slashName} is disabled. Run /skills to enable it."))
+                case None =>
+                  emit(IdeProtocol.error(s"unknown command $typed (try /help)"))
           true
         case Right((Cmd.Quit, _)) => false
         case Right((cmd, arg)) =>
@@ -1631,6 +1651,7 @@ private[atc] final class IdeServer(
               case Cmd.Mode => switchMode(arg)
               case Cmd.Perms => runPermsCommand(arg)
               case Cmd.Config => runConfigCommand(arg)
+              case Cmd.Skills => runSkillsCommand(arg, generation)
               case Cmd.Interface =>
                 val ref =
                   if arg.isEmpty then ApiReference.full(policy.mode)
@@ -1736,7 +1757,7 @@ private[atc] final class IdeServer(
       val next = models.catalog
       val granted = models.configuration.granting.catalog(ChatModel.listModels, models.lists)
       cachedClassifiedCatalog = granted
-      cachedSkills = loadSkills()
+      refreshSkills()
       def moved(m: ChatModel, catalog: ModelCatalog): ChatModel =
         Try(catalog.find(m.ref)).toOption match
           case Some(spec) =>
@@ -2068,7 +2089,7 @@ private[atc] final class IdeServer(
       if startOver() then
         try Files.deleteIfExists(autoSaveFile)
         catch case NonFatal(e) => Debug.trace(e)
-        cachedSkills = loadSkills()
+        refreshSkills()
         emit(IdeProtocol.sessionCleared())
         emit(IdeProtocol.success("new session: conversation, task notes and session grants cleared"))
         emitState()
@@ -2174,7 +2195,7 @@ private[atc] final class IdeServer(
         else
           val saved = SessionStore.read(target)
           if startOver() then
-            cachedSkills = loadSkills()
+            refreshSkills()
             host.restoreTaskState(saved.task, saved.todos)
             agent.restore(saved)
             emit(IdeProtocol.historyRestored(saved))
@@ -2206,6 +2227,91 @@ private[atc] final class IdeServer(
           revokeGrant(None, None, None, number.toIntOption, all = false)
         case _ =>
           emit(IdeProtocol.error("Usage: /perms [revoke <number|all>]"))
+
+    private def runSkillsCommand(arg: String, generation: Long): Unit =
+      val all = refreshSkills()
+      SlashCommand.words(arg) match
+        case Nil =>
+          emitState()
+          emit(IdeProtocol.openPanel("skills"))
+        case sub :: Nil if sub.equalsIgnoreCase("list") =>
+          emit(IdeProtocol.outputBlock("Skills", SkillCommands.formatList(all, cwd)))
+        case sub :: Nil
+            if sub.equalsIgnoreCase("enable") || sub.equalsIgnoreCase("disable") || sub.equalsIgnoreCase("delete") =>
+          emitState()
+          emit(IdeProtocol.openPanel("skills"))
+        case sub :: target :: Nil if sub.equalsIgnoreCase("enable") =>
+          SkillManager.resolveTarget(all, target) match
+            case Left(err) => emit(IdeProtocol.error(err))
+            case Right(skill) => setSkillEnabled(skill, enabled = true)
+        case sub :: target :: Nil if sub.equalsIgnoreCase("disable") =>
+          SkillManager.resolveTarget(all, target) match
+            case Left(err) => emit(IdeProtocol.error(err))
+            case Right(skill) => setSkillEnabled(skill, enabled = false)
+        case sub :: target :: Nil if sub.equalsIgnoreCase("delete") =>
+          SkillManager.resolveTarget(all, target) match
+            case Left(err) => emit(IdeProtocol.error(err))
+            case Right(skill) =>
+              val loc = Skills.displayLocation(skill, cwd)
+              val question = s"Delete ${skill.source.label} skill '/${skill.name}' ($loc)?"
+              if confirmInIde(question, "Delete", generation) then deleteSkill(skill)
+              else emit(IdeProtocol.info("Cancelled."))
+        case _ =>
+          emit(IdeProtocol.error("Usage: /skills [list | enable <name> | disable <name> | delete <name>]"))
+
+    private def confirmInIde(question: String, confirmLabel: String, generation: Long): Boolean =
+      popupBlock:
+        requestBlocking("ask_response", Some(generation))(id =>
+          IdeProtocol.askRequest(id, question, List(confirmLabel, "Cancel"), multiple = false)
+        )
+          .flatMap(_.value.get("answer").flatMap(_.strOpt))
+          .exists(_.trim.equalsIgnoreCase(confirmLabel))
+
+    private def toggleSkillInSession(name: String, rawSource: String, enabled: Boolean): Unit =
+      val all = refreshSkills()
+      SkillManager.parseSource(rawSource) match
+        case None => emit(IdeProtocol.error(s"Unknown skill scope '$rawSource'."))
+        case Some(source) =>
+          SkillManager.findExact(all, name, source) match
+            case None => emit(IdeProtocol.error(s"Skill '/$name' (${source.label}) was not found."))
+            case Some(skill) => setSkillEnabled(skill, enabled)
+
+    private def deleteSkillInSession(name: String, rawSource: String): Unit =
+      val all = refreshSkills()
+      SkillManager.parseSource(rawSource) match
+        case None => emit(IdeProtocol.error(s"Unknown skill scope '$rawSource'."))
+        case Some(source) =>
+          SkillManager.findExact(all, name, source) match
+            case None => emit(IdeProtocol.error(s"Skill '/$name' (${source.label}) was not found."))
+            case Some(skill) => deleteSkill(skill)
+
+    private def setSkillEnabled(skill: Skill, enabled: Boolean): Unit =
+      if skill.enabled == enabled then
+        val stateWord = if enabled then "enabled" else "disabled"
+        emit(IdeProtocol.info(s"Skill /${skill.name} (${skill.source.label}) is already $stateWord."))
+        emitState()
+      else
+        try
+          SkillManager.setEnabled(skill, enabled, globalDir, Some(projectSkillsRoot))
+          refreshSkills()
+          val verb = if enabled then "Enabled" else "Disabled"
+          emit(IdeProtocol.success(s"$verb ${skill.source.label} skill /${skill.name}."))
+          emitState()
+        catch
+          case NonFatal(e) =>
+            emit(IdeProtocol.error(s"Could not update skill /${skill.name}: ${Debug.message(e)}"))
+            Debug.trace(e)
+
+    private def deleteSkill(skill: Skill): Unit =
+      try
+        val removed = SkillManager.delete(skill, globalDir, Some(projectSkillsRoot), cwd)
+        refreshSkills()
+        emit(IdeProtocol.success(s"Deleted ${skill.source.label} skill /${skill.name} ($removed)."))
+        emitState()
+      catch
+        case NonFatal(e) =>
+          emit(IdeProtocol.error(s"Could not delete skill /${skill.name}: ${Debug.message(e)}"))
+          Debug.trace(e)
 
     def revokeGrant(
       kind: Option[String],

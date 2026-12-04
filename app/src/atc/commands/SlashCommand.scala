@@ -18,6 +18,8 @@ enum SlashCommand(val usage: String, val help: String, val aliases: String*):
   case Perms
       extends SlashCommand("/perms [revoke [number|all]]", "show permissions or revoke session grants", "/permissions")
   case Config extends SlashCommand("/config [show|setting value]", "change a setting, or show the configuration")
+  case Skills
+      extends SlashCommand("/skills [list|enable|disable|delete <name>]", "list, enable, disable, or delete skills")
   case Interface extends SlashCommand("/interface [name]", "show the sandbox API reference", "/api")
   case Run extends SlashCommand("/run [code]", "run Scala; omit code for multiline input", "/scala")
   case New extends SlashCommand("/new", "clear conversation, task state, REPL and session grants")
@@ -41,7 +43,8 @@ enum SlashCommand(val usage: String, val help: String, val aliases: String*):
   val helpUsage: String = if aliases.isEmpty then usage else s"$usage (${aliases.mkString(", ")})"
   /** Group under which `/help` displays this command. */
   def section: SlashCommand.Section = this match
-    case Model | ClassifiedModel | Models | Providers | Effort | Config | Title => SlashCommand.Section.ModelsConfig
+    case Model | ClassifiedModel | Models | Providers | Effort | Config | Skills | Title =>
+      SlashCommand.Section.ModelsConfig
     case New | Reset | Compact | Save | Resume | Task | Cost | Quit => SlashCommand.Section.SessionContext
     case Mode | Perms | Interface => SlashCommand.Section.SandboxPerms
     case Run | Output | Todos | Ps | Kill | Monitors | Help => SlashCommand.Section.ToolsBackground

@@ -25,12 +25,15 @@ final case class Skill(
   source: Skill.Source,
   disableModelInvocation: Boolean = false,
   dir: Option[Path] = None,
+  enabled: Boolean = true,
+  file: Option[Path] = None,
+  entryPath: Option[Path] = None,
 ):
   /** Slash spelling, e.g. `/review`. */
   val slashName: String = s"/$name"
 
   /** Whether the agent may see this skill in its catalog and load it via `readSkill`. */
-  def modelInvocable: Boolean = !disableModelInvocation
+  def modelInvocable: Boolean = enabled && !disableModelInvocation
 
   /** Usage line shown in `/help` and `/` completion. */
   val usage: String = if template.contains(Skill.ArgsPlaceholder) then s"/$name [args]" else s"/$name"
@@ -76,6 +79,9 @@ object Skill:
   val ArgsPlaceholder = "$ARGUMENTS"
   enum Source:
     case Global, Project
+    def label: String = this match
+      case Global => "user"
+      case Project => "project"
 
 object Skills:
   private[skills] val SkillFileName = "SKILL.md"
@@ -99,27 +105,65 @@ object Skills:
   private[skills] final case class Frontmatter(
     description: Option[String],
     disableModelInvocation: Boolean,
+    enabled: Boolean = true,
   )
 
-  /** Discover skills from `globalDir/skills` and (optionally) `projectRoot/.atc/skills`.
-    * Supports both `<name>/SKILL.md` directories and flat `<name>.md` files (within a layer,
-    * `<name>/SKILL.md` takes precedence over `<name>.md`). Names in `reservedNames` (e.g.
-    * built-in slash commands and aliases, with or without leading `/`) can never be shadowed,
-    * and global user skills always take precedence over project skills. */
+  /** Discover active (enabled) skills from `globalDir/skills` and (optionally)
+    * `projectRoot/.atc/skills`. Supports both `<name>/SKILL.md` directories and flat `<name>.md`
+    * files (within a layer, `<name>/SKILL.md` takes precedence over `<name>.md`). Names in
+    * `reservedNames` (e.g. built-in slash commands and aliases, with or without leading `/`) can
+    * never be shadowed, and enabled global user skills take precedence over project skills. */
   def load(
     globalDir: Path,
     projectRoot: Option[Path],
     reservedNames: Set[String] = Set.empty,
   ): List[Skill] =
+    active(loadAll(globalDir, projectRoot, reservedNames))
+
+  /** Discover all skills (enabled and disabled, across both user and project layers), keeping
+    * same-named user and project skills distinct so `/skills` can manage each independently. */
+  def loadAll(
+    globalDir: Path,
+    projectRoot: Option[Path],
+    reservedNames: Set[String] = Set.empty,
+  ): List[Skill] =
     val reserved = reservedNames.map(n => n.trim.toLowerCase(Locale.ROOT).stripPrefix("/"))
-    val byName = mutable.LinkedHashMap[String, Skill]()
     val globalSkillsDir = globalDir.resolve("skills").nn
-    scan(globalSkillsDir, Skill.Source.Global, reserved, byName)
+    val globalMap = mutable.LinkedHashMap[String, Skill]()
+    scan(globalSkillsDir, Skill.Source.Global, reserved, globalMap)
+    val projectMap = mutable.LinkedHashMap[String, Skill]()
     projectRoot.foreach: root =>
       val projectSkillsDir = root.resolve(".atc").nn.resolve("skills").nn
       if !Config.samePath(projectSkillsDir, globalSkillsDir) then
-        scan(projectSkillsDir, Skill.Source.Project, reserved, byName)
+        scan(projectSkillsDir, Skill.Source.Project, reserved, projectMap)
+    (globalMap.values.toList ++ projectMap.values.toList)
+      .sortBy(s => (s.name, if s.source == Skill.Source.Global then 0 else 1))
+
+  /** Active (enabled) skills after applying global-over-project precedence. */
+  def active(all: List[Skill]): List[Skill] =
+    val byName = mutable.LinkedHashMap[String, Skill]()
+    all.filter(s => s.enabled && s.source == Skill.Source.Global).foreach(s => byName.update(s.name, s))
+    all.filter(s => s.enabled && s.source == Skill.Source.Project).foreach: s =>
+      if !byName.contains(s.name) then byName.update(s.name, s)
     byName.values.toList.sortBy(_.name)
+
+  /** True when `skill` is a project skill hidden by an enabled global skill of the same name. */
+  def isShadowed(skill: Skill, all: List[Skill]): Boolean =
+    skill.source == Skill.Source.Project &&
+      all.exists(other => other.name == skill.name && other.source == Skill.Source.Global && other.enabled)
+
+  /** Human-readable path for `skill`, preferring relative paths inside `cwd`. */
+  def displayLocation(skill: Skill, cwd: Path): String =
+    skill.file.orElse(skill.entryPath) match
+      case None =>
+        val root = if skill.source == Skill.Source.Project then ".atc/skills" else "~/.atc/skills"
+        if skill.dir.isDefined then s"$root/${skill.name}/$SkillFileName" else s"$root/${skill.name}.md"
+      case Some(path) =>
+        val abs = path.toAbsolutePath.nn.normalize.nn
+        val absCwd = cwd.toAbsolutePath.nn.normalize.nn
+        if skill.source == Skill.Source.Project && abs.startsWith(absCwd) then
+          PlatformPath.portable(absCwd.relativize(abs).nn)
+        else PlatformPath.display(abs)
 
   private def scan(
     dir: Path,
@@ -144,7 +188,7 @@ object Skills:
               val canonicalSkillDir = PlatformPath.canonical(skillDir)
               val dirAllowed = source == Skill.Source.Global || PlatformPath.within(canonicalSkillDir, canonicalDir)
               if dirAllowed && OwnerOnlyFiles.foreignOwner(canonicalSkillDir).isEmpty then
-                readSkill(skillFile, canonicalDir, name, source, Some(canonicalSkillDir))
+                readSkill(skillFile, canonicalDir, name, source, Some(canonicalSkillDir), skillDir)
                   .foreach(skill => target.update(name, skill))
         files.foreach: file =>
           if target.size < MaxSkills then
@@ -152,7 +196,7 @@ object Skills:
             if fileName.toLowerCase(Locale.ROOT).endsWith(".md") then
               val stem = fileName.dropRight(3).toLowerCase(Locale.ROOT)
               if acceptName(stem, reserved, target) then
-                readSkill(file, canonicalDir, stem, source, None).foreach(skill => target.update(stem, skill))
+                readSkill(file, canonicalDir, stem, source, None, file).foreach(skill => target.update(stem, skill))
       catch case NonFatal(e) => Debug.trace(e)
 
   private def acceptName(name: String, reserved: Set[String], target: mutable.LinkedHashMap[String, Skill]): Boolean =
@@ -164,6 +208,7 @@ object Skills:
     name: String,
     source: Skill.Source,
     skillDir: Option[Path],
+    entryPath: Path,
   ): Option[Skill] =
     try
       val canonical = PlatformPath.canonical(file)
@@ -182,7 +227,19 @@ object Skills:
           if template.isEmpty then None
           else
             val description = front.description.getOrElse(fallbackDescription(template))
-            Some(Skill(name, description, template, source, front.disableModelInvocation, skillDir))
+            Some(
+              Skill(
+                name = name,
+                description = description,
+                template = template,
+                source = source,
+                disableModelInvocation = front.disableModelInvocation,
+                dir = skillDir,
+                enabled = front.enabled,
+                file = Some(file),
+                entryPath = Some(entryPath),
+              )
+            )
     catch
       case NonFatal(e) =>
         Debug.trace(e)
@@ -310,7 +367,8 @@ object Skills:
       )
     TextFiles.stripBom(String(bytes, UTF_8))
 
-  /** Parse optional `--- ... ---` frontmatter for `description:` and `disable-model-invocation:`. */
+  /** Parse optional `--- ... ---` frontmatter for `description:`, `disable-model-invocation:`,
+    * and `enabled:` / `disabled:`. */
   private[skills] def parseFrontmatter(text: String): (Frontmatter, String) =
     val lines = TextFiles.splitLines(text).lines
     if lines.headOption.exists(_.trim == "---") then
@@ -326,9 +384,12 @@ object Skills:
         val description = field("description").map(cleanDescription).filter(_.nonEmpty)
         val disableModel =
           field("disable-model-invocation", "disablemodelinvocation").exists(_.equalsIgnoreCase("true"))
-        (Frontmatter(description, disableModel), body)
-      else (Frontmatter(None, false), text)
-    else (Frontmatter(None, false), text)
+        val enabled =
+          !field("enabled").exists(_.equalsIgnoreCase("false")) &&
+            !field("disabled").exists(_.equalsIgnoreCase("true"))
+        (Frontmatter(description, disableModel, enabled), body)
+      else (Frontmatter(None, false, enabled = true), text)
+    else (Frontmatter(None, false, enabled = true), text)
 
   private def fallbackDescription(body: String): String =
     val lines = body.linesIterator.map(_.trim).filter(_.nonEmpty).toList
@@ -366,6 +427,6 @@ object Skills:
   private def cleanDescription(value: String): String =
     truncateDescription(value.replaceAll("\\s+", " ").trim, MaxDescriptionChars)
 
-  private[skills] def truncateDescription(oneLine: String, maxChars: Int): String =
+  private[atc] def truncateDescription(oneLine: String, maxChars: Int): String =
     if oneLine.length <= maxChars then oneLine
     else TextFiles.takeChars(oneLine, maxChars - 1).trim + "…"
