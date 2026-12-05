@@ -1241,11 +1241,60 @@ html[lang="zh-CN"] .hero-title {
   margin-bottom: 22px;
 }
 
+.stage-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-bottom: 5px;
+}
+
 .stage-title {
   margin: 0 0 4px;
   font-size: 1.32rem;
   font-weight: 700;
   letter-spacing: -0.015em;
+}
+
+.stage-title-row .stage-title {
+  margin: 0;
+}
+
+.stage-marketplace-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--petrol-accent);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.stage-marketplace-link .btn-icon {
+  flex-shrink: 0;
+}
+
+.stage-marketplace-link .btn-ext {
+  opacity: 0.7;
+  flex-shrink: 0;
+  transition: transform 140ms ease, opacity 140ms ease;
+}
+
+.stage-marketplace-link:hover {
+  background: var(--petrol-tint);
+  border-color: var(--petrol-accent);
+  color: var(--text);
+}
+
+.stage-marketplace-link:hover .btn-ext {
+  opacity: 1;
+  transform: translate(1.5px, -1.5px);
 }
 
 .stage-subtitle {
@@ -2307,6 +2356,19 @@ html[lang="zh-CN"] .hero-title {
 
 .install-note p code {
   background: var(--term-inline-code-bg);
+  color: var(--term-fg);
+}
+
+.install-note a {
+  color: var(--term-cyan);
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-decoration-thickness: 1px;
+  transition: color 120ms ease;
+}
+
+.install-note a:hover {
   color: var(--term-fg);
 }
 

@@ -72,6 +72,8 @@
           <div class="lang-menu" id="lang-menu" role="group" aria-label="Select language" data-i18n-aria="a11y.selectLang" hidden>
             <button type="button" class="lang-option is-active" aria-current="true" data-lang="en"><span>English</span><span class="lang-code">EN</span></button>
             <button type="button" class="lang-option" aria-current="false" data-lang="fr"><span>Français</span><span class="lang-code">FR</span></button>
+            <button type="button" class="lang-option" aria-current="false" data-lang="de"><span>Deutsch</span><span class="lang-code">DE</span></button>
+            <button type="button" class="lang-option" aria-current="false" data-lang="pl"><span>Polski</span><span class="lang-code">PL</span></button>
             <button type="button" class="lang-option" aria-current="false" data-lang="zh"><span>简体中文</span><span class="lang-code">中文</span></button>
             <button type="button" class="lang-option" aria-current="false" data-lang="jp"><span>日本語</span><span class="lang-code">日本語</span></button>
           </div>
@@ -629,7 +631,18 @@ Note that `rs$line$3` is a capability because it contains a field user: atc.lib.
         <div class="showcase-stage">
           <div class="stage-bar">
             <div>
-              <h3 class="stage-title" data-i18n="vscode.title">VS Code Extension</h3>
+              <div class="stage-title-row">
+                <h3 class="stage-title" data-i18n="vscode.title">VS Code Extension</h3>
+                <a class="stage-marketplace-link" href="https://marketplace.visualstudio.com/items?itemName=noti0na1.atc-vscode" target="_blank" rel="noopener noreferrer" aria-label="View ATC on Visual Studio Marketplace (opens in a new tab)" data-i18n-aria="a11y.vscodeMarketplace">
+                  <svg class="btn-icon" viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M7.5 6L3.5 10l4 4M12.5 6l4 4-4 4"/>
+                  </svg>
+                  <span data-i18n="vscode.marketplace">VS Code Marketplace</span>
+                  <svg class="btn-ext" viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M5 11L11 5M6.5 5H11v4.5"/>
+                  </svg>
+                </a>
+              </div>
               <p class="stage-subtitle" data-i18n="vscode.subtitle">Persistent <code>atc --ide</code> JSONL integration with inline diffs, approval cards, and schema-validated configuration.</p>
             </div>
             <span class="stage-hint">
@@ -1048,7 +1061,7 @@ Note that `rs$line$3` is a capability because it contains a field user: atc.lib.
                   <svg class="install-tab-icon" viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M7.5 6L3.5 10l4 4M12.5 6l4 4-4 4"/>
                   </svg>
-                  <span data-i18n="start.tabVscode">VS Code (.vsix)</span>
+                  <span data-i18n="start.tabVscode">VS Code</span>
                 </button>
               </div>
 
@@ -1092,11 +1105,11 @@ Note that `rs$line$3` is a capability because it contains a field user: atc.lib.
 
             <div class="install-panel" id="install-panel-vscode" role="tabpanel" aria-labelledby="tab-install-vscode" data-install-panel="vscode" hidden>
               <div class="install-code-wrap" lang="en">
-<pre class="install-pre install-pre-sh"><code id="code-vscode"><span class="cmd-line"><span class="cmd-bin">code</span> <span class="cmd-flag">--install-extension</span> atc-vscode-&lt;version&gt;.vsix</span></code></pre>
+<pre class="install-pre install-pre-sh"><code id="code-vscode"><span class="cmd-line"><span class="cmd-bin">code</span> <span class="cmd-flag">--install-extension</span> noti0na1.atc-vscode</span></code></pre>
               </div>
               <div class="install-note">
                 <span class="install-note-marker" aria-hidden="true">→</span>
-                <p data-i18n="start.noteVscode">Requires JDK 17+ and ATC installed first. Download the <code>.vsix</code> from GitHub Releases, install it, and press <code>Cmd+Alt+A</code> / <code>Ctrl+Alt+A</code>.</p>
+                <p data-i18n="start.noteVscode">Requires JDK 17+ and ATC installed first. Install from the <a href="https://marketplace.visualstudio.com/items?itemName=noti0na1.atc-vscode" target="_blank" rel="noopener noreferrer">VS Code Marketplace</a> (or download the <code>.vsix</code> from <a href="https://github.com/lampepfl/atc/releases" target="_blank" rel="noopener noreferrer">GitHub Releases</a>), then press <code>Cmd+Alt+A</code> / <code>Ctrl+Alt+A</code>.</p>
               </div>
             </div>
           </div>
@@ -1166,7 +1179,7 @@ Note that `rs$line$3` is a capability because it contains a field user: atc.lib.
           <li><a href="https://dl.acm.org/doi/10.1145/3786335.3813127" target="_blank" rel="noopener noreferrer" data-i18n="footer.paper">Paper (ACM CAIS ’26)</a></li>
           <li><a href="https://github.com/lampepfl/atc/releases" target="_blank" rel="noopener noreferrer" data-i18n="footer.releases">Releases &amp; VSIX</a></li>
           <li><a href="https://github.com/lampepfl/atc#security-model" target="_blank" rel="noopener noreferrer" data-i18n="footer.security">Security Model</a></li>
-          <li><a href="https://github.com/lampepfl/atc/tree/main/vscode" target="_blank" rel="noopener noreferrer" data-i18n="footer.vscode">VS Code Extension</a></li>
+          <li><a href="https://marketplace.visualstudio.com/items?itemName=noti0na1.atc-vscode" target="_blank" rel="noopener noreferrer" data-i18n="footer.vscode">VS Code Marketplace</a></li>
         </ul>
       </div>
 
