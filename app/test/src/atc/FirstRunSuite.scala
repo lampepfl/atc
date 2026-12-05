@@ -196,6 +196,35 @@ class FirstRunSuite extends munit.FunSuite:
     assertEquals(all.providers.keySet, presets.map(_.name).toSet)
     assertEquals(Config.writeGlobalConfig(path, presets), None, "an existing config is left alone")
 
+  test("the Z.ai preset is an Anthropic-compatible endpoint whose key and url reach the listing request"):
+    val path = TestEnv.tempDir("atc-first").resolve("config.json").nn
+    Config.writeGlobalConfig(path, List(preset("zai")))
+    val written = upickle.default.read[Config](Files.readString(path).nn).providers("zai")
+    assertEquals(written.api, Some("anthropic"))
+    assertEquals(written.url, Some("https://api.z.ai/api/anthropic"))
+    assertEquals(written.key, Some("${ZAI_API_KEY}"))
+    assertEquals(written.models, Map.empty[String, ModelConfig])
+    assertEquals(preset("zai").keyUrl, Some("https://z.ai/manage-apikey/apikey-list"))
+    // Bound in a keys file, which wins over a ZAI_API_KEY the environment may have.
+    val keys = KeyBindings(List(Path.of("keys.properties") -> Map("ZAI_API_KEY" -> "good")))
+    val seen = mutable.ListBuffer[ModelSpec]()
+    val ui = Script(Some("Z.ai (GLM Coding Plan)"), Some("glm-5.4"))
+    val outcome = FirstRun.run(
+      ui,
+      presets,
+      keys,
+      spec => { seen += spec; List(spec.copy(alias = "glm-5.4", modelId = "glm-5.4")) },
+      noSignIn
+    )
+    ui.done()
+    assertEquals(
+      seen.map(s => (s.api, s.baseUrl, s.apiKey)).toList,
+      List(("anthropic", Some("https://api.z.ai/api/anthropic"), Some("good")))
+    )
+    outcome match
+      case Outcome.Ready(provider, _, _, _, model) => assertEquals((provider.name, model.ref), ("zai", "zai/glm-5.4"))
+      case other => fail(s"unexpected $other")
+
   test("a preset's headers reach the written config and the listing request"):
     val path = TestEnv.tempDir("atc-first").resolve("config.json").nn
     Config.writeGlobalConfig(path, List(preset("opencode-go")))

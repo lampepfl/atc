@@ -140,7 +140,9 @@ a model. Keys are saved in `~/.atc/keys.properties` with owner-only permissions 
 and Linux (and inside your user profile on Windows). With a ChatGPT plan, you can sign in
 through the browser instead of providing a key; with a Claude plan, ATC can use your
 signed-in [Claude Code](https://claude.com/claude-code) CLI; and with an Antigravity plan,
-ATC can use your signed-in [Antigravity](https://antigravity.google) CLI (`agy`). Any
+ATC can use your signed-in [Antigravity](https://antigravity.google) CLI (`agy`). A
+[Z.ai](https://z.ai) GLM Coding Plan works with its API key through Z.ai's
+Anthropic-compatible endpoint. Any
 other OpenAI-compatible or Anthropic-compatible endpoint (such as a local Ollama server)
 can be configured by its base URL. To configure providers manually instead, choose
 *Configure providers myself*; ATC writes `~/.atc/config.json` and exits. On Windows,

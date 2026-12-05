@@ -340,6 +340,24 @@ class ProviderRequestSuite extends munit.FunSuite:
       assertEquals(models.map(_.settings.thinking), List(None, Some(false), None))
       assertEquals(ChatModel.create(models.head).efforts, List("low", "medium", "high"))
 
+  test("Z.ai's model list, without capabilities and with camelCase paging, is read in one request"):
+    // As https://api.z.ai/api/anthropic/v1/models answered (trimmed to three models).
+    val list =
+      """{"data":[
+        {"created_at":"2025-07-28T00:00:00Z","display_name":"GLM-4.5-Air","id":"glm-4.5-air","type":"model"},
+        {"created_at":"2026-08-14T00:00:00Z","display_name":"GLM-5.3-Flash","id":"glm-5.3-flash","type":"model"},
+        {"created_at":"2026-11-23T12:00:00Z","display_name":"GLM-5.4","id":"glm-5.4","type":"model"}],
+        "firstId":"glm-4.5-air","hasMore":false,"lastId":"glm-5.4"}"""
+    withServer(_ => (200, "application/json", list)): (url, requests) =>
+      val models = ChatModel.listModels(endpoint("anthropic", url))
+      assertEquals(requests().map(r => s"${r.method} ${r.path}"), List("GET /v1/models"))
+      assertEquals(requests().head.headers.get("authorization"), Some("Bearer test"))
+      assertEquals(models.map(_.modelId), List("glm-4.5-air", "glm-5.3-flash", "glm-5.4"))
+      assertEquals(models.map(_.displayName), List(Some("GLM-4.5-Air"), Some("GLM-5.3-Flash"), Some("GLM-5.4")))
+      assertEquals(models.map(_.settings.contextWindow), List(None, None, None))
+      assertEquals(models.map(_.settings.efforts), List(None, None, None))
+      assertEquals(models.map(_.settings.thinking), List(None, None, None))
+
   test("an Anthropic provider at a custom url without a key never gets the environment's key"):
     // The SDK's environment lookup reads this property before `ANTHROPIC_API_KEY`.
     val previous = System.getProperty("anthropic.apiKey")

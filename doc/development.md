@@ -974,6 +974,14 @@ conversation (renewed by `/new`) for gateways that route by session, such as Ope
 (`"x-opencode-session": "${ATC_SESSION}"`). Requests identify ATC as `atc/<version>` unless
 `headers` sets `User-Agent`.
 
+The `zai` preset is Z.ai's GLM Coding Plan through its Anthropic-compatible endpoint
+(`api` `anthropic`, `url` `https://api.z.ai/api/anthropic`, key `${ZAI_API_KEY}`); the
+Anthropic adapter needs nothing of its own for it. Its model list has display names but
+no input limits or capabilities, so a listed GLM model has no `contextWindow` (set one to
+have the conversation trimmed and compacted) and takes adaptive thinking. GLM ignores
+`thinking: {"type": "disabled"}` and `output_config.effort`: calls that ask for no
+thinking, such as next-request prediction, still think, and `/effort` changes nothing.
+
 `reasoningStyle` describes a Chat Completions provider (`api: openai`) that asks for
 reasoning and returns it in its own way. `request` is a JSON object merged into the body of a
 call that reasons, in place of `reasoning_effort`; a string `{effort}` in it becomes the
