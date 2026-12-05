@@ -182,12 +182,16 @@ final case class Configuration(
   def hiddenEnvironmentVariables: Set[String] = keyVariables ++ keys.names ++ KeyBindings.KnownSecretVariables
 
   /** Every configured model, resolved, with its provider's key. */
-  def catalog: ModelCatalog = ModelCatalog.from(settings, keys)
+  def catalog: ModelCatalog = ModelCatalog.from(settings, keys, presets = presets)
 
   /** As [[catalog]], with the providers that configure no models listed by `discover`
     * and their lists kept in `store` between sessions. */
   def catalog(discover: ModelSpec => List[ModelSpec], store: ModelListStore): ModelCatalog =
-    ModelCatalog.from(settings, keys, Some(discover), Some(store))
+    ModelCatalog.from(settings, keys, Some(discover), Some(store), presets)
+
+  /** The preset model catalog: the one shipped with the release, with the
+    * user's own `~/.atc/models.json` layered over it. */
+  private def presets: ModelPresets = ModelPresets.load(Config.globalDir)
 
   /** Configured child-process environment override pre-approvals from every active layer. */
   def environmentRules: List[atc.perms.EnvironmentRule] = layers.flatMap: layer =>
