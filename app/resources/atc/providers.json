@@ -18,6 +18,8 @@
   { "name": "antigravity", "label": "Gemini (through your Antigravity CLI)", "api": "antigravity" },
   { "name": "deepseek", "label": "DeepSeek", "api": "openai-responses", "url": "https://api.deepseek.com",
     "key": "${DEEPSEEK_API_KEY}", "keyUrl": "https://platform.deepseek.com/api_keys" },
+  { "name": "zai", "label": "Z.ai (GLM Coding Plan)", "api": "anthropic", "url": "https://api.z.ai/api/anthropic",
+    "key": "${ZAI_API_KEY}", "keyUrl": "https://z.ai/manage-apikey/apikey-list" },
   { "name": "openrouter", "label": "OpenRouter", "api": "openai", "url": "https://openrouter.ai/api/v1",
     "key": "${OPENROUTER_API_KEY}", "keyUrl": "https://openrouter.ai/keys" },
   { "name": "opencode-go", "label": "OpenCode Go", "api": "openai", "url": "https://opencode.ai/zen/go/v1",
