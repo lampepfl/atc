@@ -977,10 +977,19 @@ conversation (renewed by `/new`) for gateways that route by session, such as Ope
 The `zai` preset is Z.ai's GLM Coding Plan through its Anthropic-compatible endpoint
 (`api` `anthropic`, `url` `https://api.z.ai/api/anthropic`, key `${ZAI_API_KEY}`); the
 Anthropic adapter needs nothing of its own for it. Its model list has display names but
-no input limits or capabilities, so a listed GLM model has no `contextWindow` (set one to
-have the conversation trimmed and compacted) and takes adaptive thinking. GLM ignores
-`thinking: {"type": "disabled"}` and `output_config.effort`: calls that ask for no
-thinking, such as next-request prediction, still think, and `/effort` changes nothing.
+no input limits or capabilities, so nothing a listed GLM model needs comes from the
+provider: the [preset model catalog](#the-preset-model-catalog) supplies its window and
+its effort levels instead.
+
+Z.ai does honor `output_config.effort`, translating it to GLM's own `reasoning_effort`,
+but it validates nothing: an effort GLM does not take is accepted and silently treated as
+the default rather than refused. GLM-5.4, GLM-5.3 and GLM-5.3-Flash take `low`, `high` and
+`max` only, so the five levels the Anthropic adapter would otherwise offer would leave
+`/effort medium` and `/effort xhigh` looking as though they had worked. The catalog narrows
+the choice to the three that act. GLM-5.4 and GLM-5.3 also cannot stop thinking at all
+(`thinking.type` takes only `enabled`), so the `thinking: {"type": "disabled"}` that calls
+asking for no thinking send — next-request prediction, for one — is accepted and ignored,
+and those calls still think, though less than an unconstrained one.
 
 `reasoningStyle` describes a Chat Completions provider (`api: openai`) that asks for
 reasoning and returns it in its own way. `request` is a JSON object merged into the body of a
@@ -1015,6 +1024,80 @@ skipped. Anthropic's and DeepSeek's lists supply context windows and effort leve
 (DeepSeek's also the default effort), OpenRouter's and vLLM's the context window. A listed
 output limit is not taken, since it would be sent with every request and reserved from the
 window. Without `-m` or `model`, a session starts with the model last chosen with `/model`.
+
+#### The preset model catalog
+
+Some providers report almost nothing about the models they list — Z.ai's list has display
+names and no capabilities at all — which leaves a model with no context window, so nothing
+is compacted or trimmed, and with the full effort ladder of its protocol whether or not it
+takes those levels. `app/resources/atc/models.json` (`ModelPresets`) describes the models
+that need it, and a user's own `~/.atc/models.json` is layered over it.
+
+The shipped catalog is translated from ZCode's own model-config rules: 575 rules, of which
+169 state a context window, an effort ladder or a thinking switch — the rest set only
+`enabled`, map request fields or describe capabilities ATC has no field for — collapsed into
+115 entries covering GLM, GPT, Claude, Grok, Kimi and Moonshot, MiniMax, DeepSeek, Qwen,
+MiMo, Doubao, StepFun, Hunyuan, CodeGeeX and others. Many of those models reach ATC through
+a provider that reports their capabilities, in which case the catalog is never consulted
+for them — it is the gateway, the OpenAI-compatible server and the vendor that reports
+nothing where the entries earn their place.
+
+Every shipped entry names a model and nothing else, so one model has one description
+wherever it is served; `ModelPresetsSuite` holds the catalog to that. ZCode instead states
+some facts per address, because a vendor, OpenRouter and OpenCode Zen serve the same model
+with different limits. Collapsing those needs a policy: a fact ZCode states about the model
+itself wins, and an address or a gateway listing may only fill a field no such rule gives —
+a gateway that lists GLM-5.3 with one effort level is describing its listing, not the model.
+Where only addresses state a field, the value the most of them agree on wins, except for a
+context window, where the smallest wins: overestimating a window makes a request fail at the
+provider, while underestimating it only compacts earlier. A tie on effort levels goes to the
+longer list, since a level the model does not take is ignored while a level the catalog
+hides cannot be asked for at all.
+
+An entry matches models and supplies metadata for them:
+
+```json
+{ "match": { "name": "glm-5\\.4(-[0-9]{6,8})?" },
+  "metadata": { "displayName": "GLM-5.4", "contextWindow": "1m",
+                "efforts": ["low", "high", "max"], "thinking": true } }
+```
+
+`name` is a regular expression matched against the whole model id, ignoring case; an id a
+provider lists under a vendor prefix (OpenRouter's `z-ai/glm-5.4`) is also tried without it,
+so no entry spells the prefix out. `provider` and `api` narrow an entry to one provider of
+the config or one wire protocol, exact names matched ignoring case, both defaulting to all
+of them (`"*"` says so explicitly); protocol names are canonical, so `claude` and
+`anthropic` are one scope. `api` is what an entry setting `thinking` ordinarily wants, since
+that field means a different thing on each protocol. The shipped catalog uses neither scope;
+they are there for a user's own `models.json`, where one provider is often exactly what
+needs correcting.
+
+`metadata` is read as a model's own settings, but only the fields that describe a model
+(`contextWindow`, `displayName`) or constrain what the user may choose (`efforts`,
+`thinking`) are ever applied (`ModelPresets.Settable`). A catalog never sets a choice the
+user owns, such as `reasoning` or `webSearch`, and never `maxTokens`, which would be sent
+with every request and reserved from the window rather than describing the model.
+
+What a provider reports wins over the catalog, and what the user configures wins over both:
+the catalog only fills in what is missing. Within it, every entry that matches a model is
+merged field by field, the more specific winning each field — one entry can give a model's
+effort levels everywhere while another corrects its window on one provider. Specificity is
+computed, never the order entries are written in: a provider scope beats an api scope, which
+beats none, and between two of the same scope the `name` that spells out more of the id
+wins. A user's entry outranks every shipped entry whatever either one's specificity, so an
+unscoped correction still takes effect over a shipped entry written for one provider;
+`"only": true` drops the lower-priority entries that match as well, for when a shipped entry
+has to be replaced rather than refined.
+
+An entry that cannot be used is reported under `--debug` and skipped, never fatal: one whose
+`name` is not a valid regular expression, and one that fills nothing in, which is what a
+misspelled field name amounts to, since the JSON reader ignores members it does not know.
+`ModelPresetsSuite` holds the shipped catalog to both rules.
+
+Presets are applied as a model leaves `ModelCatalog` — by `models`, `knownModels` and
+`find` — and never before a provider's list is stored. `~/.atc/model-lists.json` keeps only
+what the provider itself said, so correcting the catalog takes effect at once instead of
+staying frozen in the list a previous session cached.
 
 **First run.** An interactive start without `~/.atc/config.json` or `-c` runs `FirstRun`:
 the user chooses one of the `atc/providers.json` presets, gives its key unless one is

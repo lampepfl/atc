@@ -20,6 +20,7 @@ import atc.config.{
   ModelCatalog,
   ModelConfig,
   ModelListStore,
+  ModelPresets,
   ModelSpec,
   ObjectText,
   Origin,
@@ -743,7 +744,9 @@ private[atc] final class IdeServer(
               val fetched = ChatModel.listModels(spec)
               if existingOpt.isDefined && allowStoredKeys then lists.foreach(_.save(spec, fetched))
               else if fetched.nonEmpty then probedModels.put(providerName, spec -> fetched)
-              fetched
+              // What the stored list and the probe keep is what the provider itself said; the
+              // preset catalog only describes the choices shown for it.
+              fetched.map(ModelPresets.load(globalDir).apply)
 
           val choices = ProviderEdits.choices(effectiveProvider, listed)
           val usedForProvider = inUseSpecs.filter(_.provider == providerName)

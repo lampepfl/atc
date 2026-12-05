@@ -74,6 +74,12 @@ final class ModelCatalog(
   /** Every configured provider's name, turned off or not: [[find]] reads a reference that
     * starts with one and `/` as naming that provider's model. */
   providerNames: Set[String] = Set.empty,
+  /** Metadata for models whose provider reports none, filled in as a model
+    * leaves this catalog. Presets are applied here, on the way out, and never
+    * before `store` keeps a provider's list: a stored list holds only what the
+    * provider itself said, so a corrected preset takes effect at once instead
+    * of staying frozen in the cache of an earlier session. */
+  presets: ModelPresets = ModelPresets.none,
 ):
   private def lower(s: String) = s.toLowerCase(Locale.ROOT)
 
@@ -137,7 +143,9 @@ final class ModelCatalog(
     available
 
   /** Every model known without waiting: the configured ones, then each provider's newest list. */
-  private def available: List[ModelSpec] = configured ++ discoverable.flatMap(known(_).getOrElse(Nil))
+  private def available: List[ModelSpec] =
+    val all = configured ++ discoverable.flatMap(known(_).getOrElse(Nil))
+    all.map(presets.apply)
 
   /** The shortest name that identifies `m` on its own. */
   def label(m: ModelSpec): String =
@@ -150,7 +158,9 @@ final class ModelCatalog(
     * naming the configured models when it matches none, or both candidates when a name is
     * ambiguous. A reference that starts with a provider's name and `/` names a model of that
     * provider only, never a listed id of another one. */
-  def find(reference: String): ModelSpec =
+  def find(reference: String): ModelSpec = presets(found(reference))
+
+  private def found(reference: String): ModelSpec =
     val trimmed = reference.trim
     val wanted = lower(trimmed)
     if wanted.isEmpty then throw IllegalArgumentException("No model given")
@@ -226,6 +236,7 @@ object ModelCatalog:
     keys: KeyBindings = KeyBindings.empty,
     discover: Option[ModelSpec => List[ModelSpec]] = None,
     store: Option[ModelListStore] = None,
+    presets: ModelPresets = ModelPresets.builtin,
   ): ModelCatalog =
     val defaults = ModelConfig(webSearch = config.webSearch)
     val providers = config.providers.toList.sortBy(_._1).filter(_._2.enabled).map: (name, p) =>
@@ -245,7 +256,14 @@ object ModelCatalog:
           if p.models.isEmpty && !ProviderConfig.canonicalApi(endpoint.api).contains("echo") &&
             (endpoint.apiKey.isDefined || (p.key.isEmpty && p.keyEnv.isEmpty)) => endpoint
     }
-    ModelCatalog(configured, discoverable, discover, store, providerNames = config.providers.keySet)
+    ModelCatalog(
+      configured,
+      discoverable,
+      discover,
+      store,
+      providerNames = config.providers.keySet,
+      presets = presets,
+    )
 
   /** The provider `name` as an endpoint whose models can be listed, whatever models it
     * configures and whether it is on; `None` when its key is not bound. */
