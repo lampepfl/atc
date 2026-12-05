@@ -49,6 +49,22 @@ This installs `atc` to `%USERPROFILE%\.atc\bin` and adds it to your user `Path`.
 | `atc.extraArgs` | `[]` | Extra CLI arguments passed to ATC. |
 | `atc.autoStart` | `true` | Automatically start `atc --ide` when the ATC Chat view is opened. |
 
+## Building, Packaging & Installing
+
+Requires Node.js 22+ (and `./mill dist` at the repository root if running the live integration test).
+
+```bash
+cd vscode
+npm install
+npm run typecheck
+npm run build
+npm test
+npm run package                          # creates atc-vscode-<version>.vsix
+code --install-extension atc-vscode-*.vsix
+```
+
+You can also install a pre-built `.vsix` attached to any [GitHub release](https://github.com/lampepfl/atc/releases) via `code --install-extension atc-vscode-<version>.vsix` or **Extensions: Install from VSIX…** in the Command Palette.
+
 ## Documentation & Source
 
 - Documentation: [lampepfl.github.io/atc](https://lampepfl.github.io/atc/)
