@@ -1033,20 +1033,26 @@ is compacted or trimmed, and with the full effort ladder of its protocol whether
 takes those levels. `app/resources/atc/models.json` (`ModelPresets`) describes the models
 that need it, and a user's own `~/.atc/models.json` is layered over it.
 
-The shipped catalog is translated from ZCode's own model-config rules. Of its 169 entries,
-80 describe a model wherever it is served and 89 describe one behind a single address:
-GLM, GPT, Claude, Grok, Kimi and Moonshot, MiniMax, DeepSeek, Qwen, MiMo, Doubao, StepFun,
-Hunyuan, CodeGeeX and others. Many of those models reach ATC through a provider that
-reports their capabilities, in which case the catalog is never consulted for them — it is
-the gateway, the OpenAI-compatible server and the vendor that reports nothing where the
-entries earn their place.
+The shipped catalog is translated from ZCode's own model-config rules: 575 rules, of which
+169 state a context window, an effort ladder or a thinking switch — the rest set only
+`enabled`, map request fields or describe capabilities ATC has no field for — collapsed into
+115 entries covering GLM, GPT, Claude, Grok, Kimi and Moonshot, MiniMax, DeepSeek, Qwen,
+MiMo, Doubao, StepFun, Hunyuan, CodeGeeX and others. Many of those models reach ATC through
+a provider that reports their capabilities, in which case the catalog is never consulted
+for them — it is the gateway, the OpenAI-compatible server and the vendor that reports
+nothing where the entries earn their place.
 
-A fact stated for one route stays scoped to it. The same model is served with different
-limits by its vendor, by OpenRouter and by OpenCode Zen, and ZCode tells those apart partly
-by the case of the model id, which a case-insensitive pattern cannot; the address draws the
-same distinction without relying on case. So a model known to ATC only through one gateway
-is described only behind that gateway's `baseUrl`, and elsewhere falls back to whatever its
-provider reports.
+Every shipped entry names a model and nothing else, so one model has one description
+wherever it is served; `ModelPresetsSuite` holds the catalog to that. ZCode instead states
+some facts per address, because a vendor, OpenRouter and OpenCode Zen serve the same model
+with different limits. Collapsing those needs a policy: a fact ZCode states about the model
+itself wins, and an address or a gateway listing may only fill a field no such rule gives —
+a gateway that lists GLM-5.3 with one effort level is describing its listing, not the model.
+Where only addresses state a field, the value the most of them agree on wins, except for a
+context window, where the smallest wins: overestimating a window makes a request fail at the
+provider, while underestimating it only compacts earlier. A tie on effort levels goes to the
+longer list, since a level the model does not take is ignored while a level the catalog
+hides cannot be asked for at all.
 
 An entry matches models and supplies metadata for them:
 
@@ -1062,10 +1068,9 @@ so no entry spells the prefix out. `provider` and `api` narrow an entry to one p
 the config or one wire protocol, exact names matched ignoring case, both defaulting to all
 of them (`"*"` says so explicitly); protocol names are canonical, so `claude` and
 `anthropic` are one scope. `api` is what an entry setting `thinking` ordinarily wants, since
-that field means a different thing on each protocol. `baseUrl` is a regular expression
-matched against the whole of a provider's `url`, which is how a gateway is named whatever
-the user called their provider; a provider that configures no `url` is matched by no
-`baseUrl` scope.
+that field means a different thing on each protocol. The shipped catalog uses neither scope;
+they are there for a user's own `models.json`, where one provider is often exactly what
+needs correcting.
 
 `metadata` is read as a model's own settings, but only the fields that describe a model
 (`contextWindow`, `displayName`) or constrain what the user may choose (`efforts`,
@@ -1077,10 +1082,9 @@ What a provider reports wins over the catalog, and what the user configures wins
 the catalog only fills in what is missing. Within it, every entry that matches a model is
 merged field by field, the more specific winning each field — one entry can give a model's
 effort levels everywhere while another corrects its window on one provider. Specificity is
-computed, never the order entries are written in: a provider scope beats an address, which
-beats an api scope, which beats none, and between two of the same scope the `name` that
-spells out more of the id wins. A user's entry outranks every shipped entry whatever either
-one's specificity, so an
+computed, never the order entries are written in: a provider scope beats an api scope, which
+beats none, and between two of the same scope the `name` that spells out more of the id
+wins. A user's entry outranks every shipped entry whatever either one's specificity, so an
 unscoped correction still takes effect over a shipped entry written for one provider;
 `"only": true` drops the lower-priority entries that match as well, for when a shipped entry
 has to be replaced rather than refined.

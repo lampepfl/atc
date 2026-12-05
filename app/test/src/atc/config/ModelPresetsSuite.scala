@@ -14,18 +14,16 @@ class ModelPresetsSuite extends munit.FunSuite:
     api: String = "anthropic",
     modelId: String = "glm-5.4",
     settings: ModelConfig = ModelConfig(),
-    url: Option[String] = None,
   ): ModelSpec =
-    ModelSpec(provider, modelId, api, modelId, baseUrl = url, apiKey = None, settings = settings)
+    ModelSpec(provider, modelId, api, modelId, baseUrl = None, apiKey = None, settings = settings)
 
   private def entry(
     name: String,
     provider: Option[String] = None,
     api: Option[String] = None,
-    baseUrl: Option[String] = None,
     only: Boolean = false,
   )(metadata: ModelConfig): PresetEntry =
-    PresetEntry(PresetMatch(name, provider, api, baseUrl), metadata, only)
+    PresetEntry(PresetMatch(name, provider, api), metadata, only)
 
   private def window(n: Int): Option[Tokens] = Some(Tokens(n))
 
@@ -191,7 +189,10 @@ class ModelPresetsSuite extends munit.FunSuite:
       "kimi-k3" -> Some(List("low", "high", "max")),
       "kimi-k2.6" -> Some(Nil),
       "moonshot-v1-32k" -> None,
-      "MiniMax-M2.7" -> None,
+      // Only a gateway's listing described this one, so it used to be scoped to that
+      // route; collapsed to the model, it says what it says everywhere: a thinking
+      // switch and no effort levels.
+      "MiniMax-M2.7" -> Some(Nil),
       "deepseek-v4-pro" -> Some(List("low", "high", "max")),
       "qwen3.8-max" -> Some(List("low", "medium", "xhigh")),
       "qwen3.7-plus" -> Some(Nil),
@@ -234,34 +235,25 @@ class ModelPresetsSuite extends munit.FunSuite:
       assertEquals(under.efforts, plain.efforts, listed)
       assertEquals(under.contextWindow.map(_.toInt), plain.contextWindow.map(_.toInt), listed)
 
-  test("a route-scoped entry applies only to the providers that reach that address"):
-    // z-code states GLM-5.3's levels per route; OpenCode Zen serves it with three.
-    val zen = spec(
-      provider = "mine",
-      api = "openai",
-      modelId = "glm-5.3",
-      url = Some("https://opencode.ai/zen/go/v1"),
-    )
-    assertEquals(ModelPresets.builtin(zen).settings.efforts, Some(List("low", "high", "max")))
-    // A provider at another address is not described by that entry.
-    val elsewhere = zen.copy(baseUrl = Some("https://example.invalid/v1"))
-    assertEquals(ModelPresets.builtin(elsewhere).settings.contextWindow.map(_.toInt), Some(1000000))
-    // A provider that configures no address at all is matched by no route scope.
-    assertEquals(ModelPresets.builtin(zen.copy(baseUrl = None)).settings.efforts, Some(List("low", "high", "max")))
+  test("every shipped entry names a model and nothing else"):
+    // The catalog describes models, not providers or endpoints: the same model
+    // behind a vendor and behind a gateway gets the same description, and no
+    // entry depends on what the user called a provider or where it points.
+    val entries = upickle.default.read[List[PresetEntry]](Config.resource("/atc/models.json"))
+    val scoped = entries.filter(e => e.when.provider.isDefined || e.when.api.isDefined)
+    assertEquals(scoped.map(_.when.name), Nil, "a shipped entry is scoped to a provider or an api")
 
-  test("a route scope needs the address, the api and the id to agree"):
-    val entries = List(
-      entry("glm-5\\.4")(ModelConfig(contextWindow = window(1000000))),
-      entry("glm-5\\.4", baseUrl = Some("https://gw\\.example/v1/?"))(ModelConfig(contextWindow = window(128000))),
+  test("a model is described the same however its provider is reached"):
+    // Whatever provider name, protocol or address serves GLM-5.3, it is one model.
+    val everywhere = List(
+      spec(provider = "zai", api = "anthropic", modelId = "glm-5.3"),
+      spec(provider = "mine", api = "openai", modelId = "glm-5.3"),
+      spec(provider = "openrouter", api = "openai", modelId = "z-ai/glm-5.3"),
     )
-    val presets = ModelPresets.of(entries)
-    val at = spec(modelId = "glm-5.4", url = Some("https://gw.example/v1"))
-    assertEquals(presets(at).settings.contextWindow.map(_.toInt), Some(128000))
-    assertEquals(
-      presets(at.copy(baseUrl = Some("https://other.example/v1"))).settings.contextWindow.map(_.toInt),
-      Some(1000000)
-    )
-    assertEquals(presets(at.copy(baseUrl = None)).settings.contextWindow.map(_.toInt), Some(1000000))
+    for s <- everywhere do
+      val settings = ModelPresets.builtin(s.copy(baseUrl = Some("https://gw.example/v1"))).settings
+      assertEquals(settings.efforts, Some(List("low", "high", "max")), s.toString)
+      assertEquals(settings.contextWindow.map(_.toInt), Some(1000000), s.toString)
 
   test("a model OpenAI serves is given no thinking switch, which OpenAI rejects"):
     for id <- List("gpt-5.6", "gpt-5.4", "gpt-5.4-pro", "gpt-5.3-codex", "gpt-6-astra") do

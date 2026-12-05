@@ -20,27 +20,19 @@ import scala.util.control.NonFatal
   * to one wire protocol. Both are exact names, matched ignoring case, and both
   * default to every provider and every protocol; `"*"` says that explicitly.
   * Protocol names go through [[ProviderConfig.canonicalApi]], so `claude` and
-  * `anthropic` are one scope.
-  *
-  * `baseUrl` narrows an entry to the providers that reach one address, as a
-  * regular expression matched against the whole of `ProviderConfig.url`. It is
-  * what describes a gateway rather than a vendor: the same model behind
-  * OpenRouter and behind its vendor's own endpoint can differ in context
-  * window, and a user's own provider pointing at a gateway is named by its
-  * address whatever they called it. A provider that configures no `url` is
-  * matched by no `baseUrl`. */
+  * `anthropic` are one scope. The catalog shipped with the release uses neither:
+  * its entries name a model and nothing else, so the same description applies
+  * wherever that model is served. The scopes are there for a user's own
+  * `models.json`, where one provider is often exactly what needs correcting. */
 final case class PresetMatch(
   name: String,
   provider: Option[String] = None,
   api: Option[String] = None,
-  baseUrl: Option[String] = None,
 ) derives ReadWriter:
   /** Whether this scope is one provider rather than all of them. */
   private[config] def scopesProvider: Boolean = PresetMatch.narrow(provider)
   /** Whether this scope is one protocol rather than all of them. */
   private[config] def scopesApi: Boolean = PresetMatch.narrow(api)
-  /** Whether this scope is one address rather than all of them. */
-  private[config] def scopesBaseUrl: Boolean = PresetMatch.narrow(baseUrl)
 
 private[config] object PresetMatch:
   def narrow(value: Option[String]): Boolean = value.exists(v => v.trim.nonEmpty && v.trim != "*")
@@ -92,7 +84,7 @@ final class ModelPresets private[config] (private val presets: List[ModelPresets
       case found => spec.copy(settings = ModelPresets.fill(spec.settings, merged(found)))
 
   private def matching(spec: ModelSpec): List[ModelPresets.Preset] =
-    presets.filter(_.matches(spec.provider, spec.api, spec.modelId, spec.baseUrl)).sortBy(_.rank)
+    presets.filter(_.matches(spec.provider, spec.api, spec.modelId)).sortBy(_.rank)
 
   /** The matching entries folded into one metadata record, the most specific
     * winning each field, and everything below an `only` entry dropped. */
@@ -123,20 +115,14 @@ object ModelPresets:
 
   /** One entry of a catalog, with its `name` compiled and its source ranked
     * (`0` shipped with the release, `1` the user's own). */
-  private[config] final case class Preset(
-    entry: PresetEntry,
-    source: Int,
-    pattern: Pattern,
-    address: Option[Pattern],
-  ):
+  private[config] final case class Preset(entry: PresetEntry, source: Int, pattern: Pattern):
     /** Ascending priority: the last of a sorted run wins each field it sets. A
-      * provider names one entry of the user's own config and so outranks an
-      * address, which names a route, which outranks a bare protocol. */
-    def rank: (Int, Int, Int, Int, Int) =
+      * provider names one entry of the user's own config and so outranks a
+      * protocol, which names every provider that speaks it. */
+    def rank: (Int, Int, Int, Int) =
       (
         source,
         if entry.when.scopesProvider then 1 else 0,
-        if entry.when.scopesBaseUrl then 1 else 0,
         if entry.when.scopesApi then 1 else 0,
         literals,
       )
@@ -146,13 +132,8 @@ object ModelPresets:
     private def literals: Int =
       entry.when.name.count(c => c.isLetterOrDigit || c == '-' || c == '_')
 
-    def matches(provider: String, api: String, modelId: String, url: Option[String]): Boolean =
-      PresetMatch.names(entry.when.provider, provider) && namesApi(api) && namesUrl(url) &&
-        matchesId(modelId)
-
-    /** A provider that configures no address is named by no `baseUrl` scope. */
-    private def namesUrl(url: Option[String]): Boolean =
-      address.forall(p => url.exists(u => p.matcher(u.trim).matches()))
+    def matches(provider: String, api: String, modelId: String): Boolean =
+      PresetMatch.names(entry.when.provider, provider) && namesApi(api) && matchesId(modelId)
 
     private def namesApi(api: String): Boolean =
       if !entry.when.scopesApi then true
@@ -222,10 +203,7 @@ object ModelPresets:
         Debug.log(s"$origin: ${entry.when.name} fills nothing in; check its field names")
         None
       else
-        try
-          val address = entry.when.baseUrl.filter(u => PresetMatch.narrow(Some(u)))
-            .map(Pattern.compile(_, Pattern.CASE_INSENSITIVE))
-          Some(Preset(entry, source, Pattern.compile(entry.when.name, Pattern.CASE_INSENSITIVE), address))
+        try Some(Preset(entry, source, Pattern.compile(entry.when.name, Pattern.CASE_INSENSITIVE)))
         catch
           case NonFatal(e) =>
             Debug.log(s"$origin: '${entry.when.name}' is not a valid pattern (${Debug.message(e)})")
