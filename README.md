@@ -166,7 +166,28 @@ atc -p 'summarize the README'
 atc -p 'summarize the README' --output json
 ```
 
-To use ATC inside VS Code, see the [VS Code extension](#vs-code-extension).
+## VS Code extension
+
+A VS Code extension lives in [vscode/](vscode/README.md) and communicates with a persistent
+`atc --ide` session over a bidirectional JSONL stdio protocol. It provides a native sidebar
+chat panel with streaming Markdown, collapsible Scala 3 REPL tool blocks, image attachments
+(paste, drag-and-drop, file picker, and inline `viewImage` previews), clickable inline
+diffs, interactive permission/question/skill/project-trust approval cards, mode and model
+pickers, editor actions (send/explain selection, fix diagnostics, run Scala selection in the
+shared REPL), a status bar indicator, and JSON Schema validation for `.atc/config.json`.
+
+After [installing ATC](#setup), install the extension from the
+[Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=noti0na1.atc-vscode)
+(search for **ATC — Agent with Tracked Capabilities** in the Extensions view) or from the
+command line:
+
+```bash
+code --install-extension noti0na1.atc-vscode
+```
+
+Pre-built `.vsix` packages are also attached to every
+[GitHub release](https://github.com/lampepfl/atc/releases). Open the ATC sidebar with
+`Cmd+Alt+A` (macOS) or `Ctrl+Alt+A` (Windows/Linux).
 
 ## Capabilities and ambient authority
 
@@ -597,29 +618,6 @@ interactive startup). By default, the
 final answer is written to standard output while notices, tool blocks, and statistics go to
 standard error; with `--output json`, structured JSONL events (`start`, `tool_start`,
 `tool_end`, `delta`, `result`, …) are emitted to standard output instead.
-
-## VS Code extension
-
-A VS Code extension lives in [vscode/](vscode/README.md) and communicates with a persistent
-`atc --ide` session over a bidirectional JSONL stdio protocol. It provides a native sidebar
-chat panel with streaming Markdown, collapsible Scala 3 REPL tool blocks, image attachments
-(paste, drag-and-drop, file picker, and inline `viewImage` previews), clickable inline
-diffs, interactive permission/question/skill/project-trust approval cards, mode and model
-pickers, editor actions (send/explain selection, fix diagnostics, run Scala selection in the
-shared REPL), a status bar indicator, and JSON Schema validation for `.atc/config.json`.
-
-After [installing ATC](#setup), install the extension from the
-[Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=noti0na1.atc-vscode)
-(search for **ATC — Agent with Tracked Capabilities** in the Extensions view) or from the
-command line:
-
-```bash
-code --install-extension noti0na1.atc-vscode
-```
-
-Pre-built `.vsix` packages are also attached to every
-[GitHub release](https://github.com/lampepfl/atc/releases). Open the ATC sidebar with
-`Cmd+Alt+A` (macOS) or `Ctrl+Alt+A` (Windows/Linux).
 
 ## License
 
