@@ -2,7 +2,7 @@
   "name": "atc-vscode",
   "displayName": "ATC — Agent with Tracked Capabilities",
   "description": "VS Code extension for ATC: interactive Scala 3 REPL coding agent with capability tracking, confidential data isolation, and scoped permission approvals.",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "publisher": "noti0na1",
   "license": "Apache-2.0",
   "icon": "media/atc-icon.png",
