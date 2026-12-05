@@ -11,12 +11,44 @@ final case class ToolSpec(name: String, description: String, parametersJson: Str
 
 final case class ToolCall(id: String, name: String, arguments: String)
 
+/** An image attached to a user message or returned by a tool call.
+  * `data` is raw base64 (without a `data:` URI prefix); `mediaType` is one of
+  * `image/png`, `image/jpeg`, `image/gif`, or `image/webp`. */
+final case class ImageInput(
+  mediaType: String,
+  data: String,
+  label: String = "",
+  width: Int = 0,
+  height: Int = 0,
+  byteSize: Int = 0,
+):
+  /** `data:<mediaType>;base64,<data>` URI for OpenAI APIs and webview previews. */
+  def dataUri: String = s"data:$mediaType;base64,$data"
+
+  /** Compact metadata description used in saved sessions, compaction transcripts, and notices
+    * (never embeds raw base64 bytes). */
+  def placeholder: String =
+    val parts = List(
+      Option(label).map(_.trim).filter(_.nonEmpty),
+      Some(mediaType),
+      Option.when(width > 0 && height > 0)(s"${width}x${height}"),
+    ).flatten
+    s"[image: ${parts.mkString(", ")}]"
+
+  /** Rough vision token estimate for context window accounting (~`(w * h) / 750`, bounded to
+    * `[85, 1600]`, or `1000` when dimensions are unknown). */
+  def estimatedTokens: Long =
+    if width > 0 && height > 0 then ((width.toLong * height.toLong + 749L) / 750L).max(85L).min(1600L)
+    else 1000L
+
 final case class ToolResult(
   callId: String,
   output: String,
   isError: Boolean,
   /** Local scheduling flag: return to the model before executing more calls from this batch. */
   needsReplan: Boolean = false,
+  /** Images inspected by the tool (e.g. via `viewImage`), sent alongside `output`. */
+  images: List[ImageInput] = Nil,
 )
 
 /** Provider-native replay data for an assistant turn (e.g. Anthropic content
@@ -35,7 +67,7 @@ final case class NativeTurn(providerKey: String, modelRef: String, payload: Any)
 
 /** Provider-neutral conversation history. */
 enum Msg:
-  case User(text: String)
+  case User(text: String, images: List[ImageInput] = Nil)
   case Assistant(text: String, toolCalls: List[ToolCall], native: Option[NativeTurn])
   case ToolResults(results: List[ToolResult])
   /** Internal user-role message asking a provider to continue a response that
@@ -49,10 +81,15 @@ enum Msg:
 
   /** The text of a user-role message (`User`, `Continuation`, or `Monitor`), or `None` for assistant/tool messages. */
   def userText: Option[String] = this match
-    case Msg.User(text) => Some(text)
+    case Msg.User(text, _) => Some(text)
     case Msg.Continuation(text) => Some(text)
     case Msg.Monitor(text) => Some(text)
     case _ => None
+
+  /** Images attached to a [[User]] message, or empty for all other message kinds. */
+  def userImages: List[ImageInput] = this match
+    case Msg.User(_, images) => images
+    case _ => Nil
 
 final case class TokenUsage(input: Long = 0, output: Long = 0, cacheRead: Long = 0):
   def +(o: TokenUsage): TokenUsage = TokenUsage(input + o.input, output + o.output, cacheRead + o.cacheRead)

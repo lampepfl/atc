@@ -22,6 +22,8 @@ final class Commands(app: App):
   private val configCommands = ConfigCommands(app)
   private val skillCommands = SkillCommands(app)
   private val memoryCommands = MemoryCommands(app)
+  /** Manages staged images, clipboard paste, and dragged image paths. */
+  val imageCommands: ImageCommands = ImageCommands(app)
   /** Also used at the start and end of an interactive run, to resume and save the session. */
   val sessionCommands: SessionCommands = SessionCommands(app)
 
@@ -47,6 +49,7 @@ final class Commands(app: App):
       "last" :: tui.outputHistory.ids.map(_.toString),
       skillTargets = skillCommands.targetsFor,
       memoryTargets = memoryCommands.targetsFor,
+      imageTargets = imageCommands.targetsFor,
     )
 
   /** Handle a slash command line; returns [[Commands.Action]] indicating whether to continue,
@@ -94,6 +97,7 @@ final class Commands(app: App):
       if ref.startsWith("No API name ") || ref == atc.ApiReference.Unavailable then tui.println(ref)
       else tui.showScala(ref)
     case Cmd.Run => sessionCommands.run(arg)
+    case Cmd.Image => imageCommands.run(arg)
     case Cmd.New => sessionCommands.newSession()
     case Cmd.Reset => sessionCommands.reset()
     case Cmd.Compact => sessionCommands.compact(arg)
@@ -150,6 +154,7 @@ object Commands:
     outputIds: => List[String] = Nil,
     skillTargets: String => List[String] = _ => Nil,
     memoryTargets: String => List[String] = _ => Nil,
+    imageTargets: String => List[String] = _ => Nil,
   ): List[String] = words match
     case typed :: Nil =>
       val lower = typed.toLowerCase(Locale.ROOT)
@@ -177,6 +182,9 @@ object Commands:
           case (Cmd.Memory, sub :: _ :: Nil)
               if Set("list", "show", "delete", "rm", "forget", "clear")(sub.toLowerCase(Locale.ROOT)) =>
             memoryTargets(sub)
+          case (Cmd.Image, _ :: Nil) => ImageCommands.Subcommands
+          case (Cmd.Image, sub :: _ :: Nil) if Set("rm", "remove")(sub.toLowerCase(Locale.ROOT)) =>
+            imageTargets(sub)
           case (Cmd.Kill, _ :: Nil) => processIds
           case (Cmd.Monitors, _ :: Nil) => List("stop")
           case (Cmd.Monitors, sub :: _ :: Nil) if sub.toLowerCase(Locale.ROOT) == "stop" => monitorIds

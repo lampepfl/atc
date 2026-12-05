@@ -2,6 +2,7 @@ package atc.host
 
 import atc.config.Config
 import atc.lib.*
+import atc.llm.{ImageInput, Images}
 import atc.memory.MemoryStore
 import atc.perms.{GitIgnore, Policy, ScopeId}
 import atc.skills.Skill
@@ -85,6 +86,52 @@ final class Host(
     callTexts = sent
     try body
     finally callTexts = Map.empty
+
+  /** Images attached by agent code via `viewImage` during the active tool evaluation. */
+  private val attachedImagesLock = new AnyRef
+  private var attachedImages = List.newBuilder[ImageInput]
+  private var attachedImageCount = 0
+  private var collectingImages = false
+
+  /** Begin collecting images for a new evaluation, discarding any leftovers. */
+  private[atc] def beginImageCollection(): Unit = attachedImagesLock.synchronized:
+    attachedImages = List.newBuilder[ImageInput]
+    attachedImageCount = 0
+    collectingImages = true
+
+  /** End image collection for the active evaluation and return the attached images in order. */
+  private[atc] def finishImageCollection(): List[ImageInput] = attachedImagesLock.synchronized:
+    val result = attachedImages.result()
+    attachedImages = List.newBuilder[ImageInput]
+    attachedImageCount = 0
+    collectingImages = false
+    result
+
+  /** Run `body` collecting any images attached via `viewImage`. */
+  private[atc] def collectImages[T](body: => T): (T, List[ImageInput]) =
+    beginImageCollection()
+    var result: Option[T] = None
+    try
+      val value = body
+      result = Some(value)
+      (value, finishImageCollection())
+    finally if result.isEmpty then finishImageCollection()
+
+  /** Validate evaluation context and record an image produced by `viewImage`. */
+  private[host] def attachImage(image: ImageInput): Unit =
+    if Host.inMonitor then
+      throw UnsupportedOperationException("viewImage cannot be called from a background monitor")
+    if ClassifiedImpl.running then
+      throw SecurityException("viewImage cannot be called inside a classified computation")
+    attachedImagesLock.synchronized:
+      if !collectingImages then
+        throw UnsupportedOperationException("viewImage is only available during a tool evaluation")
+      if attachedImageCount >= Images.MaxImagesPerMessage then
+        throw IllegalStateException(
+          s"viewImage: at most ${Images.MaxImagesPerMessage} images may be attached in one tool call"
+        )
+      attachedImages += image
+      attachedImageCount += 1
 
   // Read-only and full access use the same runtime objects; their Scala types
   // expose different operations to agent code.

@@ -2,6 +2,7 @@ package atc.sandbox
 
 import atc.Threads
 import atc.host.{ClassifiedImpl, Host, MonitorRepl}
+import atc.llm.ImageInput
 import atc.perms.Mode
 import atc.platform.Platform
 
@@ -233,8 +234,15 @@ object ReplSession:
 
   /** What one evaluation produced, before it is adopted into the session:
     * the new state, the captured output, the message of what escaped the driver (`thrown`),
-    * and whether agent code threw an exception the REPL rendered (`failed`). */
-  private final case class Evaluated(state: State, output: String, thrown: Option[String], failed: Boolean)
+    * whether agent code threw an exception the REPL rendered (`failed`), and any images
+    * attached via `viewImage`. */
+  private final case class Evaluated(
+    state: State,
+    output: String,
+    thrown: Option[String],
+    failed: Boolean,
+    images: List[ImageInput] = Nil,
+  )
 
   private val InterruptedMessage = "Execution interrupted by the user (completed effects are not rolled back)"
   private val NoResultMessage = "Execution failed (no result; possible fatal error)"
@@ -367,6 +375,7 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
   private def evaluate(res: ParseResult, started: CountDownLatch): Evaluated =
     var newState = state
     var threw = false
+    var images: List[ImageInput] = Nil
     val (output, thrown) = withOutputCapture(onEnter = started.countDown()) {
       // An interrupt may have landed while we waited for the output lock. `run`
       // cleared `stopRequested` at the top, so it is true only if `interrupt()`
@@ -383,8 +392,11 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
         Sandbox.installHost(host)
         host.repl = this // a monitor this code adds runs code of this REPL
         driver.resetEvaluationThrew()
-        newState = driver.runParseResult(res)(using state)
-        threw = driver.evaluationThrew
+        host.beginImageCollection()
+        try
+          newState = driver.runParseResult(res)(using state)
+          threw = driver.evaluationThrew
+        finally images = host.finishImageCollection()
     }
     // What escapes the driver may be the agent's own exception, thrown by a `toString` the
     // REPL called to show a value. Its message is agent code and is read here, on the
@@ -392,11 +404,11 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
     val problem = thrown.map: e =>
       try Option(e.getMessage).filter(_.nonEmpty).getOrElse(e.toString)
       catch case NonFatal(_) => e.getClass.getName.nn
-    Evaluated(newState, output, problem, threw)
+    Evaluated(newState, output, problem, threw, images)
 
   /** Take over the new state and turn the evaluation into the agent-visible result. */
   private def adopt(res: ParseResult, evaluated: Evaluated): ExecutionResult =
-    val Evaluated(newState, output, thrown, failed) = evaluated
+    val Evaluated(newState, output, thrown, failed, images) = evaluated
     val previousIndex = state.objectIndex
     state = newState
     if stopRequested then
@@ -412,12 +424,12 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
           // The driver did not return a state, but it had compiled and loaded this line's
           // wrapper: the next line must not take the same index and find that class.
           skipInvalidWrapper(previousIndex)
-          ExecutionResult(false, output, Some(problem))
+          ExecutionResult(false, output, Some(problem), images)
         case None =>
           val compileFailed = res match
             case p: Parsed => p.reporter.hasErrors
             case _ => false
-          ExecutionResult(!compileFailed && !failed, output)
+          ExecutionResult(!compileFailed && !failed, output, None, images)
 
   /** Exclude the stopped wrapper while preserving every earlier definition. The driver may
     * already have advanced its index; advancing again would leave an unregistered valid index. */

@@ -1,9 +1,15 @@
 package atc.sandbox
 
+import atc.llm.ImageInput
 import atc.perms.Mode
 
 /** What one evaluation of agent code produced. */
-final case class ExecutionResult(success: Boolean, output: String, error: Option[String] = None):
+final case class ExecutionResult(
+  success: Boolean,
+  output: String,
+  error: Option[String] = None,
+  images: List[ImageInput] = Nil,
+):
   /** What the agent gets to see. */
   def render: String =
     val parts = List(

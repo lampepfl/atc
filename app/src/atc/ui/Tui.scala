@@ -3,7 +3,7 @@ package atc.ui
 import atc.{Debug, ProcessEnvironment, TextFiles}
 import atc.agent.{AgentUI, ContextManager, TurnOutcome}
 import atc.lib.{Todo, TodoStatus}
-import atc.llm.TokenUsage
+import atc.llm.{ImageInput, TokenUsage}
 import atc.perms.*
 import atc.host.FileChange
 import atc.sandbox.ExecutionResult
@@ -71,6 +71,14 @@ final class Tui private (
   /** The commands listed under a prompt holding a partial command (see [[PromptReader.commandList]]). */
   def commandList: List[Tui.CommandEntry] = prompt.commandList
   def commandList_=(value: List[Tui.CommandEntry]): Unit = prompt.commandList = value
+
+  /** Ctrl-V at the main prompt: read an image from the OS clipboard. */
+  def onPasteImage: () => Either[String, ImageInput] = prompt.onPasteImage
+  def onPasteImage_=(value: () => Either[String, ImageInput]): Unit = prompt.onPasteImage = value
+
+  /** Bracketed paste at the main prompt: detect dragged/pasted local image file paths. */
+  def onPastedPaths: String => Option[Either[String, List[ImageInput]]] = prompt.onPastedPaths
+  def onPastedPaths_=(value: String => Option[Either[String, List[ImageInput]]]): Unit = prompt.onPastedPaths = value
 
   // ── state ─────────────────────────────────────────────────────────
 
@@ -319,6 +327,7 @@ final class Tui private (
       s"Tab / $rightKey" -> "Complete a command or accept a suggestion",
       "1..9" -> "Pick a menu item directly (in short single-choice pop-ups)",
       "Ctrl-O" -> "Toggle expanded tool output and reasoning",
+      "Ctrl-V" -> "Paste an image from the clipboard (or drag-and-drop image files)",
       "Ctrl-C" -> "Interrupt the current turn, or clear the prompt",
       "Ctrl-U / Ctrl-W / Esc" -> "Clear draft or delete a word while steering mid-turn",
       "Ctrl-L" -> "Clear the screen",
@@ -723,13 +732,17 @@ final class Tui private (
     * during the previous turn are pre-filled. The input may span lines (a
     * pasted block, Shift+Enter or `\`+Enter, a `/run` with brackets still
     * open: [[Continuation]]); the trailing empty line that submits is removed. */
-  def readLine(promptText: String): Option[String] = readBuffer(promptText).map(_.stripTrailing)
+  def readLine(promptText: String): Option[String] = readInput(promptText).map(_.text)
+
+  /** Read one input together with any inline images pasted (`Ctrl-V`) or dragged into the prompt. */
+  def readInput(promptText: String): Option[Tui.UserInput] =
+    readBufferWithImages(promptText).map(in => in.copy(text = in.text.stripTrailing))
 
   /** Read a block of code: Enter adds a line until one is left empty, which
     * submits the block (without that line); `None` on EOF. */
   def readBlock(promptText: String): Option[String] =
     prompt.blockMode = true
-    try readBuffer(promptText).map(_.stripTrailing)
+    try readBufferWithImages(promptText).map(_.text.stripTrailing)
     finally prompt.blockMode = false
 
   /** Text the next prompt starts with, before any keys typed ahead. */
@@ -785,8 +798,8 @@ final class Tui private (
   /** Start the next prompt with `text`, for the user to edit or send. */
   def draft(text: String): Unit = nextDraft = text
 
-  private def readBuffer(promptText: String): Option[String] =
-    var result: Option[String] = None
+  private def readBufferWithImages(promptText: String): Option[Tui.UserInput] =
+    var result: Option[Tui.UserInput] = None
     var again = true
     while again do
       try
@@ -795,10 +808,12 @@ final class Tui private (
         nextDraft = ""
         frame { statusLine.draft = ""; statusLine.refresh() }
         result = readWakeable(styled(promptText, Cyan, Bold), typed) match
-          case Right(line) => Some(line)
+          case Right(line) =>
+            val (text, images) = prompt.extractPastedImages(line)
+            Some(Tui.UserInput(text, images))
           case Left(partial) =>
             nextDraft = prompt.expandPastes(partial)
-            Some("")
+            Some(Tui.UserInput(""))
         again = false
       catch
         case _: UserInterruptException =>
@@ -847,6 +862,9 @@ final class Tui private (
   terminal.handle(Terminal.Signal.WINCH, _ => resized())
 
 object Tui:
+  /** One user submission read from the prompt: text plus any inline pasted/dropped images. */
+  final case class UserInput(text: String, images: List[ImageInput] = Nil)
+
   /** How much of a monitor's message the window shows; the model reads all of it. */
   private val MonitorShownChars = 500
 

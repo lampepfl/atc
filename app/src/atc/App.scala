@@ -5,7 +5,7 @@ import atc.commands.{Commands, SlashCommand}
 import atc.config.{Config, Configuration, ProjectConventions, ProjectRules}
 import atc.host.{FileChange, Host, HostLlm, HostOutput, HostUi}
 import atc.lib.Todo
-import atc.llm.{CancelledException, ChatGPTAuth, ChatModel, TokenUsage}
+import atc.llm.{CancelledException, ChatGPTAuth, ChatModel, ImageInput, Images, TokenUsage}
 import atc.memory.MemoryStore
 import atc.perms.*
 import atc.platform.PlatformPath
@@ -221,6 +221,8 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
 
   private val commands = Commands(this)
 
+  private[atc] def clearStagedImages(): Unit = commands.imageCommands.clearStaged()
+
   // ── running ───────────────────────────────────────────────────────
 
   private def cleanup(action: => Unit): Unit =
@@ -231,9 +233,12 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
     updateStatus()
     tui.completions = commands.complete
     tui.commandList = commands.commandTable
+    tui.onPasteImage = () => commands.imageCommands.pasteForPrompt()
+    tui.onPastedPaths = text => commands.imageCommands.handlePastedPaths(text)
     try
       args.prompt match
         case Some(p) =>
+          val cliImages = commands.imageCommands.loadCliImages(args.images, nonInteractive = true)
           json.foreach: reporter =>
             reporter.start(Main.Version, agent.model.ref, policy.mode.label, PlatformPath.display(cwd))
             startupWarnings.foreach(reporter.warn)
@@ -252,7 +257,7 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
             agentUi.info(s"Using ${models.describe(agent.model)}: no model was named with -m or in a config.")
           sandbox.warm()
           // Report a failed turn through the process exit code so scripts can detect it.
-          runTurn(p).exitCode
+          runTurn(p, cliImages).exitCode
         case None =>
           if !policy.effective(ScopeId.Base, PlatformPath.canonical(cwd)).canRead then
             tui.info(
@@ -260,6 +265,7 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
                 "Run `atc --init` to give this project a config, or add a rule to ~/.atc/config.json."
             )
           banner()
+          if args.images.nonEmpty then commands.imageCommands.stageCliImages(args.images)
           models.catalog.refresh()
           if tui.menusAvailable then commands.sessionCommands.offerResume()
           sandbox.warm() // after the resume offer: restoring would only discard it
@@ -313,14 +319,14 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
     )
 
   /** Run one turn and retain its outcome for the terminal summary and scripted exit code. */
-  private def runTurn(input: String): TurnOutcome =
+  private def runTurn(input: String, images: List[ImageInput] = Nil): TurnOutcome =
     predictor.invalidate()
     tui.beginTurn()
     val started = System.nanoTime()
     val (usageBefore, callsBefore) = (agent.usage, agent.toolCalls)
     var outcome = TurnOutcome.Failed
     try
-      outcome = agent.turn(sandbox.ensure(), input, () => tui.isInterrupted)
+      outcome = agent.turn(sandbox.ensure(), input, () => tui.isInterrupted, images)
       outcome
     catch
       case _: CancelledException | _: InterruptedException =>
@@ -374,16 +380,22 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
     var running = true
     while running do
       // A monitor message ends the read (`tui.wake`), which keeps what the user typed.
-      val next = if hasPendingInput then Some("") else tui.readLine(prompt)
+      val next = if hasPendingInput then Some(Tui.UserInput("")) else tui.readInput(prompt)
       next match
-        case Some("") if hasPendingInput => afterTurn(runTurn(""))
+        case Some(Tui.UserInput("", Nil)) if hasPendingInput => afterTurn(runTurn(""))
         case None =>
           Debug.log("input closed, exiting")
           running = false
-        case Some(line) if line.trim.isEmpty => ()
+        case Some(Tui.UserInput(line, Nil)) if line.trim.isEmpty =>
+          val staged = commands.imageCommands.stagedCount
+          if staged > 0 then
+            tui.info(
+              s"${atc.ui.Format.plural(staged, "image")} staged — type a message to send, or /image clear to discard."
+            )
         // Typed out of habit; not listed in /help.
-        case Some(line) if App.QuitWords.contains(line.trim.toLowerCase(Locale.ROOT)) => running = false
-        case Some(line) if SlashCommand.isCommandLine(line) =>
+        case Some(Tui.UserInput(line, Nil)) if App.QuitWords.contains(line.trim.toLowerCase(Locale.ROOT)) =>
+          running = false
+        case Some(Tui.UserInput(line, Nil)) if SlashCommand.isCommandLine(line) =>
           commands.run(line.trim) match
             case Commands.Action.Continue =>
               tui.commandList = commands.commandTable
@@ -391,10 +403,18 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
               running = false
             case Commands.Action.SendPrompt(expanded) =>
               monitorsHeld = false
-              afterTurn(runTurn(expanded))
-        case Some(line) =>
-          monitorsHeld = false
-          afterTurn(runTurn(line))
+              val staged = commands.imageCommands.takeStaged()
+              afterTurn(runTurn(expanded, staged))
+        case Some(Tui.UserInput(line, inlineImages)) =>
+          val combined = commands.imageCommands.staged ++ inlineImages
+          if combined.size > Images.MaxImagesPerMessage then
+            tui.error(
+              s"Too many images (${combined.size}; at most ${Images.MaxImagesPerMessage} allowed). Use /image rm or /image clear."
+            )
+          else
+            commands.imageCommands.clearStaged()
+            monitorsHeld = false
+            afterTurn(runTurn(line, combined))
 
   /** After Ctrl-C, a correction typed during the turn goes back to the prompt: starting
     * another turn with it would contact the model right after the user stopped it. Monitor
@@ -410,10 +430,13 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
     tui.commandList = commands.commandTable
     if tui.menusAvailable then commands.sessionCommands.checkpoint()
 
-  /** The input prompt names the mode unless it is the full one. */
-  def prompt: String = policy.mode match
-    case Mode.Full => "> "
-    case m => s"${m.label} > "
+  /** The input prompt names the mode unless it is the full one, plus any staged image count. */
+  def prompt: String =
+    val count = commands.imageCommands.stagedCount
+    val tag = if count == 0 then "" else s"[${atc.ui.Format.plural(count, "image")}] "
+    policy.mode match
+      case Mode.Full => s"$tag> "
+      case m => s"${m.label} $tag> "
 
 object App:
   /** Thrown to end the program from setup, before there is anything to run. */

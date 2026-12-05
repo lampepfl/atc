@@ -3,19 +3,28 @@
   "displayName": "ATC — Agent with Tracked Capabilities",
   "description": "VS Code extension for ATC: interactive Scala 3 REPL coding agent with capability tracking, confidential data isolation, and scoped permission approvals.",
   "version": "0.2.4",
-  "publisher": "lampepfl",
+  "publisher": "noti0na1",
   "license": "Apache-2.0",
+  "icon": "media/atc-icon.png",
+  "galleryBanner": {
+    "color": "#0f172a",
+    "theme": "dark"
+  },
+  "homepage": "https://lampepfl.github.io/atc/",
   "repository": {
     "type": "git",
     "url": "https://github.com/lampepfl/atc"
+  },
+  "bugs": {
+    "url": "https://github.com/lampepfl/atc/issues"
   },
   "engines": {
     "vscode": "^1.85.0"
   },
   "categories": [
     "AI",
-    "Programming Languages",
-    "Other"
+    "Chat",
+    "Programming Languages"
   ],
   "keywords": [
     "atc",

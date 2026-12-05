@@ -224,6 +224,37 @@ describe('AtcClient live integration with atc.jar --ide', () => {
       assert.equal(roToolEnd?.success, false);
       assert.equal(fs.existsSync(path.join(workDir, 'denied.txt')), false);
 
+      // 5. Image prompt attachment and viewImage in read-only mode
+      // 1x1 red PNG
+      const tinyPngB64 =
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+      fs.writeFileSync(path.join(workDir, 'pixel.png'), Buffer.from(tinyPngB64, 'base64'));
+
+      const imgPromptTurn = waitForEvent(client, (e) => e.type === 'turn_end', 30000);
+      client.send({
+        type: 'prompt',
+        text: 'look at this',
+        images: [{ mediaType: 'image/png', data: tinyPngB64, label: 'pixel.png' }],
+      });
+      const imgPromptDone = await imgPromptTurn;
+      const imgStart = imgPromptDone.collected.find((e) => e.type === 'turn_start');
+      assert.equal(imgStart?.images?.length, 1);
+      assert.equal(imgStart?.images?.[0]?.label, 'pixel.png');
+      assert.equal(imgStart?.images?.[0]?.width, 1);
+      const imgDelta = imgPromptDone.collected
+        .filter((e) => e.type === 'delta')
+        .map((e) => e.text)
+        .join('');
+      assert.ok(imgDelta.includes('[image: pixel.png, image/png, 1x1]'), imgDelta);
+
+      const viewTurn = waitForEvent(client, (e) => e.type === 'turn_end', 30000);
+      client.send({ type: 'prompt', text: 'run: viewImage("pixel.png")' });
+      const viewDone = await viewTurn;
+      const viewToolEnd = viewDone.collected.find((e) => e.type === 'tool_end');
+      assert.equal(viewToolEnd?.success, true);
+      assert.equal(viewToolEnd?.images?.length, 1);
+      assert.equal(viewToolEnd?.images?.[0]?.label, 'pixel.png');
+
       await client.stop();
       assert.equal(client.status, 'stopped');
     } finally {

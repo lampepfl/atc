@@ -42,7 +42,7 @@ final class Agent(
   private val conversation = Conversation()
   private val context = ContextManager()
   private val request = ModelRequest()
-  private val queuedInput = ConcurrentLinkedQueue[String]()
+  private val queuedInput = ConcurrentLinkedQueue[Agent.QueuedInput]()
   /** Monitor messages for the model, in the form it reads them. */
   private val monitorMessages = ConcurrentLinkedQueue[String]()
   private val monitorLock = new AnyRef
@@ -102,9 +102,10 @@ final class Agent(
 
   /** Queue input typed while a turn runs. A model request in progress is cancelled so
     * that the next round sees the input; a running tool call finishes first. */
-  def submit(input: String): Unit =
-    if input.trim.nonEmpty then
-      queuedInput.add(input.trim)
+  def submit(input: String, images: List[ImageInput] = Nil): Unit =
+    val trimmed = input.trim
+    if trimmed.nonEmpty || images.nonEmpty then
+      queuedInput.add(Agent.QueuedInput(trimmed, images))
       request.recheck()
 
   /** The user interrupted: a model request in progress re-evaluates its cancellation
@@ -113,15 +114,19 @@ final class Agent(
 
   def queuedInputCount: Int = queuedInput.size()
 
-  /** Remove and return the input queued during a turn, in the order it was typed. */
+  /** Remove and return the text of input queued during a turn, in the order it was typed. */
   def takeQueuedInput(): List[String] =
+    takeQueuedSteering().map(_.text).filter(_.nonEmpty)
+
+  /** Remove and return queued steering inputs (text and images), in the order they were sent. */
+  def takeQueuedSteering(): List[Agent.QueuedInput] =
     Iterator.continually(queuedInput.poll()).takeWhile(_ != null).map(_.nn).toList
 
   private def acceptQueuedInput(): Unit =
     var input = queuedInput.poll()
     while input != null do
-      conversation.steer(input)
-      ui.inputAccepted(input)
+      conversation.steer(input.text, input.images)
+      ui.inputAccepted(input.text, input.images)
       input = queuedInput.poll()
     var message = monitorMessages.poll()
     while message != null do
@@ -306,13 +311,23 @@ final class Agent(
       Agent.CompactOutcome.Compacted(older.size, recent.size, tokensBefore, tokensAfter)
 
   /** Run one user turn; returns when the model gives its final answer or the user interrupts. */
-  def turn(session: => ReplSession, input: String, cancelled: () => Boolean): TurnOutcome =
-    runTurn(ScalaToolRunner(session, policy, ui, config.maxToolOutputChars, cancelled), input, cancelled)
+  def turn(
+    session: => ReplSession,
+    input: String,
+    cancelled: () => Boolean,
+    images: List[ImageInput] = Nil,
+  ): TurnOutcome =
+    runTurn(ScalaToolRunner(session, policy, ui, config.maxToolOutputChars, cancelled), input, cancelled, images)
 
   /** Core entry point, with concrete tool execution supplied by the host adapter. */
-  private[atc] def runTurn(runner: ToolRunner, input: String, cancelled: () => Boolean): TurnOutcome =
+  private[atc] def runTurn(
+    runner: ToolRunner,
+    input: String,
+    cancelled: () => Boolean,
+    images: List[ImageInput] = Nil,
+  ): TurnOutcome =
     tools = runner.tools
-    conversation.beginTurn(input)
+    conversation.beginTurn(input, images)
     context.beginTurn()
     Turn(runner, cancelled).run()
 
@@ -526,6 +541,9 @@ final class Agent(
       Done(TurnOutcome.Interrupted)
 
 object Agent:
+  /** Steering input queued by the user while a turn is in progress. */
+  final case class QueuedInput(text: String, images: List[ImageInput] = Nil)
+
   /** Monitor messages kept while they wait for the model. */
   val MaxMonitorMessages: Int = 50
 

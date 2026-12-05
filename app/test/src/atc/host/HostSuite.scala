@@ -1000,3 +1000,45 @@ class HostSuite extends munit.FunSuite:
       tiny.host.search(".", "abc", "*.txt", atc.lib.SearchOptions(maxMatches = 10, maxCharsPerFile = 10))(using tiny.fs)
     assert(found.limited, "file exceeding maxCharsPerFile should report limited")
     assertEquals(found.matches, Nil, "truncated partial line must not be emitted as a complete match")
+
+  test("viewImage enforces read permissions, refuses classified files, and respects the per-call cap"):
+    System.setProperty("java.awt.headless", "true")
+    val imgBuf = java.awt.image.BufferedImage(12, 8, java.awt.image.BufferedImage.TYPE_INT_RGB)
+    val baos = java.io.ByteArrayOutputStream()
+    javax.imageio.ImageIO.write(imgBuf, "png", baos)
+    val pngBytes = baos.toByteArray.nn
+
+    val envWithSecrets = TestEnv(TestEnv.withSecrets)
+    import envWithSecrets.given
+    Files.write(envWithSecrets.root.resolve("shot.png"), pngBytes)
+    Files.createDirectories(envWithSecrets.root.resolve("secrets"))
+    Files.write(envWithSecrets.root.resolve("secrets/private.png"), pngBytes)
+
+    // Path overload attaches prepared image and prints a note.
+    val (_, attached) = envWithSecrets.host.collectImages:
+      envWithSecrets.host.viewImage("shot.png")
+    assertEquals(attached.size, 1)
+    assertEquals(attached.head.mediaType, "image/png")
+    assertEquals(attached.head.width, 12)
+    assertEquals(attached.head.height, 8)
+    assertEquals(attached.head.label, "shot.png")
+    assert(
+      envWithSecrets.agentOut.toString.contains("[attached image: [image: shot.png"),
+      envWithSecrets.agentOut.toString
+    )
+
+    // Classified image path is refused.
+    val (_, classifiedImgs) = envWithSecrets.host.collectImages:
+      val err = intercept[SecurityException](envWithSecrets.host.viewImage("secrets/private.png"))
+      assert(err.getMessage.nn.contains("classified"), err.getMessage)
+    assertEquals(classifiedImgs, Nil)
+
+    // Bytes overload works and enforces MaxImagesPerMessage.
+    val (_, many) = envWithSecrets.host.collectImages:
+      for i <- 1 to atc.llm.Images.MaxImagesPerMessage do
+        envWithSecrets.host.viewImage(pngBytes, s"frame-$i.png")
+      intercept[IllegalStateException](envWithSecrets.host.viewImage(pngBytes, "too-many.png"))
+    assertEquals(many.size, atc.llm.Images.MaxImagesPerMessage)
+
+    // Calling outside an active evaluation is rejected.
+    intercept[UnsupportedOperationException](envWithSecrets.host.viewImage("shot.png"))

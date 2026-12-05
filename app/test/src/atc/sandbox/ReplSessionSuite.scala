@@ -528,3 +528,25 @@ class ReplSessionSuite extends munit.FunSuite, ReplAssertions:
     assertEquals(clock.paused, closed)
     clock.reset()
     assertEquals(clock.paused, 0L)
+
+  test("viewImage in REPL attaches images to ExecutionResult and resets between runs"):
+    System.setProperty("java.awt.headless", "true")
+    val imgBuf = java.awt.image.BufferedImage(16, 12, java.awt.image.BufferedImage.TYPE_INT_RGB)
+    val baos = java.io.ByteArrayOutputStream()
+    javax.imageio.ImageIO.write(imgBuf, "png", baos)
+    val pngBytes = baos.toByteArray.nn
+    val imgEnv = TestEnv()
+    java.nio.file.Files.write(imgEnv.root.resolve("diagram.png"), pngBytes)
+    val repl = ReplSession(SandboxConfig(mode = atc.perms.Mode.ReadOnly), imgEnv.host).init()
+    try
+      val res = assertOk(repl.run("""viewImage("diagram.png")"""))
+      assertEquals(res.images.size, 1)
+      assertEquals(res.images.head.label, "diagram.png")
+      assertEquals(res.images.head.width, 16)
+      assertEquals(res.images.head.height, 12)
+      assert(imgEnv.agentOut.toString.contains("[attached image:"), imgEnv.agentOut.toString)
+
+      // Next evaluation starts with no stale images.
+      val next = assertOk(repl.run("1 + 1"))
+      assertEquals(next.images, Nil)
+    finally repl.close()

@@ -199,7 +199,8 @@ object Prompts:
        |   `pyproject.toml`, `Cargo.toml`, `go.mod`, `Makefile`, etc.) to learn the layout, build tool, tests, and
        |   conventions, subject to the instruction boundaries above.
        |2. Explore before editing: use `ls`, `walk`, `find`, `grepRecursive`, and `cat(path)` / `cat(path, from, to)`
-       |   for numbered views (`read` and `readLines` return raw text for programmatic use).
+       |   for numbered views (`read` and `readLines` return raw text for programmatic use); use `viewImage(path)`
+       |   (or `viewImage(bytes, label)`) to inspect image files or screenshots visually.
        |3. Edit safely. Prefer `replaceExact(path, expected, replacement)` for literal edits (validates a unique match
        |   before writing), `sed(path, regex, replacement)` for regex edits (throws on zero matches; verify the
        |   returned count), and `write(path, content)` for new files or full rewrites (read first). Leave unrelated

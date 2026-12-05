@@ -53,13 +53,28 @@ private[atc] final class ClaudeCli private (process: ClaudeCli.Process, tools: L
     request(ujson.Obj("subtype" -> "set_model", "model" -> model))
     ()
 
-  /** Start a model turn with `text` as the user's message. */
-  def prompt(text: String): Unit =
+  /** Start a model turn with `text` and optional `images` as the user's message. */
+  def prompt(text: String, images: List[ImageInput] = Nil): Unit =
+    val content: ujson.Value =
+      if images.isEmpty then ujson.Str(text)
+      else
+        val blocks = List.newBuilder[ujson.Value]
+        images.foreach: img =>
+          blocks += ujson.Obj(
+            "type" -> "image",
+            "source" -> ujson.Obj(
+              "type" -> "base64",
+              "media_type" -> img.mediaType,
+              "data" -> img.data,
+            ),
+          )
+        if text.nonEmpty then blocks += ujson.Obj("type" -> "text", "text" -> text)
+        ujson.Arr.from(blocks.result())
     send(ujson.Obj(
       "type" -> "user",
       "session_id" -> "",
       "parent_tool_use_id" -> ujson.Null,
-      "message" -> ujson.Obj("role" -> "user", "content" -> text),
+      "message" -> ujson.Obj("role" -> "user", "content" -> content),
     ))
 
   /** The result of a tool call the CLI made or will make. */
@@ -300,8 +315,16 @@ private[atc] object ClaudeCli:
     Process(handle.input, handle.output, handle.stop, handle.diagnostics)
 
   private def toolResult(result: ToolResult): ujson.Value =
+    val content =
+      if result.images.isEmpty then ujson.Arr(ujson.Obj("type" -> "text", "text" -> result.output))
+      else
+        val blocks = List.newBuilder[ujson.Value]
+        if result.output.nonEmpty then blocks += ujson.Obj("type" -> "text", "text" -> result.output)
+        result.images.foreach: img =>
+          blocks += ujson.Obj("type" -> "image", "data" -> img.data, "mimeType" -> img.mediaType)
+        ujson.Arr.from(blocks.result())
     ujson.Obj(
-      "content" -> ujson.Arr(ujson.Obj("type" -> "text", "text" -> result.output)),
+      "content" -> content,
       "isError" -> result.isError,
     )
 

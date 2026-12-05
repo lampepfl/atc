@@ -140,3 +140,25 @@ class SessionStoreSuite extends munit.FunSuite:
     assertEquals(summaries.head.cwd, Some("~/work/proj"))
     assertEquals(summaries.head.messages, 3)
     assertEquals(summaries.head.preview, "implement")
+
+  test("saving a session strips image binary payloads to compact placeholders"):
+    val img =
+      atc.llm.ImageInput("image/png", "A" * 10000, label = "screen.png", width = 800, height = 600, byteSize = 7500)
+    val imageHistory = List(
+      Msg.User("check this", List(img)),
+      Msg.Assistant("", List(ToolCall("c1", "run_scala", """{"code":"viewImage(\"screen.png\")"}""")), None),
+      Msg.ToolResults(List(ToolResult("c1", "ok", isError = false, images = List(img)))),
+      Msg.Assistant("looks good", Nil, None),
+    )
+    val encoded = SessionStore.encode(snapshot.copy(history = imageHistory))
+    assert(!encoded.contains("A" * 100), "raw base64 payload must not be stored in saved sessions")
+    assert(encoded.contains("[image: screen.png, image/png, 800x600]"), encoded)
+    val decoded = SessionStore.decode(encoded)
+    assertEquals(
+      decoded.history.head,
+      Msg.User("check this\n\n[image: screen.png, image/png, 800x600]", Nil),
+    )
+    assertEquals(
+      decoded.history(2),
+      Msg.ToolResults(List(ToolResult("c1", "ok\n[image: screen.png, image/png, 800x600]", isError = false))),
+    )

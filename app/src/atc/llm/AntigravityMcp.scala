@@ -168,8 +168,16 @@ private[atc] object AntigravityMcp:
               Thread.currentThread().interrupt()
               ToolResult(callId, "Cancelled.", isError = true)
             case NonFatal(e) => ToolResult(callId, Debug.message(e), isError = true)
+      val content =
+        if toolResult.images.isEmpty then ujson.Arr(ujson.Obj("type" -> "text", "text" -> toolResult.output))
+        else
+          val blocks = List.newBuilder[ujson.Value]
+          if toolResult.output.nonEmpty then blocks += ujson.Obj("type" -> "text", "text" -> toolResult.output)
+          toolResult.images.foreach: img =>
+            blocks += ujson.Obj("type" -> "image", "data" -> img.data, "mimeType" -> img.mediaType)
+          ujson.Arr.from(blocks.result())
       Right(ujson.Obj(
-        "content" -> ujson.Arr(ujson.Obj("type" -> "text", "text" -> toolResult.output)),
+        "content" -> content,
         "isError" -> toolResult.isError,
       ))
     case other =>

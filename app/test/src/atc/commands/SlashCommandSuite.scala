@@ -137,3 +137,20 @@ class SlashCommandSuite extends munit.FunSuite:
       SessionCommands.formatEntry(summary, isCurrentDirectory = false, now = now),
       "[atc] 2m ago · 6 msgs · openai/gpt-5 · Polish UX and add JSON output",
     )
+
+  test("/image and /attach parse and complete subcommands and staged image targets"):
+    assertEquals(parse("/image"), Right((Image, "")))
+    assertEquals(parse("/attach shot.png"), Right((Image, "shot.png")))
+    assertEquals(parse("/image paste"), Right((Image, "paste")))
+    def complete(words: String*) = Commands.complete(
+      words.toList,
+      labels = Nil,
+      efforts = Nil,
+      classifiedLabels = Nil,
+      scopes = Nil,
+      imageTargets = sub => if sub.equalsIgnoreCase("rm") then List("all", "1", "2") else Nil,
+    )
+    assertEquals(complete("/image", ""), List("paste", "clear", "rm"))
+    assertEquals(complete("/attach", ""), List("paste", "clear", "rm"))
+    assertEquals(complete("/image", "rm", ""), List("all", "1", "2"))
+    assertEquals(complete("/image", "clear", ""), Nil)

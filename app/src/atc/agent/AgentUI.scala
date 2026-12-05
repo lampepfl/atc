@@ -1,5 +1,6 @@
 package atc.agent
 
+import atc.llm.ImageInput
 import atc.sandbox.ExecutionResult
 
 /** Terminal callbacks for streaming agent turns and tool execution. */
@@ -21,6 +22,12 @@ trait AgentUI:
   def info(text: String): Unit = warn(text)
   /** Notify that queued mid-turn steering input entered the conversation at a tool boundary. */
   def inputAccepted(text: String): Unit = ()
+  /** Notify that queued mid-turn steering input (possibly with images) entered the conversation. */
+  def inputAccepted(text: String, images: List[ImageInput]): Unit =
+    val display =
+      if images.isEmpty then text
+      else List(text, images.map(_.placeholder).mkString(" ")).filter(_.nonEmpty).mkString(" ")
+    inputAccepted(display)
   /** Notify that a background monitor message was appended to the conversation. */
   def monitorMessage(text: String): Unit = ()
   /** Prompt the user to extend the per-turn tool-call budget by another `budget` calls

@@ -394,6 +394,21 @@ export interface SavedSessionSummary {
   isCurrentDirectory: boolean;
 }
 
+export interface ImageAttachmentInput {
+  mediaType: string;
+  data: string;
+  label?: string;
+}
+
+export interface ImageAttachmentInfo {
+  label: string;
+  mediaType: string;
+  width: number;
+  height: number;
+  byteSize: number;
+  dataUri: string;
+}
+
 export interface RestoredMessage {
   role: 'user' | 'continuation' | 'monitor' | 'assistant' | 'tools';
   text?: string;
@@ -410,7 +425,7 @@ export type ServerEvent =
   | ChatGptLoginStartedEvent
   | ChatGptLoginResultEvent
   | OpenPanelEvent
-  | { type: 'turn_start'; input: string; source: string }
+  | { type: 'turn_start'; input: string; source: string; images?: ImageAttachmentInfo[] }
   | { type: 'status'; text: string }
   | { type: 'thinking'; delta: string }
   | { type: 'delta'; text: string }
@@ -434,8 +449,9 @@ export type ServerEvent =
       millis: number;
       output: string;
       error?: string;
+      images?: ImageAttachmentInfo[];
     }
-  | { type: 'input_accepted'; text: string }
+  | { type: 'input_accepted'; text: string; images?: ImageAttachmentInfo[] }
   | { type: 'monitor_message'; text: string }
   | { type: 'process_event'; text: string }
   | { type: 'todos'; items: TodoItem[] }
@@ -468,8 +484,8 @@ export type ServerEvent =
   | TrustRequestEvent;
 
 export type ClientMessage =
-  | { type: 'prompt'; text: string }
-  | { type: 'steer'; text: string }
+  | { type: 'prompt'; text: string; images?: ImageAttachmentInput[] }
+  | { type: 'steer'; text: string; images?: ImageAttachmentInput[] }
   | { type: 'cancel' }
   | {
       type: 'permission_response';
@@ -569,7 +585,8 @@ export type HostToWebviewMessage =
   | { type: 'insert_input'; text: string; submit?: boolean }
   | { type: 'open_panel'; panel: 'general' | 'providers' | 'models' | 'cost' | 'permissions' | 'skills' }
   | { type: 'file_matches'; query: string; files: WorkspaceFileMatch[] }
-  | { type: 'active_editor_context'; label: string; snippet: string };
+  | { type: 'active_editor_context'; label: string; snippet: string }
+  | { type: 'attached_images'; images: ImageAttachmentInput[] };
 
 /** Messages posted from the webview to the extension host. */
 export type WebviewToHostMessage =
@@ -581,6 +598,8 @@ export type WebviewToHostMessage =
   | { type: 'browse_executable' }
   | { type: 'search_files'; query: string }
   | { type: 'attach_active_editor' }
+  | { type: 'pick_images' }
+  | { type: 'attach_image_uris'; uris: string[] }
   | { type: 'run_vscode_command'; command: string }
   | { type: 'start_backend' }
   | { type: 'restart_backend' };

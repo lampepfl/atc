@@ -75,11 +75,11 @@ final class ContextManager:
       case None => (history, 0)
     contextDropped += dropped
     val preparedHistory = fitted match
-      case Msg.User(text) :: rest if dropped > 0 =>
+      case Msg.User(text, images) :: rest if dropped > 0 =>
         val notes =
           if retained.isEmpty then ""
           else s"\n\n[retained task context; current user instructions take precedence]\n$retained"
-        Msg.User(s"${AgentMessages.contextCutNotice(contextDropped)}$notes\n\n$text") :: rest
+        Msg.User(s"${AgentMessages.contextCutNotice(contextDropped)}$notes\n\n$text", images) :: rest
       case other => other
 
     // The estimate of what will actually be sent, for the overflow check and calibration.
@@ -177,11 +177,12 @@ object ContextManager:
     estimateTokens(msg, model.providerKey, model.ref)
 
   private def estimateTokens(msg: Msg, replayed: NativeTurn => Boolean): Long = msg match
-    case Msg.User(text) => estimateTokens(text) + 4
+    case Msg.User(text, images) => estimateTokens(text) + images.map(_.estimatedTokens).sum + 4
     case Msg.Continuation(text) => estimateTokens(text) + 4
     case Msg.Monitor(text) => estimateTokens(text) + 4
     case Msg.Assistant(text, calls, native) => estimateAssistantTokens(text, calls, native.filter(replayed))
-    case Msg.ToolResults(results) => results.map(result => estimateTokens(result.output) + 12).sum + 4
+    case Msg.ToolResults(results) =>
+      results.map(result => estimateTokens(result.output) + result.images.map(_.estimatedTokens).sum + 12).sum + 4
 
   private def estimateAssistantTokens(
     text: String,
@@ -204,7 +205,7 @@ object ContextManager:
   ): (List[Msg], List[Msg]) =
     val suffixSizes = history.map(estimate).scanRight(0L)(_ + _).toVector
     val start = history.zipWithIndex.collectFirst {
-      case (Msg.User(_), index) if suffixSizes(index) <= budget => index
+      case (Msg.User(_, _), index) if suffixSizes(index) <= budget => index
     }.getOrElse(history.size)
     history.splitAt(start)
 
@@ -222,7 +223,7 @@ object ContextManager:
     fitWithSizes(history, sizes, sizes.sum, budget)
 
   private def fitWithSizes(history: List[Msg], sizes: List[Long], total: Long, budget: Long): (List[Msg], Int) =
-    val users = history.zipWithIndex.collect { case (Msg.User(_), i) => i }
+    val users = history.zipWithIndex.collect { case (Msg.User(_, _), i) => i }
     if total <= budget || users.lastOption.forall(_ == 0) then (history, 0)
     else
       // The earliest user boundary that sheds enough (`before(i)` is the size of

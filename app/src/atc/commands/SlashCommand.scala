@@ -22,6 +22,12 @@ enum SlashCommand(val usage: String, val help: String, val aliases: String*):
       extends SlashCommand("/skills [list|enable|disable|delete <name>]", "list, enable, disable, or delete skills")
   case Interface extends SlashCommand("/interface [name]", "show the sandbox API reference", "/api")
   case Run extends SlashCommand("/run [code]", "run Scala; omit code for multiline input", "/scala")
+  case Image
+      extends SlashCommand(
+        "/image [path|paste|clear|rm <n>]",
+        "attach, paste, list, or clear images for the next message",
+        "/attach",
+      )
   case New extends SlashCommand("/new", "clear conversation, task state, REPL and session grants")
   case Reset extends SlashCommand("/reset", "restart the REPL; keep the conversation")
   case Compact extends SlashCommand("/compact [focus]", "summarize conversation context; keep the REPL")
@@ -53,7 +59,7 @@ enum SlashCommand(val usage: String, val help: String, val aliases: String*):
       SlashCommand.Section.ModelsConfig
     case New | Reset | Compact | Save | Resume | Task | Memory | Cost | Quit => SlashCommand.Section.SessionContext
     case Mode | Perms | Interface => SlashCommand.Section.SandboxPerms
-    case Run | Output | Todos | Ps | Kill | Monitors | Help => SlashCommand.Section.ToolsBackground
+    case Run | Image | Output | Todos | Ps | Kill | Monitors | Help => SlashCommand.Section.ToolsBackground
 
   private def answersTo(typed: String): Boolean = typed == name || aliases.contains(typed)
 

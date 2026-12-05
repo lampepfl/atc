@@ -1213,10 +1213,34 @@ one-shot `simple` operations. Provider adapters normalize stop reasons into `Com
 `model_context_window_exceeded` (Anthropic, Claude Code) counts as truncation, as an output
 limit does, so the calls of a response cut by the context window are not run.
 
-`Msg` carries neutral text and tool calls. Assistant messages may also carry a `NativeTurn`
+`Msg` carries neutral text, tool calls, and optional `ImageInput` attachments (on `Msg.User`
+and `ToolResult`). Assistant messages may also carry a `NativeTurn`
 for replay to the exact provider/model reference that produced it. Switching models uses
 neutral fields and excludes model-bound reasoning data. `TokenUsage.input` includes cache
 reads and writes; adapters normalize provider-specific accounting.
+
+`Images` validates image inputs from magic bytes (PNG, JPEG, GIF, WebP, BMP, TIFF) rather
+than trusting file extensions or declared MIME types, checks pixel dimensions before decoding
+(guarding against decompression bombs above 64 megapixels), downscales long edges above
+`1568` px, transcodes BMP/TIFF to PNG, and compresses payloads below `3.75 MB` raw (`<= 5 MB`
+base64). At most `10` images may be attached per user message or tool evaluation. All seven
+providers (`anthropic`, `openai-responses`, `chatgpt`, `openai`, `claude-code`,
+`antigravity`, and `echo`) carry user and tool-result images: `AnthropicModel` uses
+`ImageBlockParam` / `ToolResultBlockParam` content blocks, `OpenAIResponsesModel` (and
+`ChatGPTModel`) uses `ResponseInputImage` / `ResponseFunctionCallOutputItem`, `OpenAIChatModel`
+sends `ChatCompletionContentPartImage` parts and follows tool batches containing images with a
+user message (coalescing with an immediately following user-role message), and both CLI
+adapters carry base64 image blocks in prompts (`stream-json` / ACP `session/prompt`) and MCP
+`tools/call` results. `ContextManager` estimates image tokens from dimensions (`(w * h) / 750`,
+clamped to `[85, 1600]`), and `SessionStore.messageJson` strips binary image data to compact
+`[image: ...]` metadata placeholders for both saved sessions and compaction transcripts.
+
+In the sandbox, `FilesApi.viewImage` provides two overloads (`viewImage(path)(using FileSystem, UserIO^)`
+and `viewImage(bytes, label)(using UserIO^)`) that attach prepared images to the active
+evaluation's `ExecutionResult` and `ToolResult`. Requiring full `UserIO^` keeps both overloads
+out of `Classified.map` at compile time, while runtime host checks enforce `FileSystem` read
+access, reject classified paths, reject calls inside classified threads or background monitors,
+and clear the per-evaluation image collector in `finally`.
 
 Anthropic requests set two cache breakpoints: the system prompt and the last user-role
 message (user text, a continuation or tool results), so each round reads the previous
@@ -1693,6 +1717,16 @@ against the expanded text rather than the placeholder. Code blocks and masked se
 prompts display pasted text directly. `PastedTextSuite` tests placeholder handling and
 `PromptReaderSuite` tests prompt integration.
 
+`PastedImages` uses the same inline chip model (`[Image #1: shot.png 1280x720]`) for terminal
+image input: `Ctrl-V` (and `Alt-V`) reads clipboard images via `Clipboard` (`osascript` on
+macOS, `wl-paste`/`xclip` on Linux, and `powershell.exe -STA` on Windows, avoiding AWT
+initialization and macOS Dock icons), and bracketed paste in `PromptReader.beginPaste`
+auto-detects dragged or pasted local image paths (`Images.parsePastedPaths`, skipped inside
+slash commands). Backspace removes an image chip atomically and drops its attachment.
+`/image` (alias `/attach`, implemented by `ImageCommands`) manages staged images for the next
+turn, and `-i`/`--image` attaches images from the CLI; all local file entry points guard paths
+marked `classified` by policy before reading.
+
 During a turn, Enter submits a steering message while unsent text previews in the status
 line. Bracketed pastes preserve newlines without submitting individual lines, and the
 footer refreshes when the paste finishes or pauses rather than on every byte. The footer
@@ -1894,8 +1928,8 @@ Extend the suite responsible for the behavior:
   configuration files, layers and project trust, key bindings, `/providers` edits, and
   auto-loaded conventions.
 - `llm/`: `ModelSuite`, `ModelRequestSuite`, `ProviderRequestSuite`, `ProviderCancellationSuite`,
-  `ChatGPTSuite`, `ClaudeCodeSuite`, `AntigravitySuite`, `LlmJsonSuite`: the model catalog,
-  provider requests and cancellation, SDK JSON conversion, and each provider's adapter.
+  `ChatGPTSuite`, `ClaudeCodeSuite`, `AntigravitySuite`, `LlmJsonSuite`, `ImagesSuite`: the model catalog,
+  provider requests and cancellation, SDK JSON conversion, image processing, and each provider's adapter.
 - `agent/`: `AgentCoreLoopSuite`, `AgentLoopSuite`, `AgentSuite`, `CompletionPolicySuite`,
   `ContextManagerSuite`, `AgentMessagesSuite`, `ToolOutputSuite`, `PromptsSuite`,
   `InputPredictorSuite`, `SessionStoreSuite`: loop decisions, transcript repair, context fitting
@@ -2001,10 +2035,17 @@ Scala formatting, verifies that `vscode/package.json` matches `Versions.atc`, an
 `.vsix` artifact (`atc-vscode-vsix`) for non-release builds; Unix jobs run the Bash wrapper tests,
 and the Windows job runs the PowerShell wrapper tests under Windows PowerShell and PowerShell 7.
 Published release tags must match `Versions.atc` and `vscode/package.json` (with an optional `v`
-prefix). After the platform jobs succeed, `build-release` builds the two JARs and the `.vsix`
-package with read-only access, and `publish-release`, the only job with write access, uploads all
-three without running project code. A release is public before its JARs are attached; both
-wrappers then say to try again.
+prefix). After the platform jobs succeed, `build-release-jars` and `build-release-vsix` build the
+two JARs and the `.vsix` package in separate cache-free jobs with read-only access. `publish-release`,
+the only job with `contents: write`, uploads all three assets to the GitHub release without running
+project code. Once `publish-release` succeeds, `publish-vscode-marketplace` (scoped to the
+`vscode-marketplace` GitHub environment with `id-token: write` only, and running no project code)
+publishes the exact packaged `.vsix` to the Visual Studio Marketplace via OIDC Trusted Publishing
+(`vsce publish --oidc --skip-duplicate --packagePath ...`, adding `--pre-release` for pre-releases).
+The workflow also supports manual `workflow_dispatch` with a release `tag` (and optional
+`pre_release` flag) to build the tagged `.vsix` and publish it to the Marketplace without re-running
+the full release pipeline. A release is public before its JARs are attached; both wrappers then say
+to try again.
 
 ## IDE protocol and VS Code extension
 

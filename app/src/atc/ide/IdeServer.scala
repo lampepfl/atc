@@ -33,7 +33,7 @@ import atc.config.{
 }
 import atc.host.{FileChange, Host, HostLlm, HostOutput, HostUi}
 import atc.lib.{MemoryOptions, TaskNotes, Todo}
-import atc.llm.{CancelledException, ChatGPTAuth, ChatModel, TokenUsage}
+import atc.llm.{CancelledException, ChatGPTAuth, ChatModel, ImageInput, TokenUsage}
 import atc.memory.MemoryStore
 import atc.perms.{Decision, GitIgnore, MemoryKey, MemoryScope, Mode, PermissionRequest, Policy, ScopeId, SessionGrant}
 import atc.platform.PlatformPath
@@ -87,7 +87,7 @@ private[atc] final class IdeServer(
     else SessionStore.autoSavePath(home, cwd)
 
   private enum Action:
-    case Prompt(text: String, generation: Long)
+    case Prompt(text: String, images: List[ImageInput], generation: Long)
     case RunScala(code: String, generation: Long)
     case Command(line: String, generation: Long)
     case SetMode(mode: String)
@@ -156,7 +156,7 @@ private[atc] final class IdeServer(
 
   private final case class PendingRequest(expectedResponseType: String, future: CompletableFuture[ujson.Obj])
 
-  private val MaxIncomingLineChars = 4 * 1024 * 1024
+  private val MaxIncomingLineChars = 64 * 1024 * 1024
   private val sessionToken: String =
     val bytes = new Array[Byte](4)
     SecureRandom().nextBytes(bytes)
@@ -360,13 +360,16 @@ private[atc] final class IdeServer(
         activeSession.foreach(_.interruptActive())
       case "steer" | "prompt" =>
         val text = str("text")
-        turnStateLock.synchronized:
-          activeSession match
-            case Some(session) if busy =>
-              session.steer(text)
-              actions.offer(Action.WakeMonitor)
-            case _ =>
-              actions.offer(Action.Prompt(text, cancelGeneration.get()))
+        IdeProtocol.parseImages(obj) match
+          case Left(err) => emit(IdeProtocol.error(err))
+          case Right(images) =>
+            turnStateLock.synchronized:
+              activeSession match
+                case Some(session) if busy =>
+                  session.steer(text, images)
+                  actions.offer(Action.WakeMonitor)
+                case _ =>
+                  actions.offer(Action.Prompt(text, images, cancelGeneration.get()))
       case "run_scala" => actions.offer(Action.RunScala(str("code"), cancelGeneration.get()))
       case "command" => actions.offer(Action.Command(str("line"), cancelGeneration.get()))
       case "set_mode" => actions.offer(Action.SetMode(str("mode")))
@@ -1268,12 +1271,12 @@ private[atc] final class IdeServer(
       agent.interrupt()
       sandbox.interrupt()
 
-    def steer(line: String): Unit =
-      if SlashCommand.isCommandLine(line) then
+    def steer(line: String, images: List[ImageInput] = Nil): Unit =
+      if images.isEmpty && SlashCommand.isCommandLine(line) then
         val cmd = line.trim.takeWhile(!_.isWhitespace)
         emit(IdeProtocol.info(s"$cmd was not run: commands run between turns. Cancel the turn first."))
       else
-        agent.submit(line)
+        agent.submit(line, images)
         scheduleStateEmit()
 
     private def scheduleStateEmit(): Unit =
@@ -1323,14 +1326,15 @@ private[atc] final class IdeServer(
             try
               action match
                 case Action.Quit => running = false
-                case Action.Prompt(text, gen) =>
+                case Action.Prompt(text, images, gen) =>
                   if !isCancelled(gen) then
                     val trimmed = text.trim
-                    if trimmed.nonEmpty then
-                      if SlashCommand.isCommandLine(trimmed) then running = runSlashCommand(trimmed, gen)
+                    if trimmed.nonEmpty || images.nonEmpty then
+                      if images.isEmpty && SlashCommand.isCommandLine(trimmed) then
+                        running = runSlashCommand(trimmed, gen)
                       else
                         monitorsHeld = false
-                        afterTurn(runTurn(text, "user", gen))
+                        afterTurn(runTurn(text, "user", gen, images = images))
                 case Action.RunScala(code, gen) =>
                   if !isCancelled(gen) then runUserScala(code, gen)
                 case Action.Command(line, gen) =>
@@ -1531,19 +1535,20 @@ private[atc] final class IdeServer(
       source: String,
       generation: Long,
       displayInput: Option[String] = None,
+      images: List[ImageInput] = Nil,
     ): TurnOutcome =
       if isCancelled(generation) then return TurnOutcome.Interrupted
       predictor.invalidate()
       turnStateLock.synchronized:
         activeGeneration = generation
         busy = true
-      emit(IdeProtocol.turnStart(displayInput.getOrElse(input), source))
+      emit(IdeProtocol.turnStart(displayInput.getOrElse(input), source, images))
       emitState()
       val started = System.nanoTime()
       val (usageBefore, callsBefore) = (agent.usage, agent.toolCalls)
       var outcome = TurnOutcome.Failed
       try
-        outcome = agent.turn(sandbox.ensure(), input, () => isCancelled(generation))
+        outcome = agent.turn(sandbox.ensure(), input, () => isCancelled(generation), images)
         outcome
       catch
         case _: CancelledException | _: InterruptedException =>
@@ -1667,6 +1672,12 @@ private[atc] final class IdeServer(
               case Cmd.Run =>
                 if arg.trim.isEmpty then emit(IdeProtocol.info("Usage: /run <scala code>"))
                 else runUserScala(arg, generation)
+              case Cmd.Image =>
+                emit(
+                  IdeProtocol.info(
+                    "Attach images directly in the composer by pasting (Ctrl+V / Cmd+V), dragging and dropping image files, or choosing + → Attach image."
+                  )
+                )
               case Cmd.New => newSession()
               case Cmd.Reset => resetRepl()
               case Cmd.Compact => compact(arg, generation)
@@ -2634,6 +2645,8 @@ private final class IdeAgentUi(
     emit(IdeProtocol.info(text))
   override def inputAccepted(text: String): Unit =
     emit(IdeProtocol.inputAccepted(text))
+  override def inputAccepted(text: String, images: List[ImageInput]): Unit =
+    emit(IdeProtocol.inputAccepted(text, images))
   override def monitorMessage(text: String): Unit =
     emit(IdeProtocol.monitorMessage(text))
   override def confirmMoreToolCalls(used: Int, budget: Int): Boolean =

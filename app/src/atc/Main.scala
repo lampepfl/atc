@@ -22,6 +22,7 @@ object Main:
        |  -C, --cwd <dir>       working directory (default: current)
        |  -m, --model <ref>     model to use: an alias from the config, or provider/alias
        |  -p, --prompt <text>   run one turn non-interactively and exit
+       |  -i, --image <file>    attach an image file (repeatable; use with -p or interactive start)
        |      --output <fmt>    output format for -p: text (default) | json (JSONL events on stdout)
        |      --ide             run interactive JSONL protocol over stdin/stdout (for IDE plugins)
        |      --mode <mode>     sandbox mode: readonly | local | full (default: the config's "mode", else full)

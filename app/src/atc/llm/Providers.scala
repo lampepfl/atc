@@ -81,23 +81,46 @@ private[atc] object Providers:
 
   /** The first message of a new CLI session: the request itself, or the history as a transcript
     * followed by the latest user message. */
-  private[atc] def transcript(history: List[Msg]): String = history match
-    case List(message) => message.userText.getOrElse(formatTranscript(history))
-    case _ => formatTranscript(history)
+  private[atc] def transcript(history: List[Msg]): String = transcriptWithImages(history)._1
 
-  private def formatTranscript(history: List[Msg]): String =
+  /** As [[transcript]], also returning any live images from the latest user message (or trailing
+    * tool results) so a freshly started CLI session still sees them visually, while older images
+    * remain in the transcript as compact metadata placeholders. */
+  private[atc] def transcriptWithImages(history: List[Msg]): (String, List[ImageInput]) = history match
+    case List(Msg.User(text, images)) => (text, images)
+    case List(message) => (message.userText.getOrElse(formatTranscript(history)), Nil)
+    case _ =>
+      val liveImages = history.lastOption match
+        case Some(Msg.User(_, images)) => images
+        case Some(Msg.ToolResults(results)) => results.flatMap(_.images)
+        case _ => Nil
+      (formatTranscript(history, omitLastToolImagePlaceholders = liveImages.nonEmpty), liveImages)
+
+  private def withImagePlaceholders(text: String, images: List[ImageInput]): String =
+    if images.isEmpty then text
+    else List(text, images.map(_.placeholder).mkString("\n")).filter(_.nonEmpty).mkString("\n\n")
+
+  private def formatTranscript(history: List[Msg], omitLastToolImagePlaceholders: Boolean = false): String =
     val latest = history.lastOption.flatMap(_.userText)
     val earlier = if latest.isDefined then history.init else history
-    val entries = earlier.flatMap:
-      case Msg.User(text) => List(s"[user]\n$text")
-      case Msg.Continuation(text) => List(s"[user]\n$text")
-      case Msg.Monitor(text) => List(s"[monitor]\n$text")
-      case Msg.Assistant(text, calls, _) =>
-        Option.when(text.nonEmpty)(s"[assistant]\n$text").toList ++
-          calls.map(c => s"[tool call ${c.name}, id ${c.id}]\n${c.arguments}")
-      case Msg.ToolResults(results) =>
-        results.map(r => s"[tool result, id ${r.callId}${if r.isError then ", error" else ""}]\n${r.output}")
-    val ending = latest.fold("Continue from where the transcript ends.")(text => s"[user, the latest message]\n$text")
+    val lastIdx = earlier.length - 1
+    val entries = earlier.zipWithIndex.flatMap: (msg, idx) =>
+      msg match
+        case Msg.User(text, images) => List(s"[user]\n${withImagePlaceholders(text, images)}")
+        case Msg.Continuation(text) => List(s"[user]\n$text")
+        case Msg.Monitor(text) => List(s"[monitor]\n$text")
+        case Msg.Assistant(text, calls, _) =>
+          Option.when(text.nonEmpty)(s"[assistant]\n$text").toList ++
+            calls.map(c => s"[tool call ${c.name}, id ${c.id}]\n${c.arguments}")
+        case Msg.ToolResults(results) =>
+          val includePlaceholders = !(omitLastToolImagePlaceholders && idx == lastIdx)
+          results.map: r =>
+            val body = if includePlaceholders then withImagePlaceholders(r.output, r.images) else r.output
+            s"[tool result, id ${r.callId}${if r.isError then ", error" else ""}]\n$body"
+    val ending = latest match
+      case Some(text) if text.nonEmpty => s"[user, the latest message]\n$text"
+      case Some(_) => "[user, the latest message]\n[See attached image(s)]"
+      case None => "Continue from where the transcript ends."
     (TranscriptIntro :: (entries :+ ending)).mkString("\n\n")
 
   private val TranscriptIntro =

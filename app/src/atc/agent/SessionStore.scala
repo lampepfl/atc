@@ -142,18 +142,29 @@ private[atc] object SessionStore:
     decode(String(bytes, UTF_8))
 
   /** A neutral message as saved sessions and the compaction transcript write it, without
-    * native replay payloads or the internal `needsReplan` flag. */
-  private[agent] def messageJson(message: Msg): ujson.Obj = message match
-    case Msg.User(text) => ujson.Obj("role" -> "user", "text" -> text)
-    case Msg.Continuation(text) => ujson.Obj("role" -> "continuation", "text" -> text)
-    case Msg.Monitor(text) => ujson.Obj("role" -> "monitor", "text" -> text)
-    case Msg.Assistant(text, calls, _) =>
-      val entries = calls.map(call => ujson.Obj("id" -> call.id, "name" -> call.name, "arguments" -> call.arguments))
-      ujson.Obj("role" -> "assistant", "text" -> text, "calls" -> ujson.Arr.from(entries))
-    case Msg.ToolResults(results) =>
-      val entries =
-        results.map(result => ujson.Obj("id" -> result.callId, "output" -> result.output, "error" -> result.isError))
-      ujson.Obj("role" -> "tools", "results" -> ujson.Arr.from(entries))
+    * native replay payloads, raw image bytes, or the internal `needsReplan` flag.
+    * Attached images are replaced by compact metadata placeholders so saved sessions
+    * remain small and compaction transcripts never serialize base64 blobs. */
+  private[agent] def messageJson(message: Msg): ujson.Obj =
+    def withPlaceholders(text: String, images: List[atc.llm.ImageInput], sep: String): String =
+      if images.isEmpty then text
+      else List(text, images.map(_.placeholder).mkString("\n")).filter(_.nonEmpty).mkString(sep)
+    message match
+      case Msg.User(text, images) =>
+        ujson.Obj("role" -> "user", "text" -> withPlaceholders(text, images, "\n\n"))
+      case Msg.Continuation(text) => ujson.Obj("role" -> "continuation", "text" -> text)
+      case Msg.Monitor(text) => ujson.Obj("role" -> "monitor", "text" -> text)
+      case Msg.Assistant(text, calls, _) =>
+        val entries = calls.map(call => ujson.Obj("id" -> call.id, "name" -> call.name, "arguments" -> call.arguments))
+        ujson.Obj("role" -> "assistant", "text" -> text, "calls" -> ujson.Arr.from(entries))
+      case Msg.ToolResults(results) =>
+        val entries = results.map: result =>
+          ujson.Obj(
+            "id" -> result.callId,
+            "output" -> withPlaceholders(result.output, result.images, "\n"),
+            "error" -> result.isError,
+          )
+        ujson.Obj("role" -> "tools", "results" -> ujson.Arr.from(entries))
 
   private[atc] def encode(session: SessionSnapshot): String =
     def strings(values: List[String]): ujson.Arr = ujson.Arr.from(values)

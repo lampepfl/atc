@@ -108,18 +108,26 @@ private[atc] final class AntigravityCli private (
     ()
 
   /** Start a model turn (`session/prompt`). Its updates and final result arrive via [[next]]. */
-  def prompt(sessionId: String, text: String): Unit =
+  def prompt(sessionId: String, text: String, images: List[ImageInput] = Nil): Unit =
     val id = nextId.incrementAndGet()
     synchronized:
       if ended || gone then throw exited()
       promptRequest = Some(id)
+    val blocks =
+      if images.isEmpty then ujson.Arr(ujson.Obj("type" -> "text", "text" -> text))
+      else
+        val out = List.newBuilder[ujson.Value]
+        if text.nonEmpty then out += ujson.Obj("type" -> "text", "text" -> text)
+        images.foreach: img =>
+          out += ujson.Obj("type" -> "image", "data" -> img.data, "mimeType" -> img.mediaType)
+        ujson.Arr.from(out.result())
     val message = ujson.Obj(
       "jsonrpc" -> "2.0",
       "id" -> id,
       "method" -> "session/prompt",
       "params" -> ujson.Obj(
         "sessionId" -> sessionId,
-        "prompt" -> ujson.Arr(ujson.Obj("type" -> "text", "text" -> text)),
+        "prompt" -> blocks,
       ),
     )
     try send(message)

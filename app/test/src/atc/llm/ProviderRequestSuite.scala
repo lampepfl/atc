@@ -513,3 +513,89 @@ class ProviderRequestSuite extends munit.FunSuite:
         assertEquals(merged("content").str, "searching...\n\ncalling tool")
         assertEquals(merged("tool_calls").arr.size, 1)
       finally model.close()
+
+  test("Anthropic, OpenAI Responses, and OpenAI Chat serialize user and tool-result images"):
+    val sample = ImageInput("image/png", "iVBORw0KGgo=", label = "ui.png", width = 10, height = 10, byteSize = 8)
+    val history = List(
+      Msg.User("describe this", List(sample)),
+      Msg.Assistant("", List(ToolCall("c1", "run_scala", """{"code":"viewImage(\"ui.png\")"}""")), None),
+      Msg.ToolResults(List(ToolResult("c1", "attached", isError = false, images = List(sample)))),
+    )
+
+    val anthropicReply = ujson.write(ujson.Obj(
+      "id" -> "m1",
+      "type" -> "message",
+      "role" -> "assistant",
+      "model" -> "m",
+      "content" -> ujson.Arr(ujson.Obj("type" -> "text", "text" -> "ok")),
+      "stop_reason" -> "end_turn",
+      "stop_sequence" -> ujson.Null,
+      "usage" -> ujson.Obj("input_tokens" -> 5, "output_tokens" -> 2),
+    ))
+    val anthropicStream = List(
+      s"event: message_start\ndata: {\"type\":\"message_start\",\"message\":$anthropicReply}\n\n",
+      "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    ).mkString
+    withServer(_ => (200, "text/event-stream", anthropicStream)): (url, requests) =>
+      val model = ChatModel.create(endpoint("anthropic", url).copy(alias = "m", modelId = "m"))
+      try
+        model.complete("sys", history, someTool, StreamSink(_ => ()), () => false)
+        val msgs = requests().last.json("messages").arr
+        val userBlocks = msgs(0)("content").arr
+        assertEquals(userBlocks.map(_("type").str).toList, List("image", "text"))
+        assertEquals(userBlocks(0)("source")("media_type").str, "image/png")
+        assertEquals(userBlocks(0)("source")("data").str, "iVBORw0KGgo=")
+        val toolResultContent = msgs(2)("content")(0)("content").arr
+        assertEquals(toolResultContent.map(_("type").str).toList, List("text", "image"))
+        assertEquals(toolResultContent(1)("source")("data").str, "iVBORw0KGgo=")
+      finally model.close()
+
+    val responsesReply = ujson.write(ujson.Obj(
+      "id" -> "r1",
+      "object" -> "response",
+      "created_at" -> 1,
+      "status" -> "completed",
+      "model" -> "m",
+      "output" -> ujson.Arr(ujson.Obj(
+        "id" -> "msg1",
+        "type" -> "message",
+        "role" -> "assistant",
+        "status" -> "completed",
+        "content" -> ujson.Arr(ujson.Obj("type" -> "output_text", "text" -> "ok", "annotations" -> ujson.Arr())),
+      )),
+      "usage" -> ujson.Obj(
+        "input_tokens" -> 10,
+        "output_tokens" -> 2,
+        "total_tokens" -> 12,
+        "input_tokens_details" -> ujson.Obj("cached_tokens" -> 0),
+        "output_tokens_details" -> ujson.Obj("reasoning_tokens" -> 0),
+      ),
+    ))
+    val responsesStream =
+      s"event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":0,\"response\":$responsesReply}\n\n"
+    withServer(_ => (200, "text/event-stream", responsesStream)): (url, requests) =>
+      val model = ChatModel.create(endpoint("openai-responses", url).copy(alias = "m", modelId = "m"))
+      try
+        model.complete("sys", history, someTool, StreamSink(_ => ()), () => false)
+        val input = requests().last.json("input").arr
+        val userParts = input(0)("content").arr
+        assertEquals(userParts.map(_("type").str).toList, List("input_text", "input_image"))
+        assertEquals(userParts(1)("image_url").str, sample.dataUri)
+        val toolOut = input(2)("output").arr
+        assertEquals(toolOut.map(_("type").str).toList, List("input_text", "input_image"))
+        assertEquals(toolOut(1)("image_url").str, sample.dataUri)
+      finally model.close()
+
+    withServer(_ => (200, "text/event-stream", streamedDone)): (url, requests) =>
+      val model = ChatModel.create(endpoint("openai", url).copy(alias = "m", modelId = "m"))
+      try
+        model.complete("sys", history, someTool, StreamSink(_ => ()), () => false)
+        val msgs = requests().last.json("messages").arr
+        assertEquals(msgs.map(_("role").str).toList, List("system", "user", "assistant", "tool", "user"))
+        val userParts = msgs(1)("content").arr
+        assertEquals(userParts.map(_("type").str).toList, List("text", "image_url"))
+        assertEquals(userParts(1)("image_url")("url").str, sample.dataUri)
+        val toolImgParts = msgs(4)("content").arr
+        assertEquals(toolImgParts.map(_("type").str).toList, List("text", "image_url"))
+        assertEquals(toolImgParts(1)("image_url")("url").str, sample.dataUri)
+      finally model.close()

@@ -45,7 +45,7 @@ final class AntigravityModel(
 
   /** What a request sends to its session. */
   private enum Input:
-    case Prompt(text: String)
+    case Prompt(text: String, images: List[ImageInput])
     case Results(results: List[ToolResult])
 
   private var session: Option[Session] = None
@@ -89,13 +89,14 @@ final class AntigravityModel(
       if reject then
         cli.close()
         throw IllegalStateException("AntigravityModel has been closed")
-      started -> Input.Prompt(Providers.transcript(history))
+      val (text, images) = Providers.transcriptWithImages(history)
+      started -> Input.Prompt(text, images)
     val guard = Providers.CancelGuard(() => end(Some(active)))
     var completed = false
     try
       val completion = ModelRequest.withResource(guard): _ =>
         input match
-          case Input.Prompt(text) => active.cli.prompt(active.sessionId, text)
+          case Input.Prompt(text, images) => active.cli.prompt(active.sessionId, text, images)
           case Input.Results(results) => results.foreach(active.cli.answer)
         val turn = Turn(Turns.incrementAndGet())
         val cumulativeUsage = input.isInstanceOf[Input.Results]
@@ -124,7 +125,10 @@ final class AntigravityModel(
                   results.map(_.callId).toSet == s.pending.toSet && s.cli.canAnswer(s.pending) =>
               Some(Input.Results(results))
             case added if s.pending.isEmpty && added.forall(_.userText.isDefined) =>
-              Some(Input.Prompt(added.flatMap(_.userText).mkString("\n\n")))
+              Some(Input.Prompt(
+                added.flatMap(_.userText).filter(_.nonEmpty).mkString("\n\n"),
+                added.flatMap(_.userImages)
+              ))
             case _ => None
         case _ => None
 

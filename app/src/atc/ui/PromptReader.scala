@@ -1,5 +1,6 @@
 package atc.ui
 
+import atc.llm.{ImageInput, Images}
 import atc.platform.OwnerOnlyFiles
 
 import org.jline.keymap.KeyMap
@@ -41,6 +42,10 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
 
   /** Ctrl-O in a read: `Tui` switches between the compact and the expanded view. */
   @volatile var onToggle: () => Unit = () => ()
+  /** Ctrl-V at the main prompt: attempt to read an image from the OS clipboard. */
+  @volatile var onPasteImage: () => Either[String, ImageInput] = () => Left("No image in clipboard.")
+  /** Bracketed paste at the main prompt: detect dragged/pasted local image file paths. */
+  @volatile var onPastedPaths: String => Option[Either[String, List[ImageInput]]] = _ => None
   /** What [[whileReading]] hands its widget; set and cleared under `actionLock`. */
   private var action: () => Unit = () => ()
   private val actionLock = Object()
@@ -66,7 +71,13 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
         seen = buffer
         alerts.touch()
       val text = super.highlight(r, buffer).nn
-      val base = pasted.pattern.filter(_ => !plain).fold(text)(text.styleMatches(_, PromptReader.PlaceholderStyle).nn)
+      val withText =
+        pasted.pattern.filter(_ => !plain).fold(text)(text.styleMatches(_, PromptReader.PlaceholderStyle).nn)
+      val base =
+        pastedImages.pattern.filter(_ => !plain).fold(withText)(withText.styleMatches(
+          _,
+          PromptReader.PlaceholderStyle
+        ).nn)
       ghost(buffer) match
         case Some(rest) if !plain && !closing =>
           AttributedStringBuilder().append(base).styled(AttributedStyle.DEFAULT.faint(), rest).toAttributedString.nn
@@ -89,6 +100,8 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
 
   /** The long pastes of the current read, which the buffer shows as placeholders. */
   private val pasted = PastedText()
+  /** Inline image attachments inserted via clipboard paste or dragged file paths during this read. */
+  private val pastedImages = PastedImages()
   /** Whether a long paste gets a placeholder: not in a code block, which is there to be
     * read and edited, nor in a secret, whose every character shows as `*`. */
   private var collapsePastes = false
@@ -204,20 +217,44 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
       try super.doCleanup(nl)
       finally closing = false
 
-    /** A bracketed paste: JLine writes it into the buffer, and a long one is then replaced by
-      * its placeholder, which stays marked as the pasted region until the next key. */
+    /** A bracketed paste: JLine writes it into the buffer. At the main prompt, dragged or pasted
+      * local image paths become numbered image chips; otherwise a long text paste becomes a
+      * text placeholder. */
     override def beginPaste(): Boolean =
       val start = buf.cursor
       val read = super.beginPaste()
       if read && collapsePastes && buf.cursor > start then
-        pasted.collapse(buf.substring(start, buf.cursor).nn).foreach: placeholder =>
-          buf.backspace(buf.cursor - start)
-          buf.write(placeholder)
+        val chunk = buf.substring(start, buf.cursor).nn
+        val before = buf.substring(0, start).nn.trim
+        val imageResult =
+          if mainPrompt && !plain && !before.startsWith("/") then onPastedPaths(chunk) else None
+        imageResult match
+          case Some(Right(images)) if images.nonEmpty =>
+            val room = (Images.MaxImagesPerMessage - pastedImages.size).max(0)
+            if images.size > room then
+              reader.printAbove(
+                screen.styled(
+                  s"${screen.g.warn} At most ${Images.MaxImagesPerMessage} images may be attached to one message.",
+                  Ansi.Yellow,
+                )
+              )
+            else
+              val chips = images.map(pastedImages.add).mkString(" ")
+              buf.backspace(buf.cursor - start)
+              if start > 0 && !Character.isWhitespace(buf.atChar(start - 1)) then buf.write(" ")
+              buf.write(chips)
+          case Some(Left(warning)) =>
+            reader.printAbove(screen.styled(s"${screen.g.warn} ${Ansi.sanitize(warning)}", Ansi.Yellow))
+          case _ =>
+            pasted.collapse(chunk).foreach: placeholder =>
+              buf.backspace(buf.cursor - start)
+              buf.write(placeholder)
       read
 
     /** Backspace after a placeholder removes all of it: a part would stand for nothing. */
     override protected def backwardDeleteChar(): Boolean =
-      pasted.endingWith(buf.substring(0, buf.cursor).nn) match
+      val prefix = buf.substring(0, buf.cursor).nn
+      pasted.endingWith(prefix).orElse(pastedImages.endingWith(prefix)) match
         case Some(placeholder) => buf.backspace(placeholder.length); true
         case None => super.backwardDeleteChar()
 
@@ -259,6 +296,29 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
       // request; here it switches the view, as it does during a turn.
       reader.getWidgets.put("atc-toggle-view", (() => { onToggle(); true }): Widget)
       keyMap.bind(Reference("atc-toggle-view"), "\u000f")
+      // Ctrl-V (and Alt-V, helpful on Windows Terminal where Ctrl-V pastes text) reads an
+      // image from the OS clipboard at the main prompt and inserts an inline placeholder chip.
+      val pasteImage: Widget = () =>
+        if mainPrompt then
+          if pastedImages.size >= Images.MaxImagesPerMessage then
+            reader.printAbove(
+              screen.styled(
+                s"${screen.g.warn} At most ${Images.MaxImagesPerMessage} images may be attached to one message.",
+                Ansi.Yellow,
+              )
+            )
+          else
+            onPasteImage() match
+              case Right(img) =>
+                val chip = pastedImages.add(img)
+                val buf = reader.getBuffer
+                if buf.cursor > 0 && !Character.isWhitespace(buf.atChar(buf.cursor - 1)) then buf.write(" ")
+                buf.write(chip)
+              case Left(msg) =>
+                reader.printAbove(screen.styled(Ansi.sanitize(msg), Ansi.Dim))
+        true
+      reader.getWidgets.put("atc-paste-image", pasteImage)
+      keyMap.bind(Reference("atc-paste-image"), "\u0016", "\u001bv")
       /** What `capability` sends according to the terminfo, when it says, then the usual `fallbacks`. */
       def key(capability: InfoCmp.Capability, fallbacks: String*): List[String] =
         (Option(KeyMap.key(terminal, capability)).toList ++ fallbacks).distinct.filter(_.nonEmpty)
@@ -375,6 +435,7 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
     ghostHighlighter.seen = typed
     mainPrompt = commands && !plain
     pasted.clear()
+    pastedImages.clear()
     resetCommandPopup()
     collapsePastes = !blockMode
     try reader.readLine(prompt, null: String | Null, null: MaskingCallback | Null, typed)
@@ -394,6 +455,7 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
     collapsePastes = false
     secretMode = true
     pasted.clear()
+    pastedImages.clear()
     resetCommandPopup()
     try withoutHistory(PromptReader.answerOf(reader.readLine(prompt, Character.valueOf('*'))))
     finally
@@ -429,6 +491,9 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
 
   /** `line` with the text its paste placeholders stand for, as a read that ended returns it. */
   def expandPastes(line: String): String = pasted.expand(line)
+
+  /** Extract surviving inline image attachments from a finished read line. */
+  def extractPastedImages(line: String): (String, List[ImageInput]) = pastedImages.extract(line)
 
   /** Write `line` above the prompt while it reads, keeping the user's input; false when it is not reading. */
   def printAbove(line: String): Boolean = whileReading(reader.printAbove(line))

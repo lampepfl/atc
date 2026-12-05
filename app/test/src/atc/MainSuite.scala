@@ -187,3 +187,35 @@ class MainSuite extends munit.FunSuite:
       Cli.validate(Cli.Args(cwd = cwd, ide = true, init = true))
     )
     assert(withInit.getMessage.nn.contains("--ide cannot be used with --init"), withInit.getMessage)
+
+  test("parses and validates repeatable -i / --image flags"):
+    val cwd = TestEnv.tempDir("atc-main-images")
+    val img1 = Files.writeString(cwd.resolve("a.png"), "placeholder").nn
+    val img2 = Files.writeString(cwd.resolve("b.png"), "placeholder").nn
+    val parsed = parse("-C", cwd.toString, "-i", "a.png", "--image=b.png", "-p", "describe")
+    assertEquals(parsed.images, List(img1, img2))
+    Cli.validate(parsed)
+
+    val missing = intercept[IllegalArgumentException](
+      Cli.validate(Cli.Args(cwd = cwd, prompt = Some("hi"), images = List(cwd.resolve("missing.png").nn)))
+    )
+    assert(missing.getMessage.nn.contains("does not exist"), missing.getMessage)
+
+    val dir = intercept[IllegalArgumentException](
+      Cli.validate(Cli.Args(cwd = cwd, prompt = Some("hi"), images = List(cwd)))
+    )
+    assert(dir.getMessage.nn.contains("not a regular file"), dir.getMessage)
+
+    val withIde = intercept[IllegalArgumentException](
+      Cli.validate(Cli.Args(cwd = cwd, ide = true, images = List(img1)))
+    )
+    assert(withIde.getMessage.nn.contains("-i / --image cannot be used with --ide"), withIde.getMessage)
+
+    val tooMany = intercept[IllegalArgumentException](
+      Cli.validate(Cli.Args(
+        cwd = cwd,
+        prompt = Some("hi"),
+        images = List.fill(atc.llm.Images.MaxImagesPerMessage + 1)(img1)
+      ))
+    )
+    assert(tooMany.getMessage.nn.contains("Too many images"), tooMany.getMessage)

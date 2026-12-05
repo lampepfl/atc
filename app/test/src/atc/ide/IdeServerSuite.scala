@@ -774,3 +774,83 @@ class IdeServerSuite extends munit.FunSuite:
       assert(!Files.exists(bumpDir))
       assertEquals(afterDirectDelete("skills").arr.size, 0)
     finally harness.close()
+
+  test(
+    "IDE protocol accepts user image attachments, rejects invalid image data, and emits tool_end images from viewImage"
+  ):
+    System.setProperty("java.awt.headless", "true")
+    val imgBuf = java.awt.image.BufferedImage(10, 12, java.awt.image.BufferedImage.TYPE_INT_RGB)
+    val baos = ByteArrayOutputStream()
+    javax.imageio.ImageIO.write(imgBuf, "png", baos)
+    val pngBytes = baos.toByteArray.nn
+    val pngB64 = java.util.Base64.getEncoder.nn.encodeToString(pngBytes).nn
+
+    val globalDir = TestEnv.tempDir("atc-ide-img-global")
+    val project = TestEnv.tempDir("atc-ide-img-proj")
+    Files.write(project.resolve("sample.png"), pngBytes)
+    Files.writeString(
+      globalDir.resolve("config.json"),
+      """{
+        |  "providers": { "echo": { "api": "echo", "models": { "echo": {} } } },
+        |  "model": "echo/echo",
+        |  "files": [{ "path": ".", "access": "write" }]
+        |}
+        |""".stripMargin,
+    )
+    val harness = IdeHarness(Cli.Args(cwd = project, ide = true), globalDir)
+    try
+      harness.collectUntil(_("type").str == "ready")
+
+      // 1. Prompt with an image attachment emits turn_start.images and echoes the image placeholder.
+      harness.send(ujson.Obj(
+        "type" -> "prompt",
+        "text" -> "check layout",
+        "images" -> ujson.Arr(ujson.Obj("mediaType" -> "image/png", "data" -> pngB64, "label" -> "mock.png")),
+      ))
+      val events1 = harness.collectUntil(_("type").str == "turn_end")
+      val turnStart1 = events1.find(_("type").str == "turn_start").get
+      val startImages = turnStart1("images").arr
+      assertEquals(startImages.size, 1)
+      assertEquals(startImages(0)("label").str, "mock.png")
+      assertEquals(startImages(0)("width").num.toInt, 10)
+      assertEquals(startImages(0)("height").num.toInt, 12)
+      val deltaText1 = events1.filter(_("type").str == "delta").map(_("text").str).mkString
+      assert(deltaText1.contains("[image: mock.png, image/png, 10x12]"), deltaText1)
+
+      // 2. Image-only prompt (empty text) succeeds.
+      harness.send(ujson.Obj(
+        "type" -> "prompt",
+        "text" -> "",
+        "images" -> ujson.Arr(ujson.Obj(
+          "mediaType" -> "image/png",
+          "data" -> s"data:image/png;base64,$pngB64",
+          "label" -> "only.png"
+        )),
+      ))
+      val events2 = harness.collectUntil(_("type").str == "turn_end")
+      val deltaText2 = events2.filter(_("type").str == "delta").map(_("text").str).mkString
+      assert(deltaText2.contains("[image: only.png, image/png, 10x12]"), deltaText2)
+
+      // 3. Invalid image data emits an error without crashing the server.
+      harness.send(ujson.Obj(
+        "type" -> "prompt",
+        "text" -> "bad",
+        "images" ->
+          ujson.Arr(ujson.Obj("mediaType" -> "image/png", "data" -> "bm90IGFuIGltYWdl", "label" -> "bad.png")),
+      ))
+      val errEv = harness.collectUntil(_("type").str == "error").last
+      assert(errEv("message").str.contains("Unsupported image format"), errEv("message").str)
+
+      // 4. Agent calling viewImage in run_scala emits tool_end.images and passes the image back to the model.
+      harness.send(ujson.Obj("type" -> "prompt", "text" -> """run: viewImage("sample.png")"""))
+      val events4 = harness.collectUntil(_("type").str == "turn_end")
+      val toolEnd4 = events4.find(_("type").str == "tool_end").get
+      assert(toolEnd4("success").bool, toolEnd4.toString)
+      val toolImages = toolEnd4("images").arr
+      assertEquals(toolImages.size, 1)
+      assertEquals(toolImages(0)("label").str, "sample.png")
+      assertEquals(toolImages(0)("width").num.toInt, 10)
+      assertEquals(toolImages(0)("height").num.toInt, 12)
+      val deltaText4 = events4.filter(_("type").str == "delta").map(_("text").str).mkString
+      assert(deltaText4.contains("[image: sample.png, image/png, 10x12]"), deltaText4)
+    finally harness.close()

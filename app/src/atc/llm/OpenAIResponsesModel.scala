@@ -49,6 +49,26 @@ class OpenAIResponsesModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
   private def message(role: EasyInputMessage.Role, text: String): ResponseInputItem =
     ResponseInputItem.ofEasyInputMessage(EasyInputMessage.builder().role(role).content(text).build())
 
+  private def userMessage(text: String, images: List[ImageInput]): ResponseInputItem =
+    if images.isEmpty then message(EasyInputMessage.Role.USER, text)
+    else
+      val parts = List.newBuilder[ResponseInputContent]
+      if text.nonEmpty then
+        parts += ResponseInputContent.ofInputText(ResponseInputText.builder().text(text).build())
+      images.foreach: img =>
+        parts += ResponseInputContent.ofInputImage(
+          ResponseInputImage.builder()
+            .detail(ResponseInputImage.Detail.AUTO)
+            .imageUrl(img.dataUri)
+            .build()
+        )
+      ResponseInputItem.ofEasyInputMessage(
+        EasyInputMessage.builder()
+          .role(EasyInputMessage.Role.USER)
+          .contentOfResponseInputMessageContentList(parts.result().asJava)
+          .build()
+      )
+
   private def params(system: SystemPrompt, history: List[Msg], tools: List[ToolSpec]): ResponseCreateParams =
     val b = ResponseCreateParams.builder().model(modelId).instructions(system).store(false)
     // Stateless (store(false)) replay must carry the reasoning between calls: ask
@@ -61,7 +81,7 @@ class OpenAIResponsesModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
       b.addTool(Tool.ofWebSearch(WebSearchTool.builder().`type`(WebSearchTool.Type.WEB_SEARCH).build()))
     val input = List.newBuilder[ResponseInputItem]
     history.foreach:
-      case Msg.User(text) => input += message(EasyInputMessage.Role.USER, text)
+      case Msg.User(text, images) => input += userMessage(text, images)
       case Msg.Continuation(text) => input += message(EasyInputMessage.Role.USER, text)
       case Msg.Monitor(text) => input += message(EasyInputMessage.Role.USER, text)
       case Msg.Assistant(text, calls, native) =>
@@ -75,9 +95,23 @@ class OpenAIResponsesModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
               )
       case Msg.ToolResults(results) =>
         results.foreach: r =>
-          input += ResponseInputItem.ofFunctionCallOutput(
-            ResponseInputItem.FunctionCallOutput.builder().callId(r.callId).output(r.output).build()
-          )
+          val fb = ResponseInputItem.FunctionCallOutput.builder().callId(r.callId)
+          if r.images.isEmpty then fb.output(r.output)
+          else
+            val items = List.newBuilder[ResponseFunctionCallOutputItem]
+            if r.output.nonEmpty then
+              items += ResponseFunctionCallOutputItem.ofInputText(
+                ResponseInputTextContent.builder().text(r.output).build()
+              )
+            r.images.foreach: img =>
+              items += ResponseFunctionCallOutputItem.ofInputImage(
+                ResponseInputImageContent.builder()
+                  .detail(ResponseInputImageContent.Detail.AUTO)
+                  .imageUrl(img.dataUri)
+                  .build()
+              )
+            fb.outputOfResponseFunctionCallOutputItemList(items.result().asJava)
+          input += ResponseInputItem.ofFunctionCallOutput(fb.build())
     b.inputOfResponse(input.result().asJava)
     b.build()
 
