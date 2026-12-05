@@ -88,6 +88,11 @@
       options[k].setAttribute('aria-current', active ? 'true' : 'false');
     }
 
+    var copiedBtns = document.querySelectorAll('.copy-btn.is-copied');
+    for (var c = 0; c < copiedBtns.length; c++) {
+      resetCopyButton(copiedBtns[c]);
+    }
+
     if (persist) {
       try { localStorage.setItem('atc-lang', lang); } catch (e) {}
     }
@@ -453,6 +458,37 @@
     return ok;
   }
 
+  function resetCopyButton(btn) {
+    if (!btn) return;
+    if (btn._copyTimer) {
+      clearTimeout(btn._copyTimer);
+      btn._copyTimer = null;
+    }
+    btn.classList.remove('is-copied');
+    var label = btn.querySelector('.copy-label') || btn;
+    label.textContent = t('start.copy');
+  }
+
+  function initInstallTabs() {
+    var shellTag = document.getElementById('install-shell-tag');
+    var copyBtn = document.getElementById('install-copy-btn');
+    var meta = {
+      unix: { target: 'code-unix', shell: 'bash / zsh' },
+      win: { target: 'code-win', shell: 'PowerShell' },
+      vscode: { target: 'code-vscode', shell: 'VS Code CLI' }
+    };
+
+    bindTabGroup('[data-install]', '[data-install-panel]', 'data-install', 'data-install-panel', function (key) {
+      var cfg = meta[key];
+      if (!cfg) return;
+      if (shellTag) shellTag.textContent = cfg.shell;
+      if (copyBtn) {
+        copyBtn.setAttribute('data-copy-target', cfg.target);
+        resetCopyButton(copyBtn);
+      }
+    });
+  }
+
   function initCopyButtons() {
     var buttons = document.querySelectorAll('.copy-btn[data-copy-target]');
     for (var i = 0; i < buttons.length; i++) {
@@ -463,8 +499,13 @@
         var text = target.textContent || '';
 
         function showStatus(ok) {
-          btn.textContent = t(ok ? 'start.copied' : 'start.copyFailed');
-          setTimeout(function () { btn.textContent = t('start.copy'); }, 1600);
+          if (btn._copyTimer) clearTimeout(btn._copyTimer);
+          var label = btn.querySelector('.copy-label') || btn;
+          label.textContent = t(ok ? 'start.copied' : 'start.copyFailed');
+          btn.classList.toggle('is-copied', !!ok);
+          btn._copyTimer = setTimeout(function () {
+            resetCopyButton(btn);
+          }, 1600);
         }
 
         if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -488,7 +529,7 @@
     initThemeToggle();
     initMobileMenu();
     bindTabGroup('[data-mech]', '[data-mech-panel]', 'data-mech', 'data-mech-panel');
-    bindTabGroup('[data-install]', '[data-install-panel]', 'data-install', 'data-install-panel');
+    initInstallTabs();
     initTuiShowcase();
     initVscodeShowcase();
     initCopyButtons();

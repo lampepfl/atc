@@ -137,6 +137,17 @@
           <div class="hero-actions">
             <a class="btn btn-primary" href="#quickstart" data-i18n="hero.ctaPrimary">Get Started</a>
             <a class="btn btn-secondary" href="#interfaces" data-i18n="hero.ctaSecondary">Explore TUI &amp; VS Code</a>
+            <a class="btn btn-paper" href="https://dl.acm.org/doi/10.1145/3786335.3813127" target="_blank" rel="noopener noreferrer" aria-label="Read the CAIS '26 research paper on ACM Digital Library (opens in a new tab)" data-i18n-aria="a11y.paper">
+              <svg class="btn-icon" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5.5 2.75h6.25L15.5 6.5v10.75a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-13.5a1 1 0 0 1 1-1z"/>
+                <path d="M11.5 2.75V6.75h4"/>
+                <path d="M7.5 10.5h5M7.5 13.5h5"/>
+              </svg>
+              <span data-i18n="hero.ctaPaper">Read Paper</span>
+              <svg class="btn-ext" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 11L11 5M6.5 5H11v4.5"/>
+              </svg>
+            </a>
           </div>
 
           <dl class="hero-specs">
@@ -1014,59 +1025,117 @@ Note that `rs$line$3` is a capability because it contains a field user: atc.lib.
           </p>
         </div>
 
-        <div class="start-grid">
+        <div class="start-stack">
           <div class="install-box">
-            <div class="install-tabs" role="tablist" aria-label="Installation platform" data-i18n-aria="a11y.installTabs">
-              <button type="button" class="install-tab is-active" role="tab" id="tab-install-unix" tabindex="0" aria-selected="true" aria-controls="install-panel-unix" data-install="unix" data-i18n="start.tabUnix">macOS &amp; Linux</button>
-              <button type="button" class="install-tab" role="tab" id="tab-install-win" tabindex="-1" aria-selected="false" aria-controls="install-panel-win" data-install="win" data-i18n="start.tabWin">Windows</button>
-              <button type="button" class="install-tab" role="tab" id="tab-install-vscode" tabindex="-1" aria-selected="false" aria-controls="install-panel-vscode" data-install="vscode" data-i18n="start.tabVscode">VS Code (.vsix)</button>
+            <div class="install-chrome">
+              <div class="install-tabs" role="tablist" aria-label="Installation platform" data-i18n-aria="a11y.installTabs">
+                <button type="button" class="install-tab is-active" role="tab" id="tab-install-unix" tabindex="0" aria-selected="true" aria-controls="install-panel-unix" data-install="unix">
+                  <svg class="install-tab-icon" viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M5 7l3.5 3L5 13M10.5 13h4.5"/>
+                  </svg>
+                  <span data-i18n="start.tabUnix">macOS &amp; Linux</span>
+                </button>
+                <button type="button" class="install-tab" role="tab" id="tab-install-win" tabindex="-1" aria-selected="false" aria-controls="install-panel-win" data-install="win">
+                  <svg class="install-tab-icon" viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="3" y="3" width="6" height="6" rx="1"/>
+                    <rect x="11" y="3" width="6" height="6" rx="1"/>
+                    <rect x="3" y="11" width="6" height="6" rx="1"/>
+                    <rect x="11" y="11" width="6" height="6" rx="1"/>
+                  </svg>
+                  <span data-i18n="start.tabWin">Windows</span>
+                </button>
+                <button type="button" class="install-tab" role="tab" id="tab-install-vscode" tabindex="-1" aria-selected="false" aria-controls="install-panel-vscode" data-install="vscode">
+                  <svg class="install-tab-icon" viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M7.5 6L3.5 10l4 4M12.5 6l4 4-4 4"/>
+                  </svg>
+                  <span data-i18n="start.tabVscode">VS Code (.vsix)</span>
+                </button>
+              </div>
+
+              <div class="install-chrome-actions">
+                <span class="install-shell-tag" id="install-shell-tag" lang="en">bash / zsh</span>
+                <button type="button" class="copy-btn" id="install-copy-btn" data-copy-target="code-unix">
+                  <svg class="copy-icon-copy" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/>
+                    <path d="M3.5 10.5H3a1.5 1.5 0 0 1-1.5-1.5V3A1.5 1.5 0 0 1 3 1.5h6A1.5 1.5 0 0 1 10.5 3v.5"/>
+                  </svg>
+                  <svg class="copy-icon-check" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3 8.5l3.2 3.2L13 4.5"/>
+                  </svg>
+                  <span class="copy-label" data-i18n="start.copy">Copy</span>
+                </button>
+              </div>
             </div>
 
             <div class="install-panel is-active" id="install-panel-unix" role="tabpanel" aria-labelledby="tab-install-unix" data-install-panel="unix">
               <div class="install-code-wrap" lang="en">
-<pre class="install-pre"><code id="code-unix">curl -fsSL https://raw.githubusercontent.com/lampepfl/atc/refs/heads/main/atc -o atc
-chmod +x atc
-./atc setup</code></pre>
-                <button type="button" class="copy-btn" data-copy-target="code-unix" data-i18n="start.copy">Copy</button>
+<pre class="install-pre install-pre-sh"><code id="code-unix"><span class="cmd-line"><span class="cmd-bin">curl</span> <span class="cmd-flag">-fsSL</span> https://raw.githubusercontent.com/lampepfl/atc/refs/heads/main/atc <span class="cmd-flag">-o</span> atc</span>
+<span class="cmd-line"><span class="cmd-bin">chmod</span> <span class="cmd-flag">+x</span> atc</span>
+<span class="cmd-line"><span class="cmd-bin">./atc</span> <span class="cmd-sub">setup</span></span></code></pre>
               </div>
-              <p class="install-note" data-i18n="start.noteUnix">Opens a guided setup and installs <code>~/.local/bin/atc</code>. In a new terminal, run <code>cd ~/my-project &amp;&amp; atc</code>.</p>
+              <div class="install-note">
+                <span class="install-note-marker" aria-hidden="true">→</span>
+                <p data-i18n="start.noteUnix">Opens a guided setup and installs <code>~/.local/bin/atc</code>. In a new terminal, run <code>cd ~/my-project &amp;&amp; atc</code>.</p>
+              </div>
             </div>
 
             <div class="install-panel" id="install-panel-win" role="tabpanel" aria-labelledby="tab-install-win" data-install-panel="win" hidden>
               <div class="install-code-wrap" lang="en">
-<pre class="install-pre"><code id="code-win">irm https://raw.githubusercontent.com/lampepfl/atc/refs/heads/main/atc.ps1 -OutFile atc.ps1
-powershell -ExecutionPolicy Bypass -File .\atc.ps1 setup</code></pre>
-                <button type="button" class="copy-btn" data-copy-target="code-win" data-i18n="start.copy">Copy</button>
+<pre class="install-pre install-pre-ps"><code id="code-win"><span class="cmd-line"><span class="cmd-bin">irm</span> https://raw.githubusercontent.com/lampepfl/atc/refs/heads/main/atc.ps1 <span class="cmd-flag">-OutFile</span> atc.ps1</span>
+<span class="cmd-line"><span class="cmd-bin">powershell</span> <span class="cmd-flag">-ExecutionPolicy</span> Bypass <span class="cmd-flag">-File</span> .\atc.ps1 <span class="cmd-sub">setup</span></span></code></pre>
               </div>
-              <p class="install-note" data-i18n="start.noteWin">Installs <code>atc</code> in <code>%USERPROFILE%\.atc\bin</code>. Open a new terminal, then run <code>atc</code> in your project directory.</p>
+              <div class="install-note">
+                <span class="install-note-marker" aria-hidden="true">→</span>
+                <p data-i18n="start.noteWin">Installs <code>atc</code> in <code>%USERPROFILE%\.atc\bin</code>. Open a new terminal, then run <code>atc</code> in your project directory.</p>
+              </div>
             </div>
 
             <div class="install-panel" id="install-panel-vscode" role="tabpanel" aria-labelledby="tab-install-vscode" data-install-panel="vscode" hidden>
               <div class="install-code-wrap" lang="en">
-<pre class="install-pre"><code id="code-vscode">code --install-extension atc-vscode-&lt;version&gt;.vsix</code></pre>
-                <button type="button" class="copy-btn" data-copy-target="code-vscode" data-i18n="start.copy">Copy</button>
+<pre class="install-pre install-pre-sh"><code id="code-vscode"><span class="cmd-line"><span class="cmd-bin">code</span> <span class="cmd-flag">--install-extension</span> atc-vscode-&lt;version&gt;.vsix</span></code></pre>
               </div>
-              <p class="install-note" data-i18n="start.noteVscode">Requires JDK 17+ and ATC installed first. Download the <code>.vsix</code> from GitHub Releases, install it, and press <code>Cmd+Alt+A</code> / <code>Ctrl+Alt+A</code>.</p>
+              <div class="install-note">
+                <span class="install-note-marker" aria-hidden="true">→</span>
+                <p data-i18n="start.noteVscode">Requires JDK 17+ and ATC installed first. Download the <code>.vsix</code> from GitHub Releases, install it, and press <code>Cmd+Alt+A</code> / <code>Ctrl+Alt+A</code>.</p>
+              </div>
             </div>
           </div>
 
           <aside class="providers-panel">
-            <h3 data-i18n="start.providersTitle">Multi-Provider &amp; Local Endpoints</h3>
-            <p data-i18n="start.providersDesc">
-              Store API keys owner-only in <code>~/.atc/keys.properties</code>, sign in via browser OAuth or CLI,
-              or configure any OpenAI/Anthropic-compatible local server by base URL.
-            </p>
+            <div class="providers-head">
+              <div class="providers-title-wrap">
+                <svg class="providers-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="3" y="4" width="18" height="6" rx="1.5"/>
+                  <rect x="3" y="14" width="18" height="6" rx="1.5"/>
+                  <path d="M7 7h.01M7 17h.01"/>
+                </svg>
+                <h3 data-i18n="start.providersTitle">Multi-Provider &amp; Local Endpoints</h3>
+              </div>
+              <p class="providers-desc" data-i18n="start.providersDesc">
+                Store API keys owner-only in <code>~/.atc/keys.properties</code>, sign in via browser OAuth or CLI,
+                or configure any OpenAI/Anthropic-compatible local server by base URL.
+              </p>
+            </div>
             <dl class="provider-list">
-              <div>
-                <dt data-i18n="start.pCloud">Hosted APIs</dt>
+              <div class="provider-col">
+                <dt>
+                  <span class="provider-dot is-cloud" aria-hidden="true"></span>
+                  <span data-i18n="start.pCloud">Hosted APIs</span>
+                </dt>
                 <dd>Anthropic · OpenAI · Gemini · DeepSeek · OpenRouter</dd>
               </div>
-              <div>
-                <dt data-i18n="start.pPlan">Plan Sign-In</dt>
-                <dd>ChatGPT OAuth · Claude Code CLI · Antigravity CLI</dd>
+              <div class="provider-col">
+                <dt>
+                  <span class="provider-dot is-plan" aria-hidden="true"></span>
+                  <span data-i18n="start.pPlan">Plan Sign-In</span>
+                </dt>
+                <dd>ChatGPT&nbsp;OAuth · Claude&nbsp;Code&nbsp;CLI · Antigravity&nbsp;CLI</dd>
               </div>
-              <div>
-                <dt data-i18n="start.pLocal">Private Local</dt>
+              <div class="provider-col">
+                <dt>
+                  <span class="provider-dot is-local" aria-hidden="true"></span>
+                  <span data-i18n="start.pLocal">Private Local</span>
+                </dt>
                 <dd data-i18n="start.pLocalDesc">Ollama · LM Studio · vLLM (optional isolated <code>classifiedModel</code>)</dd>
               </div>
             </dl>
@@ -1094,6 +1163,7 @@ powershell -ExecutionPolicy Bypass -File .\atc.ps1 setup</code></pre>
         <h4 data-i18n="footer.colProject">Project</h4>
         <ul>
           <li><a href="https://github.com/lampepfl/atc" target="_blank" rel="noopener noreferrer" data-i18n="footer.repo">GitHub Repository</a></li>
+          <li><a href="https://dl.acm.org/doi/10.1145/3786335.3813127" target="_blank" rel="noopener noreferrer" data-i18n="footer.paper">Paper (ACM CAIS ’26)</a></li>
           <li><a href="https://github.com/lampepfl/atc/releases" target="_blank" rel="noopener noreferrer" data-i18n="footer.releases">Releases &amp; VSIX</a></li>
           <li><a href="https://github.com/lampepfl/atc#security-model" target="_blank" rel="noopener noreferrer" data-i18n="footer.security">Security Model</a></li>
           <li><a href="https://github.com/lampepfl/atc/tree/main/vscode" target="_blank" rel="noopener noreferrer" data-i18n="footer.vscode">VS Code Extension</a></li>
