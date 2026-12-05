@@ -4305,3 +4305,110 @@ button.tray-chip.active {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* ── Image Attachments (Composer & Timeline) ─────────────────────── */
+
+.composer.is-drag-over {
+  border-color: var(--atc-accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--atc-accent) 45%, transparent);
+}
+
+.composer-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 10px 2px;
+}
+
+.composer-img-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 190px;
+  padding: 3px 6px 3px 4px;
+  border-radius: 6px;
+  border: 1px solid var(--atc-border);
+  background: var(--atc-surface-2, var(--atc-surface));
+}
+
+.composer-img-thumb {
+  width: 24px;
+  height: 24px;
+  object-fit: cover;
+  border-radius: 4px;
+  flex-shrink: 0;
+  background: var(--atc-bg);
+}
+
+.composer-img-name {
+  font-size: 11px;
+  color: var(--atc-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.composer-img-remove {
+  background: transparent;
+  border: none;
+  color: var(--atc-muted);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.composer-img-remove:hover {
+  color: var(--atc-red);
+  background: color-mix(in srgb, var(--atc-red) 12%, transparent);
+}
+
+.msg-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.msg-images.is-tool {
+  margin-top: 6px;
+  margin-bottom: 2px;
+}
+
+.msg-user-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.msg-img-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-width: 180px;
+  padding: 4px;
+  border-radius: 6px;
+  border: 1px solid var(--atc-border);
+  background: var(--atc-bg);
+}
+
+.msg-img-thumb {
+  max-width: 170px;
+  max-height: 130px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 4px;
+  display: block;
+}
+
+.msg-img-caption {
+  font-family: var(--atc-mono);
+  font-size: 10px;
+  color: var(--atc-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

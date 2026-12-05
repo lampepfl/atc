@@ -1,7 +1,7 @@
 package atc.agent
 
 import atc.TextFiles
-import atc.llm.{Msg, ToolResult}
+import atc.llm.{ImageInput, Msg, ToolResult}
 
 /** Stores conversation history and pending notes, and repairs incomplete
   * message sequences after failed or interrupted rounds. */
@@ -19,38 +19,44 @@ private[agent] final class Conversation:
 
   def notes: List[String] = synchronized(pendingNotes)
 
-  private def remember(input: String): Unit =
-    if input.nonEmpty then
-      requests :+= TextFiles.takeChars(input, MaxRequestChars)
+  private def remember(input: String, images: List[ImageInput]): Unit =
+    val entry =
+      if input.nonEmpty then input
+      else images.map(_.placeholder).mkString(" ")
+    if entry.nonEmpty then
+      requests :+= TextFiles.takeChars(entry, MaxRequestChars)
       if requests.size > RecentRequests + 1 then requests = requests.take(1) ++ requests.takeRight(RecentRequests)
 
   def queueNote(note: String): Unit = synchronized:
     pendingNotes :+= note
 
-  def beginTurn(input: String): Unit = synchronized:
-    remember(input)
+  def beginTurn(input: String, images: List[ImageInput] = Nil): Unit = synchronized:
+    remember(input, images)
     val message = AgentMessages.userMessage(pendingNotes, input)
     pendingNotes = Nil
-    if message.nonEmpty then
+    if message.nonEmpty || images.nonEmpty then
       messages.lastOption match
         case Some(_: Msg.ToolResults | _: Msg.Continuation | _: Msg.User | _: Msg.Monitor) =>
           append(Msg.Assistant(AgentMessages.pausedForUpdate, Nil, None))
-          append(Msg.User(message))
-        case _ => append(Msg.User(message))
+          append(Msg.User(message, images))
+        case _ => append(Msg.User(message, images))
 
   def append(message: Msg): Unit = synchronized:
     messages :+= message
 
   /** Add a user correction only after pending tool calls have matching results. */
-  def steer(input: String): Unit = synchronized:
-    remember(input)
+  def steer(input: String, images: List[ImageInput] = Nil): Unit = synchronized:
+    remember(input, images)
     messages.lastOption match
-      case Some(Msg.User(text)) =>
-        messages = messages.init :+ Msg.User(List(text, input).filter(_.nonEmpty).mkString("\n\n"))
+      case Some(Msg.User(text, prevImages)) =>
+        messages = messages.init :+ Msg.User(
+          List(text, input).filter(_.nonEmpty).mkString("\n\n"),
+          prevImages ++ images,
+        )
       case Some(_: Msg.ToolResults | _: Msg.Continuation | _: Msg.Monitor) =>
         append(Msg.Assistant(AgentMessages.pausedForUpdate, Nil, None))
-        append(Msg.User(input))
-      case _ => append(Msg.User(input))
+        append(Msg.User(input, images))
+      case _ => append(Msg.User(input, images))
 
   /** Deliver a monitor's message as a distinct [[Msg.Monitor]] turn so untrusted monitor
     * output never fuses into a real [[Msg.User]] message or feeds next-input prediction. */
@@ -87,7 +93,7 @@ private[agent] final class Conversation:
     messages.lastOption match
       case Some(Msg.Assistant(_, calls, _)) if calls.nonEmpty =>
         append(Msg.ToolResults(calls.map(call => ToolResult(call.id, marker, isError = true))))
-      case Some(Msg.User(_) | Msg.Continuation(_) | Msg.Monitor(_)) =>
+      case Some(Msg.User(_, _) | Msg.Continuation(_) | Msg.Monitor(_)) =>
         append(Msg.Assistant(marker, Nil, None))
       case _ => ()
 

@@ -215,7 +215,7 @@ function Test-StartupCheck([string[]]$Arguments) {
   for ($i = 0; $i -lt $Arguments.Count; $i++) {
     $arg = $Arguments[$i]
     if ($arg -cin '-p', '--prompt', '--ide', '-h', '--help', '-v', '--version', '--init', '--init-global' -or $arg.StartsWith('--prompt=')) { return $false }
-    if ($arg -cin '-c', '--config', '-C', '--cwd', '-m', '--model', '--mode', '--output') {
+    if ($arg -cin '-c', '--config', '-C', '--cwd', '-m', '--model', '-i', '--image', '--mode', '--output') {
       if ($i + 1 -ge $Arguments.Count) { return $false }
       $i++
     }
@@ -350,7 +350,7 @@ function Split-HeapOptions([string[]]$Arguments) {
     if ($expectValue) {
       $expectValue = $false
       $atc.Add($arg)
-    } elseif ($arg -cin '-c', '--config', '-C', '--cwd', '-m', '--model', '-p', '--prompt', '--mode', '--output') {
+    } elseif ($arg -cin '-c', '--config', '-C', '--cwd', '-m', '--model', '-p', '--prompt', '-i', '--image', '--mode', '--output') {
       $expectValue = $true
       $atc.Add($arg)
     } elseif ($arg -cmatch '^-Xm[sx]') {

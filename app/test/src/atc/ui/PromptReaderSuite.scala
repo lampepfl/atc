@@ -277,3 +277,56 @@ class PromptReaderSuite extends munit.FunSuite:
     val untrusted = List("/evil" -> "desc \u001b]52;c;aGk=\u0007\u202ehidden\nnext")
     val sanitized = PromptReader.renderCommands(untrusted, 0, ">", 80, 5).toString
     assert(!sanitized.contains("\u001b]52") && !sanitized.contains("\u202e") && !sanitized.contains("\n"), sanitized)
+
+  test("Ctrl-V pastes an inline image chip, Backspace deletes it whole, and dragged image paths auto-attach"):
+    val img1 = atc.llm.ImageInput("image/png", "AAAA", label = "clip.png", width = 640, height = 480, byteSize = 3)
+    val img2 = atc.llm.ImageInput("image/png", "BBBB", label = "drop.png", width = 320, height = 240, byteSize = 3)
+
+    // 1. Ctrl-V inserts an inline placeholder chip and extracts the image on submit.
+    val (p1, t1, _) = promptOn("check \u0016 please\r")
+    p1.onPasteImage = () => Right(img1)
+    try
+      val line = p1.read("> ", "")
+      val (text, images) = p1.extractPastedImages(line)
+      assertEquals(text, "check [Image #1: clip.png 640x480] please")
+      assertEquals(images, List(img1))
+    finally t1.close()
+
+    // 2. Image-only Ctrl-V submission yields empty text + the attached image.
+    val (p2, t2, _) = promptOn("\u0016\r")
+    p2.onPasteImage = () => Right(img1)
+    try
+      val line = p2.read("> ", "")
+      val (text, images) = p2.extractPastedImages(line)
+      assertEquals(text, "")
+      assertEquals(images, List(img1))
+    finally t2.close()
+
+    // 3. Backspace immediately after an image chip removes the whole chip and drops the attachment.
+    val (p3, t3, _) = promptOn("hi \u0016\u007fthere\r")
+    p3.onPasteImage = () => Right(img1)
+    try
+      val line = p3.read("> ", "")
+      val (text, images) = p3.extractPastedImages(line)
+      assertEquals(text, "hi there")
+      assertEquals(images, Nil)
+    finally t3.close()
+
+    // 4. Dragged/pasted image file path becomes an image chip; pasting after `/image ` stays literal.
+    val (p4, t4, _) = promptOn(s"look at ${paste("/tmp/drop.png")}\r")
+    p4.onPastedPaths = chunk => Option.when(chunk.trim == "/tmp/drop.png")(Right(List(img2)))
+    try
+      val line = p4.read("> ", "")
+      val (text, images) = p4.extractPastedImages(line)
+      assertEquals(text, "look at [Image #1: drop.png 320x240]")
+      assertEquals(images, List(img2))
+    finally t4.close()
+
+    val (p5, t5, _) = promptOn(s"/image ${paste("/tmp/drop.png")}\r")
+    p5.onPastedPaths = chunk => Option.when(chunk.trim == "/tmp/drop.png")(Right(List(img2)))
+    try
+      val line = p5.read("> ", "")
+      val (text, images) = p5.extractPastedImages(line)
+      assertEquals(text, "/image /tmp/drop.png")
+      assertEquals(images, Nil)
+    finally t5.close()

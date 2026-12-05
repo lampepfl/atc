@@ -14,7 +14,7 @@ import atc.config.{
 }
 import atc.host.FileChange
 import atc.lib.{TaskNotes, Todo}
-import atc.llm.{Msg, SdkJson, TokenUsage}
+import atc.llm.{ImageInput, Images, Msg, SdkJson, TokenUsage}
 import atc.perms.{
   Decision, ExecRequest, FileRequest, MemoryRequest, NetRequest, PermissionRequest, Policy, SessionGrant
 }
@@ -119,8 +119,23 @@ private[atc] object IdeProtocol:
   def openPanel(panel: String): ujson.Obj =
     ujson.Obj("type" -> "open_panel", "panel" -> panel)
 
-  def turnStart(input: String, source: String): ujson.Obj =
-    ujson.Obj("type" -> "turn_start", "input" -> input, "source" -> source)
+  def imageJson(img: ImageInput): ujson.Obj =
+    ujson.Obj(
+      "label" -> img.label,
+      "mediaType" -> img.mediaType,
+      "width" -> img.width,
+      "height" -> img.height,
+      "byteSize" -> img.byteSize,
+      "dataUri" -> img.dataUri,
+    )
+
+  def imagesJson(images: List[ImageInput]): ujson.Arr =
+    ujson.Arr.from(images.map(imageJson))
+
+  def turnStart(input: String, source: String, images: List[ImageInput] = Nil): ujson.Obj =
+    val obj = ujson.Obj("type" -> "turn_start", "input" -> input, "source" -> source)
+    if images.nonEmpty then obj("images") = imagesJson(images)
+    obj
 
   def status(text: String): ujson.Obj =
     ujson.Obj("type" -> "status", "text" -> text)
@@ -172,10 +187,13 @@ private[atc] object IdeProtocol:
       "output" -> result.output,
     )
     result.error.foreach(err => obj("error") = err)
+    if result.images.nonEmpty then obj("images") = imagesJson(result.images)
     obj
 
-  def inputAccepted(text: String): ujson.Obj =
-    ujson.Obj("type" -> "input_accepted", "text" -> text)
+  def inputAccepted(text: String, images: List[ImageInput] = Nil): ujson.Obj =
+    val obj = ujson.Obj("type" -> "input_accepted", "text" -> text)
+    if images.nonEmpty then obj("images") = imagesJson(images)
+    obj
 
   def monitorMessage(text: String): ujson.Obj =
     ujson.Obj("type" -> "monitor_message", "text" -> text)
@@ -250,7 +268,7 @@ private[atc] object IdeProtocol:
   /** Serialize restored conversation messages for display in the IDE after `/resume`. */
   def historyRestored(snapshot: SessionSnapshot): ujson.Obj =
     val entries = snapshot.history.map:
-      case Msg.User(text) => ujson.Obj("role" -> "user", "text" -> text)
+      case Msg.User(text, _) => ujson.Obj("role" -> "user", "text" -> text)
       case Msg.Continuation(text) => ujson.Obj("role" -> "continuation", "text" -> text)
       case Msg.Monitor(text) => ujson.Obj("role" -> "monitor", "text" -> text)
       case Msg.Assistant(text, calls, _) =>
@@ -650,6 +668,30 @@ private[atc] object IdeProtocol:
     ujson.Arr.from(builtIn ++ skillCmds)
 
   // ── client -> server decoding ─────────────────────────────────────
+
+  /** Decode an optional `"images"` attachment array from a client `prompt` or `steer` message. */
+  def parseImages(obj: ujson.Obj): Either[String, List[ImageInput]] =
+    obj.value.get("images") match
+      case None | Some(ujson.Null) => Right(Nil)
+      case Some(ujson.Arr(items)) =>
+        if items.size > Images.MaxImagesPerMessage then
+          Left(s"Too many images (${items.size}); at most ${Images.MaxImagesPerMessage} allowed per message.")
+        else
+          val out = List.newBuilder[ImageInput]
+          var failure: Option[String] = None
+          val iter = items.iterator
+          while iter.hasNext && failure.isEmpty do
+            iter.next() match
+              case item: ujson.Obj =>
+                val data = item.value.get("data").flatMap(_.strOpt).getOrElse("")
+                val label = item.value.get("label").flatMap(_.strOpt).getOrElse("")
+                try out += Images.fromBase64(data, label)
+                catch
+                  case e: IllegalArgumentException =>
+                    failure = Some(Option(e.getMessage).filter(_.nonEmpty).getOrElse("Invalid image attachment"))
+              case _ => failure = Some("Each entry in 'images' must be a JSON object with a 'data' string.")
+          failure.toLeft(out.result())
+      case Some(_) => Left("'images' must be a JSON array.")
 
   /** Decode a permission response; unrecognized decisions fail closed to [[Decision.Deny]]. */
   def parsePermissionDecision(obj: ujson.Obj, allowAlwaysPermitted: Boolean): Decision =

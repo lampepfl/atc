@@ -5,6 +5,8 @@ import {
   ConnectionStatus,
   ContinueRequestEvent,
   HostToWebviewMessage,
+  ImageAttachmentInfo,
+  ImageAttachmentInput,
   ModeArg,
   MonitorItemInfo,
   PermissionRequestEvent,
@@ -91,6 +93,8 @@ const bgChip = document.getElementById('bg-chip') as HTMLButtonElement;
 const grantsBadge = document.getElementById('grants-badge') as HTMLButtonElement;
 const queuedBadge = document.getElementById('queued-badge') as HTMLSpanElement;
 
+const composerEl = document.getElementById('composer') as HTMLDivElement;
+const composerImagesEl = document.getElementById('composer-images') as HTMLDivElement;
 const promptInput = document.getElementById('prompt-input') as HTMLTextAreaElement;
 const suggestionTabBtn = document.getElementById('suggestion-tab-btn') as HTMLButtonElement;
 const plusBtn = document.getElementById('plus-btn') as HTMLButtonElement;
@@ -108,9 +112,22 @@ const tooltipEl = document.getElementById('atc-tooltip') as HTMLDivElement;
 
 // ── UI State ────────────────────────────────────────────────────────
 
-const DEFAULT_PLACEHOLDER = 'Ask ATC… (/ commands, @ files)';
+const DEFAULT_PLACEHOLDER = 'Ask ATC… (/ commands, @ files, paste or drop images)';
 const BUSY_PLACEHOLDER = 'Steer ATC mid-turn, or Esc to stop…';
 const RING_CIRCUMFERENCE = 37.7;
+const MAX_PENDING_IMAGES = 10;
+const MAX_WEBVIEW_IMAGE_BYTES = 25 * 1024 * 1024;
+
+interface PendingImage {
+  id: string;
+  mediaType: string;
+  data: string;
+  dataUri: string;
+  label: string;
+}
+
+const pendingImages: PendingImage[] = [];
+let pendingImageSeq = 0;
 
 type SheetKind = 'config' | 'model' | 'effort' | 'cost' | 'mode' | 'perms' | 'skills' | 'todos' | 'bg' | null;
 
@@ -445,18 +462,130 @@ function syncTrayVisibility(): void {
   liveTray.classList.toggle('hidden', !hasVisible);
 }
 
+function isSafeImageDataUri(uri: string): boolean {
+  return /^data:image\/(png|jpeg|gif|webp|bmp|tiff);base64,[A-Za-z0-9+/=\s]+$/i.test(uri);
+}
+
+function renderPendingImages(): void {
+  composerImagesEl.innerHTML = '';
+  if (pendingImages.length === 0) {
+    composerImagesEl.classList.add('hidden');
+    return;
+  }
+  composerImagesEl.classList.remove('hidden');
+  for (const img of pendingImages) {
+    const chip = document.createElement('div');
+    chip.className = 'composer-img-chip';
+    chip.dataset.tip = img.label || 'Attached image';
+    chip.dataset.tipSub = 'Included with your next message';
+
+    const thumb = document.createElement('img');
+    thumb.className = 'composer-img-thumb';
+    thumb.alt = img.label || 'Attached image';
+    if (isSafeImageDataUri(img.dataUri)) {
+      thumb.src = img.dataUri;
+    }
+    chip.appendChild(thumb);
+
+    const name = document.createElement('span');
+    name.className = 'composer-img-name';
+    name.textContent = img.label || 'image';
+    chip.appendChild(name);
+
+    const rm = document.createElement('button');
+    rm.type = 'button';
+    rm.className = 'composer-img-remove';
+    rm.setAttribute('aria-label', `Remove ${img.label || 'image'}`);
+    rm.textContent = '×';
+    rm.addEventListener('click', () => {
+      const idx = pendingImages.findIndex((item) => item.id === img.id);
+      if (idx >= 0) {
+        pendingImages.splice(idx, 1);
+        renderPendingImages();
+        syncComposerButtons();
+      }
+    });
+    chip.appendChild(rm);
+    composerImagesEl.appendChild(chip);
+  }
+}
+
+function addPendingImage(input: ImageAttachmentInput): void {
+  if (pendingImages.length >= MAX_PENDING_IMAGES) {
+    appendNotice('warn', `At most ${MAX_PENDING_IMAGES} images may be attached to one message.`);
+    return;
+  }
+  const cleanData = input.data.replace(/^data:[^;]+;base64,/i, '');
+  const mediaType = input.mediaType || 'image/png';
+  const dataUri = `data:${mediaType};base64,${cleanData}`;
+  pendingImages.push({
+    id: `img-${++pendingImageSeq}`,
+    mediaType,
+    data: cleanData,
+    dataUri,
+    label: input.label || `image-${pendingImageSeq}.${mediaType.split('/')[1] || 'png'}`,
+  });
+  renderPendingImages();
+  syncComposerButtons();
+}
+
+function readImageBlob(blob: Blob, label: string): void {
+  if (blob.size > MAX_WEBVIEW_IMAGE_BYTES) {
+    appendNotice('warn', `Image "${label}" exceeds the 25 MB limit.`);
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = () => {
+    const result = typeof reader.result === 'string' ? reader.result : '';
+    const match = /^data:(image\/[^;]+);base64,(.+)$/i.exec(result);
+    const mediaType = match?.[1];
+    const data = match?.[2];
+    if (!mediaType || !data) {
+      appendNotice('warn', `Unsupported image format for "${label}".`);
+      return;
+    }
+    addPendingImage({ mediaType: mediaType.toLowerCase(), data, label });
+  };
+  reader.readAsDataURL(blob);
+}
+
+function createImageStrip(images: ImageAttachmentInfo[], extraClass = ''): HTMLDivElement {
+  const strip = document.createElement('div');
+  strip.className = extraClass ? `msg-images ${extraClass}` : 'msg-images';
+  for (const img of images) {
+    const card = document.createElement('div');
+    card.className = 'msg-img-card';
+    const dims = img.width > 0 && img.height > 0 ? `${img.width}×${img.height}` : img.mediaType;
+    card.dataset.tip = img.label || 'Image';
+    card.dataset.tipSub = `${img.mediaType} · ${dims}`;
+    if (isSafeImageDataUri(img.dataUri)) {
+      const el = document.createElement('img');
+      el.className = 'msg-img-thumb';
+      el.src = img.dataUri;
+      el.alt = img.label || 'Attached image';
+      card.appendChild(el);
+    }
+    const cap = document.createElement('div');
+    cap.className = 'msg-img-caption';
+    cap.textContent = img.label || img.mediaType;
+    card.appendChild(cap);
+    strip.appendChild(card);
+  }
+  return strip;
+}
+
 function syncComposerButtons(): void {
-  const hasText = promptInput.value.trim().length > 0;
+  const hasContent = promptInput.value.trim().length > 0 || pendingImages.length > 0;
   stopBtn.classList.toggle('hidden', !isBusy);
   if (isBusy) {
-    sendBtn.classList.toggle('hidden', !hasText);
+    sendBtn.classList.toggle('hidden', !hasContent);
     sendBtn.classList.remove('is-idle');
     sendBtn.setAttribute('aria-label', 'Queue steering note');
     sendBtn.dataset.tip = 'Queue steering note';
     sendBtn.dataset.tipSub = 'Redirects ATC before the next tool call (Enter)';
   } else {
     sendBtn.classList.remove('hidden');
-    sendBtn.classList.toggle('is-idle', !hasText);
+    sendBtn.classList.toggle('is-idle', !hasContent);
     sendBtn.setAttribute('aria-label', 'Send prompt');
     sendBtn.dataset.tip = 'Send prompt to ATC';
     sendBtn.dataset.tipSub = 'Enter to send · Shift+Enter for newline';
@@ -606,6 +735,7 @@ const settingsUi = new SettingsUiController(
 
 function renderPlusMenu(): void {
   const items = [
+    { action: 'attach_image', label: 'Attach image…', key: 'Ctrl+V' },
     { action: 'attach', label: 'Attach editor selection / file', key: '@' },
     { action: 'files', label: 'Search workspace files', key: '@' },
     { action: 'slash', label: 'Slash commands & skills', key: '/' },
@@ -1536,8 +1666,13 @@ function ensureTurnRail(): HTMLDivElement {
   return activeTurnRail;
 }
 
-function appendUserMessage(text: string, tag?: 'monitor' | 'steer' | 'skill' | 'run'): void {
-  if (!text.trim()) {
+function appendUserMessage(
+  text: string,
+  tag?: 'monitor' | 'steer' | 'skill' | 'run',
+  images?: ImageAttachmentInfo[]
+): void {
+  const hasImages = Boolean(images && images.length > 0);
+  if (!text.trim() && !hasImages) {
     return;
   }
   hideEmptyState();
@@ -1565,7 +1700,15 @@ function appendUserMessage(text: string, tag?: 'monitor' | 'steer' | 'skill' | '
 
   const box = document.createElement('div');
   box.className = `msg-user-box${tag === 'monitor' ? ' is-monitor' : tag === 'steer' ? ' is-steer' : ''}`;
-  box.textContent = text;
+  if (hasImages && images) {
+    box.appendChild(createImageStrip(images));
+  }
+  if (text.trim()) {
+    const textEl = document.createElement('div');
+    textEl.className = 'msg-user-text';
+    textEl.textContent = text;
+    box.appendChild(textEl);
+  }
   wrap.appendChild(box);
 
   timeline.appendChild(wrap);
@@ -2033,7 +2176,13 @@ function appendFileChange(filePath: string, summary: string, preview: string): v
   scrollToBottom();
 }
 
-function finishToolStep(success: boolean, millis: number, output: string, error?: string): void {
+function finishToolStep(
+  success: boolean,
+  millis: number,
+  output: string,
+  error?: string,
+  images?: ImageAttachmentInfo[]
+): void {
   if (!activeTool) {
     return;
   }
@@ -2042,6 +2191,7 @@ function finishToolStep(success: boolean, millis: number, output: string, error?
   t.dot.className = `rail-dot ${success ? 'is-ok' : 'is-fail'}`;
   t.timeEl.textContent = millis > 0 ? `${millis}ms` : '';
 
+  const hasImages = Boolean(images && images.length > 0);
   const badges: string[] = [];
   if (!success) {
     badges.push('error');
@@ -2051,6 +2201,9 @@ function finishToolStep(success: boolean, millis: number, output: string, error?
     t.metaBadgeEl.classList.add('is-classified');
     t.metaBadgeEl.dataset.tip = 'Contains classified output';
     t.metaBadgeEl.dataset.tipSub = 'Hidden from the model; only visible to you';
+  }
+  if (hasImages && images) {
+    badges.push(`${images.length} image${images.length === 1 ? '' : 's'}`);
   }
   if (t.diffCount > 0) {
     badges.push(`${t.diffCount} file${t.diffCount === 1 ? '' : 's'}`);
@@ -2075,9 +2228,14 @@ function finishToolStep(success: boolean, millis: number, output: string, error?
     t.outBox.appendChild(resPre);
   }
 
-  // Fold finished executions by default unless expanded view (Ctrl+O) is active or the tool
-  // printed classified content that only the user can read directly here.
-  if (!expandedView && !t.hasClassified) {
+  if (hasImages && images) {
+    t.outRow.classList.remove('hidden');
+    t.outBox.appendChild(createImageStrip(images, 'is-tool'));
+  }
+
+  // Fold finished executions by default unless expanded view (Ctrl+O) is active, the tool
+  // printed classified content, or it inspected images.
+  if (!expandedView && !t.hasClassified && !hasImages) {
     t.step.classList.add('collapsed');
   }
 
@@ -3012,7 +3170,7 @@ function handleServerEvent(ev: ServerEvent): void {
             : 'Thinking…'
       );
       if (ev.source === 'user' || ev.source === 'skill' || ev.source === 'run') {
-        appendUserMessage(ev.input, ev.source === 'run' ? 'run' : undefined);
+        appendUserMessage(ev.input, ev.source === 'run' ? 'run' : undefined, ev.images);
       }
       break;
     case 'status':
@@ -3064,10 +3222,10 @@ function handleServerEvent(ev: ServerEvent): void {
       appendFileChange(ev.path, ev.summary, ev.preview);
       break;
     case 'tool_end':
-      finishToolStep(ev.success, ev.millis, ev.output, ev.error);
+      finishToolStep(ev.success, ev.millis, ev.output, ev.error, ev.images);
       break;
     case 'input_accepted':
-      appendUserMessage(ev.text, 'steer');
+      appendUserMessage(ev.text, 'steer', ev.images);
       break;
     case 'monitor_message':
       appendMonitorMessage(ev.text);
@@ -3143,6 +3301,11 @@ function handleServerEvent(ev: ServerEvent): void {
     case 'session_cleared':
       clearTimeline();
       setSuggestion(null);
+      if (pendingImages.length > 0) {
+        pendingImages.length = 0;
+        renderPendingImages();
+        syncComposerButtons();
+      }
       break;
     case 'history_restored':
       renderRestoredHistory(ev.messages);
@@ -3295,10 +3458,15 @@ function acceptSuggestion(): void {
 
 function submitComposer(): void {
   const text = promptInput.value.trim();
-  if (!text) {
+  const images: ImageAttachmentInput[] = pendingImages.map((img) => ({
+    mediaType: img.mediaType,
+    data: img.data,
+    label: img.label,
+  }));
+  if (!text && images.length === 0) {
     return;
   }
-  if (promptHistory[promptHistory.length - 1] !== text) {
+  if (text && promptHistory[promptHistory.length - 1] !== text) {
     promptHistory.push(text);
     if (promptHistory.length > 100) {
       promptHistory.shift();
@@ -3310,16 +3478,90 @@ function submitComposer(): void {
   closePlusMenu();
   setActiveSheet(null);
   promptInput.value = '';
+  pendingImages.length = 0;
+  renderPendingImages();
   autoResizeInput();
   setSuggestion(null);
   syncComposerButtons();
 
+  const payload = images.length > 0 ? { text, images } : { text };
   if (isBusy) {
-    sendAtc({ type: 'steer', text });
+    sendAtc({ type: 'steer', ...payload });
   } else {
-    sendAtc({ type: 'prompt', text });
+    sendAtc({ type: 'prompt', ...payload });
   }
 }
+
+// Clipboard image paste into composer
+promptInput.addEventListener('paste', (e) => {
+  const items = e.clipboardData?.items;
+  if (!items) {
+    return;
+  }
+  let handled = false;
+  for (const item of Array.from(items)) {
+    if (item.kind === 'file' && item.type.startsWith('image/')) {
+      const file = item.getAsFile();
+      if (file) {
+        handled = true;
+        const ext = (file.type.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '');
+        const label = file.name && file.name !== 'image.png' ? file.name : `clipboard.${ext}`;
+        readImageBlob(file, label);
+      }
+    }
+  }
+  if (handled) {
+    e.preventDefault();
+  }
+});
+
+// Drag-and-drop images onto the composer
+composerEl.addEventListener('dragover', (e) => {
+  const dt = e.dataTransfer;
+  if (!dt) {
+    return;
+  }
+  const types = Array.from(dt.types);
+  if (types.includes('Files') || types.includes('text/uri-list')) {
+    e.preventDefault();
+    dt.dropEffect = 'copy';
+    composerEl.classList.add('is-drag-over');
+  }
+});
+
+composerEl.addEventListener('dragleave', (e) => {
+  if (!composerEl.contains(e.relatedTarget as Node | null)) {
+    composerEl.classList.remove('is-drag-over');
+  }
+});
+
+composerEl.addEventListener('drop', (e) => {
+  composerEl.classList.remove('is-drag-over');
+  const dt = e.dataTransfer;
+  if (!dt) {
+    return;
+  }
+  const files = Array.from(dt.files).filter((f) => f.type.startsWith('image/'));
+  if (files.length > 0) {
+    e.preventDefault();
+    for (const file of files) {
+      readImageBlob(file, file.name || 'dropped-image.png');
+    }
+    return;
+  }
+  const uriList = dt.getData('text/uri-list');
+  if (uriList) {
+    const uris = uriList
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && !line.startsWith('#'));
+    const imageUris = uris.filter((u) => /\.(png|jpe?g|gif|webp|bmp|tiff?)(\?.*)?$/i.test(u));
+    if (imageUris.length > 0) {
+      e.preventDefault();
+      vscode.postMessage({ type: 'attach_image_uris', uris: imageUris });
+    }
+  }
+});
 
 // ── Event Listeners ─────────────────────────────────────────────────
 
@@ -3472,6 +3714,9 @@ plusMenu.addEventListener('click', (e) => {
   const action = btn.dataset.plusAction;
   closePlusMenu();
   switch (action) {
+    case 'attach_image':
+      vscode.postMessage({ type: 'pick_images' });
+      break;
     case 'attach':
       vscode.postMessage({ type: 'attach_active_editor' });
       break;
@@ -3822,6 +4067,12 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
       autoResizeInput();
       syncPlaceholderAndSuggestion();
       syncComposerButtons();
+      promptInput.focus();
+      break;
+    case 'attached_images':
+      for (const img of msg.images) {
+        addPendingImage(img);
+      }
       promptInput.focus();
       break;
   }

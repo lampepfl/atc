@@ -616,3 +616,67 @@ class ClaudeCodeSuite extends munit.FunSuite:
     val next = start :+ assistant(first) :+ Msg.ToolResults(List(ToolResult("tu-1", "2", isError = false)))
     assertEquals(completion(h, next).text, "recovered")
     assertEquals(h.launches.size, 2)
+
+  test("user images and MCP tool-result images travel as base64 content blocks"):
+    val sample = ImageInput("image/png", "iVBORw0KGgo=", label = "ui.png", width = 10, height = 10, byteSize = 8)
+    val receivedUser = AtomicReference[ujson.Value]()
+    val receivedTool = AtomicReference[ujson.Value]()
+    val h = Harness(cli =>
+      cli.handshake()
+      val msg = cli.receive(m => m("type").str == "user")
+      receivedUser.set(msg("message")("content"))
+      cli.send(ujson.Obj(
+        "type" -> "assistant",
+        "parent_tool_use_id" -> ujson.Null,
+        "message" -> ujson.Obj(
+          "role" -> "assistant",
+          "content" -> ujson.Arr(ujson.Obj(
+            "type" -> "tool_use",
+            "id" -> "tu-img",
+            "name" -> "mcp__atc__run_scala",
+            "input" -> ujson.Obj("code" -> "viewImage(\"ui.png\")"),
+          )),
+        ),
+      ))
+      cli.send(ujson.Obj(
+        "type" -> "stream_event",
+        "parent_tool_use_id" -> ujson.Null,
+        "event" -> ujson.Obj(
+          "type" -> "message_delta",
+          "delta" -> ujson.Obj("stop_reason" -> "tool_use"),
+          "usage" -> ujson.Obj("input_tokens" -> 10, "output_tokens" -> 3),
+        ),
+      ))
+      cli.send(ujson.Obj(
+        "type" -> "stream_event",
+        "parent_tool_use_id" -> ujson.Null,
+        "event" -> ujson.Obj("type" -> "message_stop"),
+      ))
+      val mcpRes = cli.mcp(
+        "tools/call",
+        ujson.Obj(
+          "name" -> "run_scala",
+          "arguments" -> ujson.Obj("code" -> "viewImage(\"ui.png\")"),
+          "_meta" -> ujson.Obj("claudecode/toolUseId" -> "tu-img"),
+        ),
+      )
+      receivedTool.set(mcpRes("content"))
+      cli.answer("looks good")
+    ,
+    )
+    val start = List(Msg.User("inspect", List(sample)))
+    val first = completion(h, start)
+    assertEquals(first.toolCalls.map(_.id), List("tu-img"))
+    val userBlocks = receivedUser.get().nn.arr
+    assertEquals(userBlocks.map(_("type").str).toList, List("image", "text"))
+    assertEquals(userBlocks(0)("source")("media_type").str, "image/png")
+    assertEquals(userBlocks(0)("source")("data").str, "iVBORw0KGgo=")
+
+    val next = start :+ assistant(first) :+ Msg.ToolResults(
+      List(ToolResult("tu-img", "attached", isError = false, images = List(sample)))
+    )
+    assertEquals(completion(h, next).text, "looks good")
+    val toolBlocks = receivedTool.get().nn.arr
+    assertEquals(toolBlocks.map(_("type").str).toList, List("text", "image"))
+    assertEquals(toolBlocks(1)("mimeType").str, "image/png")
+    assertEquals(toolBlocks(1)("data").str, "iVBORw0KGgo=")

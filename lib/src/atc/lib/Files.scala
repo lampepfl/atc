@@ -98,6 +98,18 @@ trait FilesApi:
   def readBytes(path: String)(using FileSystem): Array[Byte]
   // @end
 
+  // @api viewImage
+  // @short Attach an image file (or raw image bytes with a label) to this tool result so you can inspect it visually.
+  // @full Attach an image (PNG, JPEG, GIF, WebP, BMP, or TIFF) to this `run_scala` tool result so
+  //   you can inspect it visually on the next model turn. Large images are automatically resized
+  //   and compressed. The path overload requires read access and refuses classified files; both
+  //   overloads require `UserIO^` (so neither can run inside `Classified.map` or a monitor).
+  //   At most 10 images may be attached per tool call.
+  // @show
+  def viewImage(path: String)(using FileSystem, UserIO^): Unit
+  def viewImage(bytes: Array[Byte], label: String)(using UserIO^): Unit
+  // @end
+
   // @api exists
   // @show
   def exists(path: String)(using FileSystem): Boolean

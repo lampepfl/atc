@@ -131,7 +131,11 @@ object InputPredictor:
     * record instead of letting transcript content reshape the prediction prompt. */
   def render(history: List[Msg]): String =
     val texts = history.reverseIterator.collect {
-      case Msg.User(t) => ("User", t)
+      case Msg.User(t, imgs) =>
+        val summary =
+          if imgs.isEmpty then t
+          else List(t, imgs.map(_.placeholder).mkString(" ")).filter(_.nonEmpty).mkString(" ")
+        ("User", summary)
       case Msg.Assistant(t, _, _) if t.trim.nonEmpty => ("Agent", t)
     }
     // Roughly the last N exchanges: an exchange is a user line plus the answers to it.

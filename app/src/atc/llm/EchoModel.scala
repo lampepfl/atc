@@ -34,7 +34,7 @@ final class EchoModel(val alias: String, override val ref: String, override val 
         CompletionStop.Complete,
       )
     history.lastOption match
-      case Some(Msg.User(text)) =>
+      case Some(Msg.User(text, images)) =>
         runPayload(text) match
           case Some(code) =>
             val id = counter.incrementAndGet()
@@ -42,10 +42,20 @@ final class EchoModel(val alias: String, override val ref: String, override val 
               "Running that in the sandbox.",
               List(ToolCall(s"echo-$id", "run_scala", ujson.write(ujson.Obj("code" -> code))))
             )
-          case None => reply(s"echo: $text")
+          case None =>
+            val imgSummary = images.map(_.placeholder).mkString(", ")
+            val echoed =
+              if images.isEmpty then s"echo: $text"
+              else if text.isEmpty then s"echo: $imgSummary"
+              else s"echo: $text ($imgSummary)"
+            reply(echoed)
       case Some(Msg.Continuation(text)) => reply(s"echo: $text")
       case Some(Msg.Monitor(text)) => reply(s"echo: $text")
-      case Some(Msg.ToolResults(results)) => reply("Result:\n" + results.map(_.output).mkString("\n"))
+      case Some(Msg.ToolResults(results)) =>
+        val rendered = results.map: r =>
+          if r.images.isEmpty then r.output
+          else List(r.output, r.images.map(_.placeholder).mkString("\n")).filter(_.nonEmpty).mkString("\n")
+        reply("Result:\n" + rendered.mkString("\n"))
       case _ => Completion("", Nil, None, TokenUsage(), "end_turn", CompletionStop.Complete)
 
   /** The `run: <scala>` payload of a user message, if it has one. Agent notes

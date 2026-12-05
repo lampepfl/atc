@@ -182,3 +182,28 @@ class ContextManagerSuite extends munit.FunSuite:
     val largerOutput = model.copy(maxOutputTokens = Some(20000))
     assertEquals(manager.contextBreakdown(500, history, largerOutput).outputReserve, Some(20000L))
     assertEquals(ContextManager.estimateTokens(Msg.Monitor("abcdefgh")), 6L)
+
+  test("context estimation accounts for images and context cuts preserve images on retained head messages"):
+    val img = atc.llm.ImageInput("image/png", "AAAA", label = "ui.png", width = 1500, height = 1000, byteSize = 3)
+    assertEquals(img.estimatedTokens, 1600L) // (1500*1000)/750 = 2000 -> clamped to 1600
+    val msgWithImg = Msg.User("look", List(img))
+    assertEquals(ContextManager.estimateTokens(msgWithImg), ContextManager.estimateTokens(Msg.User("look")) + 1600L)
+    val toolWithImg = Msg.ToolResults(List(ToolResult("c1", "ok", isError = false, images = List(img))))
+    assertEquals(
+      ContextManager.estimateTokens(toolWithImg),
+      ContextManager.estimateTokens(Msg.ToolResults(List(ToolResult("c1", "ok", isError = false)))) + 1600L,
+    )
+
+    val manager = ContextManager()
+    val model = ModelContext("m", "p", "p/m", contextWindow = Some(3000))
+    val history = List(
+      Msg.User("old"),
+      assistant("x" * 12000),
+      msgWithImg,
+    )
+    val prepared = manager.prepare(fixedTokens = 100, history = history, model = model, retained = "")
+    prepared.history.head match
+      case Msg.User(text, images) =>
+        assert(text.contains("dropped"), text)
+        assertEquals(images, List(img))
+      case other => fail(s"expected Msg.User, got $other")

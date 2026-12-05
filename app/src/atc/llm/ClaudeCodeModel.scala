@@ -43,7 +43,7 @@ final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => ClaudeCli.P
 
   /** What a request sends to its session. */
   private enum Input:
-    case Prompt(text: String)
+    case Prompt(text: String, images: List[ImageInput])
     case Results(results: List[ToolResult])
 
   private var session: Option[Session] = None
@@ -94,7 +94,8 @@ final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => ClaudeCli.P
         if reject then
           started.cli.close()
           throw IllegalStateException("ClaudeCodeModel has been closed")
-        (started, Input.Prompt(transcript(history)), true)
+        val (text, images) = Providers.transcriptWithImages(history)
+        (started, Input.Prompt(text, images), true)
     val guard = Providers.CancelGuard(() => end(Some(active)))
     var completed = false
     try
@@ -102,7 +103,7 @@ final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => ClaudeCli.P
         if fresh && settings.contextWindow.isEmpty && reported.isEmpty then
           reported = windowOf(_ => active.cli.contextWindow(), modelId).map(_.toInt)
         input match
-          case Input.Prompt(text) => active.cli.prompt(text)
+          case Input.Prompt(text, images) => active.cli.prompt(text, images)
           case Input.Results(results) => results.foreach(active.cli.answer)
         val turn = Turn(Turns.incrementAndGet())
         val result = read(active.cli, sink, cancelled, Some(NativeTurn(providerKey, ref, turn)))
@@ -130,7 +131,10 @@ final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => ClaudeCli.P
                   results.map(_.callId).toSet == s.pending.toSet =>
               Some(Input.Results(results))
             case added if s.pending.isEmpty && added.forall(userText(_).isDefined) =>
-              Some(Input.Prompt(added.flatMap(userText).mkString("\n\n")))
+              Some(Input.Prompt(
+                added.flatMap(userText).filter(_.nonEmpty).mkString("\n\n"),
+                added.flatMap(_.userImages)
+              ))
             case _ => None
         case _ => None
 

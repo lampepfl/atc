@@ -61,16 +61,51 @@ final class OpenAIChatModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
     configure(b, thinking = true, fragment, effort)
     tools.foreach(t => b.addTool(functionTool(t)))
     if searches(tools) then b.webSearchOptions(ChatCompletionCreateParams.WebSearchOptions.builder().build())
+    def addUserContent(text: String, images: List[ImageInput]): Unit =
+      if images.isEmpty then b.addUserMessage(text)
+      else
+        val parts = List.newBuilder[ChatCompletionContentPart]
+        if text.nonEmpty then
+          parts += ChatCompletionContentPart.ofText(ChatCompletionContentPartText.builder().text(text).build())
+        images.foreach: img =>
+          parts += ChatCompletionContentPart.ofImageUrl(
+            ChatCompletionContentPartImage.builder()
+              .imageUrl(ChatCompletionContentPartImage.ImageUrl.builder().url(img.dataUri).build())
+              .build()
+          )
+        b.addMessage(
+          ChatCompletionUserMessageParam.builder().contentOfArrayOfContentParts(parts.result().asJava).build()
+        )
     @tailrec
     def append(remaining: List[Msg]): Unit = remaining match
       case Nil => ()
-      case (msg: (Msg.User | Msg.Continuation | Msg.Monitor)) :: rest =>
+      case Msg.User(text, images) :: rest =>
+        addUserContent(text, images)
+        append(rest)
+      case (msg: (Msg.Continuation | Msg.Monitor)) :: rest =>
         msg.userText.foreach(b.addUserMessage)
         append(rest)
       case Msg.ToolResults(results) :: rest =>
         results.foreach: r =>
           b.addMessage(ChatCompletionToolMessageParam.builder().toolCallId(r.callId).content(r.output).build())
-        append(rest)
+        val toolImages = results.flatMap(_.images)
+        if toolImages.isEmpty then append(rest)
+        else
+          // Chat Completions `tool` messages accept text only; follow the tool batch with a
+          // user message carrying the inspected images (coalescing with an immediately following
+          // user-role message when present to keep role alternation clean on strict gateways).
+          val header = "[Attached image(s) from the tool call above]"
+          rest match
+            case Msg.User(nextText, nextImages) :: after =>
+              addUserContent(List(header, nextText).filter(_.nonEmpty).mkString("\n\n"), toolImages ++ nextImages)
+              append(after)
+            case (next: (Msg.Continuation | Msg.Monitor)) :: after =>
+              val nextText = next.userText.getOrElse("")
+              addUserContent(List(header, nextText).filter(_.nonEmpty).mkString("\n\n"), toolImages)
+              append(after)
+            case _ =>
+              addUserContent(header, toolImages)
+              append(rest)
       case (first: Msg.Assistant) :: rest =>
         replay[ChatCompletionAssistantMessageParam](first.native) match
           case Some(turn) =>

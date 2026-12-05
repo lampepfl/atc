@@ -477,7 +477,7 @@ should_check_update() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       -p|--prompt|--prompt=*|--ide|-h|--help|-v|--version|--init|--init-global) return 1 ;;
-      -c|--config|-C|--cwd|-m|--model|--mode|--output)
+      -c|--config|-C|--cwd|-m|--model|-i|--image|--mode|--output)
         [[ $# -ge 2 ]] || return 1
         shift
         ;;
@@ -908,7 +908,7 @@ extract_jvm_options() {
   RUN_ARGS=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      -c|--config|-C|--cwd|-m|--model|-p|--prompt|--mode|--output)
+      -c|--config|-C|--cwd|-m|--model|-p|--prompt|-i|--image|--mode|--output)
         RUN_ARGS+=("$1"); shift
         [[ $# -eq 0 ]] || { RUN_ARGS+=("$1"); shift; } ;;
       -Xmx*|-Xms*)

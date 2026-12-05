@@ -1,5 +1,6 @@
 package atc
 
+import atc.llm.Images
 import atc.perms.Mode
 import atc.platform.PlatformPath
 
@@ -24,6 +25,7 @@ private[atc] object Cli:
     model: Option[String] = None,
     mode: Option[Mode] = None,
     prompt: Option[String] = None,
+    images: List[Path] = Nil,
     output: OutputFormat = OutputFormat.Text,
     ide: Boolean = false,
     approveAll: Boolean = false,
@@ -35,7 +37,7 @@ private[atc] object Cli:
     def outputJson: Boolean = output == OutputFormat.Json
 
   private val FlagsWithValues =
-    Set("-c", "--config", "-C", "--cwd", "-m", "--model", "-p", "--prompt", "--mode", "--output")
+    Set("-c", "--config", "-C", "--cwd", "-m", "--model", "-p", "--prompt", "-i", "--image", "--mode", "--output")
 
   /** Parse first, then resolve paths once. In particular, `-c extra.json -C
     * project` and `-C project -c extra.json` have identical meaning. */
@@ -48,7 +50,7 @@ private[atc] object Cli:
     val raw = parseRaw(expanded, initial)
     val base = initial.cwd.toAbsolutePath.nn.normalize.nn
     val cwd = resolve(base, raw.cwd)
-    raw.copy(cwd = cwd, config = raw.config.map(resolve(cwd, _)))
+    raw.copy(cwd = cwd, config = raw.config.map(resolve(cwd, _)), images = raw.images.map(resolve(cwd, _)))
 
   @tailrec private def parseRaw(arguments: List[String], current: Args): Args = arguments match
     case Nil => current
@@ -58,6 +60,8 @@ private[atc] object Cli:
       parseRaw(rest, current.copy(cwd = PlatformPath.parse(value)))
     case ("-m" | "--model") :: value :: rest => parseRaw(rest, current.copy(model = Some(value)))
     case ("-p" | "--prompt") :: value :: rest => parseRaw(rest, current.copy(prompt = Some(value)))
+    case ("-i" | "--image") :: value :: rest =>
+      parseRaw(rest, current.copy(images = current.images :+ PlatformPath.parse(value)))
     case "--mode" :: value :: rest => parseRaw(rest, current.copy(mode = Some(Mode.parse(value))))
     case "--output" :: value :: rest => parseRaw(rest, current.copy(output = OutputFormat.parse(value)))
     case "--ide" :: rest => parseRaw(rest, current.copy(ide = true))
@@ -91,6 +95,19 @@ private[atc] object Cli:
         throw IllegalArgumentException("--ide cannot be used with --init or --init-global (try --help)")
       if args.outputJson && args.prompt.isEmpty then
         throw IllegalArgumentException("--output json requires -p / --prompt (try --help)")
+      if args.images.nonEmpty then
+        if args.ide then
+          throw IllegalArgumentException("-i / --image cannot be used with --ide (try --help)")
+        if args.init || args.initGlobal then
+          throw IllegalArgumentException("-i / --image cannot be used with --init or --init-global (try --help)")
+        if args.images.size > Images.MaxImagesPerMessage then
+          throw IllegalArgumentException(
+            s"Too many images (${args.images.size}); at most ${Images.MaxImagesPerMessage} allowed"
+          )
+        args.images.foreach: image =>
+          if !Files.exists(image) then throw IllegalArgumentException(s"Image file does not exist: $image")
+          if !Files.isRegularFile(image) then
+            throw IllegalArgumentException(s"Image path is not a regular file: $image")
       if !args.init && !args.initGlobal then
         args.config.foreach: config =>
           if !Files.exists(config) then throw IllegalArgumentException(s"Config file does not exist: $config")

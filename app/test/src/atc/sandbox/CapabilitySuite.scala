@@ -525,3 +525,12 @@ class CapabilitySuite extends munit.FunSuite, ReplAssertions:
         s"""requestMemory("global/cap") { addMonitor("scoped-mem", $later) { () => send => { recall("global/cap/a"); () } } }"""
       ))
     finally env.host.stopMonitors()
+
+  test("viewImage requires full UserIO^ and cannot run inside Classified.map"):
+    // Read-only FileSystem view suffices for viewImage(path), so it works in read-only mode too.
+    assertOk(run("""def checkView(using fs: FileSystem, u: UserIO^): Unit = viewImage("x.png")"""))
+    // Both overloads require full UserIO^: read-only UserIO and Classified.map are rejected statically.
+    assertFails(run("""val ru: UserIO^{user.rd} = user; viewImage("x.png")(using fs, ru)"""), "read-only")
+    assertFails(run("""val ru: UserIO^{user.rd} = user; viewImage(Array[Byte](1), "x")(using ru)"""), "read-only")
+    assertFails(run("""classify("x.png").map(p => { viewImage(p); p })"""))
+    assertFails(run("""classify("x").map(s => { viewImage(s.getBytes, "leak"); s })"""))

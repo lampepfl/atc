@@ -2,6 +2,7 @@ package atc.host
 
 import atc.{ScalaSource, TextFiles}
 import atc.lib.*
+import atc.llm.Images
 import atc.platform.{Interruptible, PathGlob, Platform, PlatformPath}
 
 import java.io.IOException
@@ -135,6 +136,29 @@ private[host] trait HostFiles:
     result.toString
 
   def readBytes(path: String)(using fs: FileSystem): Array[Byte] = fs.access(path).readBytes()
+
+  def viewImage(path: String)(using fs: FileSystem, user: UserIO): Unit =
+    if Host.inMonitor then
+      throw UnsupportedOperationException("viewImage cannot be called from a background monitor")
+    if ClassifiedImpl.running then
+      throw SecurityException("viewImage cannot be called inside a classified computation")
+    val p = canonical(path)
+    requireReadable(scopeOf(fs), p, "viewImage", "readClassified")
+    val label = fromCwd(PlatformPath.portable(p))
+    val image = Images.fromFile(p, label)
+    attachImage(image)
+    val note = s"[attached image: ${image.placeholder}]\n"
+    output.print(note, note)
+
+  def viewImage(bytes: Array[Byte], label: String)(using user: UserIO): Unit =
+    if Host.inMonitor then
+      throw UnsupportedOperationException("viewImage cannot be called from a background monitor")
+    if ClassifiedImpl.running then
+      throw SecurityException("viewImage cannot be called inside a classified computation")
+    val image = Images.prepare(bytes, label)
+    attachImage(image)
+    val note = s"[attached image: ${image.placeholder}]\n"
+    output.print(note, note)
 
   def write(path: String, content: String)(using fs: FileSystem): Unit = fs.access(path).write(content)
 

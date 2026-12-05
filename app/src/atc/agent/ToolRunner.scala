@@ -48,7 +48,13 @@ private[atc] final class ScalaToolRunner(
             case (Decision.Revise(_), _) => true
             case _ => false
           }
-          ToolResult(call.id, rendered, isError = !result.success, needsReplan = needsReplan)
+          ToolResult(
+            call.id,
+            rendered,
+            isError = !result.success,
+            needsReplan = needsReplan,
+            images = result.images,
+          )
 
 private[atc] object ScalaToolRunner:
   /** The native Scala tool; other operations are library calls. */

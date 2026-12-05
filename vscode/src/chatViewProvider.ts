@@ -1,4 +1,5 @@
 import * as crypto from 'node:crypto';
+import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { AtcClient } from './atcClient';
@@ -15,6 +16,7 @@ import {
   ConnectionStatus,
   ContinueRequestEvent,
   HostToWebviewMessage,
+  ImageAttachmentInput,
   PermissionRequestEvent,
   SavedSessionSummary,
   ServerEvent,
@@ -356,6 +358,16 @@ export class AtcChatViewProvider implements vscode.WebviewViewProvider, vscode.D
         await this.attachActiveEditorContext();
         break;
       }
+      case 'pick_images': {
+        await this.pickAndAttachImages();
+        break;
+      }
+      case 'attach_image_uris': {
+        if (Array.isArray(msg.uris)) {
+          await this.attachImageUris(msg.uris);
+        }
+        break;
+      }
       case 'run_vscode_command': {
         if (isAllowedWebviewCommand(msg.command)) {
           await vscode.commands.executeCommand(msg.command);
@@ -531,6 +543,97 @@ export class AtcChatViewProvider implements vscode.WebviewViewProvider, vscode.D
       const label = `${rel}:${line}`;
       const snippet = `\`${rel}\` (line ${line}) `;
       this.postToWebview({ type: 'active_editor_context', label, snippet });
+    }
+  }
+
+  private async pickAndAttachImages(): Promise<void> {
+    const root = this.starter.getWorkspaceRoot();
+    const defaultUri = root ? vscode.Uri.file(root) : undefined;
+    const picked = await vscode.window.showOpenDialog({
+      canSelectMany: true,
+      openLabel: 'Attach Image',
+      defaultUri,
+      filters: {
+        Images: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'tif', 'tiff'],
+      },
+    });
+    if (!picked || picked.length === 0) {
+      return;
+    }
+    await this.loadAndPostImages(picked);
+  }
+
+  private async attachImageUris(rawUris: string[]): Promise<void> {
+    const uris: vscode.Uri[] = [];
+    for (const raw of rawUris.slice(0, 10)) {
+      if (typeof raw !== 'string' || !raw.trim()) {
+        continue;
+      }
+      try {
+        const uri = vscode.Uri.parse(raw.trim());
+        if (uri.scheme === 'file') {
+          uris.push(uri);
+        }
+      } catch {
+        // Ignore malformed drop URIs.
+      }
+    }
+    if (uris.length > 0) {
+      await this.loadAndPostImages(uris);
+    }
+  }
+
+  private async loadAndPostImages(uris: vscode.Uri[]): Promise<void> {
+    const MAX_RAW_BYTES = 25 * 1024 * 1024;
+    const EXT_MIME: Record<string, string> = {
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.gif': 'image/gif',
+      '.webp': 'image/webp',
+      '.bmp': 'image/bmp',
+      '.tif': 'image/tiff',
+      '.tiff': 'image/tiff',
+    };
+    const root = this.starter.getWorkspaceRoot();
+    const attached: ImageAttachmentInput[] = [];
+    for (const uri of uris.slice(0, 10)) {
+      const ext = path.extname(uri.fsPath).toLowerCase();
+      const mediaType = EXT_MIME[ext];
+      if (!mediaType) {
+        continue;
+      }
+      const allowed = await confirmEditorContentAccess(this.client, root, uri, 'Attach Image');
+      if (!allowed) {
+        continue;
+      }
+      try {
+        const st = await fs.stat(uri.fsPath);
+        if (!st.isFile()) {
+          continue;
+        }
+        if (st.size > MAX_RAW_BYTES) {
+          void vscode.window.showWarningMessage(
+            `Skipped "${sanitizeUiText(path.basename(uri.fsPath), 80)}": image exceeds the 25 MB limit.`
+          );
+          continue;
+        }
+        const buf = await fs.readFile(uri.fsPath);
+        const rel = root ? path.relative(root, uri.fsPath).replace(/\\/g, '/') : path.basename(uri.fsPath);
+        const label = rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel : path.basename(uri.fsPath);
+        attached.push({
+          mediaType,
+          data: buf.toString('base64'),
+          label,
+        });
+      } catch (err) {
+        void vscode.window.showWarningMessage(
+          `Could not read image "${sanitizeUiText(path.basename(uri.fsPath), 80)}": ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+    if (attached.length > 0) {
+      this.postToWebview({ type: 'attached_images', images: attached });
     }
   }
 
@@ -740,13 +843,14 @@ export class AtcChatViewProvider implements vscode.WebviewViewProvider, vscode.D
       </div>
 
       <!-- Floating Composer -->
-      <div class="composer">
+      <div class="composer" id="composer">
+        <div id="composer-images" class="composer-images hidden" aria-label="Attached images"></div>
         <div class="composer-input-row">
           <textarea
             id="prompt-input"
             class="prompt-input"
             rows="1"
-            placeholder="Ask ATC… (/ commands, @ files)"
+            placeholder="Ask ATC… (/ commands, @ files, paste or drop images)"
             aria-label="Prompt ATC"
           ></textarea>
           <button type="button" id="suggestion-tab-btn" class="tab-hint-btn hidden"

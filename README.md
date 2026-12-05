@@ -569,7 +569,13 @@ any retained run in full. Press Ctrl-O to toggle expanded streaming of code, out
 diffs, and reasoning. While the agent is working, you can type and submit a steering
 message (using Backspace, Ctrl-W, Ctrl-U, or Esc to edit or discard the draft); it is
 delivered before the next tool call. Long pastes collapse into placeholders such as
-`[Pasted text #1: 120 lines]` in the input buffer while sending the full text. Interactive
+`[Pasted text #1: 120 lines]` in the input buffer while sending the full text. You can
+attach images to prompts with `/image <path>` (alias `/attach`), `Ctrl-V` (reads the OS
+clipboard), or by dragging and dropping image files onto the terminal; the agent can also
+inspect readable, unclassified image files or raw image bytes directly from the REPL via
+`viewImage`. Large images are automatically resized and compressed, classified paths are
+guarded, and saved sessions replace binary image payloads with compact metadata
+placeholders. Interactive
 sessions auto-save after each turn, and the next interactive start in the same directory
 offers to resume. ATC notifies you when a turn finishes or awaits input, and emits Program
 Status Protocol updates for supporting terminals. Background monitor messages trigger a
@@ -582,7 +588,9 @@ The terminal tab (and the tmux window when running inside tmux) is titled
 <name>` or the agent's `setTitle` renames it for the session.
 
 In `-p` non-interactive mode, ATC never prompts: unpermitted operations fail immediately
-unless `--approve-all` is passed (intended only for trusted environments). By default, the
+unless `--approve-all` is passed (intended only for trusted environments). Pass repeatable
+`-i` / `--image <file>` flags to attach images to a `-p` request (or pre-stage them on
+interactive startup). By default, the
 final answer is written to standard output while notices, tool blocks, and statistics go to
 standard error; with `--output json`, structured JSONL events (`start`, `tool_start`,
 `tool_end`, `delta`, `result`, …) are emitted to standard output instead.
@@ -591,7 +599,8 @@ standard error; with `--output json`, structured JSONL events (`start`, `tool_st
 
 A VS Code extension lives in [vscode/](vscode/README.md) and communicates with a persistent
 `atc --ide` session over a bidirectional JSONL stdio protocol. It provides a native sidebar
-chat panel with streaming Markdown, collapsible Scala 3 REPL tool blocks, clickable inline
+chat panel with streaming Markdown, collapsible Scala 3 REPL tool blocks, image attachments
+(paste, drag-and-drop, file picker, and inline `viewImage` previews), clickable inline
 diffs, interactive permission/question/skill/project-trust approval cards, mode and model
 pickers, editor actions (send/explain selection, fix diagnostics, run Scala selection in the
 shared REPL), a status bar indicator, and JSON Schema validation for `.atc/config.json`.

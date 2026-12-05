@@ -340,7 +340,7 @@ class AgentLoopSuite extends munit.FunSuite:
     import loop.*
     turn("look it up")
     assert(!agent.history.exists {
-      case Msg.User(t) => t != "look it up"; case _ => false
+      case Msg.User(t, _) => t != "look it up"; case _ => false
     }) // no injected user messages
     assertEquals(assistants.map(_.text), List("searching the web…", "Here is what I found."))
     assert(ui.statuses.exists(_.contains("resuming")))
@@ -451,7 +451,7 @@ class AgentLoopSuite extends munit.FunSuite:
     assert(model.seenHistories.last.head.asInstanceOf[Msg.User].text.contains("keep the answer"))
     assert(session.run("answer + 1").success)
     turn("continue")
-    assert(agent.history.collect { case Msg.User(t) => t }.last.contains("test pending notice"))
+    assert(agent.history.collect { case Msg.User(t, _) => t }.last.contains("test pending notice"))
 
   test("failed, incomplete, empty and larger summaries leave history unchanged"):
     val steps = List(
@@ -958,3 +958,33 @@ class AgentLoopSuite extends munit.FunSuite:
       assertEquals(agent.compact("", () => false), Agent.CompactOutcome.NothingToCompact)
       assertEquals(agent.snapshot, before)
       assertEquals(model.i, steps.size)
+
+  test("agent turn delivers user images and tool-returned images to the model, and strips them on compaction"):
+    val userImg = ImageInput("image/png", "U" * 512, label = "bug.png", width = 640, height = 480, byteSize = 384)
+    val toolImg = ImageInput("image/png", "T" * 512, label = "plot.png", width = 400, height = 300, byteSize = 384)
+    val model = ScriptedModel(
+      "m",
+      Seq(
+        ScriptedModel.Comp(completion("", List(ToolCall("c1", "inspect", "{}")))),
+        ScriptedModel.Reply("checked both images"),
+      ),
+    )
+    val loop = Loop(model)
+    val runner = new ToolRunner:
+      val tools: List[ToolSpec] = Nil
+      def run(call: ToolCall): ToolResult = ToolResult(call.id, "loaded plot", isError = false, images = List(toolImg))
+
+    val outcome = loop.agent.runTurn(runner, "compare", () => false, images = List(userImg))
+    assertEquals(outcome, TurnOutcome.Finished)
+    assertEquals(model.seenHistories(0), List(Msg.User("compare", List(userImg))))
+    assertEquals(
+      model.seenHistories(1).last,
+      Msg.ToolResults(List(ToolResult("c1", "loaded plot", isError = false, images = List(toolImg)))),
+    )
+
+    // Compaction transcript strips base64 data into metadata placeholders.
+    val transcript = ContextCompaction.transcript(loop.agent.history, "").head.asInstanceOf[Msg.User].text
+    assert(transcript.contains("[image: bug.png, image/png, 640x480]"), transcript)
+    assert(transcript.contains("[image: plot.png, image/png, 400x300]"), transcript)
+    assert(!transcript.contains("U" * 100), "user image base64 must not appear in compaction transcript")
+    assert(!transcript.contains("T" * 100), "tool image base64 must not appear in compaction transcript")

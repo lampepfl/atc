@@ -32,6 +32,7 @@ final class SessionCommands(app: App):
       tui.clearOutputHistory()
       policy.resetSession()
       app.resetMonitorsHeld()
+      app.clearStagedImages()
     replaced
 
   /** Replace the REPL; the conversation is kept. `reason` tells the agent why

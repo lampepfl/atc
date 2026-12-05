@@ -120,8 +120,8 @@ class AntigravitySuite extends munit.FunSuite:
         assertEquals(listed("result")("tools").arr.map(_("name").str).toList, List("run_scala"))
 
     /** Handle `session/set_config_option` and `session/set_model` until the next `session/prompt`
-      * arrives; returns the prompt text. */
-    def nextPrompt(): String =
+      * arrives; returns all prompt content blocks. */
+    def nextPromptBlocks(): ujson.Arr =
       var msg = read()
       while msg("method").str != "session/prompt" do
         msg("method").str match
@@ -140,7 +140,11 @@ class AntigravitySuite extends munit.FunSuite:
           case other => fail(s"unexpected method while waiting for prompt: $other")
         msg = read()
       lastPromptId = msg("id")
-      msg("params")("prompt")(0)("text").str
+      msg("params")("prompt").arr
+
+    /** Handle `session/set_config_option` and `session/set_model` until the next `session/prompt`
+      * arrives; returns the prompt text. */
+    def nextPrompt(): String = nextPromptBlocks()(0)("text").str
 
     /** Answer config option queries until the host closes stdin (used by `listModels`). */
     def serveConfigUntilClose(): Unit =
@@ -1153,3 +1157,37 @@ class AntigravitySuite extends munit.FunSuite:
     finally
       Providers.closeOkHttp(client)
       server.close()
+
+  test("ACP session/prompt and MCP tools/call carry image content blocks"):
+    val sample = ImageInput("image/png", "iVBORw0KGgo=", label = "ui.png", width = 10, height = 10, byteSize = 8)
+    val receivedPrompt = AtomicReference[ujson.Value]()
+    val receivedMcp = AtomicReference[ujson.Value]()
+    val h = Harness(
+      spec,
+      cli =>
+        cli.handshake()
+        receivedPrompt.set(cli.nextPromptBlocks())
+        val mcpRes = cli.mcpPost(
+          "tools/call",
+          ujson.Obj("name" -> "run_scala", "arguments" -> ujson.Obj("code" -> "viewImage(\"ui.png\")")),
+        )
+        receivedMcp.set(mcpRes("result")("content"))
+        cli.answer("saw it")
+      ,
+    )
+    val start = List(Msg.User("describe", List(sample)))
+    val first = completion(h, start)
+    assertEquals(first.toolCalls.size, 1)
+    val promptBlocks = receivedPrompt.get().nn.arr
+    assertEquals(promptBlocks.map(_("type").str).toList, List("text", "image"))
+    assertEquals(promptBlocks(1)("mimeType").str, "image/png")
+    assertEquals(promptBlocks(1)("data").str, "iVBORw0KGgo=")
+
+    val next = start :+ assistant(first) :+ Msg.ToolResults(
+      List(ToolResult(first.toolCalls.head.id, "attached", isError = false, images = List(sample)))
+    )
+    assertEquals(completion(h, next).text, "saw it")
+    val mcpBlocks = receivedMcp.get().nn.arr
+    assertEquals(mcpBlocks.map(_("type").str).toList, List("text", "image"))
+    assertEquals(mcpBlocks(1)("mimeType").str, "image/png")
+    assertEquals(mcpBlocks(1)("data").str, "iVBORw0KGgo=")

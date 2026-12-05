@@ -97,10 +97,33 @@ final class AnthropicModel(spec: ModelSpec) extends SpecModel(spec, AnthropicMod
       settings.webSearchVersion.getOrElse("20260209") match
         case "20250305" => b.addTool(ToolUnion.ofWebSearchTool20250305(WebSearchTool20250305.builder().build()))
         case _ => b.addTool(ToolUnion.ofWebSearchTool20260209(WebSearchTool20260209.builder().build()))
-    def addUserText(text: String, mark: Boolean): Unit =
-      val block = TextBlockParam.builder().text(text)
-      if mark then block.cacheControl(cache)
-      b.addUserMessageOfContentBlockParams(List(ContentBlockParam.ofText(block.build())).asJava)
+    def imageBlock(img: ImageInput, mark: Boolean): ImageBlockParam =
+      val mediaType = img.mediaType match
+        case "image/png" => Base64ImageSource.MediaType.IMAGE_PNG
+        case "image/jpeg" => Base64ImageSource.MediaType.IMAGE_JPEG
+        case "image/gif" => Base64ImageSource.MediaType.IMAGE_GIF
+        case "image/webp" => Base64ImageSource.MediaType.IMAGE_WEBP
+        case other => Base64ImageSource.MediaType.of(other)
+      val source = Base64ImageSource.builder().mediaType(mediaType).data(img.data).build()
+      val ib = ImageBlockParam.builder().source(source)
+      if mark then ib.cacheControl(cache)
+      ib.build()
+    def addUserContent(text: String, images: List[ImageInput], mark: Boolean): Unit =
+      if images.isEmpty then
+        val block = TextBlockParam.builder().text(text)
+        if mark then block.cacheControl(cache)
+        b.addUserMessageOfContentBlockParams(List(ContentBlockParam.ofText(block.build())).asJava)
+      else
+        val blocks = List.newBuilder[ContentBlockParam]
+        val hasText = text.nonEmpty
+        images.zipWithIndex.foreach: (img, idx) =>
+          val markHere = mark && !hasText && idx == images.length - 1
+          blocks += ContentBlockParam.ofImage(imageBlock(img, markHere))
+        if hasText then
+          val tb = TextBlockParam.builder().text(text)
+          if mark then tb.cacheControl(cache)
+          blocks += ContentBlockParam.ofText(tb.build())
+        b.addUserMessageOfContentBlockParams(blocks.result().asJava)
     // Only a user-role block can carry the breakpoint, and a round resumed after a
     // server-side pause re-sends a history that ends with an assistant message.
     val last = AnthropicModel.cacheBreakpoint(history)
@@ -119,13 +142,22 @@ final class AnthropicModel(spec: ModelSpec) extends SpecModel(spec, AnthropicMod
     @tailrec
     def append(remaining: List[(Msg, Int)]): Unit = remaining match
       case Nil => ()
-      case (msg: (Msg.User | Msg.Continuation | Msg.Monitor), i) :: rest =>
-        msg.userText.foreach(addUserText(_, i == last))
+      case (Msg.User(text, images), i) :: rest =>
+        addUserContent(text, images, i == last)
+        append(rest)
+      case (msg: (Msg.Continuation | Msg.Monitor), i) :: rest =>
+        msg.userText.foreach(addUserContent(_, Nil, i == last))
         append(rest)
       case (Msg.ToolResults(results), i) :: rest =>
         val mark = i == last
         val blocks = results.zipWithIndex.map: (r, j) =>
-          val block = ToolResultBlockParam.builder().toolUseId(r.callId).content(r.output).isError(r.isError)
+          val block = ToolResultBlockParam.builder().toolUseId(r.callId).isError(r.isError)
+          if r.images.isEmpty then block.content(r.output)
+          else
+            val parts = List.newBuilder[ToolResultBlockParam.Content.Block]
+            if r.output.nonEmpty then parts += ToolResultBlockParam.Content.Block.ofText(r.output)
+            r.images.foreach(img => parts += ToolResultBlockParam.Content.Block.ofImage(imageBlock(img, mark = false)))
+            block.contentOfBlocks(parts.result().asJava)
           if mark && j == results.length - 1 then block.cacheControl(cache)
           ContentBlockParam.ofToolResult(block.build())
         b.addUserMessageOfContentBlockParams(blocks.asJava)
