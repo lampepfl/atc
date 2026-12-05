@@ -7,12 +7,24 @@ on:
     branches: [ "main" ]
   release:
     types: [ published ]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish to VS Code Marketplace (e.g. 0.2.4 or v0.2.4)"
+        required: true
+        type: string
+      pre_release:
+        description: "Publish as a VS Code Marketplace pre-release"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 jobs:
   build:
+    if: github.event_name != 'workflow_dispatch'
     name: Build and test (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -102,10 +114,13 @@ jobs:
         if-no-files-found: error
         retention-days: 14
 
-  # Publishing a GitHub release (tag vX.Y.Z) builds the distribution jars and
-  # the compiled VS Code extension (.vsix) in separate, cache-free jobs so npm
-  # packaging cannot touch the tested CLI jars. Only the upload job, which runs
-  # no project code, receives `contents: write`.
+  # Publishing a GitHub release (tag X.Y.Z or vX.Y.Z) builds the distribution jars
+  # and the compiled VS Code extension (.vsix) in separate, cache-free jobs so npm
+  # packaging cannot touch the tested CLI jars. Only `publish-release` receives
+  # `contents: write`, and only `publish-vscode-marketplace` receives
+  # `id-token: write` (scoped to the `vscode-marketplace` environment for OIDC
+  # Trusted Publishing); neither runs project code. Manual `workflow_dispatch`
+  # runs only the VSIX build and Marketplace publish for an existing tag.
   build-release-jars:
     if: github.event_name == 'release'
     needs: build
@@ -151,14 +166,27 @@ jobs:
         if-no-files-found: error
 
   build-release-vsix:
-    if: github.event_name == 'release'
+    if: ${{ !cancelled() && ((github.event_name == 'release' && needs.build.result == 'success') || github.event_name == 'workflow_dispatch') }}
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      pre_release: ${{ steps.version.outputs.pre_release }}
 
     steps:
+    - name: Validate release tag input
+      if: github.event_name == 'workflow_dispatch'
+      env:
+        TAG: ${{ inputs.tag }}
+      run: |
+        if [[ ! "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "::error::tag '$TAG' must match v?MAJOR.MINOR.PATCH (e.g. 0.2.4 or v0.2.4)"
+          exit 1
+        fi
     - uses: actions/checkout@v7
       with:
+        ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || '' }}
         persist-credentials: false
     - name: Set up Node.js 22
       uses: actions/setup-node@v4
@@ -167,11 +195,12 @@ jobs:
     - name: Check that the release tag matches Versions.atc and vscode/package.json
       id: version
       env:
-        TAG: ${{ github.event.release.tag_name }}
+        TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.release.tag_name }}
+        PRE_RELEASE: ${{ (github.event_name == 'workflow_dispatch' && inputs.pre_release) || (github.event_name == 'release' && github.event.release.prerelease) }}
       run: |
         version=$(sed -nE 's/^ *val atc = "([^"]+)".*/\1/p' build.mill)
         vscode_version=$(node -p "require('./vscode/package.json').version")
-        echo "tag: $TAG, Versions.atc: $version, vscode/package.json: $vscode_version"
+        echo "tag: $TAG, Versions.atc: $version, vscode/package.json: $vscode_version, pre_release: $PRE_RELEASE"
         if [ "$TAG" != "v$version" ] && [ "$TAG" != "$version" ]; then
           echo "::error::release tag '$TAG' does not match Versions.atc = \"$version\" in build.mill; bump the version, move the tag and publish again"
           exit 1
@@ -181,14 +210,24 @@ jobs:
           exit 1
         fi
         echo "version=$version" >> "$GITHUB_OUTPUT"
+        if [ "$PRE_RELEASE" = "true" ]; then
+          echo "pre_release=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "pre_release=false" >> "$GITHUB_OUTPUT"
+        fi
     - name: Build, test, and package VS Code extension
       env:
         VERSION: ${{ steps.version.outputs.version }}
+        PRE_RELEASE: ${{ steps.version.outputs.pre_release }}
       run: |
         npm --prefix vscode ci
         npm --prefix vscode run typecheck
         npm --prefix vscode run test:unit
-        npm --prefix vscode run package
+        if [ "$PRE_RELEASE" = "true" ]; then
+          npm --prefix vscode run package -- --pre-release
+        else
+          npm --prefix vscode run package
+        fi
         test -f "vscode/atc-vscode-${VERSION}.vsix"
     - name: Stage release VSIX
       env:
@@ -233,3 +272,36 @@ jobs:
         fi
         gh release upload "$TAG" assets/atc.jar assets/atc-lib.jar "${vsix[0]}"
         gh release view "$TAG" --json assets --jq '.assets[] | "\(.name)\t\(.size) bytes"'
+
+  publish-vscode-marketplace:
+    if: ${{ !cancelled() && needs.build-release-vsix.result == 'success' && ((github.event_name == 'release' && needs.publish-release.result == 'success') || github.event_name == 'workflow_dispatch') }}
+    needs: [build-release-vsix, publish-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: vscode-marketplace
+    permissions:
+      id-token: write
+
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        name: release-vsix
+        path: assets
+    - name: Set up Node.js 22
+      uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+    - name: Publish VS Code extension to Visual Studio Marketplace (OIDC)
+      env:
+        PRE_RELEASE: ${{ needs.build-release-vsix.outputs.pre_release }}
+      run: |
+        vsix=(assets/atc-vscode-*.vsix)
+        if [ "${#vsix[@]}" -ne 1 ] || [ ! -f "${vsix[0]}" ]; then
+          echo "::error::expected exactly one .vsix asset in assets/, found: ${vsix[*]}"
+          exit 1
+        fi
+        publish_args=(publish --oidc --skip-duplicate --packagePath "${vsix[0]}")
+        if [ "$PRE_RELEASE" = "true" ]; then
+          publish_args+=(--pre-release)
+        fi
+        npx --yes @vscode/vsce@4.1.1 "${publish_args[@]}"

@@ -30,6 +30,35 @@ describe('package.json manifest security', () => {
     }
     assert.equal(props['atc.useCheckoutLauncher']?.default, false);
   });
+
+  it('meets Visual Studio Marketplace publishing metadata and workflow invariants', () => {
+    const vscodeDir = path.resolve(__dirname, '..');
+    const repoRoot = path.resolve(vscodeDir, '..');
+
+    assert.match(extensionPkg.publisher ?? '', /^[a-z0-9][a-z0-9-]*$/i);
+    assert.match(extensionPkg.icon ?? '', /\.png$/i, 'Marketplace icon must be a PNG file');
+    assert.ok(fs.existsSync(path.join(vscodeDir, extensionPkg.icon)), 'Marketplace icon file must exist');
+    assert.ok(fs.existsSync(path.join(vscodeDir, 'LICENSE')), 'LICENSE must exist for VSIX packaging');
+    assert.ok(fs.existsSync(path.join(vscodeDir, 'CHANGELOG.md')), 'CHANGELOG.md must exist for Marketplace');
+
+    const readme = fs.readFileSync(path.join(vscodeDir, 'README.md'), 'utf8');
+    assert.doesNotMatch(readme, /\]\(\.\.\//, 'vscode/README.md must not contain parent-relative links that break on Marketplace');
+
+    const buildMill = fs.readFileSync(path.join(repoRoot, 'build.mill'), 'utf8');
+    const atcVersion = buildMill.match(/val\s+atc\s*=\s*"([^"]+)"/)?.[1];
+    assert.equal(extensionPkg.version, atcVersion, 'vscode/package.json version must match Versions.atc in build.mill');
+
+    const lockfile = JSON.parse(fs.readFileSync(path.join(vscodeDir, 'package-lock.json'), 'utf8'));
+    const vsceVersion = lockfile.packages?.['node_modules/@vscode/vsce']?.version;
+    assert.ok(vsceVersion, 'package-lock.json must record @vscode/vsce version');
+
+    const workflow = fs.readFileSync(path.join(repoRoot, '.github', 'workflows', 'scala.yml'), 'utf8');
+    assert.match(workflow, /publish-vscode-marketplace:/);
+    assert.match(workflow, /environment:\s*vscode-marketplace/);
+    assert.match(workflow, /id-token:\s*write/);
+    assert.match(workflow, new RegExp(`@vscode/vsce@${vsceVersion.replace(/\./g, '\\.')}`));
+    assert.match(workflow, /--oidc/);
+  });
 });
 
 describe('JsonlLineSplitter', () => {

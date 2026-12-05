@@ -2035,10 +2035,17 @@ Scala formatting, verifies that `vscode/package.json` matches `Versions.atc`, an
 `.vsix` artifact (`atc-vscode-vsix`) for non-release builds; Unix jobs run the Bash wrapper tests,
 and the Windows job runs the PowerShell wrapper tests under Windows PowerShell and PowerShell 7.
 Published release tags must match `Versions.atc` and `vscode/package.json` (with an optional `v`
-prefix). After the platform jobs succeed, `build-release` builds the two JARs and the `.vsix`
-package with read-only access, and `publish-release`, the only job with write access, uploads all
-three without running project code. A release is public before its JARs are attached; both
-wrappers then say to try again.
+prefix). After the platform jobs succeed, `build-release-jars` and `build-release-vsix` build the
+two JARs and the `.vsix` package in separate cache-free jobs with read-only access. `publish-release`,
+the only job with `contents: write`, uploads all three assets to the GitHub release without running
+project code. Once `publish-release` succeeds, `publish-vscode-marketplace` (scoped to the
+`vscode-marketplace` GitHub environment with `id-token: write` only, and running no project code)
+publishes the exact packaged `.vsix` to the Visual Studio Marketplace via OIDC Trusted Publishing
+(`vsce publish --oidc --skip-duplicate --packagePath ...`, adding `--pre-release` for pre-releases).
+The workflow also supports manual `workflow_dispatch` with a release `tag` (and optional
+`pre_release` flag) to build the tagged `.vsix` and publish it to the Marketplace without re-running
+the full release pipeline. A release is public before its JARs are attached; both wrappers then say
+to try again.
 
 ## IDE protocol and VS Code extension
 
