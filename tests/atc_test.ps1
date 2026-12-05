@@ -15,6 +15,8 @@ $env:ATC_CACHE_DIR = Join-Path $testTmp 'cache'
 $env:ATC_INSTALL_DIR = Join-Path $testTmp 'bin'
 $env:ATC_CHECK_UPDATES = $null
 $env:GITHUB_TOKEN = $null
+# The tower has tests of its own; the rest read the plain lines, even run from a terminal.
+$env:ATC_NO_ANIMATION = '1'
 . $wrapper # the guarded main does not run
 
 $script:passed = 0
@@ -119,6 +121,94 @@ try {
   Check 'closed jars are replaceable' (Test-Replaceable)
   Remove-Item -LiteralPath $ReleaseMarker
   Check 'files without a marker are not ready' (-not (Test-Ready))
+
+  Write-Host 'Setup tower'
+  $sized = New-Release 7 '0.2.0'
+  $sized.assets[0] | Add-Member size 140000000
+  $sized.assets[1] | Add-Member size 10000000
+  $sizedAssets = Get-ReleaseAssets $sized
+  Check 'the asset sizes are read' ($sizedAssets['atc.jar'].Size -eq 140000000 -and (Get-ReleaseSize $sizedAssets) -eq 150000000)
+  Check 'the total is 0 when a size is missing' ((Get-ReleaseSize (Get-ReleaseAssets $release)) -eq 0)
+  Check 'megabytes, one decimal' ("$(Format-TwMb 196141622) $(Format-TwMb 10259407) $(Format-TwMb 0)" -ceq '196.1 10.3 0.0')
+  Check 'ATC_NO_ANIMATION=1 gets the plain lines' ((Get-TowerMode) -ceq 'plain')
+  $env:ATC_NO_ANIMATION = $null
+  Check 'no terminal, no tower' ([Console]::IsOutputRedirected -eq $false -or (Get-TowerMode) -ceq 'plain')
+  $env:ATC_NO_ANIMATION = '1'
+  Check 'a path in the profile is shortened' ((Get-TowerHomePath (Join-Path $env:USERPROFILE '.atc')) -ceq ('~' + [IO.Path]::DirectorySeparatorChar + '.atc'))
+
+  # The renderer, frame by frame: the rows of frame $Frames of $State, without their colours.
+  function Get-TowerFrames([string]$Mode, [int]$Frames, [hashtable]$State, [bool]$Unicode = $false) {
+    $renderer = New-TwRenderer $Mode $State $Unicode $false
+    for ($frame = 0; $frame -le $Frames; $frame++) {
+      $renderer.Frame = $frame
+      Update-TwFrame $renderer
+    }
+    ($renderer.Rows | ForEach-Object { $_ -replace "$([char]27)\[[0-9;]*m", '' }) -join "`n"
+  }
+  function Join-State([hashtable]$Base, [hashtable]$More = @{}) {
+    $state = $Base.Clone()
+    foreach ($key in $More.Keys) { $state[$key] = $More[$key] }
+    $state
+  }
+  $setupState = @{ kind = 'setup'; cols = 80; wrapper_label = '~\.atc\bin'; java = '21'; wrapper = 1; path = 1; tag = 'v0.2.0'; total = 150000000 }
+  $finished = @(
+    '     . * . .... + atc v0.2.0 is ready'
+    '  +====+====+'
+    '  \ :|:#:|: / . + checksums verified'
+    "   '==+=+=='"
+    '      | |'
+    '      |:| ..... + download atc v0.2.0'
+    '      | |         150.0 MB'
+    '  ====+=+==== . + Java 21 - ~\.atc\bin - PATH'
+  ) -join "`n"
+  $actual = Get-TowerFrames full 60 (Join-State $setupState @{ bytes = 150000000; dl_done = 1; verify = 1; verify_done = 1; ready = 1 })
+  Check 'a finished setup rests on the banner''s tower' ($actual -ceq $finished) "`n$actual"
+  $unlit = @(
+    '     . . . ....   ready'
+    '  +----+----+'
+    '  \  |   |  / .   verify checksums'
+    "   '--+-+--'"
+    '      | |'
+    '      | | .....   download atc'
+    '      | |'
+    '  ----+-+---- * > Java - ~\.atc\bin - PATH'
+  ) -join "`n"
+  $actual = Get-TowerFrames full 0 @{ kind = 'setup'; cols = 80; wrapper_label = '~\.atc\bin' }
+  Check 'before anything, the whole plan is drawn unlit' ($actual -ceq $unlit) "`n$actual"
+  $half = (Get-TowerFrames full 30 (Join-State $setupState @{ bytes = 75000000 })) -split "`n"
+  Check 'half way: the bottom row of the shaft is full' ($half[6] -clike '      |#|*')
+  Check 'half way: the middle row is half full' ($half[5] -clike '      |:|*')
+  Check 'half way: the bytes' ($half[6] -clike '*75.0 / 150.0 MB*')
+  Check 'half way: the base is lit' ($half[7] -clike '  ====+=+====*')
+  Check 'half way: the download is the active step' ($half[5] -clike '*> download atc v0.2.0')
+  $stopped = Get-TowerFrames full 40 (Join-State $setupState @{ bytes = 60000000; fail = 1 })
+  Check 'a failed download is marked on the shaft' ($stopped -clike '*x download atc v0.2.0*')
+  Check 'and says where it stopped' ($stopped -clike '*stopped at 60.0 / 150.0 MB*')
+  Check 'the lights go out after a failure' ($stopped -clike '*  ----+-+---- . + Java 21*')
+  $mismatch = Get-TowerFrames full 40 (Join-State $setupState @{ bytes = 150000000; dl_done = 1; verify = 1; fail_label = 'atc.jar checksum mismatch'; fail = 1 })
+  Check 'a bad checksum is marked on the cab' ($mismatch -clike '*x atc.jar checksum mismatch*')
+  Check 'the roof stays dark after a bad checksum' ($mismatch -clike "*`n  +----+----+`n*")
+  $cached = Get-TowerFrames full 60 @{ kind = 'update'; cols = 80; base_label = 'installed v0.2.0'; tag = 'v0.2.0'; total = 150000000; have = 1; verify = 1; verify_done = 1; ready = 1 }
+  Check 'update: the base is the installed release' ($cached -clike '*+ installed v0.2.0*')
+  Check 'update: a current release is up to date' ($cached -clike '*+ atc v0.2.0 is already up to date*')
+  Check 'update: nothing was downloaded' ($cached -clike '*already downloaded*')
+  # The beacon lights last: a ready recorded before the checksums are shown waits for them.
+  $early = Get-TowerFrames full 3 (Join-State $setupState @{ have = 1; verify = 1; verify_done = 1; ready = 1 })
+  Check 'the beacon waits for the parts below it' ($early -clike '     . . . ....   ready*')
+  $noJava = Get-TowerFrames full 60 (Join-State $setupState @{ java = 'none'; java_bad = 1 })
+  Check 'setup without Java says so on the base' ($noJava -clike '*no Java - ~\.atc\bin - PATH*')
+  $narrow = Get-TowerFrames narrow 60 (Join-State $setupState @{ bytes = 150000000; dl_done = 1; verify = 1; verify_done = 1; ready = 1 })
+  Check 'narrow terminals get status lines' ($narrow -ceq (@('+ Java 21', '+ ~\.atc\bin', '+ PATH', '+ atc v0.2.0 is ready') -join "`n")) "`n$narrow"
+  Check 'narrow: the download as a one-row shaft' ((Get-TowerFrames narrow 5 (Join-State $setupState @{ bytes = 75000000 })) -clike '*|:| atc v0.2.0 75.0/150.0 MB*')
+  $unicode = Get-TowerFrames full 60 (Join-State $setupState @{ bytes = 150000000; dl_done = 1; verify = 1; verify_done = 1; ready = 1 }) $true
+  Check 'UTF-8 consoles get the banner''s heavy box drawing' ($unicode.Contains([string][char]0x250F + [char]0x2501))
+  # Every renderer function is defined again in the renderer's runspace, so none may use the
+  # script's variables.
+  $leaks = foreach ($f in @(Get-ChildItem function: | Where-Object { $_.Name -like '*-Tw*' })) {
+    $vars = $f.ScriptBlock.Ast.FindAll({ param($node) $node -is [Management.Automation.Language.VariableExpressionAst] }, $true)
+    foreach ($v in $vars) { if ($v.VariablePath.IsScript -or $v.VariablePath.UserPath -cin 'CacheDir', 'InstallDir', 'ReleaseFiles') { "$($f.Name): $($v.Extent.Text)" } }
+  }
+  Check 'the renderer uses no script variables' (@($leaks).Count -eq 0) ($leaks -join ', ')
 
   Write-Host 'Release versions'
   Check '0.2.1 is newer than 0.2.0' (Test-NewerRelease '0.2.1' '0.2.0')

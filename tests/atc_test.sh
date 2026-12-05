@@ -17,6 +17,8 @@ trap 'rm -rf "$TEST_TMP"' EXIT
 export HOME="$TEST_TMP/home"
 export ATC_CACHE_DIR="$TEST_TMP/cache"
 export ATC_INSTALL_DIR="$TEST_TMP/bin"
+# The tower has tests of its own; the rest read the plain lines, even run from a terminal.
+export ATC_NO_ANIMATION=1
 mkdir -p "$HOME"
 
 # shellcheck source=../atc
@@ -845,6 +847,110 @@ EOF
 assert_succeeds "matching-cache status handling works under bash -e" \
   env ERREXIT_TMP="$TEST_TMP/errexit" WRAPPER_UNDER_TEST="$WRAPPER" FIXTURE_PATH="$SCRIPT_DIR/fixtures/release.json" \
   bash -e "$errexit_script"
+
+# ---------------------------------------------------------------------------
+echo "--- setup tower ---"
+
+# Asset sizes, for the progress: both parsers, in the order each prints.
+assert_eq "sizes: grep reads both jars" "$(printf 'atc.jar\t140000000\natc-lib.jar\t10000000')" "$(extract_asset_sizes_grep "$FIXTURE_JSON")"
+notes_json="$(printf '%s' "$FIXTURE_JSON" | sed 's/"Release notes"/"see \\"name\\": \\"atc.jar\\", \\"size\\": 1"/')"
+assert_contains "sizes: the fixture's notes quote an asset" '\"size\": 1' "$notes_json"
+assert_eq "sizes: grep skips the release notes" "$(printf 'atc.jar\t140000000\natc-lib.jar\t10000000')" "$(extract_asset_sizes_grep "$notes_json")"
+assert_eq "sizes: none without size fields" "" "$(extract_asset_sizes_grep "$(printf '%s' "$FIXTURE_JSON" | grep -v '"size"')")"
+if command -v jq >/dev/null 2>&1; then
+  assert_eq "sizes: jq and grep agree" "$(extract_asset_sizes_grep "$FIXTURE_JSON" | sort)" "$(extract_asset_sizes_jq "$FIXTURE_JSON" | sort)"
+fi
+sizes="$(extract_asset_sizes "$FIXTURE_JSON")"
+assert_eq "size of one jar" "10000000" "$(asset_size_of "$sizes" atc-lib.jar)"
+assert_eq "total of both jars" "150000000" "$(sum_asset_sizes "$sizes")"
+assert_eq "total is 0 when a size is missing" "0" "$(sum_asset_sizes "$(printf 'atc.jar\t5\n')")"
+assert_eq "megabytes, one decimal" "196.1 10.3 0.0" "$(format_mb 196141622) $(format_mb 10259407) $(format_mb 0)"
+
+# Without a terminal there is no tower: the plain lines print as they always have.
+ATC_NO_ANIMATION="" tower_mode > /dev/null 2>&1
+assert_eq "no terminal, no tower" "plain" "$TOWER_MODE"
+assert_eq "plain: info prints at once" "now" "$(info now)"
+assert_eq "plain: info_after prints at once" "later" "$(info_after later)"
+assert_eq "plain: warn goes to stderr" "careful" "$(warn careful 2>&1 >/dev/null)"
+
+# The renderer, frame by frame: tower_frames <mode> <frames> <state line>... prints the rows
+# of the last frame without their colours. ASCII glyphs keep this file ASCII.
+tower_frames() (
+  TOWER_MODE="$1"
+  local frames="$2" frame
+  shift 2
+  TOWER_DIR="$(mktemp -d "$TEST_TMP/tower.XXXXXX")"
+  printf '%s\n' "$@" > "$TOWER_DIR/state"
+  LC_ALL=C LC_CTYPE=C LANG=C NO_COLOR=""
+  set +eu
+  _tw_glyphs
+  _tw_reset
+  for ((frame = 0; frame <= frames; frame++)); do _tw_frame; done
+  printf '%s\n' "${TW_ROWS[@]}" | sed $'s/\033\\[[0-9;]*m//g'
+)
+setup_state=(kind=setup cols=80 'wrapper_label=~/.local/bin/atc' java=21 wrapper=1 path=1 tag=v0.2.0 total=150000000)
+
+assert_eq "a finished setup rests on the banner's tower" "$(cat <<'EOF'
+     . * . .... + atc v0.2.0 is ready
+  +====+====+
+  \ :|:#:|: / . + checksums verified
+   '==+=+=='
+      | |
+      |:| ..... + download atc v0.2.0
+      | |         150.0 MB
+  ====+=+==== . + Java 21 - ~/.local/bin/atc - PATH
+EOF
+)" "$(tower_frames full 60 "${setup_state[@]}" dl_base=150000000 dl_done=1 verify=1 verify_done=1 ready=1)"
+
+assert_eq "before anything, the whole plan is drawn unlit" "$(cat <<'EOF'
+     . . . ....   ready
+  +----+----+
+  \  |   |  / .   verify checksums
+   '--+-+--'
+      | |
+      | | .....   download atc
+      | |
+  ----+-+---- * > Java - ~/.local/bin/atc - PATH
+EOF
+)" "$(tower_frames full 0 kind=setup cols=80 'wrapper_label=~/.local/bin/atc')"
+
+half="$(tower_frames full 30 "${setup_state[@]}" dl_base=75000000)"
+assert_contains "half way: the bottom row of the shaft is full" "      |#|" "$(printf '%s\n' "$half" | sed -n 7p)"
+assert_contains "half way: the middle row is half full" "      |:|" "$(printf '%s\n' "$half" | sed -n 6p)"
+assert_contains "half way: the bytes" "75.0 / 150.0 MB" "$(printf '%s\n' "$half" | sed -n 7p)"
+assert_contains "half way: the base is lit" "  ====+=+====" "$(printf '%s\n' "$half" | sed -n 8p)"
+assert_contains "half way: the download is the active step" "> download atc v0.2.0" "$half"
+
+failed="$(tower_frames full 40 "${setup_state[@]}" dl_base=60000000 fail=1)"
+assert_contains "a failed download is marked on the shaft" "x download atc v0.2.0" "$failed"
+assert_contains "and says where it stopped" "stopped at 60.0 / 150.0 MB" "$failed"
+assert_contains "the lights go out after a failure" "  ----+-+---- . + Java 21" "$failed"
+
+mismatch="$(tower_frames full 40 "${setup_state[@]}" dl_base=150000000 dl_done=1 verify=1 "fail_label=atc.jar checksum mismatch" fail=1)"
+assert_contains "a bad checksum is marked on the cab" "x atc.jar checksum mismatch" "$mismatch"
+assert_contains "the roof stays dark after a bad checksum" "  +----+----+" "$mismatch"
+
+cached="$(tower_frames full 60 kind=update cols=80 "base_label=installed v0.2.0" tag=v0.2.0 total=150000000 have=1 verify=1 verify_done=1 ready=1)"
+assert_contains "update: the base is the installed release" "+ installed v0.2.0" "$cached"
+assert_contains "update: a current release is up to date" "+ atc v0.2.0 is already up to date" "$cached"
+assert_contains "update: nothing was downloaded" "already downloaded" "$cached"
+
+# The beacon lights last: a ready recorded before the checksums are shown waits for them.
+early="$(tower_frames full 3 "${setup_state[@]}" have=1 verify=1 verify_done=1 ready=1)"
+assert_contains "the beacon waits for the parts below it" "     . . . ....   ready" "$early"
+
+assert_eq "narrow terminals get status lines" "$(cat <<'EOF'
++ Java 21
++ ~/.local/bin/atc
++ PATH
++ atc v0.2.0 is ready
+EOF
+)" "$(tower_frames narrow 60 "${setup_state[@]}" dl_base=150000000 dl_done=1 verify=1 verify_done=1 ready=1)"
+assert_contains "narrow: the download as a one-row shaft" "|:| atc v0.2.0 75.0/150.0 MB" \
+  "$(tower_frames narrow 5 "${setup_state[@]}" dl_base=75000000)"
+
+unicode_roof="$(TOWER_MODE=full; LANG=en_US.UTF-8; LC_ALL=""; LC_CTYPE=""; _tw_glyphs; printf '%s' "$TW_ROOF_LIT")"
+assert_contains "UTF-8 locales get the banner's heavy box drawing" $'\xe2\x94\x8f\xe2\x94\x81' "$unicode_roof"
 
 # ---------------------------------------------------------------------------
 echo "--- hardening: hostile JSON, quoting, guards, self update ---"

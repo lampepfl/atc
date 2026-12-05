@@ -2011,6 +2011,24 @@ interrupted download or prompt removes the staged file. `atc dev <checkout>` cop
 existing local distribution and records `dev|<checkout>`; it does not build, and
 `atc update` replaces it with a release.
 
+`atc setup` and `atc update` (also the first run's download and an accepted startup offer)
+show their progress on the tower of the start-up banner (`Banner.tower`), one part per stage
+lit bottom up: the base for setup's checks (Java, the wrapper, `PATH`) or, for an update,
+the installed release; the shaft for the download, filled in eighths of a row from the bytes
+on disk against the assets' `size` fields; the cab for the checksums; the beacon once the
+release is installed. A part waiting its turn is drawn with the thin twin of its glyphs, so
+lit and unlit differ without colour (`NO_COLOR` keeps bold and dim), and a successful run
+ends on the banner's tower. The steps append `key=value` lines to a state file in a temporary
+directory, and a background renderer redraws the rows that changed about 20 times a second
+on stderr, so no step waits for a frame and a stalled download still animates; curl's own
+meter is off while the tower is up. A failure turns the part it stopped at red, puts the
+lights out and prints the error below the tower; an interruption (INT, TERM, HUP) dims it,
+restores the cursor, removes the state directory and exits 130. The tower needs stdout and
+stderr on a terminal and 54 columns; 24 to 53 columns get one status line per step, and a
+pipe, `TERM=dumb`, `CI` or `ATC_NO_ANIMATION=1` get the plain progress lines. Glyphs follow
+the banner: box drawing for a UTF-8 locale, its ASCII tower otherwise. The renderer is plain
+Bash 3.2, and `tests/atc_test.sh` renders frames headlessly to check them.
+
 The Windows wrapper, `atc.ps1` at the root, follows the Unix one. It runs under Windows
 PowerShell 5.1 and PowerShell 7 and stays ASCII, since Windows PowerShell reads a script
 without a byte order mark in the system code page. `setup` writes the wrapper and an
@@ -2028,6 +2046,14 @@ There is no `dev` command, startup cache or daily wrapper check; `atc self updat
 the wrapper after parsing the download. Java runs in the JAR directory, and `Start-Atc`
 passes the application arguments and the launch directory through private `ATC_INTERNAL_*`
 environment variables, which keep the Unicode and quotes a Windows command line can lose.
+`atc.ps1` draws the same tower, frame for frame (change both renderers together). Its
+renderer, the `*-Tw*` functions, runs in a runspace of its own and reads a synchronized
+hashtable that the steps update; `Save-Url` streams each download and counts its bytes there,
+waiting on asynchronous reads in short slices so Ctrl+C still works on a stalled network.
+Box drawing needs a UTF-8 console output encoding (`chcp 65001`); other code pages get the
+ASCII tower, and a console without VT support (`$Host.UI.SupportsVirtualTerminal`) gets the
+plain lines. Setup continues without a usable Java, as before, and keeps the Java segment
+red.
 
 CI builds distributions and runs application tests plus the VS Code extension typecheck, unit
 tests, and live `atc.jar --ide` integration tests on Linux, macOS and Windows. Linux also checks
