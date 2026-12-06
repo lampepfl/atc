@@ -3,6 +3,7 @@ package atc.host
 import atc.{Debug, ScalaSource}
 import atc.perms.{Perm, ScopeId}
 import atc.platform.PlatformPath
+import atc.platform.PlatformPath./
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.attribute.BasicFileAttributes
@@ -30,7 +31,7 @@ private[host] trait HostPaths:
     val parent = lexical.getParent
     val name = lexical.getFileName
     if parent != null && name != null && PlatformPath.isLink(lexical) then
-      PlatformPath.canonical(parent).resolve(name).nn
+      PlatformPath.canonical(parent) / name
     else PlatformPath.canonical(lexical)
 
   private def absolute(path: String, base: Path = cwd): Path =
@@ -41,7 +42,7 @@ private[host] trait HostPaths:
       throw IllegalArgumentException(
         s"UNC path ${ScalaSource.stringLiteral(path)} is not supported outside the working directory's share"
       )
-    if raw.isAbsolute then raw else base.resolve(raw).nn
+    if raw.isAbsolute then raw else base / raw
 
   /** `operation` carries its own preposition, so that it reads as a phrase in
     * front of the path (`read '/x'`, `running a command in '/x'`). */
@@ -102,7 +103,7 @@ private[host] trait HostPaths:
     val before = FileChange.snapshot(path)
     val result = body
     try
-      FileChange.between(fromCwd(PlatformPath.portable(path)), operation, before, FileChange.snapshot(path))
+      FileChange.between(fromCwd(path), operation, before, FileChange.snapshot(path))
         .foreach(output.fileChanged)
     catch case NonFatal(error) => Debug.trace(error)
     result
@@ -149,31 +150,34 @@ private[host] trait HostPaths:
           classifiedSinkFailed(s"writing '${PlatformPath.portable(path)}'")
       case Failure(_) => classifiedSinkFailed(s"writing '${PlatformPath.portable(path)}'")
 
-  /** Visible children. Gitignore checks run first to skip ignored subtrees without
-    * canonicalizing them; policy checks always evaluate the canonical target. */
-  private def visibleEntries(scope: ScopeId, dir: Path): List[VisibleEntry] =
-    Using.resource(Files.list(dir).nn): stream =>
-      stream.iterator.nn.asScala.toList.sortBy(_.getFileName.toString).flatMap: entry =>
-        try
-          if gitIgnore.ignores(entry) then None
-          else
-            // Windows junctions and other reparse points are not reported as symbolic links,
-            // but their NOFOLLOW attributes are `isOther`. Keep every final reparse point out
-            // of recursive traversal and evaluate policy on what it actually reaches.
-            val own = entry.toAbsolutePath.nn.normalize.nn
-            val reached = PlatformPath.canonical(own)
-            val attributes = Files.readAttributes(entry, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS).nn
-            val isLink = attributes.isSymbolicLink || attributes.isOther
-            val permission = policy.effective(scope, reached)
-            Option.when(permission.canRead):
-              // A link is listed under its own path, so that deleting it removes the link; its
-              // own attributes do not describe what it reaches.
-              if isLink then VisibleEntry(own, permission, isLink, Files.isDirectory(reached))
-              else VisibleEntry(reached, permission, isLink, attributes.isDirectory)
-        catch
-          case NonFatal(_) => None
+  /** Visible children in deterministic sorted name order, resolving attributes, gitignore,
+    * canonical target, and policy lazily as consumed (so bounded `search` avoids stat/canonical
+    * work on unvisited entries). */
+  private def visibleEntries(scope: ScopeId, dir: Path): Iterator[VisibleEntry] =
+    val rawChildren =
+      Using.resource(Files.list(dir).nn): stream =>
+        stream.iterator.nn.asScala.toArray.sortBy(_.getFileName.toString)
+    rawChildren.iterator.flatMap: entry =>
+      try
+        val attributes = Files.readAttributes(entry, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS).nn
+        if gitIgnore.ignores(entry, attributes.isDirectory) then None
+        else
+          // Windows junctions and other reparse points are not reported as symbolic links,
+          // but their NOFOLLOW attributes are `isOther`. Keep every final reparse point out
+          // of recursive traversal and evaluate policy on what it actually reaches.
+          val own = entry.toAbsolutePath.nn.normalize.nn
+          val reached = PlatformPath.canonical(own)
+          val isLink = attributes.isSymbolicLink || attributes.isOther
+          val permission = policy.effective(scope, reached)
+          Option.when(permission.canRead):
+            // A link is listed under its own path, so that deleting it removes the link; its
+            // own attributes do not describe what it reaches.
+            if isLink then VisibleEntry(own, permission, isLink, Files.isDirectory(reached))
+            else VisibleEntry(reached, permission, isLink, attributes.isDirectory)
+      catch case NonFatal(_) => None
 
-  private[host] def visibleChildren(scope: ScopeId, dir: Path): List[Path] = visibleEntries(scope, dir).map(_.path)
+  private[host] def visibleChildren(scope: ScopeId, dir: Path): List[Path] =
+    visibleEntries(scope, dir).map(_.path).toList
 
   /** Visible descendants in pre-order. Classified trees require an explicit
     * classified traversal, and symlinked directories are never followed. */
@@ -186,21 +190,20 @@ private[host] trait HostPaths:
         if isRoot then visibleEntries(scope, current)
         else
           try visibleEntries(scope, current)
-          catch case NonFatal(_) => Nil
-      entries.iterator.flatMap: entry =>
+          catch case NonFatal(_) => Iterator.empty
+      entries.flatMap: entry =>
         val descend = !entry.isLink && entry.isDirectory && (intoClassified || !entry.permission.classified)
         Iterator.single(entry) ++ (if descend then visit(entry.path, isRoot = false) else Iterator.empty)
     visit(dir, isRoot = true)
 
   private lazy val canonicalCwd: Path = canonical(".")
 
+  /** `path` relative to the working directory when inside it, with `/` separators. */
+  private[host] def fromCwd(path: Path): String =
+    PlatformPath.relativeTo(canonicalCwd, path).getOrElse(PlatformPath.portable(path))
+
   /** `absolute` relative to the working directory when inside it, with `/` separators. */
-  private[host] def fromCwd(absolute: String): String =
-    val path = Paths.get(absolute).nn
-    if PlatformPath.within(path, canonicalCwd) then
-      if path.getNameCount == canonicalCwd.getNameCount then "."
-      else PlatformPath.portable(path.subpath(canonicalCwd.getNameCount, path.getNameCount).nn)
-    else PlatformPath.portable(path)
+  private[host] def fromCwd(absolute: String): String = fromCwd(Paths.get(absolute).nn)
 
 /** A listed directory entry: its canonical path, or a link's own path under its canonical
   * parent; the permission of what it reaches; whether the entry itself is a symlink or another

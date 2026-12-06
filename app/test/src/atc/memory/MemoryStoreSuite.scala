@@ -199,3 +199,47 @@ class MemoryStoreSuite extends munit.FunSuite:
     val index = store.promptIndex(policy)
     assertEquals(index.map(_.key), List("project/newer", "project/older"))
     assert(index.forall(!_.classified))
+
+  test("list(includeClassified = false) omits colliding plain files without reading classified files"):
+    val (store, _, _) = newStore()
+    store.putPlain("project/visible", "plain visible")
+    store.putPlain("project/shadowed", "stale plain copy")
+    // Plant a colliding filename in `classified/` with invalid bytes; plain listing only checks filenames
+    // so it must hide the colliding plain entry without attempting to read or decode the classified file.
+    val classifiedDir = Files.createDirectories(store.projectScopeDir.resolve("classified")).nn
+    Files.write(
+      classifiedDir.resolve(s"${MemoryStore.hashHex("project/shadowed")}.json"),
+      Array[Byte](0xff.toByte, 0xfe.toByte, '{'.toByte),
+    )
+    assertEquals(store.list(includeClassified = false).map(_.key), List("project/visible"))
+
+  test("promptIndex cache reflects both store mutations and external disk changes"):
+    val (store, _, _) = newStore()
+    val policy = Policy(
+      rules = Nil,
+      baseCommands = Nil,
+      baseHosts = Nil,
+      prompter = _ => Decision.Deny,
+      memoryRules = List(MemoryRule(MemoryPattern("project"), Some(Access.Write), None)),
+    )
+    assertEquals(store.promptIndex(policy), Nil)
+    store.putPlain("project/first", "hello")
+    assertEquals(store.promptIndex(policy).map(_.key), List("project/first"))
+    // External write directly on disk invalidates the cached index.
+    val plainDir = store.projectScopeDir.resolve("plain").nn
+    val external = StoredMemory(
+      "project/external",
+      "from disk",
+      atc.lib.MemoryKind.Note,
+      "from disk",
+      Nil,
+      classified = false,
+      "2026-12-06T00:00:00Z",
+    )
+    Files.writeString(
+      plainDir.resolve(s"${MemoryStore.hashHex("project/external")}.json"),
+      MemoryStore.encode(external)
+    )
+    assertEquals(store.promptIndex(policy).map(_.key).toSet, Set("project/first", "project/external"))
+    store.delete("project/first")
+    assertEquals(store.promptIndex(policy).map(_.key), List("project/external"))

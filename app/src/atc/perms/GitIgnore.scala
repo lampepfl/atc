@@ -2,9 +2,11 @@ package atc.perms
 
 import atc.TextFiles
 import atc.platform.{Interruptible, Platform, PlatformPath}
+import atc.platform.PlatformPath./
 
 import java.io.IOException
 import java.nio.file.{Files, LinkOption, Path}
+import scala.annotation.tailrec
 import scala.collection.concurrent.TrieMap
 import scala.jdk.CollectionConverters.*
 import scala.util.control.NonFatal
@@ -17,6 +19,9 @@ import scala.util.matching.Regex
 trait GitIgnore:
   /** True if `p` (absolute) is ignored. */
   def ignores(p: Path): Boolean
+
+  /** True if `p` (absolute) is ignored, reusing an already-known directory flag to avoid an extra stat. */
+  def ignores(p: Path, isDirectory: Boolean): Boolean = ignores(p)
 
 object GitIgnore:
   /** Ignores nothing (`"respectGitignore": false`). */
@@ -33,32 +38,51 @@ object GitIgnore:
   /** The nearest ancestor of `dir` holding a `.git` entry, or `dir` itself if there is none. A
     * `.gitignore` above the working directory still applies. */
   private def repoRoot(dir: Path): Path =
-    PlatformPath.ancestors(dir).find(d => Files.exists(d.resolve(".git"))).getOrElse(dir)
+    PlatformPath.ancestors(dir).find(d => Files.exists(d / ".git")).getOrElse(dir)
+
+  /** Snapshot of per-directory `.gitignore` caches tied to one `policy.sessionFileGrants` list.
+    * Swapping this bundle atomically on grant changes guarantees concurrent readers never poison
+    * a newly reset cache with stale refusals or results. */
+  private final class CacheState(val grants: List[(Path, Access)]):
+    /** The rules of each directory whose `.gitignore` was read or is absent. */
+    val cache = TrieMap[Path, List[Rule]]()
+    /** Directories whose `.gitignore` the policy refused under `grants`. */
+    val refused = TrieMap[Path, Unit]()
+    /** Whether each directory seen as a parent is ignored; a listing asks for all its entries. */
+    val ignoredDirs = TrieMap[Path, Boolean]()
 
   private final class Rules(root: Path, policy: Policy) extends GitIgnore:
-    private val cacheLock = new AnyRef
-    /** The rules of each directory whose `.gitignore` was read or is absent. */
-    private val cache = TrieMap[Path, List[Rule]]()
-    /** Directories whose `.gitignore` the policy refused. A refusal holds only while
-      * the session grants stay the same, since a new grant may admit the file. */
-    private val refused = TrieMap[Path, Unit]()
-    @volatile private var grants = policy.sessionFileGrants
+    private val stateLock = Object()
+    @volatile private var state: CacheState = CacheState(policy.sessionFileGrants)
 
-    private def rulesOf(dir: Path): List[Rule] = cache.get(dir) match
+    private def currentState(): CacheState =
+      val current = policy.sessionFileGrants
+      val existing = state
+      if current eq existing.grants then existing
+      else
+        stateLock.synchronized:
+          val again = state
+          if current eq again.grants then again
+          else
+            val fresh = CacheState(current)
+            state = fresh
+            fresh
+
+    private def rulesOf(st: CacheState, dir: Path): List[Rule] = st.cache.get(dir) match
       case Some(rules) => rules
-      case None if refused.contains(dir) => Nil
+      case None if st.refused.contains(dir) => Nil
       case None =>
         load(dir) match
-          case Some(rules) => cache.getOrElseUpdate(dir, rules)
+          case Some(rules) => st.cache.getOrElseUpdate(dir, rules)
           case None =>
-            refused.put(dir, ())
+            st.refused.put(dir, ())
             Nil
 
     /** The rules of `dir`'s `.gitignore`, or `None` when the policy refuses it. The
       * canonical target is judged and read, so a symlinked `.gitignore` is never
       * followed to a file that fails the check. */
     private def load(dir: Path): Option[List[Rule]] =
-      val own = dir.resolve(".gitignore").nn
+      val own = dir / ".gitignore"
       // A symlink that cannot be resolved (such as a link loop) remains a symlink here and yields no rules.
       val file =
         try PlatformPath.canonical(own)
@@ -80,43 +104,40 @@ object GitIgnore:
               catch case NonFatal(_) => None)
           catch case NonFatal(_) => Some(Nil) // unreadable or not text: no rules from it
 
-    /** Whether each directory seen as a parent is ignored; a listing asks for all its entries. */
-    private val ignoredDirs = TrieMap[Path, Boolean]()
-
     /** Component by component, as git decides it: a path is ignored as soon as
       * one of its ancestors is, so a negation inside an ignored directory does
       * not bring it back. For one component, the deepest `.gitignore` that
       * matches wins, and within a file the last matching rule wins. */
     def ignores(p: Path): Boolean =
-      val current = policy.sessionFileGrants
-      if current ne grants then
-        cacheLock.synchronized:
-          if current ne grants then
-            cache.clear()
-            refused.clear()
-            ignoredDirs.clear()
-            grants = current
       ignores(p, Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS))
 
-    private def ignores(p: Path, isDir: Boolean): Boolean =
+    override def ignores(p: Path, isDirectory: Boolean): Boolean =
+      ignores(currentState(), p, isDirectory)
+
+    private def ignores(st: CacheState, p: Path, isDir: Boolean): Boolean =
       if !PlatformPath.within(p, root) || p.getNameCount == root.getNameCount then false
       else
         val parent = p.getParent.nn
         (parent.getNameCount > root.getNameCount &&
-          ignoredDirs.getOrElseUpdate(parent, ignores(parent, isDir = true))) ||
-        lastNameIgnored(p, isDir)
+          st.ignoredDirs.getOrElseUpdate(parent, ignores(st, parent, isDir = true))) ||
+        lastNameIgnored(st, p, isDir)
 
     /** Whether the rules ignore the last component of `p`, its ancestors aside. */
-    private def lastNameIgnored(p: Path, isDir: Boolean): Boolean =
+    private def lastNameIgnored(st: CacheState, p: Path, isDir: Boolean): Boolean =
       val rel = p.subpath(root.getNameCount, p.getNameCount).nn
       val n = rel.getNameCount
       if Platform.samePathName(rel.getName(n - 1).nn.toString, ".git") then true
       else
         var ignored = false
-        for j <- 0 until n do
-          val dir = if j == 0 then root else root.resolve(rel.subpath(0, j)).nn
-          val name = PlatformPath.portable(rel.subpath(j, n).nn)
-          for r <- rulesOf(dir) if r.matches(name, isDir) do ignored = !r.negated
+        var dir = root
+        var j = 0
+        while j < n do
+          val rules = rulesOf(st, dir)
+          if rules.nonEmpty then
+            val name = PlatformPath.portable(rel.subpath(j, n).nn)
+            for r <- rules if r.matches(name, isDir) do ignored = !r.negated
+          if j + 1 < n then dir = dir / rel.getName(j).nn
+          j += 1
         ignored
 
   /** One `.gitignore` line, compiled against paths relative to its own directory. */
@@ -199,14 +220,14 @@ object GitIgnore:
             i += 1
       out.toString
 
+    @tailrec
     private def findClassEnd(glob: String, from: Int): Int =
-      var j = from
-      while j < glob.length do
-        glob.charAt(j) match
-          case '\\' if j + 1 < glob.length => j += 2
-          case ']' => return j
-          case _ => j += 1
-      -1
+      if from >= glob.length then -1
+      else
+        glob.charAt(from) match
+          case '\\' if from + 1 < glob.length => findClassEnd(glob, from + 2)
+          case ']' => from
+          case _ => findClassEnd(glob, from + 1)
 
     private def appendCharClass(out: StringBuilder, glob: String, from: Int, end: Int): Unit =
       out.append('[')

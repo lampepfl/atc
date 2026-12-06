@@ -1,5 +1,6 @@
 package atc.perms
 
+import atc.TextFiles
 import atc.platform.PlatformPath
 
 import java.nio.file.Path
@@ -13,22 +14,27 @@ enum Decision:
   case Revise(instructions: String)
 
 /** One pop-up put to the user. Subclasses supply the `label -> value` rows;
-  * [[details]] aligns them, after the reason, for the UI. */
+  * [[rows]] sanitizes them after the reason, and [[details]] aligns them for the UI. */
 sealed trait PermissionRequest:
   def title: String
   def reason: String
   protected def fields: List[(String, String)]
 
-  /** The rows the user decides on. The model writes every value, so none may draw a row of
-    * its own or hide part of itself: line breaks, tabs and invisible characters are shown
-    * as escapes. The reason is one line, capped, and comes first, so that what is granted
-    * stays next to the question. */
-  final def details: List[String] =
-    val shortWhy = PermissionRequest.visibleCapped(reason.replaceAll("\\s+", " ").trim, PermissionRequest.MaxReason)
-    val rows = Option.when(shortWhy.nonEmpty)("reason" -> shortWhy).toList ++
+  /** Sanitized `label -> value` rows the user decides on. The model writes every value,
+    * so none may draw a row of its own or hide part of itself: line breaks, tabs and
+    * invisible characters are shown as escapes. The reason is one line, capped, and comes
+    * first, so that what is granted stays next to the question. */
+  final def rows: List[(String, String)] =
+    val collapsed = TextFiles.collapseWhitespace(reason)
+    val shortWhy = PermissionRequest.visibleCapped(collapsed, PermissionRequest.MaxReason)
+    Option.when(shortWhy.nonEmpty)("reason" -> shortWhy).toList ++
       fields.map((label, value) => label -> PermissionRequest.visible(value))
-    val width = rows.map(_._1.length).maxOption.getOrElse(0) + 1
-    rows.map((label, value) => s"${(label + ":").padTo(width, ' ')} $value")
+
+  /** Aligned single-line formatting of [[rows]] for terminal prompts. */
+  final def details: List[String] =
+    val items = rows
+    val width = items.map(_._1.length).maxOption.getOrElse(0) + 1
+    items.map((label, value) => s"${(label + ":").padTo(width, ' ')} $value")
 
 object PermissionRequest:
   private val MaxReason = 300

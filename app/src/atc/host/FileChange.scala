@@ -3,18 +3,17 @@ package atc.host
 import atc.TextFiles
 import atc.platform.PlatformPath
 
-import java.nio.ByteBuffer
-import java.nio.charset.{CharacterCodingException, CodingErrorAction}
-import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
 import scala.util.Using
 import scala.util.control.NonFatal
 
 /** A bounded preview of an unclassified file operation, for the terminal only. */
-final case class FileChange(path: String, summary: String, preview: String)
+final case class FileChange(path: String, summary: String, preview: String, hasDiffPreview: Boolean = true)
 
 private[atc] object FileChange:
   private val MaxBytes = 64000
+  private val MaxPreviewLines = 40
+  private val MaxPreviewLineChars = 240
   final case class Snapshot(exists: Boolean, text: Option[String])
 
   /** A final link is not followed: deleting one must not report, or read, what it reaches. */
@@ -27,12 +26,7 @@ private[atc] object FileChange:
         val bytes = Using.resource(Files.newInputStream(path).nn)(_.readNBytes(MaxBytes + 1).nn)
         if bytes.length > MaxBytes then Snapshot(true, None)
         else
-          val decoder = UTF_8.newDecoder().nn
-            .onMalformedInput(CodingErrorAction.REPORT).nn
-            .onUnmappableCharacter(CodingErrorAction.REPORT).nn
-          val text =
-            try Some(decoder.decode(ByteBuffer.wrap(bytes)).toString).filter(!_.contains('\u0000'))
-            catch case _: CharacterCodingException => None
+          val text = TextFiles.decodeStrictUtf8(bytes).filter(!_.contains('\u0000'))
           Snapshot(true, text)
     catch case NonFatal(_) => Snapshot(true, None)
 
@@ -50,12 +44,25 @@ private[atc] object FileChange:
           while suffix < minLen - prefix && a(a.size - 1 - suffix) == b(b.size - 1 - suffix) do suffix += 1
           val removed = a.slice(prefix, a.size - suffix)
           val added = b.slice(prefix, b.size - suffix)
-          val lines = removed.map("- " + _) ++ added.map("+ " + _)
+          val totalLines = removed.size + added.size
+          val shownRemoved =
+            removed.take(MaxPreviewLines).map(line => TextFiles.takeChars("- " + line, MaxPreviewLineChars))
+          val shownAdded = added
+            .take(MaxPreviewLines - shownRemoved.size)
+            .map(line => TextFiles.takeChars("+ " + line, MaxPreviewLineChars))
           val body =
-            if lines.isEmpty then
+            if totalLines == 0 then
               if !before.exists || !after.exists then "[empty file]" else "[line endings or final newline changed]"
-            else lines.take(40).map(_.take(240)).mkString("\n")
-          val note = if lines.size > 40 then "\n[diff preview truncated]" else ""
+            else (shownRemoved ++ shownAdded).mkString("\n")
+          val note = if totalLines > MaxPreviewLines then "\n[diff preview truncated]" else ""
           val action = if !before.exists then "created" else if !after.exists then "deleted" else "updated"
           Some(FileChange(path, s"$action (+${added.size} -${removed.size})", s"@@ line ${prefix + 1} @@\n$body$note"))
-        case _ => Some(FileChange(path, operation, "[text preview unavailable: binary, directory or large file]"))
+        case _ =>
+          Some(
+            FileChange(
+              path,
+              operation,
+              "[text preview unavailable: binary, directory or large file]",
+              hasDiffPreview = false,
+            )
+          )

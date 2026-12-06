@@ -3,6 +3,7 @@ package atc.host
 import atc.lib.*
 import atc.perms.{MemoryKey, Perm, ScopeId}
 import atc.platform.PlatformPath
+import atc.platform.PlatformPath./
 
 import java.io.{InputStream, InputStreamReader}
 import java.nio.channels.Channels
@@ -71,6 +72,7 @@ final class MemoryEntryImpl(mem: MemoryImpl, normalizedKey: String) extends Memo
 final class FileEntryImpl(fs: FileSystemImpl, at: Path) extends FileEntry:
   private def host: Host = fs.host
   private def scope: ScopeId = fs.scope
+  private[host] val rawPath: Path = at
   private[host] def canonicalPath: Path = PlatformPath.canonical(at)
 
   /** What `delete` removes: a link itself, else the current target. The parent is resolved
@@ -78,7 +80,7 @@ final class FileEntryImpl(fs: FileSystemImpl, at: Path) extends FileEntry:
   private[host] def removable: Path =
     val parent = at.getParent
     val name = at.getFileName
-    val here = if parent == null || name == null then at else PlatformPath.canonical(parent).resolve(name).nn
+    val here = if parent == null || name == null then at else PlatformPath.canonical(parent) / name
     if PlatformPath.isLink(here) then here else PlatformPath.canonical(here)
 
   /** [[removable]], checked for `operation`: write access where it is and, for a link, at what
@@ -244,21 +246,26 @@ final class FileEntryImpl(fs: FileSystemImpl, at: Path) extends FileEntry:
             catch case _: UnsupportedOperationException | _: FileAlreadyExistsException => false
         if !created then Using.resource(Files.newOutputStream(p).nn)(in.transferTo)
 
-  def write(content: String)(using FileSystem): Unit =
+  def write(content: String)(using caller: FileSystem): Unit =
+    host.policy.requireScopeOpen(host.scopeOf(caller))
     host.writeFile(scope, canonicalPath, content, append = false)
 
-  def writeBytes(content: Array[Byte])(using FileSystem): Unit =
+  def writeBytes(content: Array[Byte])(using caller: FileSystem): Unit =
+    host.policy.requireScopeOpen(host.scopeOf(caller))
     host.writeFileBytes(scope, canonicalPath, content)
 
-  def append(content: String)(using FileSystem): Unit =
+  def append(content: String)(using caller: FileSystem): Unit =
+    host.policy.requireScopeOpen(host.scopeOf(caller))
     host.writeFile(scope, canonicalPath, content, append = true)
 
-  def delete()(using FileSystem): Unit =
+  def delete()(using caller: FileSystem): Unit =
+    host.policy.requireScopeOpen(host.scopeOf(caller))
     val (p, permission) = checkedRemovable("delete")
     if permission.classified then Files.delete(p)
     else host.withFileChange(p, "deleted")(Files.delete(p))
 
-  def mkdir()(using FileSystem): Unit =
+  def mkdir()(using caller: FileSystem): Unit =
+    host.policy.requireScopeOpen(host.scopeOf(caller))
     val p = canonicalPath
     val permission = host.requireWrite(scope, p, "mkdir")
     if permission.classified then Files.createDirectories(p)
@@ -272,8 +279,8 @@ final class FileEntryImpl(fs: FileSystemImpl, at: Path) extends FileEntry:
     host.walkPaths(scope, readable("walk", "walkClassified"), intoClassified = false).map(FileEntryImpl(fs, _))
 
   /** The non-directory descendants `walk` lists, lazily; classified ones only when `classified`. */
-  private[host] def files(classified: Boolean): Iterator[FileEntryImpl] =
-    host.iteratePaths(scope, readable("walk", "walkClassified"), intoClassified = false)
+  private[host] def files(classified: Boolean, operation: String = "walk"): Iterator[FileEntryImpl] =
+    host.iteratePaths(scope, readable(operation, "walkClassified"), intoClassified = false)
       .filter(entry => !entry.isDirectory && (classified || !entry.permission.classified))
       .map(entry => FileEntryImpl(fs, entry.path))
 
@@ -286,7 +293,8 @@ final class FileEntryImpl(fs: FileSystemImpl, at: Path) extends FileEntry:
   def walkClassified(): Classified[List[String]] =
     asClassified("walkClassified")(host.walkPaths(scope, _, intoClassified = true).map(PlatformPath.portable))
 
-  def writeClassified(content: Classified[String])(using FileSystem): Unit =
+  def writeClassified(content: Classified[String])(using caller: FileSystem): Unit =
+    host.policy.requireScopeOpen(host.scopeOf(caller))
     // Hand the raw `Try` to the host: it runs the permission and target checks before
     // it branches on success or failure, so neither the thrown exception nor the
     // target's existence can reveal a bit of the classified value.

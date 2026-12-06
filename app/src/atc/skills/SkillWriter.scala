@@ -1,15 +1,16 @@
 package atc.skills
 
 import atc.TextFiles
-import atc.config.Config
 import atc.lib.Skill as LibSkill
 import atc.platform.{OwnerOnlyFiles, PlatformPath}
+import atc.platform.PlatformPath./
 
+import java.io.IOException
+import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{Files, LinkOption, Path, StandardOpenOption}
-import java.util.Locale
+import java.nio.file.{Files, LinkOption, OpenOption, Path, StandardOpenOption}
+import java.util.{Locale, Set as JSet}
 import scala.collection.mutable
-import scala.jdk.CollectionConverters.*
 import scala.util.Using
 import scala.util.control.NonFatal
 
@@ -70,6 +71,12 @@ object SkillWriter:
   private val MaxReasonChars = 300
   private val DiffContextLines = 2
   private val MaxLcsCells = 250_000L
+  private val RollbackWriteOptions: JSet[OpenOption] = JSet.of(
+    StandardOpenOption.CREATE,
+    StandardOpenOption.TRUNCATE_EXISTING,
+    StandardOpenOption.WRITE,
+    LinkOption.NOFOLLOW_LINKS,
+  )
 
   /** Render `SKILL.md` with properly quoted YAML frontmatter and normalized LF newlines. */
   def renderSkillMarkdown(
@@ -78,8 +85,8 @@ object SkillWriter:
     instructions: String,
     disableModelInvocation: Boolean = false,
   ): String =
-    val cleanDesc = description.replaceAll("\\s+", " ").trim
-    val normalizedBody = normalizeText(instructions).trim
+    val cleanDesc = TextFiles.collapseWhitespace(description)
+    val normalizedBody = TextFiles.normalizeLf(TextFiles.stripBom(instructions)).trim
     val disableLine = if disableModelInvocation then "\ndisable-model-invocation: true" else ""
     s"---\nname: $name\ndescription: ${yamlQuote(cleanDesc)}$disableLine\n---\n\n$normalizedBody\n"
 
@@ -93,12 +100,12 @@ object SkillWriter:
     skill: LibSkill,
     reason: String = "",
   ): PreparedSkillWrite =
-    val name = skill.name.trim.toLowerCase(Locale.ROOT).stripPrefix("/")
+    val name = Skills.normalizeName(skill.name)
     if !Skills.NameRe.matches(name) then
       throw IllegalArgumentException(
         s"Invalid skill name '${skill.name}': must be 1-48 lowercase letters, digits, '-' or '_', starting with a letter or digit."
       )
-    val reserved = reservedNames.map(n => n.trim.toLowerCase(Locale.ROOT).stripPrefix("/"))
+    val reserved = reservedNames.map(Skills.normalizeName)
     if reserved.contains(name) then
       throw IllegalArgumentException(
         s"Skill name '$name' is reserved by a built-in slash command and cannot be shadowed."
@@ -108,10 +115,10 @@ object SkillWriter:
       throw IllegalArgumentException(s"Project directory does not exist: ${PlatformPath.display(projectRoot)}")
 
     val canonicalProject = PlatformPath.canonical(projectRoot)
-    val projectAtc = canonicalProject.resolve(".atc").nn
-    val projectSkillsDir = projectAtc.resolve("skills").nn
-    val globalSkillsDir = globalDir.resolve("skills").nn
-    if Config.samePath(projectAtc, globalDir) || Config.samePath(projectSkillsDir, globalSkillsDir) then
+    val projectAtc = canonicalProject / ".atc"
+    val projectSkillsDir = projectAtc / "skills"
+    val globalSkillsDir = globalDir / "skills"
+    if PlatformPath.samePath(projectAtc, globalDir) || PlatformPath.samePath(projectSkillsDir, globalSkillsDir) then
       throw SecurityException(
         "Refusing to write a project skill inside the global ~/.atc directory; open a project directory instead."
       )
@@ -119,8 +126,8 @@ object SkillWriter:
     validateDescription(skill.description)
     validateInstructions(skill.instructions)
 
-    val skillDir = projectSkillsDir.resolve(name).nn
-    val skillFile = skillDir.resolve(Skills.SkillFileName).nn
+    val skillDir = projectSkillsDir / name
+    val skillFile = skillDir / Skills.SkillFileName
     val skillMarkdown = renderSkillMarkdown(name, skill.description, skill.instructions, skill.disableModelInvocation)
     checkByteLimit(Skills.SkillFileName, skillMarkdown)
 
@@ -148,7 +155,7 @@ object SkillWriter:
       )
 
     val companionTargetsPrepared = normalizedCompanions.map: (relPath, rawContent, normalizedContent) =>
-      val target = skillDir.resolve(relPath).nn
+      val target = skillDir / relPath
       verifyTargetFile(canonicalProject, skillDir, target, relPath)
       val existed = Files.exists(target, LinkOption.NOFOLLOW_LINKS)
       val beforeText = if existed then Some(readExistingUtf8(target, relPath)) else None
@@ -169,7 +176,7 @@ object SkillWriter:
           .filterNot((relPath, _) => proposedPaths.contains(relPath))
           .sortBy(_._1)
           .map: (relPath, oldContent) =>
-            val target = skillDir.resolve(relPath).nn
+            val target = skillDir / relPath
             verifyTargetFile(canonicalProject, skillDir, target, relPath)
             PreparedSkillFile(
               relPath,
@@ -185,7 +192,7 @@ object SkillWriter:
     if preparedFiles.forall(_.action == SkillFileAction.Unchanged) then
       throw IllegalArgumentException(s"Project skill '$name' already has identical content; no changes to write.")
 
-    val isUpdate = Files.exists(skillFile, LinkOption.NOFOLLOW_LINKS)
+    val isUpdate = skillTargetPrepared.existed
     val filePreviews = preparedFiles.map: file =>
       file.action match
         case SkillFileAction.Create =>
@@ -209,7 +216,7 @@ object SkillWriter:
       globalSkillsDir = globalSkillsDir,
       deletedPaths = deletedTargetsPrepared.map(_.relativePath),
     )
-    val cleanReason = reason.replaceAll("\\s+", " ").trim.take(MaxReasonChars)
+    val cleanReason = TextFiles.takeChars(TextFiles.collapseWhitespace(reason), MaxReasonChars)
     val preview = SkillWritePreview(
       name = name,
       isUpdate = isUpdate,
@@ -221,45 +228,145 @@ object SkillWriter:
     )
     PreparedSkillWrite(preview, canonicalProject, globalDir, skillDir, preparedFiles)
 
-  /** Apply a prepared, user-approved skill write. Re-checks every directory component and target
-    * against symlinks, foreign owners, and path escapes immediately before writing or deleting
-    * (TOCTOU defense). Returns the subset of files actually created, updated, or deleted. */
+  private enum AppliedMutation:
+    case Created(file: PreparedSkillFile)
+    case Updated(file: PreparedSkillFile, originalBytes: Array[Byte])
+    case Deleted(file: PreparedSkillFile, originalBytes: Array[Byte])
+
+  /** Apply a prepared, user-approved skill write. Re-checks every directory component, target,
+    * and previewed original content immediately before mutating, and rolls back earlier mutations
+    * if a later file write or delete fails. Returns the subset of files actually created, updated,
+    * or deleted. */
   def applyWrite(prepared: PreparedSkillWrite): List[PreparedSkillFile] =
-    val projectAtc = prepared.projectRoot.resolve(".atc").nn
-    val projectSkillsDir = projectAtc.resolve("skills").nn
-    val globalSkillsDir = prepared.globalDir.resolve("skills").nn
-    if Config.samePath(projectAtc, prepared.globalDir) || Config.samePath(projectSkillsDir, globalSkillsDir) then
+    applyWriteWith(prepared, _ => ())
+
+  private[skills] def applyWriteWith(
+    prepared: PreparedSkillWrite,
+    beforeFileMutation: PreparedSkillFile => Unit,
+  ): List[PreparedSkillFile] =
+    val projectAtc = prepared.projectRoot / ".atc"
+    val projectSkillsDir = projectAtc / "skills"
+    val globalSkillsDir = prepared.globalDir / "skills"
+    if PlatformPath.samePath(projectAtc, prepared.globalDir) ||
+      PlatformPath.samePath(projectSkillsDir, globalSkillsDir)
+    then
       throw SecurityException("Refusing to write a project skill inside the global ~/.atc directory.")
 
     val changed = prepared.writes.filterNot(_.action == SkillFileAction.Unchanged)
     if changed.isEmpty then Nil
     else
       verifyDirectoryChain(prepared.projectRoot, List(projectAtc, projectSkillsDir, prepared.skillDir))
-      changed.foreach(file => verifyTargetFile(prepared.projectRoot, prepared.skillDir, file.target, file.relativePath))
-
-      val (toDelete, toWrite) = changed.partition(_.action == SkillFileAction.Delete)
-      if toWrite.nonEmpty then
-        ensureDirectoryChain(prepared.projectRoot, List(projectAtc, projectSkillsDir, prepared.skillDir))
-        toWrite.foreach: file =>
-          val parents = intermediateDirs(prepared.skillDir, file.target)
-          ensureDirectoryChain(prepared.projectRoot, parents)
-          verifyTargetFile(prepared.projectRoot, prepared.skillDir, file.target, file.relativePath)
-          Files.writeString(
-            file.target,
-            file.content,
-            UTF_8,
-            StandardOpenOption.CREATE,
-            StandardOpenOption.TRUNCATE_EXISTING,
-            StandardOpenOption.WRITE,
-            LinkOption.NOFOLLOW_LINKS,
-          )
-
-      toDelete.foreach: file =>
+      // Re-verify all targets and stage original bytes before mutating anything on disk.
+      val backups = mutable.HashMap[Path, Array[Byte]]()
+      changed.foreach: file =>
         verifyTargetFile(prepared.projectRoot, prepared.skillDir, file.target, file.relativePath)
-        Files.deleteIfExists(file.target)
-        pruneEmptyParents(prepared.skillDir, file.target)
+        val existsNow = Files.exists(file.target, LinkOption.NOFOLLOW_LINKS)
+        file.action match
+          case SkillFileAction.Create =>
+            if existsNow then
+              throw IllegalStateException(
+                s"Skill file '${file.relativePath}' was created after preview; re-run createSkill to review current state."
+              )
+          case SkillFileAction.Update | SkillFileAction.Delete =>
+            if !existsNow then
+              throw IllegalStateException(
+                s"Skill file '${file.relativePath}' was removed after preview; re-run createSkill to review current state."
+              )
+            val (rawBytes, currentText) = readExistingBytesAndText(file.target, file.relativePath)
+            if !file.beforeText.contains(currentText) then
+              throw IllegalStateException(
+                s"Skill file '${file.relativePath}' changed on disk after preview; re-run createSkill to review current state."
+              )
+            backups.update(file.target, rawBytes)
+          case SkillFileAction.Unchanged => ()
 
+      val createdDirs = mutable.ArrayBuffer[Path]()
+      val applied = mutable.ArrayBuffer[AppliedMutation]()
+      val (toDelete, toWrite) = changed.partition(_.action == SkillFileAction.Delete)
+
+      try
+        if toWrite.nonEmpty then
+          ensureDirectoryChain(prepared.projectRoot, List(projectAtc, projectSkillsDir, prepared.skillDir))(
+            createdDirs += _
+          )
+          toWrite.foreach: file =>
+            val parents = intermediateDirs(prepared.skillDir, file.target)
+            ensureDirectoryChain(prepared.projectRoot, parents)(createdDirs += _)
+            verifyTargetFile(prepared.projectRoot, prepared.skillDir, file.target, file.relativePath)
+            beforeFileMutation(file)
+            val bytes = TextFiles.strictUtf8(file.content)
+            val opts: JSet[OpenOption] =
+              if file.action == SkillFileAction.Create then
+                JSet.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)
+              else
+                JSet.of(StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING, LinkOption.NOFOLLOW_LINKS)
+            writeBytesNoFollow(file.target, bytes, opts): () =>
+              applied += (
+                if file.action == SkillFileAction.Create then AppliedMutation.Created(file)
+                else AppliedMutation.Updated(file, backups(file.target))
+              )
+
+        toDelete.foreach: file =>
+          verifyTargetFile(prepared.projectRoot, prepared.skillDir, file.target, file.relativePath)
+          beforeFileMutation(file)
+          Files.delete(file.target)
+          applied += AppliedMutation.Deleted(file, backups(file.target))
+      catch
+        case NonFatal(failure) =>
+          rollbackMutations(prepared.projectRoot, prepared.skillDir, applied, createdDirs, failure)
+
+      toDelete.foreach(file => pruneEmptyParents(prepared.skillDir, file.target))
       changed
+
+  private def rollbackMutations(
+    canonicalProject: Path,
+    skillDir: Path,
+    applied: mutable.ArrayBuffer[AppliedMutation],
+    createdDirs: mutable.ArrayBuffer[Path],
+    failure: Throwable,
+  ): Nothing =
+    val rollbackFailures = mutable.ArrayBuffer[(String, Throwable)]()
+    val rolledBack = mutable.ArrayBuffer[String]()
+
+    applied.reverseIterator.foreach: mutation =>
+      val targetFile = mutation match
+        case AppliedMutation.Created(f) => f
+        case AppliedMutation.Updated(f, _) => f
+        case AppliedMutation.Deleted(f, _) => f
+      try
+        if PlatformPath.isLink(targetFile.target) then
+          throw SecurityException(s"Refusing to roll back through link: ${targetFile.displayPath}")
+        mutation match
+          case AppliedMutation.Created(f) =>
+            Files.deleteIfExists(f.target)
+          case AppliedMutation.Updated(f, originalBytes) =>
+            writeBytesNoFollow(f.target, originalBytes, RollbackWriteOptions)()
+          case AppliedMutation.Deleted(f, originalBytes) =>
+            val parents = intermediateDirs(skillDir, f.target)
+            ensureDirectoryChain(canonicalProject, parents)()
+            writeBytesNoFollow(f.target, originalBytes, RollbackWriteOptions)()
+        rolledBack += targetFile.relativePath
+      catch case NonFatal(err) => rollbackFailures += (targetFile.relativePath -> err)
+
+    createdDirs.reverseIterator.foreach: dir =>
+      try
+        if !PlatformPath.isLink(dir) && Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS) then
+          val empty = Using.resource(Files.list(dir).nn)(_.findFirst().nn.isEmpty)
+          if empty then Files.deleteIfExists(dir)
+      catch case NonFatal(_) => ()
+
+    if rollbackFailures.isEmpty then throw failure
+    else
+      val failedSummary = rollbackFailures
+        .map((p, e) => s"$p (${Option(e.getMessage).getOrElse(e.getClass.getSimpleName)})")
+        .mkString(", ")
+      val restoredSummary = if rolledBack.isEmpty then "none" else rolledBack.mkString(", ")
+      val msg =
+        s"Skill write failed (${Option(failure.getMessage).getOrElse(failure.getClass.getSimpleName)}) and rollback was incomplete. " +
+          s"Could not restore: $failedSummary. Rolled back: $restoredSummary."
+      val ex = IOException(msg, failure)
+      rollbackFailures.foreach((_, err) => ex.addSuppressed(err))
+      throw ex
 
   private def pruneEmptyParents(skillDir: Path, deletedFile: Path): Unit =
     val canonicalSkillDir = PlatformPath.canonical(skillDir)
@@ -281,10 +388,20 @@ object SkillWriter:
             cur = parent.getParent
           else continue = false
 
+  private def writeBytesNoFollow(
+    target: Path,
+    bytes: Array[Byte],
+    options: JSet[OpenOption],
+  )(onOpen: () => Unit = () => ()): Unit =
+    Using.resource(Files.newByteChannel(target, options).nn): channel =>
+      onOpen()
+      val buf = ByteBuffer.wrap(bytes).nn
+      while buf.hasRemaining do channel.write(buf)
+
   private def validateDescription(description: String): Unit =
     if description.contains('\u0000') then
       throw IllegalArgumentException("Skill description must not contain NUL characters.")
-    val cleaned = description.replaceAll("\\s+", " ").trim
+    val cleaned = TextFiles.collapseWhitespace(description)
     if cleaned.isEmpty then
       throw IllegalArgumentException("Skill description must not be empty.")
     if cleaned.length > Skills.MaxDescriptionChars then
@@ -295,7 +412,7 @@ object SkillWriter:
   private def validateInstructions(instructions: String): Unit =
     if instructions.contains('\u0000') then
       throw IllegalArgumentException("Skill instructions must not contain NUL characters.")
-    if normalizeText(instructions).trim.isEmpty then
+    if TextFiles.normalizeLf(TextFiles.stripBom(instructions)).trim.isEmpty then
       throw IllegalArgumentException("Skill instructions must not be empty.")
 
   private def validateCompanionFiles(files: Map[String, String]): List[(String, String, String)] =
@@ -305,7 +422,9 @@ object SkillWriter:
       )
     val seenLower = mutable.HashMap[String, String]()
     val normalized = files.toList.map: (rawPath, rawContent) =>
-      val rel = normalizeCompanionPath(rawPath)
+      val rel = Skills
+        .validateRelativePath(rawPath, "companion file path", Some(Skills.MaxResourceDepth), forbidSkillFile = true)
+        .mkString("/")
       val lower = rel.toLowerCase(Locale.ROOT)
       seenLower.get(lower).foreach: existing =>
         throw IllegalArgumentException(
@@ -314,37 +433,10 @@ object SkillWriter:
       seenLower.update(lower, rawPath)
       if rawContent.contains('\u0000') then
         throw IllegalArgumentException(s"Companion file '$rel' must not contain NUL characters (text files only).")
-      val content = normalizeText(rawContent)
+      val content = TextFiles.normalizeLf(TextFiles.stripBom(rawContent))
       checkByteLimit(rel, content)
       (rel, rawContent, content)
     normalized.sortBy(_._1)
-
-  private def normalizeCompanionPath(rawPath: String): String =
-    val cleaned = rawPath.trim.replace('\\', '/')
-    if cleaned.isEmpty || cleaned.contains('\u0000') || cleaned.startsWith("/") || cleaned.endsWith("/") then
-      throw IllegalArgumentException(
-        s"Invalid companion file path '$rawPath' (must be a relative file path inside the skill folder)."
-      )
-    val parsed =
-      try Path.of(cleaned).nn.normalize.nn
-      catch case NonFatal(_) => throw IllegalArgumentException(s"Invalid companion file path '$rawPath'.")
-    val parts = parsed.iterator().nn.asScala.map(_.toString).toList
-    val invalidPart = parsed.isAbsolute || parts.isEmpty ||
-      parts.exists(p => p.isEmpty || p == "." || p == ".." || p.startsWith("."))
-    if invalidPart then
-      throw IllegalArgumentException(
-        s"Invalid companion file path '$rawPath' (must stay inside the skill folder with no hidden or '..' segments)."
-      )
-    if parts.size > Skills.MaxResourceDepth then
-      throw IllegalArgumentException(
-        s"Companion file path '$rawPath' exceeds the maximum nesting depth of ${Skills.MaxResourceDepth}."
-      )
-    val portable = parts.mkString("/")
-    if portable.equalsIgnoreCase(Skills.SkillFileName) then
-      throw IllegalArgumentException(
-        s"Companion files cannot include '${Skills.SkillFileName}'; pass the main prompt as `instructions`."
-      )
-    portable
 
   private def checkByteLimit(label: String, content: String): Unit =
     val bytes = content.getBytes(UTF_8).length
@@ -357,10 +449,15 @@ object SkillWriter:
     dirs.foreach: dir =>
       checkSafeComponent(canonicalProject, dir, expectDirectory = true)
 
-  private def ensureDirectoryChain(canonicalProject: Path, dirs: List[Path]): Unit =
+  private def ensureDirectoryChain(
+    canonicalProject: Path,
+    dirs: List[Path],
+  )(onCreated: Path => Unit = _ => ()): Unit =
     dirs.foreach: dir =>
       checkSafeComponent(canonicalProject, dir, expectDirectory = true)
-      if !Files.exists(dir, LinkOption.NOFOLLOW_LINKS) then Files.createDirectory(dir)
+      if !Files.exists(dir, LinkOption.NOFOLLOW_LINKS) then
+        Files.createDirectory(dir)
+        onCreated(dir)
       checkSafeComponent(canonicalProject, dir, expectDirectory = true)
 
   private def verifyTargetFile(canonicalProject: Path, skillDir: Path, target: Path, label: String): Unit =
@@ -402,12 +499,15 @@ object SkillWriter:
       var cur = skillDir
       var i = 0
       while i < count - 1 do
-        cur = cur.resolve(rel.getName(i).nn).nn
+        cur = cur / rel.getName(i).nn
         acc += cur
         i += 1
       acc.result()
 
   private def readExistingUtf8(target: Path, label: String): String =
+    readExistingBytesAndText(target, label)._2
+
+  private def readExistingBytesAndText(target: Path, label: String): (Array[Byte], String) =
     val bytes = Using.resource(Files.newInputStream(target).nn)(_.readNBytes(Skills.MaxFileBytes + 1).nn)
     if bytes.length > Skills.MaxFileBytes then
       throw IllegalArgumentException(
@@ -420,7 +520,7 @@ object SkillWriter:
     val raw = TextFiles.stripBom(decoded)
     if raw.contains('\u0000') then
       throw IllegalArgumentException(s"Existing skill file '$label' appears to be binary and cannot be overwritten.")
-    raw
+    (bytes, raw)
 
   private def buildNotes(
     name: String,
@@ -436,21 +536,17 @@ object SkillWriter:
     else if !isUpdate then
       notes += s"saved under .atc/skills/; future sessions in this project will see /$name in the skill catalog"
     val hasGlobal =
-      Files.exists(globalSkillsDir.resolve(name).nn.resolve(Skills.SkillFileName)) ||
-        Files.exists(globalSkillsDir.resolve(s"$name.md"))
+      Files.exists(globalSkillsDir / name / Skills.SkillFileName) ||
+        Files.exists(globalSkillsDir / s"$name.md")
     if hasGlobal then
       notes += s"a global skill /$name in ~/.atc/skills currently takes precedence over this project skill"
-    if Files.exists(projectSkillsDir.resolve(s"$name.md"), LinkOption.NOFOLLOW_LINKS) then
+    if Files.exists(projectSkillsDir / s"$name.md", LinkOption.NOFOLLOW_LINKS) then
       notes += s".atc/skills/$name/SKILL.md takes precedence over existing .atc/skills/$name.md"
     if deletedPaths.nonEmpty then
       val shown = deletedPaths.take(4).mkString(", ")
       val more = if deletedPaths.size > 4 then s" (+${deletedPaths.size - 4} more)" else ""
       notes += s"updating this skill will delete companion file(s): $shown$more"
     notes.result()
-
-  private def normalizeText(text: String): String =
-    val stripped = TextFiles.stripBom(text)
-    stripped.replace("\r\n", "\n").replace('\r', '\n')
 
   private[skills] def yamlQuote(value: String): String =
     val escaped = value
@@ -540,7 +636,7 @@ object SkillWriter:
     if changedIndices.isEmpty then Nil
     else
       // Merge overlapping or adjacent context windows into contiguous hunks.
-      val ranges = mutable.ListBuffer[(Int, Int)]()
+      val ranges = mutable.ArrayBuffer[(Int, Int)]()
       changedIndices.foreach: idx =>
         val start = math.max(0, idx - context)
         val end = math.min(edits.size - 1, idx + context)

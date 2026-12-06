@@ -55,7 +55,7 @@ private[host] trait HostMonitors:
     reportBackground()
     added.id
 
-  def monitors(using UserIO): List[MonitorInfo] = monitorsById.synchronized(monitorsById.values.toList.map(_.info))
+  def monitors(using UserIO): List[MonitorInfo] = runningMonitors
 
   private[host] def monitorCount: Int = monitorsById.synchronized(monitorsById.size)
 
@@ -73,12 +73,14 @@ private[host] trait HostMonitors:
       case Some(m) => end(m)
       case None => if !added then throw IllegalArgumentException(s"stopMonitor: there is no monitor m$id")
 
+  private def takeAllMonitors(): List[HostMonitors.Scheduled] = monitorsById.synchronized:
+    val snapshot = monitorsById.values.toList
+    monitorsById.clear()
+    snapshot
+
   /** Stop every monitor: the REPL that compiled them is going away, or ATC is. */
   private[atc] def stopMonitors(): Unit =
-    val all = monitorsById.synchronized:
-      val snapshot = monitorsById.values.toList
-      monitorsById.clear()
-      snapshot
+    val all = takeAllMonitors()
     all.foreach(shutdownMonitor)
     if all.nonEmpty then reportBackground()
 
@@ -98,10 +100,7 @@ private[host] trait HostMonitors:
     ref.trim.toLowerCase(Locale.ROOT) match
       case "" => Left("/monitors stop m<number> stops one monitor; /monitors stop all stops every one")
       case "all" =>
-        val all = monitorsById.synchronized:
-          val snapshot = monitorsById.values.toList
-          monitorsById.clear()
-          snapshot
+        val all = takeAllMonitors()
         all.foreach(shutdownMonitor)
         if all.isEmpty then Left("no monitor is running")
         else

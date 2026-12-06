@@ -4,14 +4,17 @@ import atc.{Debug, TextFiles}
 import atc.lib.{MemoryKind, MemoryMeta, MemoryOptions, MemoryRecord}
 import atc.perms.{MemoryKey, MemoryScope, Policy}
 import atc.platform.{OwnerOnlyFiles, PlatformPath}
+import atc.platform.PlatformPath./
 
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{Files, LinkOption, Path}
+import java.nio.file.{Files, LinkOption, NoSuchFileException, Path}
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.{HexFormat, Locale}
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
@@ -48,23 +51,31 @@ final case class StoredMemory(
 final class MemoryStore(val globalDir: Path, projectRoot: Path):
   import MemoryStore.*
 
-  private val lock = new AnyRef
+  private val lock = Object()
+  private val rev = AtomicLong(0L)
+  private var cachedPlainEntries: Option[(PlainSignature, List[StoredMemory])] = None
+  private var cachedPromptIndex: Option[PromptIndexCache] = None
   private val canonicalProject: Path = PlatformPath.canonical(projectRoot)
   private val projectId: String = hashHex(PlatformPath.portable(canonicalProject))
 
-  val baseDir: Path = globalDir.toAbsolutePath.nn.normalize.nn.resolve("memory").nn
-  val globalScopeDir: Path = baseDir.resolve("global").nn
-  val projectScopeDir: Path = baseDir.resolve("projects").nn.resolve(projectId).nn
+  val baseDir: Path = globalDir.toAbsolutePath.nn.normalize.nn / "memory"
+  val globalScopeDir: Path = baseDir / "global"
+  val projectScopeDir: Path = baseDir / "projects" / projectId
 
   private def scopeDir(scope: MemoryScope): Path = scope match
     case MemoryScope.Project => projectScopeDir
     case MemoryScope.Global => globalScopeDir
 
   private def partitionDir(scope: MemoryScope, classified: Boolean): Path =
-    scopeDir(scope).resolve(if classified then "classified" else "plain").nn
+    scopeDir(scope) / (if classified then "classified" else "plain")
 
   private def entryFile(normalizedKey: String, classified: Boolean): Path =
-    partitionDir(MemoryKey.scopeOf(normalizedKey), classified).resolve(s"${hashHex(normalizedKey)}.json").nn
+    partitionDir(MemoryKey.scopeOf(normalizedKey), classified) / s"${hashHex(normalizedKey)}.json"
+
+  private def bumpRevision(): Unit =
+    rev.incrementAndGet()
+    cachedPlainEntries = None
+    cachedPromptIndex = None
 
   /** True if an entry exists in either the classified or plain partition. */
   def exists(normalizedKey: String): Boolean = lock.synchronized:
@@ -116,6 +127,7 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
       updatedAt = formatTimestamp(now),
     )
     writeEntry(plainPath, record)
+    bumpRevision()
     record
 
   /** Prepare the classified partition slot for `normalizedKey` BEFORE inspecting a `Classified`
@@ -136,6 +148,7 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
     if hasPlain then
       checkSafeEntryPath(plainPath)
       Files.deleteIfExists(plainPath)
+      bumpRevision()
     if !hasClassified then
       val placeholder = StoredMemory(
         key = normalizedKey,
@@ -147,6 +160,7 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
         updatedAt = formatTimestamp(now),
       )
       writeEntry(classifiedPath, placeholder)
+      bumpRevision()
     validOpts
 
   /** Commit validated classified `content` into the `classified/` partition. Must run inside
@@ -169,6 +183,7 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
       updatedAt = formatTimestamp(now),
     )
     writeEntry(entryFile(normalizedKey, classified = true), record)
+    bumpRevision()
 
   /** Delete any plain or classified entry stored at `normalizedKey`. */
   def delete(normalizedKey: String): Boolean = lock.synchronized:
@@ -179,23 +194,29 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
       if Files.exists(p, LinkOption.NOFOLLOW_LINKS) then
         checkSafeEntryPath(p)
         if Files.deleteIfExists(p) then removed = true
+    if removed then bumpRevision()
     removed
 
   /** List stored memories in `scopeOpt` (or both scopes when `None`). When `includeClassified`
-    * is false, entries stored in the `classified/` partition are omitted entirely (including
-    * any plain file with a colliding key). */
+    * is false, entries stored in the `classified/` partition are omitted entirely without reading
+    * or parsing classified files (including any plain file with a colliding filename). */
   def list(scopeOpt: Option[MemoryScope] = None, includeClassified: Boolean = false): List[StoredMemory] =
     lock.synchronized:
       val scopes = scopeOpt.map(List(_)).getOrElse(List(MemoryScope.Project, MemoryScope.Global))
       val out = mutable.LinkedHashMap[String, StoredMemory]()
       scopes.foreach: scope =>
-        val classifiedEntries = scanPartition(partitionDir(scope, classified = true), forceClassified = true)
-        val classifiedKeys = classifiedEntries.map(_.key).toSet
+        val classifiedDir = partitionDir(scope, classified = true)
+        val plainDir = partitionDir(scope, classified = false)
         if includeClassified then
+          val classifiedEntries = scanPartition(classifiedDir, forceClassified = true)
+          val classifiedKeys = classifiedEntries.map(_.key).toSet
           classifiedEntries.foreach(e => out.update(e.key, e))
-        val plainEntries = scanPartition(partitionDir(scope, classified = false), forceClassified = false)
-        plainEntries.foreach: e =>
-          if !classifiedKeys.contains(e.key) && (includeClassified || !e.classified) then out.update(e.key, e)
+          scanPartition(plainDir, forceClassified = false).foreach: e =>
+            if !classifiedKeys.contains(e.key) then out.update(e.key, e)
+        else
+          val classifiedNames = listJsonFileNames(classifiedDir)
+          scanPartition(plainDir, forceClassified = false, skipFileNames = classifiedNames).foreach: e =>
+            if !e.classified then out.update(e.key, e)
       out.values.toList.sortBy(_.key)
 
   /** All entries (plain and classified) for user-facing `/memory` commands. */
@@ -216,14 +237,78 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
             then
               if Files.deleteIfExists(f) then deleted += 1
         catch case NonFatal(e) => Debug.trace(e)
+    if deleted > 0 then bumpRevision()
     deleted
 
   /** Compact, bounded index of accessible, unclassified memories for the system prompt.
     * Uses `Policy.configMemoryPerm` (configured rules only, independent of session grants)
     * so the system prompt prefix stays cache-stable. Classified memories (whether stored in
     * the classified partition OR matched by a classified policy rule) are NEVER included. */
-  def promptIndex(policy: Policy): List[MemoryMeta] =
-    val accessible = list(scopeOpt = None, includeClassified = false).filter: entry =>
+  def promptIndex(policy: Policy): List[MemoryMeta] = lock.synchronized:
+    val sig = plainSignature()
+    cachedPromptIndex match
+      case Some(cached) if (cached.policy eq policy) && cached.signature == sig => cached.index
+      case _ =>
+        val entries = plainEntriesFor(sig)
+        val index = computePromptIndex(entries, policy)
+        cachedPromptIndex = Some(PromptIndexCache(sig, policy, index))
+        index
+
+  private def plainEntriesFor(sig: PlainSignature): List[StoredMemory] =
+    cachedPlainEntries match
+      case Some((cachedSig, cachedEntries)) if cachedSig == sig => cachedEntries
+      case _ =>
+        val out = mutable.LinkedHashMap[String, StoredMemory]()
+        def loadScope(scope: MemoryScope, stamps: List[FileStamp]): Unit =
+          val dir = partitionDir(scope, classified = false)
+          stamps.foreach: stamp =>
+            readEntry(dir / stamp.name, forceClassified = false).foreach: e =>
+              if !e.classified then out.update(e.key, e)
+        loadScope(MemoryScope.Project, sig.projectPlain)
+        loadScope(MemoryScope.Global, sig.globalPlain)
+        val fresh = out.values.toList.sortBy(_.key)
+        cachedPlainEntries = Some((sig, fresh))
+        fresh
+
+  private def plainSignature(): PlainSignature =
+    val projClassified = listJsonFileNames(partitionDir(MemoryScope.Project, classified = true))
+    val globalClassified = listJsonFileNames(partitionDir(MemoryScope.Global, classified = true))
+    val projPlain = statPlainPartition(partitionDir(MemoryScope.Project, classified = false), projClassified)
+    val globalPlain = statPlainPartition(partitionDir(MemoryScope.Global, classified = false), globalClassified)
+    PlainSignature(rev.get(), projClassified, globalClassified, projPlain, globalPlain)
+
+  private def statPlainPartition(dir: Path, skipFileNames: Set[String]): List[FileStamp] =
+    if !Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS) || OwnerOnlyFiles.foreignOwner(dir).nonEmpty then Nil
+    else
+      try
+        Using.resource(Files.list(dir).nn): stream =>
+          stream.iterator().nn.asScala
+            .flatMap: p =>
+              val name = p.getFileName.toString
+              if !name.endsWith(".json") || skipFileNames.contains(name) then None
+              else
+                try
+                  val attrs = Files.readAttributes(p, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS).nn
+                  if !attrs.isRegularFile || attrs.isSymbolicLink || attrs.isOther then None
+                  else
+                    Some(
+                      FileStamp(
+                        name,
+                        attrs.size(),
+                        attrs.lastModifiedTime().nn.to(TimeUnit.NANOSECONDS),
+                        Option(attrs.fileKey(): AnyRef | Null),
+                      )
+                    )
+                catch case NonFatal(_) => None
+            .toList
+            .sortBy(_.name)
+      catch
+        case NonFatal(e) =>
+          Debug.trace(e)
+          Nil
+
+  private def computePromptIndex(entries: List[StoredMemory], policy: Policy): List[MemoryMeta] =
+    val accessible = entries.filter: entry =>
       val perm = policy.configMemoryPerm(entry.key)
       perm.canRead && !perm.classified
     val ordered = accessible.sortBy(e => (if e.scope == MemoryScope.Project then 0 else 1, e.updatedAt, e.key))(
@@ -269,7 +354,7 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
     OwnerOnlyFiles.replace(target, bytes, keepPermissions = false)
 
   private def ensureProjectMeta(): Unit =
-    val metaFile = projectScopeDir.resolve("meta.json").nn
+    val metaFile = projectScopeDir / "meta.json"
     if !Files.exists(metaFile, LinkOption.NOFOLLOW_LINKS) then
       try
         OwnerOnlyFiles.createDirectories(projectScopeDir)
@@ -281,14 +366,34 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
         )
       catch case NonFatal(e) => Debug.trace(e)
 
-  private def scanPartition(dir: Path, forceClassified: Boolean): List[StoredMemory] =
+  private def listJsonFileNames(dir: Path): Set[String] =
+    if !Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS) || OwnerOnlyFiles.foreignOwner(dir).nonEmpty then Set.empty
+    else
+      try
+        Using.resource(Files.list(dir).nn): stream =>
+          stream.iterator().nn.asScala
+            .map(_.getFileName.toString)
+            .filter(_.endsWith(".json"))
+            .toSet
+      catch
+        case NonFatal(e) =>
+          Debug.trace(e)
+          Set.empty
+
+  private def scanPartition(
+    dir: Path,
+    forceClassified: Boolean,
+    skipFileNames: Set[String] = Set.empty,
+  ): List[StoredMemory] =
     if !Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS) || OwnerOnlyFiles.foreignOwner(dir).nonEmpty then Nil
     else
       val files =
         try
           Using.resource(Files.list(dir).nn): stream =>
             stream.iterator().nn.asScala
-              .filter(p => p.getFileName.toString.endsWith(".json"))
+              .filter: p =>
+                val name = p.getFileName.toString
+                name.endsWith(".json") && !skipFileNames.contains(name)
               .toList
               .sortBy(_.getFileName.toString)
         catch
@@ -298,9 +403,10 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
       files.flatMap(readEntry(_, forceClassified))
 
   private def isReadableRegularFile(path: Path): Boolean =
-    !PlatformPath.isLink(path) &&
-      Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) &&
-      OwnerOnlyFiles.foreignOwner(path).isEmpty
+    try
+      val attrs = Files.readAttributes(path, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS).nn
+      attrs.isRegularFile && !attrs.isSymbolicLink && !attrs.isOther && OwnerOnlyFiles.foreignOwner(path).isEmpty
+    catch case NonFatal(_) => false
 
   private def checkSafeEntryPath(path: Path): Unit =
     if PlatformPath.isLink(path) then
@@ -312,21 +418,20 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
         throw SecurityException(s"Refusing to access non-regular memory file: ${PlatformPath.display(path)}")
 
   private def readEntry(path: Path, forceClassified: Boolean): Option[StoredMemory] =
-    if !isReadableRegularFile(path) then None
-    else
-      try
-        val attrs = Files.readAttributes(path, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS).nn
-        if !attrs.isRegularFile || attrs.isSymbolicLink || attrs.isOther then None
-        else
-          val bytes = Using.resource(Files.newInputStream(path).nn)(_.readNBytes(MaxEntryBytes + 1).nn)
-          if bytes.length > MaxEntryBytes then None
-          else
-            val decoded = decode(String(bytes, UTF_8), forceClassified)
-            Some(decoded)
-      catch
-        case NonFatal(e) =>
-          Debug.trace(e)
-          None
+    try
+      val attrs = Files.readAttributes(path, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS).nn
+      if !attrs.isRegularFile || attrs.isSymbolicLink || attrs.isOther ||
+        OwnerOnlyFiles.foreignOwner(path).nonEmpty
+      then None
+      else
+        val bytes = Using.resource(Files.newInputStream(path).nn)(_.readNBytes(MaxEntryBytes + 1).nn)
+        if bytes.length > MaxEntryBytes then None
+        else Some(decode(String(bytes, UTF_8), forceClassified))
+    catch
+      case _: NoSuchFileException => None
+      case NonFatal(e) =>
+        Debug.trace(e)
+        None
 
 object MemoryStore:
   val MaxContentBytes: Int = 32 * 1024
@@ -339,6 +444,16 @@ object MemoryStore:
   val MaxPromptChars: Int = 4000
   private val MaxJsonDepth: Int = 16
   private val TagRe = "^[a-z0-9][a-z0-9._-]{0,31}$".r
+
+  private final case class FileStamp(name: String, size: Long, mtimeNanos: Long, fileKey: Option[AnyRef])
+  private final case class PlainSignature(
+    revision: Long,
+    projectClassified: Set[String],
+    globalClassified: Set[String],
+    projectPlain: List[FileStamp],
+    globalPlain: List[FileStamp],
+  )
+  private final case class PromptIndexCache(signature: PlainSignature, policy: Policy, index: List[MemoryMeta])
 
   final case class ValidatedOptions(kind: MemoryKind, summary: String, tags: List[String])
 
@@ -367,7 +482,7 @@ object MemoryStore:
   def validateOptions(options: MemoryOptions): ValidatedOptions =
     if options.summary.contains('\u0000') then
       throw IllegalArgumentException("Memory summary must not contain NUL characters.")
-    val cleanSummary = options.summary.replaceAll("\\s+", " ").trim
+    val cleanSummary = TextFiles.collapseWhitespace(options.summary)
     if cleanSummary.length > MaxSummaryChars then
       throw IllegalArgumentException(
         s"Memory summary exceeds $MaxSummaryChars characters (got ${cleanSummary.length})."
@@ -375,7 +490,7 @@ object MemoryStore:
     if options.tags.size > MaxTags then
       throw IllegalArgumentException(s"Too many memory tags (${options.tags.size}); at most $MaxTags are allowed.")
     val cleanTags = options.tags.map: raw =>
-      if raw.exists(c => c.isControl || c == '\u0000') then
+      if raw.exists(_.isControl) then
         throw IllegalArgumentException("Memory tags must not contain control characters.")
       val normalized = raw.trim.toLowerCase(Locale.ROOT)
       if !TagRe.matches(normalized) then
@@ -386,30 +501,24 @@ object MemoryStore:
     .distinct
     ValidatedOptions(options.kind, cleanSummary, cleanTags)
 
-  def validatePlainContent(content: String): String =
+  def validatePlainContent(content: String): String = validateContent(content, classified = false)
+
+  def validateClassifiedContent(content: String): String = validateContent(content, classified = true)
+
+  private def validateContent(content: String, classified: Boolean): String =
     if content.contains('\u0000') then
-      throw IllegalArgumentException("Memory content must not contain NUL characters.")
-    val normalized = normalizeLineEndings(content)
+      val msg =
+        if classified then "Classified memory content contains NUL characters."
+        else "Memory content must not contain NUL characters."
+      throw IllegalArgumentException(msg)
+    val normalized = TextFiles.normalizeLf(TextFiles.stripBom(content))
     val bytes = TextFiles.strictUtf8(normalized)
     if bytes.length > MaxContentBytes then
-      throw IllegalArgumentException(
-        s"Memory content exceeds the ${MaxContentBytes / 1024} KiB limit (${bytes.length} bytes)."
-      )
+      val msg =
+        if classified then s"Classified memory content exceeds the ${MaxContentBytes / 1024} KiB limit."
+        else s"Memory content exceeds the ${MaxContentBytes / 1024} KiB limit (${bytes.length} bytes)."
+      throw IllegalArgumentException(msg)
     normalized
-
-  def validateClassifiedContent(content: String): String =
-    if content.contains('\u0000') then
-      throw IllegalArgumentException("Classified memory content contains NUL characters.")
-    val normalized = normalizeLineEndings(content)
-    val bytes = TextFiles.strictUtf8(normalized)
-    if bytes.length > MaxContentBytes then
-      throw IllegalArgumentException(
-        s"Classified memory content exceeds the ${MaxContentBytes / 1024} KiB limit."
-      )
-    normalized
-
-  private def normalizeLineEndings(text: String): String =
-    TextFiles.stripBom(text).replace("\r\n", "\n").replace('\r', '\n')
 
   private[memory] def deriveSummary(content: String): String =
     val first = content.linesIterator
@@ -418,17 +527,15 @@ object MemoryStore:
       .map(_.dropWhile(_ == '#').trim)
       .find(_.nonEmpty)
       .getOrElse("")
-    val oneLine = first.replaceAll("\\s+", " ").trim
-    if oneLine.length <= MaxAutoSummaryChars then oneLine
-    else TextFiles.takeChars(oneLine, MaxAutoSummaryChars - 1).trim + "…"
+    TextFiles.truncateEllipsis(TextFiles.collapseWhitespace(first), MaxAutoSummaryChars)
 
   /** Search `records` by case-insensitive whitespace-separated keywords across key, kind,
     * summary, tags, and content. Empty/blank query returns all `records` sorted by key. */
   def search(query: String, records: List[StoredMemory]): List[StoredMemory] =
-    val normalized = query.trim.toLowerCase(Locale.ROOT)
+    val normalized = TextFiles.collapseWhitespace(query).toLowerCase(Locale.ROOT)
     if normalized.isEmpty then records.sortBy(_.key)
     else
-      val terms = normalized.split("\\s+").toList.filter(_.nonEmpty)
+      val terms = normalized.split(' ').toList
       records
         .flatMap: rec =>
           val keyLower = rec.key.toLowerCase(Locale.ROOT)
@@ -468,7 +575,7 @@ object MemoryStore:
     ujson.write(obj, indent = 2) + "\n"
 
   private[memory] def decode(text: String, forceClassified: Boolean): StoredMemory =
-    checkJsonDepth(text, MaxJsonDepth)
+    TextFiles.checkJsonDepth(text, MaxJsonDepth, "Memory entry JSON")
     val data = ujson.read(text)
     if data("version").num != 1 then throw IllegalArgumentException("Unsupported memory entry version")
     val key = MemoryKey.normalizeKey(data("key").str)
@@ -488,24 +595,3 @@ object MemoryStore:
       classified = forceClassified || storedClassified,
       updatedAt = updatedAt,
     )
-
-  private def checkJsonDepth(text: String, maxDepth: Int): Unit =
-    var depth = 0
-    var inString = false
-    var escaped = false
-    var i = 0
-    while i < text.length do
-      val c = text.charAt(i)
-      if inString then
-        if escaped then escaped = false
-        else if c == '\\' then escaped = true
-        else if c == '"' then inString = false
-      else
-        c match
-          case '"' => inString = true
-          case '{' | '[' =>
-            depth += 1
-            if depth > maxDepth then throw IllegalArgumentException("Memory entry JSON is too deeply nested")
-          case '}' | ']' => depth = (depth - 1).max(0)
-          case _ => ()
-      i += 1

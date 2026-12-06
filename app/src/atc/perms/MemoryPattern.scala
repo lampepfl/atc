@@ -4,6 +4,7 @@ import atc.platform.{Interruptible, PathGlob}
 
 import java.util.Locale
 import java.util.regex.Pattern
+import scala.annotation.tailrec
 
 /** Top-level storage scope of a persistent memory key. */
 enum MemoryScope(val label: String):
@@ -55,7 +56,7 @@ object MemoryKey:
     if isGlobal(normalized) then MemoryScope.Global else MemoryScope.Project
 
   private def checkRaw(raw: String, allowTrailingSlash: Boolean): String =
-    if raw.exists(c => c.isControl || c == '\u0000') then
+    if raw.exists(_.isControl) then
       throw IllegalArgumentException(
         s"Invalid memory key '${PermissionRequest.visible(raw)}': control characters are not allowed."
       )
@@ -67,7 +68,7 @@ object MemoryKey:
     if trimmed.startsWith("/") then
       throw IllegalArgumentException(s"Invalid memory key '$raw': must not start with '/'.")
     val stripped =
-      if allowTrailingSlash then trimmed.reverse.dropWhile(_ == '/').reverse
+      if allowTrailingSlash then stripTrailingSlashes(trimmed)
       else
         if trimmed.endsWith("/") then
           throw IllegalArgumentException(s"Invalid memory key '$raw': entry key must not end with '/'.")
@@ -78,6 +79,11 @@ object MemoryKey:
     if lower.length > MaxLength then
       throw IllegalArgumentException(s"Memory key exceeds the $MaxLength-character limit (got ${lower.length}).")
     lower
+
+  private[perms] def stripTrailingSlashes(s: String): String =
+    var end = s.length
+    while end > 0 && s.charAt(end - 1) == '/' do end -= 1
+    if end == s.length then s else s.substring(0, end)
 
   private def validateParts(raw: String, parts: List[String], minSegments: Int): Unit =
     if parts.exists(_.isEmpty) then
@@ -118,51 +124,73 @@ final class MemoryPattern private (val raw: String, private val kind: MemoryPatt
     kind match
       case Kind.All => true
       case Kind.Exact(target) => MemoryKey.within(lower, target)
-      case Kind.Anchored(matchers) => matchers.exists(_.matcher(Interruptible(lower)).matches())
-      case Kind.Component(glob, _) =>
+      case Kind.Anchored(_, matchers) => matchers.exists(_.matcher(Interruptible(lower)).matches())
+      case Kind.ComponentLiteral(literal) => hasSegment(lower, literal)
+      case Kind.ComponentGlob(glob) =>
         lower.split('/').exists(seg => glob.matcher(Interruptible(seg)).matches())
+
+  /** Whether this pattern could match any key inside `scope`. */
+  private[perms] def canMatchUnder(scope: MemoryScope): Boolean = kind match
+    case Kind.All | Kind.ComponentLiteral(_) | Kind.ComponentGlob(_) => true
+    case Kind.Exact(target) => MemoryKey.within(target, scope.label)
+    case Kind.Anchored(rootPrefix, _) =>
+      if rootPrefix.nonEmpty then MemoryKey.within(rootPrefix, scope.label)
+      else
+        val firstSeg = MemoryKey.stripTrailingSlashes(raw.trim).toLowerCase(Locale.ROOT).takeWhile(_ != '/')
+        PathGlob.pattern(firstSeg).matcher(Interruptible(scope.label)).matches()
 
   /** How this pattern can match keys strictly beneath `namespace`, or `None` when it already
     * matches `namespace` or cannot match any descendant of `namespace`. */
-  private[perms] def descendantUnder(namespace: String): Option[MemoryPattern.Descendant] =
+  private[perms] def descendantUnder(namespace: String): Option[Descendant[String]] =
     val lower = namespace.toLowerCase(Locale.ROOT)
     if matches(lower) then None
     else
       kind match
         case Kind.All => None
         case Kind.Exact(target) if target != lower && MemoryKey.within(target, lower) =>
-          Some(MemoryPattern.Descendant.Exact(target))
-        case Kind.Anchored(_) =>
-          val firstLiteralPrefix = raw.toLowerCase(Locale.ROOT).takeWhile(c => !MemoryPattern.GlobChars.contains(c))
-            .reverse.dropWhile(_ == '/').reverse
+          Some(Descendant.Exact(target, target))
+        case Kind.Anchored(rootPrefix, _) =>
           val couldIntersect =
-            firstLiteralPrefix.isEmpty ||
-              MemoryKey.within(firstLiteralPrefix, lower) ||
-              MemoryKey.within(lower, firstLiteralPrefix)
-          Option.when(couldIntersect)(MemoryPattern.Descendant.Anchored(raw))
-        case Kind.Component(_, literal) =>
-          Some(MemoryPattern.Descendant.Component(raw, literal))
+            rootPrefix.isEmpty ||
+              MemoryKey.within(rootPrefix, lower) ||
+              MemoryKey.within(lower, rootPrefix)
+          Option.when(couldIntersect):
+            val checkRoot = if rootPrefix.nonEmpty && MemoryKey.within(rootPrefix, lower) then rootPrefix else lower
+            Descendant.Anchored(checkRoot, raw)
+        case Kind.ComponentLiteral(literal) =>
+          Some(Descendant.LiteralComponent(s"$lower/$literal", literal))
+        case Kind.ComponentGlob(_) =>
+          Some(Descendant.GlobComponent(raw))
         case _ => None
 
   override def toString: String = raw
 
 object MemoryPattern:
-  private[perms] enum Descendant:
-    case Exact(target: String)
-    case Anchored(raw: String)
-    case Component(raw: String, literal: Option[String])
-
   private enum Kind:
     case All
     case Exact(target: String)
-    case Anchored(matchers: List[Pattern])
-    case Component(glob: Pattern, literal: Option[String])
+    /** `rootPrefix` is the literal directory prefix before the first glob-bearing segment (may be empty). */
+    case Anchored(rootPrefix: String, matchers: List[Pattern])
+    case ComponentLiteral(literal: String)
+    case ComponentGlob(glob: Pattern)
 
   private val GlobChars = "*?[{"
 
+  private def hasSegment(path: String, segment: String): Boolean =
+    val len = path.length
+    val segLen = segment.length
+    @tailrec
+    def loop(start: Int): Boolean =
+      val slash = path.indexOf('/', start)
+      val end = if slash < 0 then len else slash
+      if end - start == segLen && path.regionMatches(start, segment, 0, segLen) then true
+      else if slash < 0 then false
+      else loop(slash + 1)
+    loop(0)
+
   /** Parse a configured memory pattern. Throws `IllegalArgumentException` on invalid patterns. */
   def apply(pattern: String): MemoryPattern =
-    if pattern.exists(c => c.isControl || c == '\u0000') then
+    if pattern.exists(_.isControl) then
       throw IllegalArgumentException(
         s"invalid memory pattern '${PermissionRequest.visible(pattern)}': control characters are not allowed"
       )
@@ -172,7 +200,7 @@ object MemoryPattern:
       throw IllegalArgumentException(s"invalid memory pattern '$pattern': use '/' separators, not '\\'")
     if trimmed.startsWith("/") then
       throw IllegalArgumentException(s"invalid memory pattern '$pattern': must not start with '/'")
-    val withoutTrailing = trimmed.reverse.dropWhile(_ == '/').reverse
+    val withoutTrailing = MemoryKey.stripTrailingSlashes(trimmed)
     if withoutTrailing.isEmpty then throw IllegalArgumentException(s"invalid memory pattern '$pattern'")
     val lower = withoutTrailing.toLowerCase(Locale.ROOT)
     val parts = lower.split('/').toList
@@ -183,10 +211,16 @@ object MemoryPattern:
     else if canonical == MemoryScope.Project.label || canonical == MemoryScope.Global.label then
       new MemoryPattern(pattern, Kind.Exact(canonical))
     else if !canonical.contains('/') then
-      val isLiteral = !GlobChars.exists(canonical.contains(_))
-      new MemoryPattern(pattern, Kind.Component(PathGlob.pattern(canonical), Option.when(isLiteral)(canonical)))
-    else if !GlobChars.exists(canonical.contains(_)) then new MemoryPattern(pattern, Kind.Exact(canonical))
-    else new MemoryPattern(pattern, Kind.Anchored(globOrDescendantMatchers(canonical)))
+      if GlobChars.exists(canonical.contains(_)) then
+        new MemoryPattern(pattern, Kind.ComponentGlob(PathGlob.pattern(canonical)))
+      else new MemoryPattern(pattern, Kind.ComponentLiteral(canonical))
+    else
+      canonical.indexWhere(GlobChars.contains) match
+        case -1 => new MemoryPattern(pattern, Kind.Exact(canonical))
+        case firstGlob =>
+          val boundary = canonical.lastIndexOf('/', firstGlob)
+          val rootPrefix = if boundary < 0 then "" else canonical.substring(0, boundary)
+          new MemoryPattern(pattern, Kind.Anchored(rootPrefix, globOrDescendantMatchers(canonical)))
 
   private def globOrDescendantMatchers(glob: String): List[Pattern] =
     val direct = PathGlob.pattern(glob)
@@ -202,20 +236,13 @@ final case class MemoryRule(
   classified: Option[Boolean],
   locked: Boolean = false,
   projectOnly: Boolean = false,
-):
+) extends RuleLike[String]:
+  private[perms] def rawPattern: String = pattern.raw
+
   /** Whether this rule may grant `key` access, or only restrict it. */
   def grants(key: String): Boolean = !projectOnly || MemoryKey.isProject(key)
 
-  /** A rule that only marks namespaces classified; summaries fold these. */
-  def classifiedOnly: Boolean = classified.contains(true) && access.isEmpty && !locked
-
-  def describe: String =
-    val parts = List(
-      access.map(a => s"access=${a.label}"),
-      classified.filter(identity).map(_ => "classified"),
-      Option.when(locked)("locked"),
-    ).flatten
-    val note = Option.when(
-      projectOnly && access.exists(_ != Access.None)
-    )("from the project config, granting project memory only")
-    s"$pattern: ${if parts.isEmpty then "(no constraint)" else parts.mkString(", ")}${note.fold("")(n => s" ($n)")}"
+  protected def grantNote: Option[String] =
+    Option.when(projectOnly && access.exists(_ != Access.None))(
+      "from the project config, granting project memory only"
+    )

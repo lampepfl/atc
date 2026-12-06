@@ -3,6 +3,7 @@ package atc.host
 import atc.platform.Interruptible
 
 import java.util.ArrayDeque
+import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
 
 /** A bounded text buffer fed by a drain thread and read by the agent. A
@@ -15,33 +16,77 @@ private[atc] sealed trait OutputBuffer:
   def append(text: String): Unit
 
   /** The unread text, left in place. */
-  def peek: String
+  final def peek: String = synchronized(peekUnlocked())
 
   /** The unread text, consumed. */
   def take(): String
 
   /** The first `n` unread characters, consumed. */
-  def consume(n: Int): String
+  final def consume(n: Int): String = synchronized(consumeUnlocked(n))
+
+  protected def peekUnlocked(): String
+  protected def consumeUnlocked(n: Int): String
 
   /** A note to append once the cap has dropped text, else "". */
   def marker: String
+
+  /** Monotonic mutation counter incremented whenever unread content changes. */
+  private var version: Long = 0L
+
+  protected final def bumpVersion(): Unit = version += 1L
 
   /** The unread text up to and including the first match of `pattern`, consumed; `None`
     * (nothing consumed) when it does not match. One critical section: a tail buffer
     * dropping its front between a peek and a consume would shift the offsets. */
   def consumeThrough(pattern: Pattern): Option[String] = synchronized:
-    val matcher = pattern.matcher(Interruptible(peek))
-    if matcher.find() then Some(consume(matcher.end())) else None
+    val matcher = pattern.matcher(Interruptible(peekUnlocked()))
+    if matcher.find() then Some(consumeUnlocked(matcher.end())) else None
 
   /** Set once the process has exited and its output has all landed (`end()`). */
   private var ended = false
 
-  /** Check for a match and begin waiting under the same lock as append/end,
-    * so output arriving just before the wait cannot lose its notification. */
-  def awaitMatch(pattern: Pattern, ms: Long): Option[String] = synchronized:
-    consumeThrough(pattern).orElse:
-      if !ended then wait(math.max(1L, ms))
-      consumeThrough(pattern)
+  /** Wait up to `ms` milliseconds for `pattern` to match unread output, scanning each buffer
+    * version at most once with regex evaluation outside the buffer lock and re-checking
+    * `version` before consuming. */
+  def awaitMatch(pattern: Pattern, ms: Long): Option[String] =
+    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(math.max(1L, ms))
+    var lastScanned = -1L
+    var retries = 0
+    var matched: Option[String] = None
+    var done = false
+    while !done && matched.isEmpty do
+      val (ver, text, isEnded) = synchronized((version, peekUnlocked(), ended))
+      if ver != lastScanned then
+        lastScanned = ver
+        val matcher = pattern.matcher(Interruptible(text))
+        if matcher.find() then
+          val end = matcher.end()
+          val consumed = synchronized:
+            if version == ver then Some(consumeUnlocked(end)) else None
+          consumed match
+            case some @ Some(_) => matched = some
+            case None =>
+              retries += 1
+              if retries >= 2 then
+                matched = consumeThrough(pattern)
+                retries = 0
+      if matched.isEmpty then
+        if isEnded then
+          val verNow = synchronized(version)
+          if verNow == lastScanned then done = true
+        else if System.nanoTime() - deadline >= 0L then done = true
+        else
+          synchronized:
+            var timedOut = false
+            while version == lastScanned && !ended && !timedOut do
+              val remainingNanos = deadline - System.nanoTime()
+              if remainingNanos <= 0L then timedOut = true
+              else
+                val millis = remainingNanos / 1_000_000L
+                val nanos = (remainingNanos % 1_000_000L).toInt
+                wait(millis, nanos)
+            if timedOut then done = true
+    matched
 
   def end(): Unit = synchronized:
     ended = true
@@ -52,28 +97,33 @@ private[atc] object OutputBuffer:
 
   /** Keeps the first `cap` characters. */
   final class Head(cap: Int) extends OutputBuffer:
-    private val retained = StringBuilder()
+    private val retained = java.lang.StringBuilder()
     private var truncated = false
 
     def append(text: String): Unit = synchronized:
       val room = cap - retained.length
-      if room > 0 then retained.append(text.take(room))
       if text.length > room then truncated = true
-      notifyAll()
+      if room > 0 && text.nonEmpty then
+        retained.append(text, 0, math.min(room, text.length))
+        bumpVersion()
+        notifyAll()
 
-    def peek: String = synchronized(retained.toString)
+    protected def peekUnlocked(): String = retained.toString
 
     def take(): String = synchronized:
       val all = retained.toString
-      retained.clear()
+      if retained.length > 0 then
+        retained.setLength(0)
+        bumpVersion()
       all
 
-    def consume(n: Int): String = synchronized:
-      if n <= 0 then ""
+    protected def consumeUnlocked(n: Int): String =
+      if n <= 0 || retained.length == 0 then ""
       else
         val end = math.min(n, retained.length)
-        val taken = retained.substring(0, end)
+        val taken = retained.substring(0, end).nn
         retained.delete(0, end)
+        bumpVersion()
         taken
 
     def marker: String = synchronized(if truncated then s"\n...[truncated: output exceeded $cap characters]..." else "")
@@ -93,34 +143,36 @@ private[atc] object OutputBuffer:
     private var truncated = false
 
     def append(text: String): Unit = synchronized:
-      var offset = 0
-      while offset < text.length do
-        val last = chunks.peekLast()
-        val chunk =
-          if last != null && last.length < chunkChars then last
-          else
-            val fresh = java.lang.StringBuilder(chunkChars)
-            chunks.addLast(fresh)
-            fresh
-        val copied = math.min(chunkChars - chunk.length, text.length - offset)
-        chunk.append(text, offset, offset + copied)
-        offset += copied
-        length += copied
-        while length > cap do
-          truncated = true
-          val first = chunks.peekFirst().nn
-          val firstLength = first.length - headSkip
-          val excess = length - cap
-          if firstLength <= excess then
-            chunks.removeFirst()
-            length -= firstLength
-            headSkip = 0
-          else
-            headSkip += excess
-            length -= excess
-      notifyAll()
+      if text.nonEmpty then
+        var offset = 0
+        while offset < text.length do
+          val last = chunks.peekLast()
+          val chunk =
+            if last != null && last.length < chunkChars then last
+            else
+              val fresh = java.lang.StringBuilder(chunkChars)
+              chunks.addLast(fresh)
+              fresh
+          val copied = math.min(chunkChars - chunk.length, text.length - offset)
+          chunk.append(text, offset, offset + copied)
+          offset += copied
+          length += copied
+          while length > cap do
+            truncated = true
+            val first = chunks.peekFirst().nn
+            val firstLength = first.length - headSkip
+            val excess = length - cap
+            if firstLength <= excess then
+              chunks.removeFirst()
+              length -= firstLength
+              headSkip = 0
+            else
+              headSkip += excess
+              length -= excess
+        bumpVersion()
+        notifyAll()
 
-    def peek: String = synchronized:
+    protected def peekUnlocked(): String =
       val out = java.lang.StringBuilder(length)
       var first = true
       chunks.forEach: chunk =>
@@ -131,14 +183,16 @@ private[atc] object OutputBuffer:
       out.toString
 
     def take(): String = synchronized:
-      val all = peek
-      chunks.clear()
-      headSkip = 0
-      length = 0
+      val all = peekUnlocked()
+      if length > 0 then
+        chunks.clear()
+        headSkip = 0
+        length = 0
+        bumpVersion()
       all
 
-    def consume(n: Int): String = synchronized:
-      if n <= 0 then ""
+    protected def consumeUnlocked(n: Int): String =
+      if n <= 0 || length == 0 then ""
       else
         val out = java.lang.StringBuilder(math.min(n, length))
         var remaining = n
@@ -156,6 +210,7 @@ private[atc] object OutputBuffer:
             headSkip += remaining
             length -= remaining
             remaining = 0
+        bumpVersion()
         out.toString
 
     def marker: String =

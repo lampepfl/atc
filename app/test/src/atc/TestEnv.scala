@@ -11,6 +11,7 @@ import java.io.IOException
 import java.nio.file.{Files, LinkOption, Path}
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
 import scala.collection.mutable.ListBuffer
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
@@ -38,7 +39,7 @@ final class TestEnv(
   val root: Path = TestEnv.tempDir(prefix).toRealPath().nn
 
   val prompter: ScriptedPrompter = ScriptedPrompter()
-  export prompter.{decisions, decisions_=, onRequest, onRequest_=, requests}
+  export prompter.{decisions, decisions_=, defaultDecision, defaultDecision_=, onRequest, onRequest_=, requests}
 
   val policy: Policy =
     Policy(mkRules(root), commands, hosts, prompter, denyCommands, denyHosts, environmentRules, denyEnv, memoryRules)
@@ -65,8 +66,9 @@ final class TestEnv(
   /** Commands that ran long enough to be shown live, and what they wrote while live. */
   val liveCommands: ListBuffer[String] = ListBuffer()
   val liveCommandOut: StringBuilder = StringBuilder()
+  private val commandsWrappedCount = AtomicInteger(0)
   /** How many commands ran inside `whileCommandRuns` (the clock-pausing hook). */
-  var commandsWrapped: Int = 0
+  def commandsWrapped: Int = commandsWrappedCount.get()
   /** What the user was shown about spawned processes (started / input / exited). */
   val processEvents: ListBuffer[String] = ListBuffer()
   /** The previews of the file changes the host reported. */
@@ -82,9 +84,9 @@ final class TestEnv(
       agentOut.append(agentText)
       session.foreach(_.printStream.print(agentText))
       userOut.append(if agentText == userText then userText else s"<$userText>")
-    override def commandRunning(commandLine: String): Unit = liveCommands += commandLine
+    override def commandRunning(commandLine: String): Unit = liveCommands.synchronized(liveCommands += commandLine)
     override def whileCommandRuns[T](body: => T): T =
-      commandsWrapped += 1
+      commandsWrappedCount.incrementAndGet()
       // Mirror `App`: the time a command runs does not count against the
       // evaluation timeout of the snippet that launched it.
       session match
@@ -109,29 +111,31 @@ final class TestEnv(
 
   val llm: HostLlm = new HostLlm:
     def chat(m: String): String =
-      chats += m
+      chats.synchronized(chats += m)
       s"normal:$m"
     def classifiedChat(m: String): String =
-      classifiedChats += m
+      classifiedChats.synchronized(classifiedChats += m)
       s"safe:$m"
 
   val ui: HostUi = new HostUi:
     def askUser(question: String, options: List[String], multiple: Boolean): Option[String] =
-      questions += ((question, options, multiple))
-      answers match
-        case a :: rest =>
-          answers = rest
-          a
-        case Nil => None
+      questions.synchronized:
+        questions += ((question, options, multiple))
+        answers match
+          case a :: rest =>
+            answers = rest
+            a
+          case Nil => None
     def showTodos(items: List[Todo]): Unit = shownTodos = items
-    def setTitle(title: String): Unit = titles += title
+    def setTitle(title: String): Unit = titles.synchronized(titles += title)
     override def confirmSkill(preview: atc.skills.SkillWritePreview): Decision =
-      skillProposals += preview
-      skillDecisions match
-        case d :: rest =>
-          skillDecisions = rest
-          d
-        case Nil => Decision.Deny
+      skillProposals.synchronized:
+        skillProposals += preview
+        skillDecisions match
+          case d :: rest =>
+            skillDecisions = rest
+            d
+          case Nil => Decision.Deny
 
   val host: Host = Host(
     policy,
@@ -171,9 +175,34 @@ final class TestEnv(
   /** A value quoted for interpolation into a sandbox Scala snippet. */
   def scalaString(value: Any): String = ScalaSource.stringLiteral(String.valueOf(value))
 
-  def clearOutput(): Unit =
+  def clearOutput(): Unit = agentOut.synchronized:
     agentOut.clear()
     userOut.clear()
+
+  /** Reset recorded per-test state and revoke session grants so tests sharing one
+    * `TestEnv` do not depend on execution order. */
+  def reset(): Unit =
+    clearOutput()
+    prompter.reset()
+    policy.sessionGrants.foreach(policy.revoke)
+    chats.synchronized(chats.clear())
+    classifiedChats.synchronized(classifiedChats.clear())
+    questions.synchronized:
+      questions.clear()
+      answers = Nil
+    shownTodos = Nil
+    titles.synchronized(titles.clear())
+    skillProposals.synchronized:
+      skillProposals.clear()
+      skillDecisions = Nil
+    liveCommands.synchronized(liveCommands.clear())
+    liveCommandOut.synchronized(liveCommandOut.clear())
+    commandsWrappedCount.set(0)
+    processEvents.synchronized(processEvents.clear())
+    fileChanges.synchronized(fileChanges.clear())
+    monitorMessages.synchronized(monitorMessages.clear())
+    monitorEvents.synchronized(monitorEvents.clear())
+    backgrounds.synchronized(backgrounds.clear())
 
   /** Open a sandbox session on this host (installs it as the sandbox API). */
   def newSession(
@@ -187,20 +216,32 @@ final class TestEnv(
     session = Some(s)
     s
 
-/** Answers permission requests with the scripted decisions in order and denies
-  * once they run out. Every request is recorded. */
-final class ScriptedPrompter(var decisions: List[Decision] = Nil) extends PermissionPrompter:
+/** Answers permission requests with the scripted decisions in order and returns
+  * `defaultDecision` once they run out. Every request is recorded. */
+final class ScriptedPrompter(
+  var decisions: List[Decision] = Nil,
+  var defaultDecision: Decision = Decision.Deny,
+) extends PermissionPrompter:
   val requests: ListBuffer[PermissionRequest] = ListBuffer()
   /** Called on every request before its decision (e.g. to simulate a slow user). */
   var onRequest: PermissionRequest => Unit = _ => ()
+
+  def reset(): Unit = synchronized:
+    requests.clear()
+    decisions = Nil
+    onRequest = _ => ()
+
   def ask(request: PermissionRequest): Decision =
-    requests += request
-    onRequest(request)
-    decisions match
-      case d :: rest =>
-        decisions = rest
-        d
-      case Nil => Decision.Deny
+    val hook = synchronized:
+      requests += request
+      onRequest
+    hook(request)
+    synchronized:
+      decisions match
+        case d :: rest =>
+          decisions = rest
+          d
+        case Nil => defaultDecision
 
 object TestEnv:
   /** The value of `c`, which tests may read and agent code never can. */
@@ -215,9 +256,23 @@ object TestEnv:
     tempDirs.add(dir)
     dir
 
+  /** Minimal no-op host wired with `policy` and `gitIgnore` (for suites that test host
+    * behavior directly without needing a recording `TestEnv`). */
+  def noopHost(root: Path, policy: Policy, gitIgnore: GitIgnore = GitIgnore.Disabled): Host =
+    val output = new HostOutput:
+      def print(agentText: String, userText: String): Unit = ()
+    val llm = new HostLlm:
+      def chat(m: String) = m
+      def classifiedChat(m: String) = m
+    val ui = new HostUi:
+      def askUser(question: String, options: List[String], multiple: Boolean): Option[String] = None
+      def showTodos(items: List[Todo]): Unit = ()
+      def setTitle(title: String): Unit = ()
+    Host(policy, root, output, llm, ui, gitIgnore)
+
   /** Delete `path` and whatever a directory holds. A link, or a Windows junction, which
     * reads as a directory that is also "other", is removed without being entered. */
-  private def deleteTree(path: Path): Unit =
+  private[atc] def deleteTree(path: Path): Unit =
     val attributes =
       try Some(Files.readAttributes(path, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS).nn)
       catch case _: IOException => None

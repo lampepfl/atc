@@ -683,3 +683,58 @@ class PolicySuite extends munit.FunSuite:
     val bracePattern = PathPattern("src/{,sub}", root)
     assert(bracePattern.matches(PlatformPath.canonical(root.resolve("src"))))
     assert(bracePattern.matches(PlatformPath.canonical(root.resolve("src/file.txt"))))
+
+  test("MemoryPattern.descendantUnder splits at '/' boundary so globbed segments stay in alsoChanges"):
+    var seen = List.empty[MemoryRequest]
+    val recording = Policy(
+      rules = Nil,
+      baseCommands = Nil,
+      baseHosts = Nil,
+      prompter = {
+        case m: MemoryRequest =>
+          seen :+= m
+          Decision.AllowOnce
+        case _ => Decision.Deny
+      },
+      memoryRules = List(
+        MemoryRule(MemoryPattern("project/foo*/secret"), Some(Access.None), None),
+        MemoryRule(MemoryPattern("project/team/f*/notes"), Some(Access.Read), None),
+        MemoryRule(MemoryPattern("global/foo*/secret"), Some(Access.None), None),
+      ),
+    )
+    // Requesting `project/foobar` intersects `project/foo*/secret` (rootPrefix = `project`),
+    // even though the literal characters before `*` (`project/foo`) are not a `/`-delimited prefix of `project/foobar`.
+    val s1 = recording.requestMemory(ScopeId.Base, "project/foobar", Access.Write, "write foobar")
+    assertEquals(seen.last.alsoChanges, List("project/foo*/secret (none -> write)"))
+    recording.closeScope(s1)
+
+    // Requesting `project/team/frontend` intersects `project/team/f*/notes` and `project/foo*/secret` (not `global/...`).
+    seen = Nil
+    val s2 = recording.requestMemory(ScopeId.Base, "project/team/frontend", Access.Write, "write frontend")
+    assert(seen.last.alsoChanges.contains("project/team/f*/notes (read -> write)"), seen.last.alsoChanges)
+    assert(!seen.last.alsoChanges.exists(_.startsWith("global/")), seen.last.alsoChanges)
+    recording.closeScope(s2)
+
+  test("hasAnyMemoryRead ignores projectOnly rules outside the project scope"):
+    val p = Policy(
+      rules = Nil,
+      baseCommands = Nil,
+      baseHosts = Nil,
+      prompter = _ => Decision.Deny,
+      memoryRules = List(
+        MemoryRule(MemoryPattern("global/notes"), Some(Access.Read), None, projectOnly = true),
+        MemoryRule(MemoryPattern("global/prefs/*"), Some(Access.Write), None, projectOnly = true),
+      ),
+    )
+    assert(!p.hasAnyMemoryRead(ScopeId.Base))
+
+    val pProjectSub = Policy(
+      rules = Nil,
+      baseCommands = Nil,
+      baseHosts = Nil,
+      prompter = _ => Decision.Deny,
+      memoryRules = List(
+        MemoryRule(MemoryPattern("project/notes"), Some(Access.Read), None, projectOnly = true),
+      ),
+    )
+    assert(pProjectSub.hasAnyMemoryRead(ScopeId.Base))
