@@ -1,6 +1,6 @@
 package atc.llm
 
-import atc.{Debug, Main, Threads}
+import atc.{Debug, Threads}
 
 import com.sun.net.httpserver.{HttpExchange, HttpServer}
 
@@ -136,22 +136,9 @@ private[atc] object AntigravityMcp:
     toolNames: Set[String],
     onCall: ToolCall => CompletableFuture[ToolResult],
   ): Either[ujson.Obj, ujson.Value] = SdkJson.strField(msg, "method") match
-    case Some("initialize") =>
-      val version = SdkJson.field(msg, "params").flatMap(SdkJson.strField(_, "protocolVersion"))
-      Right(ujson.Obj(
-        "protocolVersion" -> version.getOrElse(McpVersion),
-        "capabilities" -> ujson.Obj("tools" -> ujson.Obj()),
-        "serverInfo" -> ujson.Obj("name" -> AntigravityCli.Server, "version" -> Main.Version),
-      ))
+    case Some("initialize") => Right(McpJson.initializeResult(msg, McpVersion, AntigravityCli.Server))
     case Some("ping") => Right(ujson.Obj())
-    case Some("tools/list") =>
-      val listed = tools.map: t =>
-        ujson.Obj(
-          "name" -> t.name,
-          "description" -> t.description,
-          "inputSchema" -> ujson.read(t.parametersJson),
-        )
-      Right(ujson.Obj("tools" -> ujson.Arr.from(listed)))
+    case Some("tools/list") => Right(McpJson.toolsListResult(tools))
     case Some("tools/call") =>
       val params = SdkJson.field(msg, "params").getOrElse(ujson.Obj())
       val name = SdkJson.strField(params, "name").getOrElse("")
@@ -168,18 +155,7 @@ private[atc] object AntigravityMcp:
               Thread.currentThread().interrupt()
               ToolResult(callId, "Cancelled.", isError = true)
             case NonFatal(e) => ToolResult(callId, Debug.message(e), isError = true)
-      val content =
-        if toolResult.images.isEmpty then ujson.Arr(ujson.Obj("type" -> "text", "text" -> toolResult.output))
-        else
-          val blocks = List.newBuilder[ujson.Value]
-          if toolResult.output.nonEmpty then blocks += ujson.Obj("type" -> "text", "text" -> toolResult.output)
-          toolResult.images.foreach: img =>
-            blocks += ujson.Obj("type" -> "image", "data" -> img.data, "mimeType" -> img.mediaType)
-          ujson.Arr.from(blocks.result())
-      Right(ujson.Obj(
-        "content" -> content,
-        "isError" -> toolResult.isError,
-      ))
+      Right(McpJson.toolResult(toolResult))
     case other =>
       val label = other.fold("Method not found")(m => s"Method not found: $m")
       Left(ujson.Obj("code" -> -32601, "message" -> label))

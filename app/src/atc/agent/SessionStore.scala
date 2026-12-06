@@ -1,9 +1,11 @@
 package atc.agent
 
+import atc.TextFiles
 import atc.host.HostInteraction
 import atc.lib.{TaskNotes, Todo, TodoStatus}
-import atc.llm.{Msg, ToolCall, ToolResult}
+import atc.llm.{ImageInput, Msg, ToolCall, ToolResult}
 import atc.platform.OwnerOnlyFiles
+import atc.platform.PlatformPath./
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
@@ -50,14 +52,10 @@ private[atc] object SessionStore:
   ):
     def preview: String =
       val raw = if goal.nonEmpty then goal else lastRequest
-      raw.replaceAll("\\s+", " ").trim
+      TextFiles.collapseWhitespace(raw)
 
   /** Strip one layer of matching outer quotes from a `/save` or `/resume` path argument. */
-  def unquotePath(arg: String): String =
-    val s = arg.trim
-    if s.length >= 2 && ((s.head == '"' && s.last == '"') || (s.head == '\'' && s.last == '\'')) then
-      s.drop(1).dropRight(1)
-    else s
+  def unquotePath(arg: String): String = TextFiles.unquote(arg)
 
   /** Human-readable file name for a bare `/save` (`session-20261201-230512.json`). */
   def timestampedName(now: Instant = Instant.now().nn, zone: ZoneId = ZoneId.systemDefault().nn): String =
@@ -77,47 +75,53 @@ private[atc] object SessionStore:
     else DateFmt.format(savedAt.atZone(zone))
 
   /** List up to `limit` readable saved sessions in `sessionsDir`, newest first. Corrupt or
-    * non-regular entries are skipped quietly so one bad file never breaks `/resume`. */
+    * non-regular entries are skipped quietly so one bad file never breaks `/resume`. Stats
+    * modification times and sorts descending first so only up to `limit` valid files are parsed. */
   def listSaved(sessionsDir: Path, limit: Int = 20): List[Summary] =
-    if !Files.isDirectory(sessionsDir) then Nil
+    if limit <= 0 || !Files.isDirectory(sessionsDir) then Nil
     else
-      val files =
+      val dated =
         try
           Using.resource(Files.list(sessionsDir).nn): stream =>
             stream.iterator().nn.asScala
-              .filter(p => p.getFileName.toString.endsWith(".json") && Files.isRegularFile(p))
+              .filter(p => p.getFileName.toString.endsWith(".json"))
+              .flatMap: p =>
+                try
+                  val attrs = Files.readAttributes(p, classOf[BasicFileAttributes]).nn
+                  Option.when(attrs.isRegularFile)(p -> attrs.lastModifiedTime().nn.toInstant.nn)
+                catch case NonFatal(_) => None
               .toList
         catch case NonFatal(_) => Nil
-      files
-        .flatMap: p =>
+      dated
+        .sortBy(_._2)(using Ordering[Instant].reverse)
+        .iterator
+        .flatMap: (p, mtime) =>
           try
-            val mtime = Files.getLastModifiedTime(p).nn.toInstant.nn
             val snap = read(p)
-            if !snap.nonEmpty then None
-            else
-              Some(Summary(
-                path = p,
-                savedAt = mtime,
-                cwd = snap.cwd,
-                model = snap.model,
-                messages = snap.history.size,
-                goal = snap.task.goal,
-                lastRequest = snap.userRequests.lastOption.getOrElse(""),
-              ))
+            Option.when(snap.nonEmpty)(Summary(
+              path = p,
+              savedAt = mtime,
+              cwd = snap.cwd,
+              model = snap.model,
+              messages = snap.history.size,
+              goal = snap.task.goal,
+              lastRequest = snap.userRequests.lastOption.getOrElse(""),
+            ))
           catch case NonFatal(_) => None
-        .sortBy(_.savedAt)(using Ordering[Instant].reverse)
         .take(limit)
+        .toList
 
   /** Keep automatic saves outside the project and separate them by canonical working directory. */
   def autoSavePath(home: Path, cwd: Path): Path =
     val digest = MessageDigest.getInstance("SHA-256").nn.digest(cwd.toRealPath().nn.toString.getBytes(UTF_8))
-    home.resolve(".atc/sessions").nn.resolve(s"${HexFormat.of().nn.formatHex(digest)}.json").nn
+    home / ".atc" / "sessions" / s"${HexFormat.of().nn.formatHex(digest)}.json"
 
   /** Publish a complete checkpoint. A failed write leaves the previous save available. */
   def checkpoint(path: Path, session: SessionSnapshot): Unit =
+    val bytes = encodeWithinLimit(session)
     val target = path.toAbsolutePath.nn.normalize.nn
     Option(target.getParent).foreach(OwnerOnlyFiles.createDirectories)
-    OwnerOnlyFiles.replace(target, encodeWithinLimit(session), keepPermissions = false)
+    OwnerOnlyFiles.replace(target, bytes, keepPermissions = false)
 
   /** Save to a new file; throws `FileAlreadyExistsException` when `path` exists. */
   def write(path: Path, session: SessionSnapshot): Unit =
@@ -146,12 +150,9 @@ private[atc] object SessionStore:
     * Attached images are replaced by compact metadata placeholders so saved sessions
     * remain small and compaction transcripts never serialize base64 blobs. */
   private[agent] def messageJson(message: Msg): ujson.Obj =
-    def withPlaceholders(text: String, images: List[atc.llm.ImageInput], sep: String): String =
-      if images.isEmpty then text
-      else List(text, images.map(_.placeholder).mkString("\n")).filter(_.nonEmpty).mkString(sep)
     message match
       case Msg.User(text, images) =>
-        ujson.Obj("role" -> "user", "text" -> withPlaceholders(text, images, "\n\n"))
+        ujson.Obj("role" -> "user", "text" -> ImageInput.withPlaceholders(text, images))
       case Msg.Continuation(text) => ujson.Obj("role" -> "continuation", "text" -> text)
       case Msg.Monitor(text) => ujson.Obj("role" -> "monitor", "text" -> text)
       case Msg.Assistant(text, calls, _) =>
@@ -161,7 +162,7 @@ private[atc] object SessionStore:
         val entries = results.map: result =>
           ujson.Obj(
             "id" -> result.callId,
-            "output" -> withPlaceholders(result.output, result.images, "\n"),
+            "output" -> ImageInput.withPlaceholders(result.output, result.images, "\n", "\n"),
             "error" -> result.isError,
           )
         ujson.Obj("role" -> "tools", "results" -> ujson.Arr.from(entries))
@@ -205,31 +206,8 @@ private[atc] object SessionStore:
             case _ => Set.empty
     if remaining.nonEmpty then throw IllegalArgumentException("The session has unanswered tool calls")
 
-  /** Reject deeply nested JSON before `ujson` parses or renders it (recursive AST formatting
-    * otherwise overflows the JVM stack on crafted inputs). */
-  private def checkJsonDepth(text: String, maxDepth: Int): Unit =
-    var depth = 0
-    var inString = false
-    var escaped = false
-    var i = 0
-    while i < text.length do
-      val c = text.charAt(i)
-      if inString then
-        if escaped then escaped = false
-        else if c == '\\' then escaped = true
-        else if c == '"' then inString = false
-      else
-        c match
-          case '"' => inString = true
-          case '{' | '[' =>
-            depth += 1
-            if depth > maxDepth then throw IllegalArgumentException("Saved session JSON is too deeply nested")
-          case '}' | ']' => depth = (depth - 1).max(0)
-          case _ => ()
-      i += 1
-
   private[atc] def decode(text: String): SessionSnapshot =
-    checkJsonDepth(text, MaxJsonDepth)
+    TextFiles.checkJsonDepth(text, MaxJsonDepth, "Saved session JSON")
     val data = ujson.read(text)
     if data("version").num != 1 then throw IllegalArgumentException("Unsupported saved-session version")
     def strings(value: ujson.Value): List[String] = value.arr.toList.map(_.str)

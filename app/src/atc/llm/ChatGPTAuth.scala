@@ -3,6 +3,7 @@ package atc.llm
 import atc.{Debug, TextFiles, Threads}
 import atc.config.Config
 import atc.platform.{OwnerOnlyFiles, PlatformPath}
+import atc.platform.PlatformPath./
 
 import com.sun.net.httpserver.{HttpExchange, HttpServer}
 import upickle.default.*
@@ -66,7 +67,8 @@ final class ChatGPTAuth(file: Path, issuer: String = ChatGPTAuth.Issuer, ports: 
         else
           try refresh(latest)
           catch
-            case e: IOException if !e.isInstanceOf[SignInNeeded] && latest.expiresAt > System.currentTimeMillis() =>
+            case e: SignInNeeded => throw e
+            case e: IOException if latest.expiresAt > System.currentTimeMillis() =>
               Debug.log(s"using the ChatGPT token until it expires: ${e.getMessage}")
               latest
 
@@ -95,7 +97,7 @@ final class ChatGPTAuth(file: Path, issuer: String = ChatGPTAuth.Issuer, ports: 
     val path = file.toAbsolutePath.nn.resolveSibling(s"${file.getFileName}.lock").nn
     Option(path.getParent).foreach(OwnerOnlyFiles.createDirectories)
     val key = PlatformPath.canonical(path)
-    val jvmLock = JvmLocks.computeIfAbsent(key, _ => new AnyRef).nn
+    val jvmLock = JvmLocks.computeIfAbsent(key, _ => Object()).nn
     jvmLock.synchronized:
       val channel = OwnerOnlyFiles.open(path, StandardOpenOption.CREATE, StandardOpenOption.WRITE)
       Using.resource(channel)(c => Using.resource(c.lock().nn)(_ => step))
@@ -302,7 +304,7 @@ object ChatGPTAuth:
   /** `~/.atc/chatgpt-auth.json`. */
   lazy val default: ChatGPTAuth =
     defaultOpened = true
-    ChatGPTAuth(Config.globalDir.resolve("chatgpt-auth.json").nn)
+    ChatGPTAuth(Config.globalDir / "chatgpt-auth.json")
 
   /** Release the default authenticator's HTTP pool if it was initialized during this session. */
   private[atc] def closeDefault(): Unit =

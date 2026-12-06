@@ -41,19 +41,24 @@ class ModelRequestSuite extends munit.FunSuite:
   test("recheck only ends a request whose predicate holds, and a stale one never affects the next"):
     val request = ModelRequest()
     val cancelled = AtomicBoolean(false)
+    val entered = CountDownLatch(1)
     val release = CountDownLatch(1)
     val result = AtomicReference[Any]()
     val caller = Thread(() =>
       result.set(
-        try request.run(() => cancelled.get()) { release.await(5, TimeUnit.SECONDS); "answer" }
+        try
+          request.run(() => cancelled.get()):
+            entered.countDown()
+            release.await(5, TimeUnit.SECONDS)
+            "answer"
         catch case e: Throwable => e
       )
     )
     caller.setDaemon(true)
     caller.start()
     try
+      assert(entered.await(5, TimeUnit.SECONDS))
       request.recheck() // the predicate is false: nothing happens
-      Thread.sleep(50)
       assert(caller.isAlive)
       release.countDown()
       caller.join(1500)

@@ -1,26 +1,17 @@
 package atc.llm
 
-import atc.{Debug, Main, Threads}
-
-import java.io.{BufferedReader, IOException, InputStream, InputStreamReader, OutputStream}
-import java.nio.charset.StandardCharsets.UTF_8
+import java.io.IOException
 import java.util.UUID
-import java.util.concurrent.{
-  CompletableFuture,
-  ExecutionException,
-  LinkedBlockingQueue,
-  TimeUnit,
-  TimeoutException,
-}
+import java.util.concurrent.{CompletableFuture, LinkedBlockingQueue}
 import scala.collection.mutable
-import scala.util.Using
 import scala.util.control.NonFatal
 
 /** Active `claude -p` subprocess speaking the Claude Agent SDK stream-json protocol.
   * A dedicated reader thread handles incoming MCP control requests for ATC's tools and enqueues
   * all other events for [[next]]. The CLI invokes each tool via MCP after streaming its `tool_use`
   * block; the invocation completes once both the MCP call and [[answer]] have arrived. */
-private[atc] final class ClaudeCli private (process: ClaudeCli.Process, tools: List[ToolSpec]):
+private[atc] final class ClaudeCli private (process: CliProcess.Handle, tools: List[ToolSpec])
+    extends CliSessionModel.SessionHandle:
   private enum Event:
     case Message(value: ujson.Value)
     case Closed
@@ -38,7 +29,15 @@ private[atc] final class ClaudeCli private (process: ClaudeCli.Process, tools: L
   private var desynced = false
   @volatile private var ended = false
 
-  private def begin(): Unit = Threads.daemon("atc-claude-code")(() => readAll()).start()
+  private def begin(): Unit =
+    NdjsonTransport.startReader(
+      threadName = "atc-claude-code",
+      logTag = "claude-code",
+      in = process.output,
+      isEnded = () => ended,
+      onMessage = receive,
+      onFinish = () => finish(),
+    )
 
   /** Send the `initialize` request with the system prompt; returns the CLI's answer (its models and account). */
   def initialize(system: String): ujson.Value =
@@ -85,7 +84,7 @@ private[atc] final class ClaudeCli private (process: ClaudeCli.Process, tools: L
         case None =>
           results(result.callId) = result
           None
-    pending.foreach((request, id) => reply(request, id, ClaudeCli.toolResult(result)))
+    pending.foreach((request, id) => reply(request, id, McpJson.toolResult(result)))
 
   /** The next message from the CLI, waiting for it. Throws `IOException` once the CLI has exited. */
   def next(): ujson.Value =
@@ -97,8 +96,7 @@ private[atc] final class ClaudeCli private (process: ClaudeCli.Process, tools: L
 
   /** The CLI is gone; the last line it wrote to its standard error says why, as an option
     * this version does not know. */
-  private def exited(): IOException =
-    IOException(s"Claude Code exited${process.diagnostics().trim.linesIterator.toList.lastOption.fold("")(": " + _)}")
+  private def exited(): IOException = NdjsonTransport.exited("Claude Code", process.diagnostics)
 
   def isHealthy: Boolean = synchronized(!ended && !gone && !desynced)
 
@@ -110,15 +108,16 @@ private[atc] final class ClaudeCli private (process: ClaudeCli.Process, tools: L
     catch case NonFatal(_) => ()
 
   private def finish(): Unit =
-    val waiting = synchronized:
-      if gone then Nil
+    val (alreadyGone, waiting) = synchronized:
+      if gone then (true, Nil)
       else
         gone = true
-        replies.values.toList
-    events.put(Event.Closed)
-    if waiting.nonEmpty then
-      val err = exited()
-      waiting.foreach(_.completeExceptionally(err))
+        (false, replies.values.toList)
+    if !alreadyGone then
+      events.put(Event.Closed)
+      if waiting.nonEmpty then
+        val err = exited()
+        waiting.foreach(_.completeExceptionally(err))
 
   private def request(body: ujson.Obj): ujson.Value =
     val id = UUID.randomUUID().toString
@@ -128,29 +127,15 @@ private[atc] final class ClaudeCli private (process: ClaudeCli.Process, tools: L
       replies(id) = done
     try
       send(ujson.Obj("type" -> "control_request", "request_id" -> id, "request" -> body))
-      done.get(ClaudeCli.RequestTimeoutSeconds, TimeUnit.SECONDS)
-    catch
-      case e: ExecutionException => throw Option(e.getCause).getOrElse(e)
-      case _: TimeoutException =>
-        val subtype = SdkJson.strField(body, "subtype").getOrElse("control")
-        throw IOException(s"Claude Code did not answer its $subtype request")
+      val subtype = SdkJson.strField(body, "subtype").getOrElse("control")
+      NdjsonTransport.awaitReply(
+        done,
+        ClaudeCli.RequestTimeoutSeconds,
+        IOException(s"Claude Code did not answer its $subtype request"),
+      )
     finally synchronized(replies.remove(id))
 
-  private def send(message: ujson.Value): Unit = process.input.synchronized:
-    // A CLI that has exited already fails the write with a broken pipe, which says nothing.
-    try
-      process.input.write((ujson.write(message) + "\n").getBytes(UTF_8))
-      process.input.flush()
-    catch case _: IOException => throw exited()
-
-  private def readAll(): Unit =
-    try
-      Using.resource(BufferedReader(InputStreamReader(process.output, UTF_8))): in =>
-        Iterator.continually(in.readLine()).takeWhile(_ != null).map(_.nn).filter(_.trim.nonEmpty).foreach: text =>
-          try receive(ujson.read(text))
-          catch case NonFatal(e) => Debug.log(s"claude-code: unreadable message ${text.take(200)}: ${Debug.message(e)}")
-    catch case NonFatal(e) => if !ended then Debug.log(s"claude-code: reading failed: ${Debug.message(e)}")
-    finally finish()
+  private def send(message: ujson.Value): Unit = NdjsonTransport.send(process.input, message, () => exited())
 
   private def receive(message: ujson.Value): Unit =
     SdkJson.strField(message, "type") match
@@ -201,20 +186,9 @@ private[atc] final class ClaudeCli private (process: ClaudeCli.Process, tools: L
     val id = SdkJson.field(message, "id").getOrElse(ujson.Num(0))
     SdkJson.strField(message, "method") match
       case Some("initialize") =>
-        val version = SdkJson.field(message, "params").flatMap(SdkJson.strField(_, "protocolVersion"))
-        reply(
-          request,
-          id,
-          ujson.Obj(
-            "protocolVersion" -> version.getOrElse(ClaudeCli.McpVersion),
-            "capabilities" -> ujson.Obj("tools" -> ujson.Obj()),
-            "serverInfo" -> ujson.Obj("name" -> ClaudeCli.Server, "version" -> Main.Version),
-          ),
-        )
+        reply(request, id, McpJson.initializeResult(message, ClaudeCli.McpVersion, ClaudeCli.Server))
       case Some("tools/list") =>
-        val listed = tools.map: t =>
-          ujson.Obj("name" -> t.name, "description" -> t.description, "inputSchema" -> ujson.read(t.parametersJson))
-        reply(request, id, ujson.Obj("tools" -> ujson.Arr.from(listed)))
+        reply(request, id, McpJson.toolsListResult(tools))
       case Some("tools/call") =>
         val toolUse =
           for
@@ -223,7 +197,7 @@ private[atc] final class ClaudeCli private (process: ClaudeCli.Process, tools: L
             value <- SdkJson.strField(meta, "claudecode/toolUseId")
           yield value
         toolUse match
-          case None => reply(request, id, ClaudeCli.toolError("ATC runs its tools only within a model turn."))
+          case None => reply(request, id, McpJson.toolError("ATC runs its tools only within a model turn."))
           case Some(use) =>
             val ready = synchronized:
               results.remove(use) match
@@ -231,7 +205,7 @@ private[atc] final class ClaudeCli private (process: ClaudeCli.Process, tools: L
                 case None =>
                   calls(use) = (request, id)
                   None
-            ready.foreach(result => reply(request, id, ClaudeCli.toolResult(result)))
+            ready.foreach(result => reply(request, id, McpJson.toolResult(result)))
       case _ => reply(request, id, ujson.Obj())
 
   private def reply(request: String, id: ujson.Value, result: ujson.Value): Unit =
@@ -251,15 +225,7 @@ private[atc] object ClaudeCli:
   private val McpVersion = "2025-06-18"
   private val RequestTimeoutSeconds = 60L
 
-  /** A started CLI: its stdin and stdout, how to stop it, and what it wrote to stderr. */
-  final class Process(
-    val input: OutputStream,
-    val output: InputStream,
-    val stop: () => Unit,
-    val diagnostics: () => String,
-  )
-
-  def start(process: Process, tools: List[ToolSpec]): ClaudeCli =
+  def start(process: CliProcess.Handle, tools: List[ToolSpec]): ClaudeCli =
     val cli = new ClaudeCli(process, tools)
     cli.begin()
     cli
@@ -302,8 +268,8 @@ private[atc] object ClaudeCli:
 
   /** Start `claude` with `args` in an empty temporary directory, so no project file of the
     * working directory can configure it. */
-  def launch(args: List[String]): Process =
-    val handle = CliProcess.launch(
+  def launch(args: List[String]): CliProcess.Handle =
+    CliProcess.launch(
       dirPrefix = "atc-claude-code",
       command = "claude" :: args,
       removedEnv = Removed,
@@ -312,20 +278,3 @@ private[atc] object ClaudeCli:
         "Claude Code (`claude`) is not on the PATH; install it from https://claude.com/claude-code and sign in",
       stderrThreadName = "atc-claude-code-stderr",
     )
-    Process(handle.input, handle.output, handle.stop, handle.diagnostics)
-
-  private def toolResult(result: ToolResult): ujson.Value =
-    val content =
-      if result.images.isEmpty then ujson.Arr(ujson.Obj("type" -> "text", "text" -> result.output))
-      else
-        val blocks = List.newBuilder[ujson.Value]
-        if result.output.nonEmpty then blocks += ujson.Obj("type" -> "text", "text" -> result.output)
-        result.images.foreach: img =>
-          blocks += ujson.Obj("type" -> "image", "data" -> img.data, "mimeType" -> img.mediaType)
-        ujson.Arr.from(blocks.result())
-    ujson.Obj(
-      "content" -> content,
-      "isError" -> result.isError,
-    )
-
-  private def toolError(text: String): ujson.Value = toolResult(ToolResult("", text, isError = true))

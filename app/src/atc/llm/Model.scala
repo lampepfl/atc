@@ -7,7 +7,9 @@ import java.util.Locale
 import scala.util.Using
 
 /** A tool the model may call. `parametersJson` is a JSON Schema object. */
-final case class ToolSpec(name: String, description: String, parametersJson: String)
+final case class ToolSpec(name: String, description: String, parametersJson: String):
+  /** Parsed JSON Schema object, cached across rounds so provider encoders do not re-parse every turn. */
+  lazy val parameters: ujson.Obj = ujson.read(parametersJson).obj
 
 final case class ToolCall(id: String, name: String, arguments: String)
 
@@ -40,6 +42,19 @@ final case class ImageInput(
   def estimatedTokens: Long =
     if width > 0 && height > 0 then ((width.toLong * height.toLong + 749L) / 750L).max(85L).min(1600L)
     else 1000L
+
+object ImageInput:
+  /** Combine `text` with metadata placeholders for `images`, omitting empty parts. */
+  def withPlaceholders(
+    text: String,
+    images: List[ImageInput],
+    separator: String = "\n\n",
+    imageSeparator: String = "\n",
+  ): String =
+    if images.isEmpty then text
+    else
+      val summary = images.map(_.placeholder).mkString(imageSeparator)
+      if text.isEmpty then summary else s"$text$separator$summary"
 
 final case class ToolResult(
   callId: String,
@@ -140,8 +155,17 @@ final case class Completion(
   /** Single-request context input tokens for calibration when `usage.input` aggregates multiple
     * internal rounds (such as multi-search or multi-tool CLI turns). `None` uses `usage.input`. */
   contextInput: Option[Long] = None,
+  /** Whether `calibrationInput` reflects a single request's context size and should update
+    * context-window calibration (set `false` when `usage.input` is a cumulative multi-round total). */
+  calibrateContext: Boolean = true,
 ):
-  def calibrationInput: Long = contextInput.getOrElse(usage.input)
+  def calibrationInput: Option[Long] = Option.when(calibrateContext)(contextInput.getOrElse(usage.input))
+
+object Completion:
+  /** A completion whose provider stream ended without a terminal finish marker; partial text
+    * is retained for continuation, while any partial tool calls are discarded. */
+  def incomplete(text: String, usage: TokenUsage = TokenUsage()): Completion =
+    Completion(text, Nil, None, usage, "stream_incomplete", CompletionStop.Incomplete)
 
 type SystemPrompt = String
 
@@ -198,6 +222,8 @@ trait ChatModel extends AutoCloseable:
   /** The reasoning effort later requests ask for, one of [[efforts]]; `None`
     * sends no effort. Starts as [[defaultEffort]]; `/effort` switches it. */
   @volatile var effort: Option[String] = None
+  /** Whether this model supports next-input prediction (disabled for synthetic test models). */
+  def supportsPrediction: Boolean = true
 
   /** One agent step. Streams text, notes and reasoning to `sink`;
     * `cancelled` is polled between events. */

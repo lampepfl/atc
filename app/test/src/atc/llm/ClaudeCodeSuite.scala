@@ -1,48 +1,23 @@
 package atc.llm
 
+import atc.TestPipe
 import atc.config.{ModelConfig, ModelSpec}
 
-import java.io.{BufferedReader, IOException, InputStream, InputStreamReader, OutputStream}
+import java.io.{BufferedReader, IOException, InputStreamReader}
 import java.nio.charset.StandardCharsets.UTF_8
-import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, LinkedBlockingQueue, TimeUnit}
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import scala.jdk.CollectionConverters.*
 
 /** The Claude Code adapter against a scripted CLI that speaks the stream-json protocol over in-memory pipes. */
 class ClaudeCodeSuite extends munit.FunSuite:
-  /** One direction of a CLI's stdio. Unlike `PipedInputStream`, it does not fail when a writing thread ends. */
-  private final class Pipe:
-    private val chunks = LinkedBlockingQueue[Array[Byte]]()
-    private var current = Array.emptyByteArray
-    private var position = 0
-    private var ended = false
-    val out: OutputStream = new OutputStream:
-      def write(b: Int): Unit = write(Array(b.toByte), 0, 1)
-      override def write(b: Array[Byte], off: Int, len: Int): Unit = if len > 0 then chunks.put(b.slice(off, off + len))
-      override def close(): Unit = chunks.put(Array.emptyByteArray)
-    val in: InputStream = new InputStream:
-      def read(): Int =
-        val one = Array[Byte](0)
-        if read(one, 0, 1) < 0 then -1 else one(0) & 0xff
-      override def read(b: Array[Byte], off: Int, len: Int): Int =
-        if position == current.length && !ended then
-          current = chunks.take()
-          position = 0
-          ended = current.isEmpty
-        if ended then -1
-        else
-          val n = math.min(len, current.length - position)
-          System.arraycopy(current, position, b, off, n)
-          position += n
-          n
-
   /** The CLI side of one launch: what it was started with, and the protocol as a script sees it. */
   private final class FakeCli(val args: List[String]):
-    private val toCli = Pipe()
-    private val fromCli = Pipe()
+    private val toCli = TestPipe()
+    private val fromCli = TestPipe()
     val stopped = AtomicBoolean(false)
     private val lines = BufferedReader(InputStreamReader(toCli.in, UTF_8))
-    val process = ClaudeCli.Process(
+    val process = CliProcess.Handle(
       toCli.out,
       fromCli.in,
       () =>
@@ -214,7 +189,7 @@ class ClaudeCodeSuite extends munit.FunSuite:
     val failure = AtomicReference[Throwable]()
     private val remaining = scripts.iterator
     val model = ClaudeCodeModel(spec, launch)
-    def launch(args: List[String]): ClaudeCli.Process =
+    def launch(args: List[String]): CliProcess.Handle =
       val cli = FakeCli(args)
       launches.add(cli)
       val script = synchronized(if remaining.hasNext then remaining.next() else (_: FakeCli) => ())
@@ -382,7 +357,7 @@ class ClaudeCodeSuite extends munit.FunSuite:
 
   test("a request sent after the CLI's output has ended fails at once"):
     // The CLI exited before the host asked anything, and the reader saw its output end first.
-    val process = ClaudeCli.Process(
+    val process = CliProcess.Handle(
       java.io.ByteArrayOutputStream(),
       java.io.ByteArrayInputStream(Array.emptyByteArray),
       () => (),
@@ -483,7 +458,7 @@ class ClaudeCodeSuite extends munit.FunSuite:
     assertEquals(fixed.contextWindow, Some(300000))
 
   test("a transcript shows tool calls and results and ends with the latest user message"):
-    val text = ClaudeCodeModel.transcript(List(
+    val text = Providers.transcript(List(
       Msg.User("list files"),
       Msg.Assistant("Looking.", List(ToolCall("c1", "run_scala", """{"code":"ls(\".\")"}""")), None),
       Msg.ToolResults(List(ToolResult("c1", "a.txt", isError = false))),
@@ -493,7 +468,7 @@ class ClaudeCodeSuite extends munit.FunSuite:
     List("[user]\nlist files", "[assistant]\nLooking.", "[tool call run_scala, id c1]", "[tool result, id c1]\na.txt")
       .foreach(part => assert(text.contains(part), text))
     assert(text.endsWith("[user, the latest message]\nread it"))
-    assertEquals(ClaudeCodeModel.transcript(List(Msg.User("only"))), "only")
+    assertEquals(Providers.transcript(List(Msg.User("only"))), "only")
 
   test("message_start and message_delta usage merge without double counting input tokens"):
     val h = Harness(cli =>
@@ -680,3 +655,11 @@ class ClaudeCodeSuite extends munit.FunSuite:
     assertEquals(toolBlocks.map(_("type").str).toList, List("text", "image"))
     assertEquals(toolBlocks(1)("mimeType").str, "image/png")
     assertEquals(toolBlocks(1)("data").str, "iVBORw0KGgo=")
+
+  test("pre-cancelled complete throws CancelledException without spawning a CLI process"):
+    var launched = 0
+    val model = ClaudeCodeModel(spec, _ => { launched += 1; throw AssertionError("must not launch") })
+    try
+      intercept[CancelledException](model.complete("sys", List(Msg.User("hi")), tools, quiet, () => true))
+      assertEquals(launched, 0)
+    finally model.close()

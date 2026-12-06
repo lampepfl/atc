@@ -29,7 +29,7 @@ class ModelSuite extends munit.FunSuite:
   // ── OpenAI reasoning effort for non-thinking calls ──────────────
 
   test("the lowest reasoning effort follows the model family, and is not sent to models not known to reason"):
-    def lowest(id: String, configured: Boolean = false) = Providers.lowestEffort(id, configured)
+    def lowest(id: String, configured: Boolean = false) = OpenAIShapedModel.lowestEffort(id, configured)
     assertEquals(lowest("gpt-5.1"), Some("none"))
     assertEquals(lowest("gpt-5.2-codex"), Some("none"))
     assertEquals(lowest("gpt-5"), Some("minimal"))
@@ -45,15 +45,15 @@ class ModelSuite extends munit.FunSuite:
     assertEquals(lowest("deepseek-v4-pro", configured = true), Some("low"))
 
   test("effort fallback recognizes only reasoning-effort bad requests"):
-    assert(Providers.isReasoningEffortRejection(Some("reasoning_effort"), "unsupported parameter"))
-    assert(Providers.isReasoningEffortRejection(Some("reasoning"), "unsupported block"))
-    assert(Providers.isReasoningEffortRejection(None, "The reasoning.effort field is not supported"))
-    assert(!Providers.isReasoningEffortRejection(Some("input"), "input is too long"))
-    assert(!Providers.isReasoningEffortRejection(None, "unknown model"))
+    assert(OpenAIShapedModel.isReasoningEffortRejection(Some("reasoning_effort"), "unsupported parameter"))
+    assert(OpenAIShapedModel.isReasoningEffortRejection(Some("reasoning"), "unsupported block"))
+    assert(OpenAIShapedModel.isReasoningEffortRejection(None, "The reasoning.effort field is not supported"))
+    assert(!OpenAIShapedModel.isReasoningEffortRejection(Some("input"), "input is too long"))
+    assert(!OpenAIShapedModel.isReasoningEffortRejection(None, "unknown model"))
 
   test("the thinking switch of OpenAI-compatible vendors is `{\"type\": \"enabled\"|\"disabled\"}`"):
     import scala.jdk.OptionConverters.*
-    def typeOf(on: Boolean) = Providers.thinkingSwitch(on).asObject().toScala.get.get("type").asString().toScala
+    def typeOf(on: Boolean) = OpenAIShapedModel.thinkingSwitch(on).asObject().toScala.get.get("type").asString().toScala
     assertEquals(typeOf(true), Some("enabled"))
     assertEquals(typeOf(false), Some("disabled"))
 

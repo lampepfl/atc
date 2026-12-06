@@ -359,19 +359,20 @@ class ProviderRequestSuite extends munit.FunSuite:
       assertEquals(models.map(_.settings.thinking), List(None, None, None))
 
   test("an Anthropic provider at a custom url without a key never gets the environment's key"):
-    // The SDK's environment lookup reads this property before `ANTHROPIC_API_KEY`.
-    val previous = System.getProperty("anthropic.apiKey")
-    System.setProperty("anthropic.apiKey", "from-the-environment")
-    try
-      withServer(_ => (200, "application/json", """{"data":[],"has_more":false}""")): (url, requests) =>
-        assertEquals(ChatModel.listModels(endpoint("anthropic", url).copy(apiKey = None)), Nil)
+    var envLookups = 0
+    val fakeEnv: String => Option[String] = name =>
+      envLookups += 1
+      Map("anthropic.apiKey" -> "from-the-environment", "ANTHROPIC_API_KEY" -> "from-the-environment").get(name)
+    withServer(_ => (200, "application/json", """{"data":[],"has_more":false}""")): (url, requests) =>
+      val model = AnthropicModel(endpoint("anthropic", url).copy(apiKey = None), fakeEnv)
+      try
+        assertEquals(model.listModels(), Nil)
         val sent = requests().head.headers
         // Since anthropic-java 3.0 the SDK sends every static key as a bearer token.
         assertEquals(sent.get("authorization"), Some("Bearer none"))
         assertEquals(sent.get("x-api-key"), None)
-    finally
-      if previous == null then System.clearProperty("anthropic.apiKey")
-      else System.setProperty("anthropic.apiKey", previous)
+        assertEquals(envLookups, 0)
+      finally model.close()
 
   test("every request carries the provider's headers and the user agent, model lists included"):
     val headers = Map("x-test" -> "v", "x-session" -> ProviderConfig.SessionRef)
@@ -616,4 +617,68 @@ class ProviderRequestSuite extends munit.FunSuite:
         val toolImgParts = msgs(4)("content").arr
         assertEquals(toolImgParts.map(_("type").str).toList, List("text", "image_url"))
         assertEquals(toolImgParts(1)("image_url")("url").str, sample.dataUri)
+      finally model.close()
+
+  test("Providers.headers rejects non-RFC-9110 header names such as colons or parentheses"):
+    for bad <- List("Bad:Name", "Bad Name", "X(bad)", "") do
+      val spec = endpoint("openai", "http://127.0.0.1:1").copy(alias = "m", modelId = "m", headers = Map(bad -> "v"))
+      intercept[java.io.IOException](Providers.headers(spec))
+
+  test("incomplete streams in Anthropic and OpenAI Responses preserve block separators between text blocks"):
+    val anthropicPartial = List(
+      """event: message_start
+        |data: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","model":"m","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":5,"output_tokens":0}}}
+        |
+        |""".stripMargin,
+      """event: content_block_start
+        |data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+        |
+        |""".stripMargin,
+      """event: content_block_delta
+        |data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"First block"}}
+        |
+        |""".stripMargin,
+      """event: content_block_start
+        |data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+        |
+        |""".stripMargin,
+      """event: content_block_delta
+        |data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Second block"}}
+        |
+        |""".stripMargin,
+    ).mkString
+    withServer(_ => (200, "text/event-stream", anthropicPartial)): (url, _) =>
+      val model = ChatModel.create(endpoint("anthropic", url).copy(alias = "m", modelId = "m"))
+      try
+        val c = model.complete("sys", List(Msg.User("hi")), Nil, StreamSink(_ => ()), () => false)
+        assertEquals(c.stop, CompletionStop.Incomplete)
+        assertEquals(c.stopReason, "stream_incomplete")
+        assertEquals(c.text, "First block\n\nSecond block")
+      finally model.close()
+
+    val responsesPartial = List(
+      """event: response.output_item.added
+        |data: {"type":"response.output_item.added","sequence_number":0,"output_index":0,"item":{"id":"m1","type":"message","role":"assistant","status":"in_progress","content":[]}}
+        |
+        |""".stripMargin,
+      """event: response.output_text.delta
+        |data: {"type":"response.output_text.delta","sequence_number":1,"item_id":"m1","output_index":0,"content_index":0,"delta":"Part one"}
+        |
+        |""".stripMargin,
+      """event: response.output_item.added
+        |data: {"type":"response.output_item.added","sequence_number":2,"output_index":1,"item":{"id":"m2","type":"message","role":"assistant","status":"in_progress","content":[]}}
+        |
+        |""".stripMargin,
+      """event: response.output_text.delta
+        |data: {"type":"response.output_text.delta","sequence_number":3,"item_id":"m2","output_index":1,"content_index":0,"delta":"Part two"}
+        |
+        |""".stripMargin,
+    ).mkString
+    withServer(_ => (200, "text/event-stream", responsesPartial)): (url, _) =>
+      val model = ChatModel.create(endpoint("openai-responses", url).copy(alias = "m", modelId = "m"))
+      try
+        val c = model.complete("sys", List(Msg.User("hi")), Nil, StreamSink(_ => ()), () => false)
+        assertEquals(c.stop, CompletionStop.Incomplete)
+        assertEquals(c.stopReason, "stream_incomplete")
+        assertEquals(c.text, "Part one\n\nPart two")
       finally model.close()

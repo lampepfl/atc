@@ -44,10 +44,9 @@ private[atc] final class ScalaToolRunner(
           ui.toolStart(code, texts)
           val (result, decisions) = ScalaToolRunner.evaluate(current, policy, ui, code, texts.toMap, cancelled)
           val rendered = ToolOutput.renderForModel(result, maxOutputChars, decisions, code)
-          val needsReplan = decisions.exists {
+          val needsReplan = decisions.exists:
             case (Decision.Revise(_), _) => true
             case _ => false
-          }
           ToolResult(
             call.id,
             rendered,

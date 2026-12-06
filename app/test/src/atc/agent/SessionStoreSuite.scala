@@ -162,3 +162,31 @@ class SessionStoreSuite extends munit.FunSuite:
       decoded.history(2),
       Msg.ToolResults(List(ToolResult("c1", "ok\n[image: screen.png, image/png, 800x600]", isError = false))),
     )
+
+  test("checkpoint validates snapshot before creating missing parent directories"):
+    val dir = TestEnv.tempDir("atc-checkpoint-validate")
+    val nested = dir.resolve("should-not-exist/session.json").nn
+    val unpaired = snapshot.copy(
+      history = List(Msg.User("hi"), Msg.Assistant("", List(ToolCall("c1", "run_scala", "{}")), None))
+    )
+    intercept[IllegalArgumentException](SessionStore.checkpoint(nested, unpaired))
+    assert(!Files.exists(nested.getParent), "invalid checkpoint must not create parent directories")
+
+  test("listSaved sorts by modification time first and skips corrupt entries without dropping newer valid ones"):
+    val dir = TestEnv.tempDir("atc-list-saved-lazy")
+    val old = dir.resolve("old.json").nn
+    val mid = dir.resolve("mid.json").nn
+    val corruptNewest = dir.resolve("corrupt.json").nn
+    val newest = dir.resolve("newest.json").nn
+    SessionStore.write(old, snapshot.copy(task = TaskNotes(goal = "old")))
+    SessionStore.write(mid, snapshot.copy(task = TaskNotes(goal = "mid")))
+    SessionStore.write(newest, snapshot.copy(task = TaskNotes(goal = "newest")))
+    Files.writeString(corruptNewest, "{ broken json")
+    val base = java.time.Instant.parse("2026-01-01T00:00:00Z").nn
+    Files.setLastModifiedTime(old, java.nio.file.attribute.FileTime.from(base))
+    Files.setLastModifiedTime(mid, java.nio.file.attribute.FileTime.from(base.plusSeconds(10)))
+    Files.setLastModifiedTime(newest, java.nio.file.attribute.FileTime.from(base.plusSeconds(20)))
+    Files.setLastModifiedTime(corruptNewest, java.nio.file.attribute.FileTime.from(base.plusSeconds(30)))
+    val found = SessionStore.listSaved(dir, limit = 2)
+    assertEquals(found.map(_.goal), List("newest", "mid"))
+    assertEquals(SessionStore.listSaved(dir, limit = 0), Nil)

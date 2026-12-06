@@ -1,12 +1,13 @@
 package atc.llm
 
+import atc.{TestHelpers, TestPipe}
 import atc.config.{ModelConfig, ModelSpec}
 
-import java.io.{BufferedReader, IOException, InputStream, InputStreamReader, OutputStream}
+import java.io.{BufferedReader, IOException, InputStreamReader}
 import java.net.{HttpURLConnection, URI}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Duration
-import java.util.concurrent.{CompletableFuture, ConcurrentLinkedQueue, CountDownLatch, LinkedBlockingQueue, TimeUnit}
+import java.util.concurrent.{CompletableFuture, ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
@@ -15,44 +16,17 @@ import scala.util.control.NonFatal
 /** The Antigravity adapter against a scripted CLI speaking ACP v1 over in-memory pipes and hitting
   * the real loopback HTTP MCP server. */
 class AntigravitySuite extends munit.FunSuite:
-  /** One direction of a CLI's stdio. Unlike `PipedInputStream`, it does not fail when a writing thread ends. */
-  private final class Pipe:
-    private val chunks = LinkedBlockingQueue[Array[Byte]]()
-    private var current = Array.emptyByteArray
-    private var position = 0
-    private var ended = false
-    val out: OutputStream = new OutputStream:
-      def write(b: Int): Unit = write(Array(b.toByte), 0, 1)
-      override def write(b: Array[Byte], off: Int, len: Int): Unit = if len > 0 then chunks.put(b.slice(off, off + len))
-      override def close(): Unit = chunks.put(Array.emptyByteArray)
-    val in: InputStream = new InputStream:
-      def read(): Int =
-        val one = Array[Byte](0)
-        if read(one, 0, 1) < 0 then -1 else one(0) & 0xff
-      override def read(b: Array[Byte], off: Int, len: Int): Int =
-        if position == current.length && !ended then
-          current = chunks.take()
-          position = 0
-          ended = current.isEmpty
-        if ended then -1
-        else
-          val n = math.min(len, current.length - position)
-          System.arraycopy(current, position, b, off, n)
-          position += n
-          n
-
   /** The CLI side of one launch: what it was started with, and ACP helpers for a test script. */
   private final class FakeCli(val launch: AntigravityCli.LaunchSpec):
-    private val toCli = Pipe()
-    private val fromCli = Pipe()
+    private val toCli = TestPipe()
+    private val fromCli = TestPipe()
     val stopped = AtomicBoolean(false)
     /** Latches once the host's reader thread observes EOF and runs shutdown diagnostics. */
     val exited = CountDownLatch(1)
     private val lines = BufferedReader(InputStreamReader(toCli.in, UTF_8))
-    val process = AntigravityCli.Process(
+    val process = CliProcess.Handle(
       toCli.out,
       fromCli.in,
-      "/tmp/fake-agy-workspace",
       () =>
         stopped.set(true)
         fromCli.out.close()
@@ -61,6 +35,7 @@ class AntigravitySuite extends munit.FunSuite:
         exited.countDown()
         "fake stderr line"
       ,
+      java.nio.file.Path.of("/tmp/fake-agy-workspace").nn,
     )
 
     var mcpUrl: Option[String] = None
@@ -318,7 +293,7 @@ class AntigravitySuite extends munit.FunSuite:
     val failure = AtomicReference[Throwable]()
     private val remaining = scripts.iterator
     val model = AntigravityModel(modelSpec, launch)
-    def launch(spec: AntigravityCli.LaunchSpec): AntigravityCli.Process =
+    def launch(spec: AntigravityCli.LaunchSpec): CliProcess.Handle =
       val cli = FakeCli(spec)
       launches.add(cli)
       val script = synchronized(if remaining.hasNext then remaining.next() else (_: FakeCli) => ())
@@ -639,7 +614,9 @@ class AntigravitySuite extends munit.FunSuite:
     val reply = completion(h, first)
     assert(idleExited.await(5, TimeUnit.SECONDS))
     // Wait until the reader thread observes EOF and marks the CLI gone.
-    assert(h.launches.peek().nn.exited.await(5, TimeUnit.SECONDS))
+    TestHelpers.eventually("idle CLI exit to mark session unhealthy", timeoutMs = 5000L, pollMs = 5L)(
+      !h.model.hasHealthySession
+    )
     assertEquals(completion(h, first :+ assistant(reply) :+ Msg.User("again")).text, "second")
     assertEquals(h.launches.size, 2)
     assert(transcript.get().contains("[assistant]\nfirst"), transcript.get())
@@ -729,12 +706,12 @@ class AntigravitySuite extends munit.FunSuite:
     assertEquals(error.getMessage, "Antigravity exited: fake stderr line")
 
   test("a request sent after the CLI's output has ended fails at once"):
-    val process = AntigravityCli.Process(
+    val process = CliProcess.Handle(
       java.io.ByteArrayOutputStream(),
       java.io.ByteArrayInputStream(Array.emptyByteArray),
-      "/tmp/fake",
       () => (),
       () => "fake stderr line",
+      java.nio.file.Path.of("/tmp/fake").nn,
     )
     val cli = AntigravityCli.start(process, Nil, allowWebSearch = false)
     intercept[IOException](cli.next())
@@ -742,18 +719,18 @@ class AntigravitySuite extends munit.FunSuite:
     assertEquals(error.getMessage, "Antigravity exited: fake stderr line")
 
   test("close unblocks pending requests immediately and rejects later tool calls"):
-    val stalled = Pipe()
+    val stalled = TestPipe()
     val sent = CountDownLatch(1)
     val input = new java.io.ByteArrayOutputStream:
       override def flush(): Unit =
         super.flush()
         sent.countDown()
-    val process = AntigravityCli.Process(
+    val process = CliProcess.Handle(
       input,
       stalled.in,
-      "/tmp/fake",
       () => (), // intentionally does not close stdout
       () => "still running",
+      java.nio.file.Path.of("/tmp/fake").nn,
     )
     val cli = AntigravityCli.start(process, Nil, allowWebSearch = false)
     val failure = AtomicReference[Throwable]()
@@ -1191,3 +1168,19 @@ class AntigravitySuite extends munit.FunSuite:
     assertEquals(mcpBlocks.map(_("type").str).toList, List("text", "image"))
     assertEquals(mcpBlocks(1)("mimeType").str, "image/png")
     assertEquals(mcpBlocks(1)("data").str, "iVBORw0KGgo=")
+
+  test("AntigravityCli.close does not call diagnostics when idle and finishes only once"):
+    val diagCalls = java.util.concurrent.atomic.AtomicInteger(0)
+    val toCli = TestPipe()
+    val fromCli = TestPipe()
+    val process = CliProcess.Handle(
+      input = toCli.out,
+      output = fromCli.in,
+      stop = () => { toCli.out.close(); fromCli.out.close() },
+      diagnostics = () => { diagCalls.incrementAndGet(); "" },
+      directory = java.nio.file.Path.of("/tmp").nn,
+    )
+    val cli = AntigravityCli.start(process, Nil, allowWebSearch = false)
+    cli.close()
+    cli.close()
+    assertEquals(diagCalls.get(), 0, "idle close must not invoke diagnostics()")

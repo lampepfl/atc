@@ -11,6 +11,7 @@ import com.anthropic.helpers.MessageAccumulator
 import com.anthropic.models.messages.*
 import com.anthropic.models.models.ModelListParams
 
+import java.io.IOException
 import java.util.Locale
 import scala.annotation.tailrec
 import scala.jdk.CollectionConverters.*
@@ -20,7 +21,12 @@ import scala.util.control.NonFatal
 
 /** Anthropic Messages API adapter (official Java SDK), streaming, with the
   * server-side web-search tool when enabled. */
-final class AnthropicModel(spec: ModelSpec) extends SpecModel(spec, AnthropicModel.Efforts):
+final class AnthropicModel private[llm] (
+  spec: ModelSpec,
+  envLookup: String => Option[String],
+) extends SpecModel(spec, AnthropicModel.Efforts):
+  def this(spec: ModelSpec) = this(spec, AnthropicModel.defaultEnvLookup)
+
   val providerKey: String = "anthropic"
   private val maxTokens: Int = settings.maxTokens.getOrElse(AnthropicModel.DefaultMaxTokens)
   /** What the request asks for: the context fitter reserves exactly this. */
@@ -31,7 +37,15 @@ final class AnthropicModel(spec: ModelSpec) extends SpecModel(spec, AnthropicMod
 
   private def openConnection(): Connection =
     val backendBuilder = AnthropicBackend.builder()
-    Providers.key(spec).fold(backendBuilder.fromEnv())(backendBuilder.apiKey)
+    Providers.key(spec) match
+      case Some(k) => backendBuilder.apiKey(k)
+      case None =>
+        envLookup("anthropic.apiKey").orElse(envLookup("ANTHROPIC_API_KEY")) match
+          case Some(k) => backendBuilder.apiKey(k)
+          case None =>
+            envLookup("anthropic.authToken").orElse(envLookup("ANTHROPIC_AUTH_TOKEN")) match
+              case Some(t) => backendBuilder.authToken(t)
+              case None => backendBuilder.fromEnv()
     spec.baseUrl.foreach(backendBuilder.baseUrl)
     val backend = backendBuilder.build()
     val timeout = Timeout.builder().request(Providers.RequestTimeout).build()
@@ -57,7 +71,9 @@ final class AnthropicModel(spec: ModelSpec) extends SpecModel(spec, AnthropicMod
   private def withHeaders(base: HttpClient): HttpClient =
     def headed(request: HttpRequest): HttpRequest =
       val b = request.toBuilder()
-      Providers.headers(spec).foreach((name, value) => b.replaceHeaders(name, value))
+      for (name, value) <- Providers.headers(spec) do
+        try b.replaceHeaders(name, value)
+        catch case _: IllegalArgumentException => throw IOException(s"The provider header $name is not valid HTTP")
       b.build()
     def noRedirects(options: RequestOptions): RequestOptions =
       options.toBuilder().followRedirects(false).build()
@@ -69,14 +85,14 @@ final class AnthropicModel(spec: ModelSpec) extends SpecModel(spec, AnthropicMod
       def close(): Unit = base.close()
 
   private def functionTool(t: ToolSpec): Tool =
-    val schema = ujson.read(t.parametersJson)
+    val schema = t.parameters.value
     val props = Tool.InputSchema.Properties.builder()
-    for properties <- schema.obj.get("properties"); (k, v) <- properties.obj do
+    for properties <- schema.get("properties"); (k, v) <- properties.obj do
       props.putAdditionalProperty(k, JsonValue.from(SdkJson.toJava(v)))
     val input = Tool.InputSchema.builder().properties(props.build())
-    schema.obj.get("required").foreach(r => input.required(r.arr.map(_.str).toList.asJava))
+    schema.get("required").foreach(r => input.required(r.arr.map(_.str).toList.asJava))
     // The rest of the schema (`additionalProperties: false`, ...) as the OpenAI adapters send it.
-    for (k, v) <- schema.obj if k != "type" && k != "properties" && k != "required" do
+    for (k, v) <- schema if k != "type" && k != "properties" && k != "required" do
       input.putAdditionalProperty(k, JsonValue.from(SdkJson.toJava(v)))
     Tool.builder().name(t.name).description(t.description).inputSchema(input.build()).build()
 
@@ -205,33 +221,36 @@ final class AnthropicModel(spec: ModelSpec) extends SpecModel(spec, AnthropicMod
     withWebSearchFallback(tools, sink): sink =>
       val acc = MessageAccumulator.create()
       val streamed = StringBuilder()
+      var newBlock = true
       val stream = streamingClient.async().messages().createStreaming(params(system, history, tools))
-      ModelRequest.awaitStream(() => stream.close()) {
-        stream.subscribe { ev =>
+      ModelRequest.awaitStream(() => stream.close()):
+        val subscribed = stream.subscribe: ev =>
           if cancelled() then throw CancelledException()
           acc.accumulate(ev)
           ev.contentBlockStart().toScala.foreach: start =>
             val block = start.contentBlock()
             if block.serverToolUse().isPresent then sink.note("web search")
-            else if block.text().isPresent then sink.note("") // a new text block
+            else if block.text().isPresent then
+              newBlock = true
+              sink.note("") // a new text block
           ev.contentBlockDelta().toScala.foreach: d =>
             d.delta().text().toScala.map(_.text()).filter(_.nonEmpty).foreach: chunk =>
-              streamed.append(chunk)
+              if newBlock then
+                Providers.appendBlock(streamed, chunk)
+                newBlock = false
+              else streamed.append(chunk)
               sink.text(chunk)
             d.delta().thinking().toScala.map(_.thinking()).filter(_.nonEmpty).foreach(sink.thinking)
-        }.onCompleteFuture()
-      }
+        subscribed.onCompleteFuture()
       val message =
         try Some(acc.message())
         catch case _: IllegalStateException => None
       message match
-        case None =>
-          Completion(streamed.toString, Nil, None, TokenUsage(), "stream_incomplete", CompletionStop.Incomplete)
+        case None => Completion.incomplete(streamed.toString)
         case Some(m) =>
-          Debug.log {
+          Debug.log:
             val blocks = m.content().asScala.map(_.toString.takeWhile(_ != '{'))
             s"anthropic stop=${m.stopReason().toScala} blocks=${blocks.mkString(",")}"
-          }
           extract(m)
 
   /** Thinking and effort as the model is configured (adaptive thinking unless
@@ -295,6 +314,8 @@ final class AnthropicModel(spec: ModelSpec) extends SpecModel(spec, AnthropicMod
 private[atc] object AnthropicModel:
   /** The efforts Claude models take, lowest first. */
   val Efforts: List[String] = List("low", "medium", "high", "xhigh", "max")
+  private[llm] def defaultEnvLookup(name: String): Option[String] =
+    sys.props.get(name).orElse(sys.env.get(name))
   private val DefaultMaxTokens = 32000
   /** As `Providers.StreamTimeout`, in this SDK's type. */
   val StreamTimeout: Timeout = Timeout.builder().read(Providers.RequestTimeout).write(Providers.RequestTimeout)
@@ -306,7 +327,6 @@ private[atc] object AnthropicModel:
     * message (a request, a continuation or tool results), or `-1` when the
     * history holds none. The system block carries the first breakpoint. */
   def cacheBreakpoint(history: List[Msg]): Int =
-    history.lastIndexWhere {
+    history.lastIndexWhere:
       case _: Msg.Assistant => false
       case _ => true
-    }

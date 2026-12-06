@@ -3,6 +3,7 @@ package atc.agent
 import atc.llm.*
 import atc.sandbox.ExecutionResult
 
+import java.util.concurrent.atomic.AtomicInteger
 import scala.collection.mutable.ListBuffer
 
 /** A completion with the fields a test leaves out filled in. */
@@ -48,12 +49,13 @@ final class ScriptedModel(
     Reply(s"scripted: $prompt", TokenUsage(1, 1))
 
 object ScriptedModel:
-  sealed trait Step
-  case class Comp(c: Completion) extends Step
-  case class Reply(text: String) extends Step
-  case class Throw(e: Throwable) extends Step
-  private var seq = 0
-  private def nextId(): String = { seq += 1; s"call-$seq" }
+  enum Step:
+    case Comp(c: Completion)
+    case Reply(text: String)
+    case Throw(e: Throwable)
+  export Step.*
+  private val seq = AtomicInteger(0)
+  private def nextId(): String = s"call-${seq.incrementAndGet()}"
   private def call(code: String): ToolCall =
     ToolCall(nextId(), Prompts.ToolName, ujson.write(ujson.Obj("code" -> code)))
   /** A completion that calls `run_scala` with `code`. */

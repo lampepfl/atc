@@ -1,10 +1,9 @@
 package atc.llm
 
 import atc.{Debug, Main}
-import atc.config.{ModelSpec, ProviderConfig}
+import atc.config.{ConfigValidation, ModelSpec, ProviderConfig}
 
-import com.openai.client.{OpenAIClient, OpenAIClientImpl}
-import com.openai.core.{ClientOptions, JsonValue, RequestOptions, Timeout}
+import com.openai.core.{RequestOptions, Timeout}
 import com.openai.core.http.{HttpClient, HttpRequest}
 
 import java.io.IOException
@@ -54,8 +53,7 @@ private[atc] object Providers:
     // quotes the value, which is often a key, and the message goes to the screen and into
     // the conversation.
     for (name, value) <- configured do
-      val validName = name.nonEmpty && name.forall(c => c > ' ' && c < 0x7f)
-      if !validName || !value.forall(c => c == '\t' || (c >= ' ' && c < 0x7f)) then
+      if !ConfigValidation.isValidHeaderName(name) || !value.forall(c => c == '\t' || (c >= ' ' && c < 0x7f)) then
         throw IOException(s"The provider header $name is not valid HTTP")
     defaults ++ configured
 
@@ -96,17 +94,13 @@ private[atc] object Providers:
         case _ => Nil
       (formatTranscript(history, omitLastToolImagePlaceholders = liveImages.nonEmpty), liveImages)
 
-  private def withImagePlaceholders(text: String, images: List[ImageInput]): String =
-    if images.isEmpty then text
-    else List(text, images.map(_.placeholder).mkString("\n")).filter(_.nonEmpty).mkString("\n\n")
-
   private def formatTranscript(history: List[Msg], omitLastToolImagePlaceholders: Boolean = false): String =
     val latest = history.lastOption.flatMap(_.userText)
     val earlier = if latest.isDefined then history.init else history
     val lastIdx = earlier.length - 1
     val entries = earlier.zipWithIndex.flatMap: (msg, idx) =>
       msg match
-        case Msg.User(text, images) => List(s"[user]\n${withImagePlaceholders(text, images)}")
+        case Msg.User(text, images) => List(s"[user]\n${ImageInput.withPlaceholders(text, images)}")
         case Msg.Continuation(text) => List(s"[user]\n$text")
         case Msg.Monitor(text) => List(s"[monitor]\n$text")
         case Msg.Assistant(text, calls, _) =>
@@ -115,7 +109,7 @@ private[atc] object Providers:
         case Msg.ToolResults(results) =>
           val includePlaceholders = !(omitLastToolImagePlaceholders && idx == lastIdx)
           results.map: r =>
-            val body = if includePlaceholders then withImagePlaceholders(r.output, r.images) else r.output
+            val body = if includePlaceholders then ImageInput.withPlaceholders(r.output, r.images) else r.output
             s"[tool result, id ${r.callId}${if r.isError then ", error" else ""}]\n$body"
     val ending = latest match
       case Some(text) if text.nonEmpty => s"[user, the latest message]\n$text"
@@ -184,15 +178,6 @@ private[atc] object Providers:
       def executeAsync(request: HttpRequest, options: RequestOptions) = transport.executeAsync(request, options)
       def close(): Unit = ()
 
-  /** Whether a 400 or 422 specifically rejects the guessed reasoning-effort setting.
-    * Arbitrary bad requests are not retried: that duplicates traffic and can
-    * permanently misclassify a model as not supporting effort. */
-  def isReasoningEffortRejection(param: Option[String], message: String): Boolean =
-    def mentions(value: String): Boolean =
-      val s = value.trim.toLowerCase(Locale.ROOT)
-      s.contains("reasoning_effort") || s.contains("reasoning.effort") || s.contains("reasoning effort")
-    param.exists(p => p.trim.equalsIgnoreCase("reasoning") || mentions(p)) || mentions(message)
-
   /** Whether a failed request is the provider refusing its web search tool or
     * parameter: a 400 or 422 whose message names it. */
   def isWebSearchRejection(error: Throwable): Boolean =
@@ -205,32 +190,8 @@ private[atc] object Providers:
     val text = Option(message).getOrElse("").toLowerCase(Locale.ROOT)
     (status == 400 || status == 422) && WebSearchMarkers.exists(text.contains)
 
-  /** The body of a `thinking` switch: `{"type": "enabled"}` / `{"type": "disabled"}`. */
-  def thinkingSwitch(on: Boolean): JsonValue =
-    JsonValue.from(java.util.Map.of("type", if on then "enabled" else "disabled"))
-
-  /** The lowest `reasoning_effort` an OpenAI model accepts, for a call that
-    * should not think: `none` from GPT-5.1 on, `minimal` for the GPT-5 family
-    * before it, `low` for the o-series and for anything else the config says
-    * takes an effort at all. `None` when the model is not known to reason
-    * (sending the parameter to such a model is an error). */
-  def lowestEffort(modelId: String, configuredEffort: Boolean): Option[String] =
-    val id = modelId.toLowerCase(Locale.ROOT)
-    if id.matches("^(o[1-9]|.*/o[1-9]).*") then Some("low")
-    else if id.matches("^(.*/)?gpt-5\\.[1-9].*") then Some("none")
-    else if id.matches("^(.*/)?gpt-5(-.*)?$") then Some("minimal")
-    else if configuredEffort then Some("low")
-    else None
-
   /** The key a client is built with: the configured one, else, against a custom `url` (Ollama,
     * vLLM, LM Studio, ...), a placeholder that such servers ignore. The environment's
     * credentials are for the provider's own API, so the SDK reads them (`None`) only for its
     * default endpoint. `KeyBindings.variables` follows the same rule. */
   def key(spec: ModelSpec): Option[String] = spec.apiKey.orElse(spec.baseUrl.map(_ => "none"))
-
-  /** A client for the two OpenAI-shaped providers, with the [[key]] of `spec`. */
-  private[llm] def openAiClient(spec: ModelSpec, transport: HttpClient): OpenAIClient =
-    val b = ClientOptions.builder().httpClient(transport).timeout(RequestTimeout)
-    key(spec).fold(b.fromEnv())(b.apiKey)
-    spec.baseUrl.foreach(b.baseUrl)
-    OpenAIClientImpl(b.build())

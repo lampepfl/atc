@@ -1,6 +1,8 @@
 package atc.llm
 
+import atc.TextFiles
 import atc.platform.{Platform, PlatformPath}
+import atc.platform.PlatformPath./
 
 import java.awt.{Color, RenderingHints}
 import java.awt.image.BufferedImage
@@ -249,8 +251,7 @@ private[atc] object Images:
     if !ImageIO.write(img, "png", baos) then throw IllegalStateException("PNG image encoder unavailable")
     baos.toByteArray.nn
 
-  private def encodeJpeg(img: BufferedImage, quality: Float): Array[Byte] =
-    val rgb = flattenAlpha(img)
+  private def encodeJpeg(rgb: BufferedImage, quality: Float): Array[Byte] =
     val baos = ByteArrayOutputStream()
     val writers = ImageIO.getImageWritersByFormatName("jpeg").nn
     if !writers.hasNext then throw IllegalStateException("JPEG image encoder unavailable")
@@ -273,7 +274,7 @@ private[atc] object Images:
     val pngAttempt = Option.when(preferPng)(encodePng(img)).filter(_.length <= MaxBinaryBytes)
       .map(bytes => ("image/png", bytes, img.getWidth, img.getHeight))
     pngAttempt.getOrElse:
-      var current = img
+      var current = flattenAlpha(img)
       var attempts = 0
       var encoded: Option[(String, Array[Byte], Int, Int)] = None
       while attempts < 5 && encoded.isEmpty do
@@ -285,7 +286,7 @@ private[atc] object Images:
           val nextEdge = (current.getWidth.max(current.getHeight) * 3 / 4).max(256)
           if nextEdge >= current.getWidth.max(current.getHeight) then attempts = 5
           else
-            current = scaleToFit(current, nextEdge)
+            current = flattenAlpha(scaleToFit(current, nextEdge))
             attempts += 1
       encoded.getOrElse(
         throw IllegalArgumentException(
@@ -362,11 +363,7 @@ private[atc] object Images:
           catch case NonFatal(_) => None
         Option.when(resolved.size == tokens.size)(resolved)
 
-  private def unquoteSingle(raw: String): String =
-    val s = raw.trim
-    if s.length >= 2 && ((s.head == '\'' && s.last == '\'') || (s.head == '"' && s.last == '"')) then
-      s.drop(1).dropRight(1)
-    else s
+  private def unquoteSingle(raw: String): String = TextFiles.unquote(raw)
 
   private def resolveToken(token: String, cwd: Path): Path =
     val cleaned =
@@ -376,7 +373,7 @@ private[atc] object Images:
         else URLDecoder.decode(token.drop(7), UTF_8).nn
       else token
     val parsed = PlatformPath.parse(cleaned)
-    val abs = if parsed.isAbsolute then parsed else cwd.resolve(parsed).nn
+    val abs = if parsed.isAbsolute then parsed else cwd / parsed
     abs.toAbsolutePath.nn.normalize.nn
 
   /** Split whitespace-separated path tokens, respecting `'...'`, `"..."`, and POSIX `\ ` escapes. */

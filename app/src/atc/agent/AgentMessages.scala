@@ -37,7 +37,6 @@ object AgentMessages:
   val runningScalaStatus: String = "running Scala"
   val compactingStatus: String = "compacting context"
 
-  val compactedWarning: String = "Conversation compacted into a summary."
   def compactedInfo(compactedMessages: Int, keptMessages: Int, tokensBefore: Long, tokensAfter: Long): String =
     val keptPart = if keptMessages > 0 then s", kept ${atc.ui.Format.plural(keptMessages, "recent message")}" else ""
     s"Conversation compacted (${atc.ui.Format.plural(compactedMessages, "message")} summarized$keptPart: " +

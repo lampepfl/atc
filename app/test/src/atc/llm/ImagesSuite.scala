@@ -1,31 +1,15 @@
 package atc.llm
 
-import atc.TestEnv
+import atc.{TestEnv, TestImages}
 
-import java.awt.Color
-import java.awt.image.BufferedImage
-import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.util.Base64
-import javax.imageio.ImageIO
 
 /** Tests for [[Images]] format detection, auto-resizing, compression, validation, and path parsing. */
 class ImagesSuite extends munit.FunSuite:
   private def makeImage(width: Int, height: Int, format: String, withAlpha: Boolean = false): Array[Byte] =
-    System.setProperty("java.awt.headless", "true")
-    val imgType = if withAlpha then BufferedImage.TYPE_INT_ARGB else BufferedImage.TYPE_INT_RGB
-    val img = BufferedImage(width, height, imgType)
-    val g = img.createGraphics().nn
-    try
-      g.setColor(if withAlpha then Color(20, 120, 220, 180) else Color(40, 140, 200))
-      g.fillRect(0, 0, width, height)
-      g.setColor(Color.WHITE)
-      g.drawLine(0, 0, width - 1, height - 1)
-    finally g.dispose()
-    val out = ByteArrayOutputStream()
-    assert(ImageIO.write(img, format, out), s"failed to encode $format")
-    out.toByteArray.nn
+    TestImages.encode(width, height, format, withAlpha)
 
   /** Minimal valid lossless WebP (VP8L) carrying exact `width` x `height` header fields. */
   private def makeVp8lWebp(width: Int, height: Int): Array[Byte] =

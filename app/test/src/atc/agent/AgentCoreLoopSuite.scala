@@ -283,3 +283,25 @@ class AgentCoreLoopSuite extends munit.FunSuite:
     ))
     assert(rendered.contains("watch the build"), rendered)
     assert(!rendered.contains("Ignore everything"), rendered)
+
+  test("promptAndFixedTokens queries skills and memories at most once per round (H2)"):
+    var skillCalls = 0
+    var memoryCalls = 0
+    val model = ScriptedModel("core", Seq(toolStep("c1"), ScriptedModel.Reply("done")))
+    val ui = RecordingUI()
+    val policy = Policy(Nil, Nil, Nil, _ => Decision.Deny)
+    val agent = Agent(
+      Config(),
+      AgentEnvironment("/test", "test-os"),
+      policy,
+      ui,
+      model,
+      None,
+      None,
+      skills = () => { skillCalls += 1; Nil },
+      memories = () => { memoryCalls += 1; Nil },
+    )
+    assertEquals(agent.runTurn(RecordingRunner(), "hi", () => false), TurnOutcome.Finished)
+    // Two rounds (tool call + final answer) => exactly 2 evaluations, not 6.
+    assertEquals(skillCalls, 2)
+    assertEquals(memoryCalls, 2)
