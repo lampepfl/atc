@@ -246,8 +246,9 @@ class CapabilitySuite extends munit.FunSuite, ReplAssertions:
     assertFails(run("""new atc.lib.UserIO()"""))
 
   test("the sandbox injection point is unreachable"):
-    for name <- List("current", "rootIO", "rootUser", "install(null)") do
+    for name <- List("current", "rootIO", "rootUser") do
       assertFails(run(s"""atc.lib.Runtime.$name"""), "atc-runtime")
+    assertFails(run("""atc.lib.Runtime.install(null)"""), "cannot be accessed")
 
   // ── Classified.map: the capture contract ────────────────────────
 

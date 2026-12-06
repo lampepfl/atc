@@ -412,10 +412,12 @@ secret.
 
 Types restrict which operations compile, but they do not encode your per-project policy. Every host
 method therefore enforces the runtime permission policy for the target path, command, or host, and
-rejects capabilities belonging to a closed `request*` scope. Prior to compilation, a lexical
-validator blocks common bypasses (`java.io`, reflection, and internal application packages), and the
-sandbox class loader exposes only the JDK, `scala.*`, and `atc.lib.*`. See
-[doc/development.md](doc/development.md#defense-in-depth) for details.
+rejects capabilities belonging to a closed `request*` scope. During compilation, an in-process
+Scala 3 compiler plugin enforces a default-deny stdlib allowlist (blocking ambient I/O, processes,
+networking, reflection, concurrency, and unsafe `catch` clauses via resolved compiler symbols and
+types) in both safe and non-safe modes, and the sandbox class loader exposes only the JDK,
+`scala.*`, and `atc.lib.*`. See [doc/development.md](doc/development.md#defense-in-depth) for
+details.
 
 ---
 

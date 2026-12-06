@@ -402,14 +402,14 @@ an arbitrary remote endpoint. Timing, termination, and resource-consumption side
 are outside the confidentiality guarantees.
 
 Callback purity depends on the compiler tracking every mutable object a callback could
-mutate. Under the pinned compiler, safe mode still admits a few untracked mutable types
-that could be allocated outside `map` and written inside it. Safe mode rejects
-`scala.collection.mutable` and the `StringBuilder` class and companion, yet still admits
-`new StringBuilder` via the `scala` package alias; the code validator blocks that alias in
-safe mode (`mutable-builder`). Other untracked mutable types (collection builders from
-`List.newBuilder`, iterators, `LazyList`, Java streams, regex `Matcher`, and `Throwable`
-mutation via `addSuppressed` or `initCause`) remain open; closing them belongs in safe
-mode rather than an inexhaustive lexical blocklist.
+mutate. In `safeMode = true`, Dotty's safe mode enables `strictMutability` (tracking local
+`var`s, mutable fields, and `Array`s as capabilities) while ATC's compiler plugin
+(`SandboxPlugin` + `SandboxPolicy`) closes the remaining untracked mutable stdlib leaks
+(`StringBuilder`, collection `Builder`s / `Growable` / `Shrinkable`, `LazyList` / `Stream`,
+Java streams, regex `Matcher`, RNGs, `Locale.Builder`, and `Throwable` mutators such as
+`addSuppressed`, `initCause`, `setStackTrace`, `fillInStackTrace`). `Iterator` remains
+usable in safe mode because Scala idioms such as `linesIterator` rely on it, so an
+iterator allocated outside `Classified.map` is not tracked as a mutable capability.
 
 **Use overloads instead of default arguments on capability-taking API methods.** Default
 argument synthetic wrappers have allowed effectful closures to evade capture checking when
@@ -426,26 +426,38 @@ ATC's design is derived from [TACIT](https://github.com/lampepfl/tacit).
 
 ## Defense in depth
 
-Safe mode and capture checking enforce the static capability boundary. `CodeValidator`
-adds early diagnostics for common restricted APIs and unsafe `catch` clauses. It is a
-lexical check with inherent false-positive and false-negative limits, using the compiler's
-own scanner to locate string literals, character literals, and comments so it parses code
-identically to the compiler (avoiding scanner discrepancies around `$"`, `\${...}` after
-`raw`, or quotes inside backtick identifiers). Keep the validator compact; passing it does
-not prove code safe, and disabling safe mode removes the compiler's static API
-restrictions. Two validator rules compensate for gaps in the pinned compiler's safe mode:
-`scala.util.Properties` (which reads environment variables and system properties) and
-`scala.runtime` (where `LazyVals` reaches `sun.misc.Unsafe` and `coverage.Invoker` writes
-arbitrary files). The validator rejects both (`sys-properties`, `scala-runtime`) until
-safe mode covers them.
+Capture checking and ATC's in-process Scala 3 compiler plugin (`SandboxPlugin` +
+`SandboxPolicy`) enforce the static capability and stdlib boundary. Before `ReplDriver`
+interprets a `Parsed` snippet, `SandboxPreCheck` rejects `//> using` directives (via
+`UsingDirectivesParser`), `language.*` imports, and `import $...` directives before
+`ReplDriver` can act on them. During compilation, `SandboxCheckPhase` runs on typed ASTs
+after `collectTopLevelImports` and before `posttyper`, inlining, staging, and bytecode
+generation:
 
-Every `catch` arm must be a typed pattern (`case e: IllegalStateException =>`) matching a
-non-fatal type. Bare catch-alls, catches of `Throwable`, `Error`, or their supertypes,
-and extractor or stable-identifier patterns (`case NonFatal(e) =>`, whose `unapply` agent
-code can shadow) could swallow the `ThreadDeath` stop signal and outlast an interrupt or
-timeout. Catch-helper utilities (`scala.util.control.Exception`, `Breaks`, and
-`NonLocalReturns`) catch inside trusted library code where lexical catch rules cannot
-inspect them; both safe mode and the validator reject them.
+- **Default-deny stdlib allowlist in both modes**: every external symbol, type reference,
+  expression result type, `classOf` constant, `import`/`export` target, and user-written
+  annotation is resolved by the Scala 3 typer and checked against `SandboxPolicy`. This
+  eliminates lexical false positives (user identifiers shadowing stdlib names) and lexical
+  evasions (import aliases, type aliases, parameterized aliases, opaque types, match types,
+  splits, or comments). In `safeMode = true`, `import language.experimental.safe` stays
+  active for `strictMutability` and `SafeRefs` defense-in-depth, while `SandboxPolicy`
+  closes `SafeRefs` gaps (`scala.util.Properties`, `scala.runtime`, `Object.getClass`,
+  `InterruptedException`, `@nowarn`, and untracked mutable types) and explicitly
+  `@assumeSafe`s curated pure JDK helpers (`System.{currentTimeMillis, nanoTime,
+  lineSeparator}`, `java.util.Base64`, `StandardCharsets`, read-only `Charset`, and
+  `scala.util.control.NonFatal`). In `safeMode = false`, the same default-deny allowlist
+  still blocks ambient I/O, processes, networking, reflection, class loading, concurrency,
+  and unlisted JDK APIs while opening mutable collections, `StringBuilder`, `Random`,
+  `LazyList`, `java.util.stream`, `Matcher`, and read-only `Thread` inspection.
+- **Type-aware `try/catch` safety**: every `catch` arm must be a typed pattern
+  (`case e: IllegalStateException =>`) whose resolved, dealiased, and JVM-erased type
+  cannot match `Error`, `ControlThrowable`, `NoStackTrace`, `ThreadDeath`, or
+  `InterruptedException`. Bare catch-alls, `PartialFunction` handler values (`try ... catch h`),
+  extractors (`case NonFatal(e) =>`), stable-identifier patterns, structural/capability
+  marker types (`{}`, `scala.caps.*`), type parameters, abstract type members, and
+  unreduced match types are rejected. Catch-helper utilities (`scala.util.control.Exception`,
+  `Breaks`, and `NonLocalReturns`) are excluded from the allowlist because they catch
+  inside library code.
 
 `SandboxLoader` shares `scala.*` and `atc.lib.*` with the application while excluding
 compiler internals. All other classes resolve through the JDK platform class loader. Class
@@ -471,9 +483,10 @@ begins warming a replacement; a daemon thread closes any discarded warming sessi
 its initialization completes so mode switches do not block.
 
 `ReplSession` retains definitions until reset, session change, or mode switch. Safe mode
-is imported after the trusted preamble. Non-local `return` warnings are escalated to
-errors in the REPL, and the validator rejects `@nowarn` so agent code cannot suppress
-them. Diagnostics and runtime output return as `ExecutionResult`, with uncaught exceptions
+is imported after the trusted preamble (when enabled), and `SandboxPlugin` is activated
+right after the preamble finishes so agent code is checked while the preamble can wire
+`atc.lib.Runtime`. Non-local `return` warnings are escalated to errors in the REPL, and
+the sandbox plugin rejects `@nowarn` so agent code cannot suppress them. Diagnostics and runtime output return as `ExecutionResult`, with uncaught exceptions
 recorded by `CappedRendering` marking evaluation failure (plain output containing the word
 `error` does not mark a run failed).
 
@@ -2005,9 +2018,10 @@ prompt and `/run` blocks add to it; answers and secrets typed into pop-ups stay 
 Tests use munit under `app/test/src/atc`, organized into subpackages mirroring `app/src/atc`.
 Extend the suite responsible for the behavior:
 
-- `sandbox/`: `CapabilitySuite`, `ModeSuite`, `SandboxSuite`, `ReplSessionSuite`,
-  `ReplInterruptionSuite`, `CodeValidatorSuite`: compiler boundaries, capability requirements,
-  the class loader, REPL state and interruption recovery, and the code validator.
+- `sandbox/`: `CapabilitySuite`, `ModeSuite`, `SandboxSuite`, `SandboxPolicySuite`,
+  `ReplSessionSuite`, `ReplInterruptionSuite`: compiler boundaries, capability requirements,
+  the class loader, the compiler-plugin stdlib allowlist and `try/catch` safety rules, and
+  REPL state and interruption recovery.
 - `perms/`: `PolicySuite`, `PermissionSuite`, `GitIgnoreSuite`: permission rules, exec and
   network enforcement, and ignored paths.
 - `host/`: `HostSuite`, `HostEditingSuite`, `ClassifiedSuite`, `MonitorSuite`, `ProcessesSuite`:

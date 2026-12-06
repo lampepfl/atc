@@ -87,6 +87,9 @@ class ToolOutputSuite extends munit.FunSuite:
 
     val safeMode = hintFor("Cannot refer to object ArrayBuffer ... from safe code since it is neither ...")
     assert(safeMode.contains("not available in safe mode"), safeMode)
+    for tag <- List("[mutable-collection]", "[mutable-builder]", "[mutable-state]", "[sandbox-disallowed]") do
+      val pluginHint = hintFor(s"$tag something is not available in safe mode")
+      assert(pluginHint.contains("not available in safe mode"), s"$tag -> $pluginHint")
 
     val variable = hintFor("Mutable variable counter is defined in a class that does not extend Stateful")
     assert(variable.contains("top-level `var`"), variable)

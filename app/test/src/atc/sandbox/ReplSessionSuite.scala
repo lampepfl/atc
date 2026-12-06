@@ -210,10 +210,9 @@ class ReplSessionSuite extends munit.FunSuite, ReplAssertions:
 
   // ── Validator integration ───────────────────────────────────────
 
-  test("validator rejects java.io before compilation"):
+  test("validator rejects java.io before execution"):
     val r = assertFails(run("import java.io.File\nval f = new File(\"/tmp\")\nf.isDirectory"), "file-io-java")
-    assert(r.error.exists(_.contains("Code validation failed")))
-    assertEquals(r.output, "")
+    assert(r.output.contains("Direct java.io access"), r.output)
   test("validator rejects scala.io.Source") { assertFails(run("import scala.io.Source"), "file-io-scala") }
   test("validator allows a forbidden token in a string literal"):
     assert(assertOk(run("""println("java.io is just a string")""")).output.contains("java.io is just a string"))
@@ -252,10 +251,10 @@ class ReplSessionSuite extends munit.FunSuite, ReplAssertions:
   test("safe mode: harmless import aliases remain available"):
     val result = assertOk(run("import java.time.{Duration as JDuration}\nJDuration.ofSeconds(90).toMinutes"))
     assert(result.output.contains("1"), result.output)
-    assertFails(run("import java.{io as jio}\nnew jio.File(\"/etc/passwd\").exists"), "safe code")
+    assertFails(run("import java.{io as jio}\nnew jio.File(\"/etc/passwd\").exists"), "file-io-java")
   test("safe mode: mutable collections are rejected"):
-    assertFails(run("scala.collection.mutable.ArrayBuffer[String]()"), "safe code")
-    assertFails(run("import scala.collection.mutable.ListBuffer\nListBuffer[Int]()"), "safe code")
+    assertFails(run("scala.collection.mutable.ArrayBuffer[String]()"), "mutable-collection")
+    assertFails(run("import scala.collection.mutable.ListBuffer\nListBuffer[Int]()"), "mutable-collection")
   test("safe mode: StringBuilder is rejected, by any spelling"):
     // The compiler rejects the class and its companion, but admits `new StringBuilder` through
     // the alias in package `scala`; a classified value could be written into one from `map`.
@@ -265,8 +264,8 @@ class ReplSessionSuite extends munit.FunSuite, ReplAssertions:
     assertFails(run("import scala.{StringBuilder as SB}\nnew SB"), "mutable-builder")
     assertFails(run("val sb = StringBuilder()"), "mutable-builder")
   test("safe mode: Thread.sleep and sys.error are rejected"):
-    assertFails(run("Thread.sleep(1)"), "safe code")
-    assertFails(run("""sys.error("boom")"""), "safe code")
+    assertFails(run("Thread.sleep(1)"), "sys-thread")
+    assertFails(run("""sys.error("boom")"""), "sys-scala")
   test("safe mode: local var and immutable collections are fine"):
     val r = assertOk(run("def count(): Int = { var c = 0; for i <- 1 to 3 do c += i; c }\ncount()"))
     assert(r.output.contains("6"), r.output)
@@ -286,7 +285,8 @@ class ReplSessionSuite extends munit.FunSuite, ReplAssertions:
     assertFails(nosafe.run("import java.\n  io.File"), "file-io-java")
     assertFails(nosafe.run("""val h = s"${System.getProperty("user.home")}"; h"""), "sys-getprop")
     assertFails(nosafe.run("""val hiddenRuntime = Runtime; hiddenRuntime.rootIO"""), "atc-runtime")
-    assertFails(nosafe.run("""import java.{io as jio}; new jio.File("/etc/passwd").exists"""), "import-alias")
+    assertFails(nosafe.run("""import java.{io as jio}; new jio.File("/etc/passwd").exists"""), "file-io-java")
+    assertOk(nosafe.run("""import java.time.{Duration as JDuration}; JDuration.ofSeconds(90).toMinutes"""))
     assertFails(nosafe.run("""Runtime.`rootIO`"""), "atc-runtime")
   test("a return inside a lambda is a compile error, and @nowarn cannot silence it"):
     val lambda = "def firstBig(xs: List[Int]): Int =\n  xs.foreach(x => if x > 1 then return x)\n  0"
@@ -501,7 +501,7 @@ class ReplSessionSuite extends munit.FunSuite, ReplAssertions:
   test("the clock is reset for every run, including ones the validator rejects"):
     quick.clock.pause(); Thread.sleep(20); quick.clock.resume()
     assert(quick.clock.paused > 0)
-    assertFails(quick.run("java.io.File"), "forbidden")
+    assertFails(quick.run("import java.io.File"), "file-io-java")
     assertEquals(quick.clock.paused, 0L)
   test("ExecutionClock accounts paused time; pauses nest, and a resume without a pause changes nothing"):
     val clock = ExecutionClock()

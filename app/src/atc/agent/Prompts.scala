@@ -97,8 +97,7 @@ object Prompts:
           |  Local arrays are allowed; a top-level array requires an explicit type.""".stripMargin
       else
         """- Safe mode is OFF: top-level mutable state and mutable collections are available.
-          |- Capture checking, capability types, lexical validation, and class-loader isolation still apply.
-          |- Import aliases are rejected in this mode so lexical validation still detects restricted APIs.""".stripMargin
+          |- Capture checking, capability types, compiler-enforced stdlib/catch policy, and class-loader isolation still apply.""".stripMargin
     // `stripMargin` runs after interpolation. Prefixing each line of the API source
     // with `|` ensures lines in the source starting with `|` survive intact.
     val api =
