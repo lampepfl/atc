@@ -23,10 +23,14 @@ object TestTerminal:
     terminal
 
   /** An 80x24 xterm that also supports what a dumb terminal lacks: the line reader's
-    * editing and JLine's status bar. */
+    * editing and JLine's status bar. Started paused with echo disabled so the background
+    * input pump cannot race to echo pre-buffered input bytes into what LineReader draws. */
   def external(input: InputStream = nothing, output: OutputStream = ByteArrayOutputStream()): ExternalTerminal =
-    val terminal = ExternalTerminal("test", "xterm-256color", input, output, UTF_8)
+    val terminal =
+      ExternalTerminal(null, "test", "xterm-256color", input, output, UTF_8, Terminal.SignalHandler.SIG_DFL, true)
+    terminal.echo(false)
     (terminal: Terminal).setSize(Size(80, 24))
+    terminal.resume()
     terminal
 
   /** A screen with Unicode glyphs on a dumb terminal `width` columns wide. */

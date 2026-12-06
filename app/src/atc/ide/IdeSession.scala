@@ -208,11 +208,10 @@ private[ide] final class IdeSession(
             stateSignals.receiveOrClosed() match
               case _: ChannelClosed => running = false
               case () =>
-                if stateEmitPending.getAndSet(false) && !transport.isClosing then
-                  try emitState()
-                  catch
-                    case _: InterruptedException => running = false
-                    case NonFatal(e) => Debug.trace(e)
+                try emitPendingState()
+                catch
+                  case _: InterruptedException => running = false
+                  case NonFatal(e) => Debug.trace(e)
           catch case _: InterruptedException => running = false
       finally
         stateWorker.compareAndSet(Thread.currentThread(), null)
@@ -463,11 +462,18 @@ private[ide] final class IdeSession(
     stateRevision += 1L
     buildState(stateRevision)
 
-  /** Build and write a `state` snapshot atomically under `statePublishLock` so revision
-    * numbers and wire order are strictly monotonic across background and loop threads. */
-  private def emitState(): Unit = statePublishLock.withLock:
+  /** Write a `state` snapshot while already holding `statePublishLock`. */
+  private def emitStateLocked(): Unit =
     stateEmitPending.set(false)
     transport.emit(nextStateSnapshot())
+
+  /** Build and write a `state` snapshot atomically under `statePublishLock` so revision
+    * numbers and wire order are strictly monotonic across background and loop threads. */
+  private def emitState(): Unit = statePublishLock.withLock(emitStateLocked())
+
+  private def emitPendingState(): Unit = statePublishLock.withLock:
+    if stateEmitPending.getAndSet(false) && !transport.isClosing then
+      transport.emit(nextStateSnapshot())
 
   private def emitReady(): Unit = statePublishLock.withLock:
     stateEmitPending.set(false)
@@ -568,16 +574,17 @@ private[ide] final class IdeSession(
     if transport.isCancelled(generation) then TurnOutcome.Interrupted
     else
       predictor.invalidate()
-      transport.beginTurn(generation)
-      transport.emit(IdeProtocol.turnStart(displayInput.getOrElse(input), source, images))
-      emitState()
+      statePublishLock.withLock:
+        transport.beginTurn(generation)
+        transport.emit(IdeProtocol.turnStart(displayInput.getOrElse(input), source, images))
+        emitStateLocked()
       val started = System.nanoTime()
       val (usageBefore, callsBefore) = (agent.usage, agent.toolCalls)
       var reported = false
       def emitEnd(outcome: TurnOutcome): Unit =
         if !reported then
           reported = true
-          transport.endTurn()
+          if outcome != TurnOutcome.Finished then monitorsHeld = true
           val seconds = (System.nanoTime() - started) / 1e9
           val calls = agent.toolCalls - callsBefore
           val deltaUsage = TokenUsage(
@@ -585,7 +592,14 @@ private[ide] final class IdeSession(
             agent.usage.output - usageBefore.output,
             agent.usage.cacheRead - usageBefore.cacheRead,
           )
-          transport.emit(IdeProtocol.turnEnd(outcome, seconds, calls, deltaUsage, agent.contextUsage))
+          // Keep `endTurn` and `turn_end` atomic under `statePublishLock` so background
+          // state publications can never observe `busy == false` and emit an idle `state`
+          // frame ahead of `turn_end`.
+          statePublishLock.withLock:
+            transport.endTurn()
+            transport.emit(IdeProtocol.turnEnd(outcome, seconds, calls, deltaUsage, agent.contextUsage))
+            if outcome == TurnOutcome.Interrupted then discardQueuedSteering()
+            stateEmitPending.set(false)
       try
         val outcome =
           try agent.turn(sandbox.ensure(), input, () => transport.isCancelled(generation), images)
@@ -600,7 +614,7 @@ private[ide] final class IdeSession(
         emitEnd(outcome)
         outcome
       finally
-        if !reported then transport.endTurn()
+        if !reported then statePublishLock.withLock(transport.endTurn())
 
   private def afterTurn(outcome: TurnOutcome): Unit =
     if outcome != TurnOutcome.Finished then monitorsHeld = true
@@ -612,20 +626,23 @@ private[ide] final class IdeSession(
   private def runUserScala(code: String, generation: Long): Unit =
     if code.trim.nonEmpty && !transport.isCancelled(generation) then
       predictor.invalidate()
-      transport.beginTurn(generation)
-      transport.emit(IdeProtocol.turnStart(s"/run $code", "run"))
-      emitState()
+      statePublishLock.withLock:
+        transport.beginTurn(generation)
+        transport.emit(IdeProtocol.turnStart(s"/run $code", "run"))
+        emitStateLocked()
       val started = System.nanoTime()
       var reported = false
       def emitEnd(outcome: TurnOutcome): Unit =
         if !reported then
           reported = true
-          transport.endTurn()
           if outcome != TurnOutcome.Finished then monitorsHeld = true
-          if outcome == TurnOutcome.Interrupted then discardQueuedSteering()
           val seconds = (System.nanoTime() - started) / 1e9
-          transport.emit(IdeProtocol.turnEnd(outcome, seconds, 1, TokenUsage(), agent.contextUsage))
-          emitState()
+          val turnEnd = IdeProtocol.turnEnd(outcome, seconds, 1, TokenUsage(), agent.contextUsage)
+          statePublishLock.withLock:
+            transport.endTurn()
+            if outcome == TurnOutcome.Interrupted then discardQueuedSteering()
+            transport.emit(turnEnd)
+            emitStateLocked()
       try
         val outcome =
           try
@@ -646,7 +663,7 @@ private[ide] final class IdeSession(
               TurnOutcome.Failed
         emitEnd(outcome)
       finally
-        if !reported then transport.endTurn()
+        if !reported then statePublishLock.withLock(transport.endTurn())
 
   // ── slash commands & session actions ──────────────────────────────
 
@@ -998,9 +1015,10 @@ private[ide] final class IdeSession(
   private def compact(instructions: String, generation: Long): Unit =
     if !transport.isCancelled(generation) then
       predictor.invalidate()
-      transport.beginTurn(generation)
-      transport.emit(IdeProtocol.status("compacting context"))
-      emitState()
+      statePublishLock.withLock:
+        transport.beginTurn(generation)
+        transport.emit(IdeProtocol.status("compacting context"))
+        emitStateLocked()
       var finished = false
       var wasCancelled = false
       try
@@ -1018,11 +1036,12 @@ private[ide] final class IdeSession(
           transport.emit(IdeProtocol.error(Debug.describe(e)))
           Debug.trace(e)
       finally
-        transport.endTurn()
-        if wasCancelled || transport.isCancelled(generation) then
-          monitorsHeld = true
-          discardQueuedSteering()
-        emitState()
+        val cancelled = wasCancelled || transport.isCancelled(generation)
+        if cancelled then monitorsHeld = true
+        statePublishLock.withLock:
+          transport.endTurn()
+          if cancelled then discardQueuedSteering()
+          emitStateLocked()
         if finished && !hasPendingInput && !transport.isClosing then predictor.start()
 
   private def checkpoint(): Boolean =
