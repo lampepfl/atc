@@ -179,7 +179,7 @@ class SandboxSuite extends munit.FunSuite, ReplAssertions:
     intercept[ClassNotFoundException](loader.loadClass("atc.host.ClassifiedImpl"))
     intercept[ClassNotFoundException](loader.loadClass("atc.sandbox.ReplSession"))
     intercept[ClassNotFoundException](loader.loadClass("ujson.Value"))
-    intercept[ClassNotFoundException](loader.loadClass("com.openai.client.OpenAIClient"))
+    intercept[ClassNotFoundException](loader.loadClass("com.openai.core.ClientOptions"))
     intercept[ClassNotFoundException](loader.loadClass("dotty.tools.repl.ReplDriver"))
 
   test("the library classpath property points at existing entries"):

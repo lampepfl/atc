@@ -6,6 +6,8 @@ import atc.config.ModelSpec
 import com.openai.helpers.ResponseAccumulator
 import com.openai.models.{Reasoning, ReasoningEffort}
 import com.openai.models.responses.*
+import com.openai.services.async.{ResponseServiceAsync, ResponseServiceAsyncImpl}
+import com.openai.services.blocking.{ResponseService, ResponseServiceImpl}
 
 import java.io.IOException
 import java.util.Locale
@@ -129,7 +131,9 @@ class OpenAIResponsesModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
     thinkingSwitch(thinking).foreach(b.putAdditionalBodyProperty("thinking", _))
 
   /** Send a one-shot request. */
-  protected def send(params: ResponseCreateParams): Response = client.responses().create(params)
+  protected def send(params: ResponseCreateParams): Response =
+    val responses: ResponseService = ResponseServiceImpl(clientOptions)
+    responses.create(params)
 
   private def messageText(r: Response): String =
     Providers.joinBlocks:
@@ -182,7 +186,8 @@ class OpenAIResponsesModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
           Providers.appendBlock(streamed, chunk)
           newBlock = false
         else streamed.append(chunk)
-      val stream = streamingClient.async().responses().createStreaming(params(system, history, tools))
+      val responses: ResponseServiceAsync = ResponseServiceAsyncImpl(streamingClientOptions)
+      val stream = responses.createStreaming(params(system, history, tools))
       ModelRequest.awaitStream(() => stream.close()):
         val subscribed = stream.subscribe: ev =>
           if cancelled() then throw CancelledException()

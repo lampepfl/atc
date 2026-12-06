@@ -7,6 +7,8 @@ import com.openai.helpers.ChatCompletionAccumulator
 import com.openai.models.{FunctionDefinition, FunctionParameters, ReasoningEffort}
 import com.openai.models.chat.completions.*
 import com.openai.models.completions.CompletionUsage
+import com.openai.services.async.chat.{ChatCompletionServiceAsync, ChatCompletionServiceAsyncImpl}
+import com.openai.services.blocking.chat.{ChatCompletionService, ChatCompletionServiceImpl}
 
 import java.util.Locale
 import scala.annotation.{nowarn, tailrec}
@@ -156,7 +158,8 @@ final class OpenAIChatModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
       val split = tags.map((open, close) => OpenAIChatModel.TagSplitter(open, close))
       def show(parts: List[(Boolean, String)]) =
         parts.foreach((thinking, t) => if thinking then sink.thinking(t) else sink.text(t))
-      val stream = streamingClient.async().chat().completions().createStreaming(params(system, history, tools))
+      val completions: ChatCompletionServiceAsync = ChatCompletionServiceAsyncImpl(streamingClientOptions)
+      val stream = completions.createStreaming(params(system, history, tools))
       ModelRequest.awaitStream(() => stream.close()):
         val subscribed = stream.subscribe: chunk =>
           if cancelled() then throw CancelledException()
@@ -185,7 +188,8 @@ final class OpenAIChatModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
       system.foreach(b.addSystemMessage)
       b.addUserMessage(prompt)
       configure(b, thinking, fragment, effort)
-      client.chat().completions().create(b.build())
+      val completions: ChatCompletionService = ChatCompletionServiceImpl(clientOptions)
+      completions.create(b.build())
     val c = withEffortFallback(thinking, initialEffort)(request)
     Reply(messageText(c.choices().asScala.headOption.map(_.message())), usageOf(c))
 

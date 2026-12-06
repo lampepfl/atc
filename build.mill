@@ -5,6 +5,11 @@ package build
 import mill.*, scalalib.*
 import mill.scalalib.scalafmt.ScalafmtModule
 
+import java.net.URI
+import java.nio.file.{Files, FileSystems}
+import java.util.zip.{CRC32, ZipEntry, ZipOutputStream}
+import scala.jdk.CollectionConverters.*
+
 object Versions:
   val atc = "0.3.0"
   val scala = "3.11.0-RC1-bin-20261202-f4a7917-NIGHTLY"
@@ -13,9 +18,14 @@ object Versions:
   val openai = "4.117.0"
   val anthropic = "3.17.0"
   val okhttp = "4.12.1" // Matches the provider SDKs; call cancellation needs its public API.
+  val proguard = "7.10.0" // Build-time only: shrinks unused openai-java/anthropic-java endpoints in `atc.jar`.
   val munit = "1.3.6"
 
 val scalaNightlies = "https://repo.scala-lang.org/artifactory/maven-nightlies/"
+
+/** Build-time tool module for ProGuard; never bundled into `atc.jar` or `atc-lib.jar`. */
+object proguardTool extends JavaModule:
+  def mvnDeps = Seq(mvn"com.guardsquare:proguard-base:${Versions.proguard}")
 
 /** Shared settings; `ScalafmtModule` gives `./mill __.reformat` and `./mill __.checkFormat` (see `.scalafmt.conf`). */
 trait AtcScalaModule extends ScalaModule, ScalafmtModule:
@@ -44,8 +54,7 @@ object lib extends AtcScalaModule:
 object app extends AtcScalaModule:
   def moduleDeps = Seq(lib)
   def mainClass = Some("atc.Main")
-  /** No self-executing shell prefix on `atc.jar`: every launcher runs `java -jar`, and the
-    * assembly has more zip entries (> 65535) than Mill allows a prefixed jar to carry. */
+  /** No self-executing shell prefix on `atc.jar`: every launcher runs `java -jar`. */
   def prependShellScript = ""
   def mvnDeps = Seq(
     mvn"org.scala-lang::scala3-compiler:${Versions.scala}",
@@ -57,6 +66,160 @@ object app extends AtcScalaModule:
     mvn"com.anthropic:anthropic-java:${Versions.anthropic}",
     mvn"com.squareup.okhttp3:okhttp:${Versions.okhttp}",
   )
+
+  /** Tier 1 exclusions for `atc.jar`: runtime execution never reads `.tasty` files (agent code
+    * compiles against `atc-lib.jar`, which keeps all `.tasty` files), native-image configs,
+    * Kotlin compiler metadata, or Maven POMs. */
+  def assemblyRules = super.assemblyRules ++ Seq(
+    Assembly.Rule.ExcludePattern(".*\\.tasty"),
+    Assembly.Rule.ExcludePattern("META-INF/native-image/.*"),
+    Assembly.Rule.ExcludePattern(".*\\.kotlin_metadata"),
+    Assembly.Rule.ExcludePattern("META-INF/maven/.*"),
+  )
+
+  /** Identifies `io.get-coursier:interface` (pulled in by `scala3-repl` only for `:dep`, which
+    * the sandbox never invokes), dropping ~12 MiB of shaded coursier and 18-arch zstd natives. */
+  private def isCoursierInterface(p: os.Path): Boolean =
+    val s = p.toString.replace('\\', '/')
+    s.contains("/io/get-coursier/interface/")
+
+  /** Official LLM SDKs and their SDK-only transitive dependencies shrunk by ProGuard. */
+  private def isShrinkableSdkJar(p: os.Path): Boolean =
+    val s = p.toString.replace('\\', '/')
+    s.contains("/com/openai/") ||
+    s.contains("/com/anthropic/") ||
+    s.contains("/com/github/victools/") ||
+    s.contains("/com/standardwebhooks/") ||
+    s.contains("/io/opentelemetry/") ||
+    s.contains("/io/swagger/") ||
+    s.contains("/com/google/errorprone/") ||
+    s.contains("/com/fasterxml/classmate/")
+
+  /** JDK runtime fingerprint so `jdkLibraryJars` invalidates when switching JDKs. */
+  def jdkFingerprint = Task.Input {
+    s"${sys.props.getOrElse("java.home", "")}|${sys.props.getOrElse("java.version", "")}"
+  }
+
+  /** JDK library inputs for ProGuard: uses `$JAVA_HOME/jmods` `.jmod` files when present, or packs
+    * `jrt:/modules` classes on JEP 493 runtimes (e.g. Temurin 25+) that ship without `jmods/`. */
+  def jdkLibraryJars = Task {
+    val _ = jdkFingerprint()
+    val javaHome = os.Path(sys.props("java.home"))
+    val jmodsDir = javaHome / "jmods"
+    if os.isDir(jmodsDir) then
+      os.list(jmodsDir).filter(_.ext == "jmod").sortBy(_.last).map(PathRef(_))
+    else
+      val rtJar = Task.dest / "jdk-rt.jar"
+      val jrt = FileSystems.getFileSystem(URI.create("jrt:/"))
+      val modulesRoot = jrt.getPath("/modules")
+      val zos = ZipOutputStream(Files.newOutputStream(rtJar.toNIO))
+      try
+        val seen = scala.collection.mutable.HashSet[String]()
+        val modules = Files.list(modulesRoot).iterator().asScala.toList.sortBy(_.getFileName.toString)
+        for modDir <- modules do
+          val modName = modDir.getFileName.toString
+          if modName.startsWith("java.") || modName == "jdk.unsupported" || modName == "jdk.httpserver" ||
+            modName.startsWith("jdk.crypto.") || modName == "jdk.management"
+          then
+            val walk = Files.walk(modDir)
+            try
+              for p <- walk.iterator().asScala do
+                if Files.isRegularFile(p) then
+                  val rel = modDir.relativize(p).toString.replace('\\', '/')
+                  if rel.endsWith(".class") && rel != "module-info.class" && seen.add(rel) then
+                    val bytes = Files.readAllBytes(p)
+                    val entry = ZipEntry(rel)
+                    entry.setMethod(ZipEntry.STORED)
+                    entry.setSize(bytes.length.toLong)
+                    val crc = CRC32()
+                    crc.update(bytes)
+                    entry.setCrc(crc.getValue)
+                    zos.putNextEntry(entry)
+                    zos.write(bytes)
+                    zos.closeEntry()
+            finally walk.close()
+      finally zos.close()
+      Seq(PathRef(rtJar))
+  }
+
+  /** Tier 2: shrink unused `openai-java` / `anthropic-java` endpoints using ProGuard in
+    * shrink-only mode (`-dontoptimize -dontobfuscate`). `atc` classes serve purely as roots
+    * (excluded from `-outjars`); `dotty`, `scala`, `jline`, `upickle`, `okhttp`, `kotlin`,
+    * and `jackson` are untouched `-libraryjars`. */
+  def shrunkSdkJar = Task {
+    val allIvy = super.upstreamIvyAssemblyClasspath().filterNot(r => isCoursierInterface(r.path))
+    val (sdkJars, otherJars) = allIvy.partition(r => isShrinkableSdkJar(r.path))
+    val appClasses = compile().classes.path
+    val libClasses = lib.compile().classes.path
+    val outJar = Task.dest / "sdk-shrunk.jar"
+    val configFile = Task.dest / "sdk-shrink.pro"
+
+    def pgPath(p: os.Path): String = s"'${p.toString.replace('\\', '/')}'"
+
+    val sb = StringBuilder()
+    sb.append(s"-injars ${pgPath(appClasses)}(**.class)\n")
+    sb.append(s"-injars ${pgPath(libClasses)}(**.class)\n")
+    for jar <- sdkJars do
+      sb.append(
+        s"-injars ${pgPath(jar.path)}(!META-INF/MANIFEST.MF,!META-INF/maven/**,!META-INF/native-image/**,!**.kotlin_metadata,!module-info.class)\n"
+      )
+    sb.append(s"-outjars ${pgPath(outJar)}(!atc/**)\n")
+    for jar <- otherJars do
+      sb.append(s"-libraryjars ${pgPath(jar.path)}(!META-INF/versions/**,!module-info.class)\n")
+    for jdkJar <- jdkLibraryJars() do
+      if jdkJar.path.ext == "jmod" then
+        sb.append(s"-libraryjars ${pgPath(jdkJar.path)}(!**.jar;!module-info.class)\n")
+      else
+        sb.append(s"-libraryjars ${pgPath(jdkJar.path)}\n")
+    sb.append(
+      """
+        |-dontoptimize
+        |-dontobfuscate
+        |-keepattributes *
+        |-dontnote **
+        |-dontwarn com.openai.**
+        |-dontwarn com.anthropic.**
+        |-dontwarn atc.**
+        |-dontwarn io.opentelemetry.**
+        |-dontwarn com.github.victools.**
+        |-dontwarn com.standardwebhooks.**
+        |-dontwarn com.fasterxml.classmate.**
+        |-dontwarn io.swagger.**
+        |-dontwarn com.google.errorprone.**
+        |
+        |# Application entry points (excluded from outjar via !atc/**)
+        |-keep class atc.** { *; }
+        |
+        |# Core SDK plumbing, errors, and Anthropic backends (OkHttp transports are kept via atc.**)
+        |-keep class com.openai.core.** { *; }
+        |-keep class com.openai.errors.** { *; }
+        |-keep class com.anthropic.core.** { *; }
+        |-keep class com.anthropic.backends.** { *; }
+        |-keep class com.anthropic.errors.** { *; }
+        |
+        |# For every REACHABLE SDK model class (and nested Body/Builder/Deserializer/Serializer/Known),
+        |# preserve all members (@JsonCreator, @JsonProperty, getters, no-arg serializer constructors)
+        |# without keeping unreachable endpoints (`beta`, `admin`, `realtime`, `organization`, ...).
+        |-keepclassmembers class com.openai.models.** { *; }
+        |-keepclassmembers class com.anthropic.models.** { *; }
+        |""".stripMargin
+    )
+    os.write.over(configFile, sb.toString)
+
+    val pgCp = proguardTool.runClasspath().map(_.path.toString).mkString(java.io.File.pathSeparator)
+    val javaExe =
+      val bin = os.Path(sys.props("java.home")) / "bin"
+      if scala.util.Properties.isWin then (bin / "java.exe").toString else (bin / "java").toString
+    os.proc(javaExe, "-Xmx2g", "-cp", pgCp, "proguard.ProGuard", s"@${configFile.toString}").call()
+    PathRef(outJar)
+  }
+
+  override def upstreamIvyAssemblyClasspath = Task {
+    val kept = super.upstreamIvyAssemblyClasspath().filterNot(r =>
+      isCoursierInterface(r.path) || isShrinkableSdkJar(r.path)
+    )
+    kept ++ Seq(shrunkSdkJar())
+  }
   /** The REPL compiler needs the library and the Scala stdlib as jars/dirs on
     * its `-classpath` (the same artifacts the app runs with). */
   def libClasspathArg = Task {

@@ -2,10 +2,10 @@ package atc.llm
 
 import atc.config.{ModelConfig, ModelSpec, Tokens}
 
-import com.openai.client.{OpenAIClient, OpenAIClientImpl}
 import com.openai.core.{ClientOptions, JsonValue, RequestOptions, Timeout}
 import com.openai.core.http.HttpClient
 import com.openai.errors.{BadRequestException, OpenAIServiceException, UnprocessableEntityException}
+import com.openai.services.blocking.{ModelService, ModelServiceImpl}
 
 import java.io.IOException
 import java.util.Locale
@@ -16,8 +16,10 @@ import scala.jdk.OptionConverters.*
   * the client, the vendor `thinking` switch, and the guessed lowest reasoning
   * effort for non-thinking calls with its one-time fallback. */
 private[llm] abstract class OpenAIShapedModel(spec: ModelSpec) extends SpecModel(spec, ModelConfig.ReasoningEfforts):
-  private final case class Connection(client: OpenAIClient, http: okhttp3.OkHttpClient)
-  private val connections = Providers.LazyClient(openConnection, _.client.close())
+  // Build official SDK services directly from `ClientOptions` rather than `OpenAIClientImpl`
+  // so ProGuard can prune the dozens of unused SDK endpoint trees (`beta`, `admin`, `realtime`, ...).
+  private final case class Connection(options: ClientOptions, http: okhttp3.OkHttpClient)
+  private val connections = Providers.LazyClient(openConnection, _.options.close())
 
   private def openConnection(): Connection =
     val timeout = Timeout.builder().request(Providers.RequestTimeout).build()
@@ -32,9 +34,9 @@ private[llm] abstract class OpenAIShapedModel(spec: ModelSpec) extends SpecModel
         catch case _: IllegalArgumentException => throw IOException(s"The provider header $name is not valid HTTP")
       chain.proceed(request.build())
     val http = (headers :: authorization.toList).foldLeft(plain.newBuilder())(_.addInterceptor(_)).build()
-    Connection(OpenAIShapedModel.openAiClient(spec, com.openai.client.okhttp.OkHttpClient(http)), http)
+    Connection(OpenAIShapedModel.clientOptions(spec, com.openai.client.okhttp.OkHttpClient(http)), http)
 
-  protected def client: OpenAIClient = connections.get().client
+  protected def clientOptions: ClientOptions = connections.get().options
   /** The model's HTTP client, for requests the SDK does not make. */
   protected def http: okhttp3.OkHttpClient = connections.get().http
   /** Authorizes every request when the provider's credential is not a fixed key. */
@@ -44,10 +46,10 @@ private[llm] abstract class OpenAIShapedModel(spec: ModelSpec) extends SpecModel
   protected def schema(t: ToolSpec): java.util.Map[String, JsonValue] =
     t.parameters.value.map((k, v) => k -> JsonValue.from(SdkJson.toJava(v))).asJava
 
-  protected def streamingClient: OpenAIClient =
+  protected def streamingClientOptions: ClientOptions =
     val current = connections.get()
     val transport = com.openai.client.okhttp.OkHttpClient(ModelRequest.scopedHttpClient(current.http))
-    current.client.withOptions(_.httpClient(Providers.borrowed(transport)).timeout(Providers.StreamTimeout))
+    current.options.toBuilder().httpClient(Providers.borrowed(transport)).timeout(Providers.StreamTimeout).build()
 
   override def close(): Unit = connections.close()
 
@@ -80,7 +82,8 @@ private[llm] abstract class OpenAIShapedModel(spec: ModelSpec) extends SpecModel
     * and reserved from the window. */
   private[atc] def listModels(): List[ModelSpec] =
     val options = RequestOptions.builder().timeout(Providers.ListTimeout).build()
-    client.models().list(options).items().asScala.toList.map: m =>
+    val models: ModelService = ModelServiceImpl(clientOptions)
+    models.list(options).items().asScala.toList.map: m =>
       // Gemini's compatible list names models `models/<id>`; its chat endpoint takes the bare id.
       val id = m.id().stripPrefix("models/")
       val extra = m._allProperties().asScala
@@ -126,12 +129,12 @@ private[llm] object OpenAIShapedModel:
   private val Gpt5PlusPattern = "^(.*/)?gpt-5\\.[1-9].*".r
   private val Gpt5BasePattern = "^(.*/)?gpt-5(-.*)?$".r
 
-  /** A client for the two OpenAI-shaped providers, with the [[Providers.key]] of `spec`. */
-  def openAiClient(spec: ModelSpec, transport: HttpClient): OpenAIClient =
+  /** `ClientOptions` for the two OpenAI-shaped providers, with the [[Providers.key]] of `spec`. */
+  def clientOptions(spec: ModelSpec, transport: HttpClient): ClientOptions =
     val b = ClientOptions.builder().httpClient(transport).timeout(Providers.RequestTimeout)
     Providers.key(spec).fold(b.fromEnv())(b.apiKey)
     spec.baseUrl.foreach(b.baseUrl)
-    OpenAIClientImpl(b.build())
+    b.build()
 
   /** The body of a `thinking` switch: `{"type": "enabled"}` / `{"type": "disabled"}`. */
   def thinkingSwitch(on: Boolean): JsonValue =
