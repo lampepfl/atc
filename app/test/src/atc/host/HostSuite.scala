@@ -1,6 +1,6 @@
 package atc.host
 
-import atc.{ProcessFixture, ScalaSource, TestEnv, TestImages}
+import atc.{ProcessFixture, ScalaSource, TestEnv, TestImages, Threads}
 import atc.lib.{Todo, TodoStatus}
 import atc.perms.*
 import atc.platform.{PathGlob, Platform, PlatformPath}
@@ -9,6 +9,7 @@ import java.io.IOException
 import java.nio.charset.Charset
 import java.nio.file.{FileSystemException, Files, LinkOption, Path}
 import java.util.concurrent.{CountDownLatch, TimeUnit}
+import scala.annotation.nowarn
 import scala.collection.mutable.ListBuffer
 
 /** The host's `Interface` implementation under the policy, called directly. */
@@ -464,9 +465,12 @@ class HostSuite extends munit.FunSuite:
     // munit's intercept only catches non-fatal errors, and the stop signal is fatal by design.
     val fatal =
       try
-        parallel(List(() => throw IllegalStateException("ordinary"), () => throw ThreadDeath()))
+        parallel(List(
+          () => throw IllegalStateException("ordinary"),
+          () => throw (ThreadDeath(): @nowarn("cat=deprecation"))
+        ))
         None
-      catch case stop: ThreadDeath => Some(stop)
+      catch case stop if Threads.isThreadDeath(stop) => Some(stop)
     assert(fatal.isDefined, "the fatal throwable did not win over the ordinary failure")
     val sleeping = CountDownLatch(1)
     val taskInterrupted = CountDownLatch(1)

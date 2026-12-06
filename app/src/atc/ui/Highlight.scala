@@ -1,8 +1,11 @@
 package atc.ui
 
+import atc.concurrent.Locks.withLock
+
 import dotty.tools.dotc.core.Contexts.*
 import dotty.tools.dotc.printing.SyntaxHighlighting
 
+import java.util.concurrent.locks.ReentrantLock
 import scala.util.control.NonFatal
 
 /** Scala syntax highlighting backed by the Scala 3 compiler's scanner-based
@@ -11,6 +14,8 @@ import scala.util.control.NonFatal
   * breaking multi-line strings or block comments. */
 object Highlight:
   import Ansi.{Esc, Reset}
+
+  private val highlightLock = ReentrantLock()
 
   private lazy val ctx: Context =
     val base = ContextBase()
@@ -44,7 +49,7 @@ object Highlight:
 
   private def paint(code: String): String =
     val ansi =
-      try synchronized(SyntaxHighlighting.highlight(code)(using ctx))
+      try highlightLock.withLock(SyntaxHighlighting.highlight(code)(using ctx))
       catch
         case NonFatal(_) => code
         // The highlighter parses the code, and its parser recurses with the nesting: code

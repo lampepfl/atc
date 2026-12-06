@@ -1,6 +1,7 @@
 package atc.config
 
 import atc.{Debug, TextFiles, Threads}
+import atc.concurrent.StateRef
 import atc.platform.OwnerOnlyFiles
 import atc.platform.PlatformPath./
 
@@ -9,8 +10,8 @@ import upickle.default.*
 import java.nio.file.{Files, Path}
 import java.time.Duration
 import java.util.Locale
-import java.util.concurrent.{CompletableFuture, ExecutionException, Executors, TimeUnit, TimeoutException}
-import scala.collection.mutable
+import java.util.concurrent.{CompletableFuture, ExecutionException, TimeUnit, TimeoutException}
+import java.util.concurrent.locks.ReentrantLock
 import scala.util.control.NonFatal
 
 /** One model resolved against its provider: everything a client adapter needs
@@ -95,7 +96,7 @@ final class ModelCatalog(
   private lazy val stored: Map[String, List[ModelSpec]] = store.fold(Map.empty)(_.load(discoverable))
 
   /** This session's fetches by provider name, `None` for one that failed. */
-  private val fetches = mutable.Map[String, CompletableFuture[Option[List[ModelSpec]]]]()
+  private val fetches = StateRef(Map.empty[String, CompletableFuture[Option[List[ModelSpec]]]])
 
   private def fetching(provider: ModelSpec): Option[CompletableFuture[Option[List[ModelSpec]]]] =
     discover.map: list =>
@@ -108,12 +109,31 @@ final class ModelCatalog(
           case NonFatal(e) =>
             Debug.log(s"could not list the models of ${provider.provider}: ${Debug.describe(e)}")
             None
-      synchronized:
-        fetches.getOrElseUpdate(provider.provider, CompletableFuture.supplyAsync(() => fetch(), ModelCatalog.Listing))
+      val (future, shouldLaunch) = fetches.modify: current =>
+        current.get(provider.provider) match
+          case Some(existing) => (current, (existing, false))
+          case None =>
+            val created = CompletableFuture[Option[List[ModelSpec]]]()
+            (current.updated(provider.provider, created), (created, true))
+      if shouldLaunch then
+        ModelCatalog.Listing.execute: () =>
+          try future.complete(fetch())
+          catch
+            case NonFatal(e) => future.completeExceptionally(e)
+            case e: InterruptedException =>
+              future.completeExceptionally(e)
+              Thread.currentThread().interrupt()
+            case e: scala.util.control.ControlThrowable =>
+              future.completeExceptionally(e)
+              throw e
+            case e: Error =>
+              future.completeExceptionally(e)
+              throw e
+      future
 
   /** The finished fetch of `provider`, if any (ignoring exceptionally completed futures). */
   private def fetched(provider: ModelSpec): Option[Option[List[ModelSpec]]] =
-    synchronized(fetches.get(provider.provider)).filter(f => f.isDone && !f.isCompletedExceptionally).map(_.join())
+    fetches.get.get(provider.provider).filter(f => f.isDone && !f.isCompletedExceptionally).map(_.join())
 
   /** The newest list of `provider` known without waiting: this session's, else the stored one. */
   private def known(provider: ModelSpec): Option[List[ModelSpec]] =
@@ -228,9 +248,9 @@ object ModelCatalog:
   /** Long enough for an HTTP listing (`Providers.ListTimeout`); Claude Code's can take minutes. */
   val ListWait: Duration = Duration.ofSeconds(30)
 
-  /** Where the fetches run: a listing blocks on HTTP or on a CLI, which the common pool, sized
-    * for computation, does not compensate for, so one slow provider would hold back the others. */
-  private val Listing = Executors.newCachedThreadPool(Threads.daemon("atc-model-list")(_))
+  /** Where the fetches run: virtual threads let every provider listing block on HTTP or
+    * a CLI without holding platform threads. */
+  private val Listing = Threads.virtualExecutor("atc-model-list")
 
   /** Resolve every model of every provider. A provider's `${VAR}` key is
     * resolved through `keys` (a project's `.atc/keys.properties`, then the global one)
@@ -311,15 +331,18 @@ final class ModelListStore(path: Path):
     ProviderConfig.canonicalApi(savedApi).getOrElse(savedApi) ==
       ProviderConfig.canonicalApi(currentApi).getOrElse(currentApi)
 
-  def save(provider: ModelSpec, models: List[ModelSpec]): Unit = ModelListStore.synchronized:
+  def save(provider: ModelSpec, models: List[ModelSpec]): Unit =
+    ModelListStore.saveLock.lock()
     try
       val saved =
         Saved(provider.api, provider.baseUrl, models.map(m => Model(m.modelId, m.settings.copy(webSearch = None))))
       val text = write(all().updated(provider.provider, saved))
       OwnerOnlyFiles.replace(path, TextFiles.strictUtf8(text), keepPermissions = false)
     catch case NonFatal(_) => ()
+    finally ModelListStore.saveLock.unlock()
 
 object ModelListStore:
+  private val saveLock = ReentrantLock()
   private final case class Model(id: String, settings: ModelConfig) derives ReadWriter
   private final case class Saved(api: String, url: Option[String], models: List[Model]) derives ReadWriter
 

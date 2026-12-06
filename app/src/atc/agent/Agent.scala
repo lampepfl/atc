@@ -1,6 +1,7 @@
 package atc.agent
 
 import atc.{Debug, TextFiles}
+import atc.concurrent.StateRef
 import atc.config.Config
 import atc.lib.{MemoryKind, MemoryMeta, TaskNotes, Todo}
 import atc.llm.*
@@ -9,9 +10,9 @@ import atc.sandbox.{ExecutionResult, ReplSession}
 import atc.skills.Skill
 
 import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import scala.annotation.tailrec
-import scala.collection.mutable
+import scala.collection.immutable.{Queue, VectorMap}
 import scala.util.control.NonFatal
 
 /** Runs each user turn as model completions followed by sequential tool calls.
@@ -42,9 +43,7 @@ final class Agent(
   private val request = ModelRequest()
   private val queuedInput = ConcurrentLinkedQueue[Agent.QueuedInput]()
   /** Monitor messages for the model, in the form it reads them. */
-  private val monitorMessages = mutable.ArrayDeque[String]()
-  private val monitorLock = Object()
-  private val usageLock = Object()
+  private val monitorMessages = StateRef(Queue.empty[String])
   private val sink: StreamSink = StreamSink(ui.assistantDelta, ui.assistantNote, ui.thinkingDelta)
 
   /** The schema of the tools offered to the model. The active runner replaces it
@@ -52,10 +51,10 @@ final class Agent(
   @volatile private var tools = ScalaToolRunner.tools
 
   /** Every model call since the last `clear()`, grouped by purpose
-    * ([[Agent.Turns]], [[Agent.Chat]], ...) in order of first use. Access is
-    * synchronized because next-input prediction records usage on another thread. */
-  private val usageBy = mutable.LinkedHashMap[String, TokenUsage]()
-  @volatile private var toolCallCount = 0
+    * ([[Agent.Turns]], [[Agent.Chat]], ...) in order of first use. Stored in a
+    * lock-free [[StateRef]] because next-input prediction records usage on another thread. */
+  private val usageBy = StateRef(VectorMap.empty[String, TokenUsage])
+  private val toolCallCount = AtomicInteger(0)
 
   /** Calibrated context usage below which an automatic compaction is not repeated
     * after one that produced nothing smaller or failed. Reset by a successful
@@ -91,11 +90,11 @@ final class Agent(
   def clear(): Unit =
     conversation.clear()
     Providers.newConversation()
-    usageLock.synchronized(usageBy.clear())
-    toolCallCount = 0
+    usageBy.set(VectorMap.empty)
+    toolCallCount.set(0)
     context.reset()
     queuedInput.clear()
-    monitorLock.synchronized(monitorMessages.clear())
+    monitorMessages.set(Queue.empty)
     compactRetryAt = 0
 
   /** Queue input typed while a turn runs. A model request in progress is cancelled so
@@ -121,12 +120,7 @@ final class Agent(
     Iterator.continually(queuedInput.poll()).takeWhile(_ != null).map(_.nn).toList
 
   private def drainMonitorMessages(): List[String] =
-    monitorLock.synchronized:
-      if monitorMessages.isEmpty then Nil
-      else
-        val drained = monitorMessages.toList
-        monitorMessages.clear()
-        drained
+    monitorMessages.getAndSet(Queue.empty).toList
 
   private def acceptQueuedInput(): Unit =
     var input = queuedInput.poll()
@@ -142,25 +136,27 @@ final class Agent(
     * the next request carries it, and between turns the application starts one for it. The
     * oldest messages go when too many wait. */
   def monitorMessage(id: Int, name: String, text: String): Unit =
-    monitorLock.synchronized:
-      while monitorMessages.size >= Agent.MaxMonitorMessages do monitorMessages.removeHead()
-      monitorMessages.append(AgentMessages.monitorMessage(id, name, text))
-      ()
+    val entry = AgentMessages.monitorMessage(id, name, text)
+    monitorMessages.update: queued =>
+      val trimmed = if queued.size >= Agent.MaxMonitorMessages then
+        queued.drop(queued.size - Agent.MaxMonitorMessages + 1)
+      else queued
+      trimmed.enqueue(entry)
 
-  def monitorMessageCount: Int = monitorLock.synchronized(monitorMessages.size)
+  def monitorMessageCount: Int = monitorMessages.get.size
 
   /** Everything spent on the model(s) since the last `clear()`. */
-  def usage: TokenUsage = usageLock.synchronized(usageBy.values.foldLeft(TokenUsage())(_ + _))
+  def usage: TokenUsage = usageBy.get.values.foldLeft(TokenUsage())(_ + _)
 
   /** The same, by purpose, in the order the purposes first occurred. */
-  def usageByPurpose: List[(String, TokenUsage)] = usageLock.synchronized(usageBy.toList)
+  def usageByPurpose: List[(String, TokenUsage)] = usageBy.get.toList
 
   /** Add what one model call cost. */
   def recordUsage(purpose: String, usage: TokenUsage): Unit =
-    usageLock.synchronized(usageBy.update(purpose, usageBy.getOrElse(purpose, TokenUsage()) + usage))
+    usageBy.update(byPurpose => byPurpose.updated(purpose, byPurpose.getOrElse(purpose, TokenUsage()) + usage))
 
   /** Tool calls that ran since the last `clear()`. */
-  def toolCalls: Int = toolCallCount
+  def toolCalls: Int = toolCallCount.get()
 
   /** Queue a notice that definitions from the previous REPL no longer exist. */
   def noteSandboxRestarted(reason: String): Unit =
@@ -192,7 +188,7 @@ final class Agent(
     skills: List[(String, String, Skill.Source, Int)],
     memories: List[(String, MemoryKind, String, List[String])],
   )
-  @volatile private var cachedPrompt: Option[(PromptKey, SystemPrompt, Long)] = None
+  private val cachedPrompt = StateRef[Option[(PromptKey, SystemPrompt, Long)]](None)
 
   private def promptAndFixedTokens: (SystemPrompt, Long) =
     val modelSkills = skills().filter(_.modelInvocable)
@@ -207,7 +203,7 @@ final class Agent(
       modelSkills.map(s => (s.name, s.description, s.source, s.resourceFiles.size)),
       plainMemories.map(m => (m.key, m.kind, m.summary, m.tags)),
     )
-    cachedPrompt match
+    cachedPrompt.get match
       case Some((k, p, tokens)) if k == key => (p, tokens)
       case _ =>
         val p = Prompts.system(
@@ -224,7 +220,7 @@ final class Agent(
         )
         val tokens = ContextManager.estimateTokens(p) +
           key.tools.map(tool => ContextManager.estimateTokens(tool.description + tool.parametersJson)).sum
-        cachedPrompt = Some((key, p, tokens))
+        cachedPrompt.set(Some((key, p, tokens)))
         (p, tokens)
 
   def systemPrompt: SystemPrompt = promptAndFixedTokens._1
@@ -483,7 +479,7 @@ final class Agent(
           ToolResult(call.id, AgentMessages.toolBudgetExhausted(budget), isError = true)
         else
           used += 1
-          toolCallCount += 1
+          toolCallCount.incrementAndGet()
           try
             val result = runner.run(call)
             needsReplan = result.needsReplan

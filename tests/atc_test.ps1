@@ -479,7 +479,7 @@ try {
   Check 'ATC_JAVA_OPTS comes after the defaults and before the heap flags' (
     $options -ceq '-Xms256m -Xmx2g -Xss4m -XX:-UsePerfData -XX:+UseSerialGC -Xmx3g -Xmx4g') $options
   $env:ATC_JAVA_OPTS = $null
-  Check 'Java 17 gets the defaults alone' (@(Get-JvmOptions 17 @()).Count -eq 4)
+  Check 'Java 21 gets the defaults alone' (@(Get-JvmOptions 21 @()).Count -eq 4)
   Check 'Java 24 gets both version-gated options' (
     ((Get-JvmOptions 24 @()) -join ' ') -clike '*-XX:-UsePerfData --sun-misc-unsafe-memory-access=allow --enable-native-access=ALL-UNNAMED')
 

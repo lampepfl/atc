@@ -2,6 +2,7 @@ package atc.ui
 
 import atc.{Debug, ProcessEnvironment, TextFiles}
 import atc.agent.{AgentUI, ContextManager, TurnOutcome}
+import atc.concurrent.Locks.withLock
 import atc.host.FileChange
 import atc.lib.Todo
 import atc.llm.{ImageInput, TokenUsage}
@@ -28,8 +29,8 @@ import Ansi.{Blue, Bold, Cyan, Dim, Green, Red, Yellow}
 /** JLine terminal interface for input, streaming responses, tool output and menus.
   * Ctrl-O toggles expanded output; non-interactive terminals print all output.
   * The views it composes ([[StatusLine]], [[ThinkingView]], [[ToolBlock]], [[Dialogs]],
-  * [[TodoView]], [[ProcessLog]]) write through one [[Screen]], whose monitor is the
-  * TUI's lock. See `doc/development.md` for the layout and keyboard controls. */
+  * [[TodoView]], [[ProcessLog]]) write through one [[Screen]], whose lock serializes
+  * TUI rendering. See `doc/development.md` for the layout and keyboard controls. */
 final class Tui private (
   historyFile: Path,
   private val terminal: Terminal,
@@ -145,7 +146,7 @@ final class Tui private (
   private val processLog =
     ProcessLog(screen, prompt, tool, () => busy, () => popupDepth > 0, () => closed.get(), renderedLine)
 
-  def fileChanged(change: FileChange): Unit = screen.synchronized(tool.fileChanged(change))
+  def fileChanged(change: FileChange): Unit = screen.withLock(tool.fileChanged(change))
 
   /** Clear the window and its scrollback (`/new`): what follows starts at the top,
     * above a footer drawn again. A plain terminal has nothing to clear. */
@@ -154,7 +155,7 @@ final class Tui private (
       screen.clear()
       statusLine.redraw()
 
-  def clearOutputHistory(): Unit = screen.synchronized(tool.history.clear())
+  def clearOutputHistory(): Unit = screen.withLock(tool.history.clear())
 
   /** The results kept for `/output`. */
   def outputHistory: ToolHistory = tool.history
@@ -170,7 +171,7 @@ final class Tui private (
     val lines = tool.writeRetained(entry, from)
     if from > lines then error(s"Tool ${entry.id} has ${Format.plural(lines, "line")} of retained output.")
 
-  def setContext(mode: String, model: String, directory: String): Unit = screen.synchronized:
+  def setContext(mode: String, model: String, directory: String): Unit = screen.withLock:
     statusLine.setContext(mode, model, directory)
     alerts.title = statusLine.currentDirectoryTitle
 
@@ -627,17 +628,17 @@ final class Tui private (
     if done.isDone then None
     else
       popupBlock("auth", question):
-        val lock = Object()
+        val lock = ReentrantLock()
         var active: Thread | Null = Thread.currentThread
         val hook = done.whenComplete: (_, _) =>
-          lock.synchronized:
+          lock.withLock:
             val t = active
             if t != null then t.interrupt()
         try
           if done.isDone then None
           else dialogs.secret(question)
         finally
-          lock.synchronized:
+          lock.withLock:
             active = null
           hook.cancel(false)
           Thread.interrupted()
@@ -694,7 +695,7 @@ final class Tui private (
   /** Ctrl-C at the main prompt, where it otherwise only clears the line. */
   @volatile var onPromptInterrupt: () => Unit = () => ()
   /** Guards [[readingThread]], [[woken]], and [[readInitialNonEmpty]]. */
-  private val readLock = Object()
+  private val readLock = ReentrantLock()
   /** The thread in the main prompt's read, which [[wake]] interrupts. */
   private var readingThread: Thread | Null = null
   /** Whether [[wake]], not the user, interrupted the read. */
@@ -705,7 +706,7 @@ final class Tui private (
   /** End the main prompt's read unless the user is typing in it: the read returns "" and the
     * next prompt starts with any text that was there. JLine ends a read whose thread is
     * interrupted with the partial line. */
-  def wake(): Unit = readLock.synchronized:
+  def wake(): Unit = readLock.withLock:
     val thread = readingThread
     if thread != null && !prompt.typing && !(readInitialNonEmpty && !prompt.isReading) then
       woken = true
@@ -714,7 +715,7 @@ final class Tui private (
   /** `prompt.read`, which [[wake]] can end: `Left` with the partial line when it did. */
   private def readWakeable(text: String, typed: String): Either[String, String] =
     val wakeable = !prompt.blockMode
-    readLock.synchronized:
+    readLock.withLock:
       woken = false
       readInitialNonEmpty = typed.nonEmpty
       if wakeable then readingThread = Thread.currentThread
@@ -722,9 +723,9 @@ final class Tui private (
       // Input that waited before the read began ends it at once, unless text is there.
       if wakeable && typed.isEmpty && wakeWanted() then Left("")
       else Right(prompt.read(text, typed))
-    catch case e: UserInterruptException if readLock.synchronized(woken) => Left(Option(e.getPartialLine).getOrElse(""))
+    catch case e: UserInterruptException if readLock.withLock(woken) => Left(Option(e.getPartialLine).getOrElse(""))
     finally
-      readLock.synchronized:
+      readLock.withLock:
         readingThread = null
         woken = false
         readInitialNonEmpty = false

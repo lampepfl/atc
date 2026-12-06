@@ -173,7 +173,7 @@ private[atc] object Clipboard:
       val readTask = FutureTask[Array[Byte]](() =>
         Using.resource(started.getInputStream.nn)(_.readNBytes(maxBytes + 1).nn)
       )
-      Threads.daemon("atc-clipboard-read")(readTask).start()
+      Threads.startVirtual("atc-clipboard-read")(readTask)
       val readOutcome: Either[String, Array[Byte]] =
         try Right(readTask.get(timeoutMillis, TimeUnit.MILLISECONDS).nn)
         catch

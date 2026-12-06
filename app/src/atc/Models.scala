@@ -1,5 +1,7 @@
 package atc
 
+import atc.concurrent.Locks.withLock
+import atc.concurrent.StateRef
 import atc.config.{
   Config, ConfigLayer, Configuration, KeyBindings, ModelCatalog, ModelConfig, ModelListStore, ModelSpec, ReasoningStyle
 }
@@ -10,6 +12,7 @@ import atc.platform.PlatformPath./
 
 import java.nio.file.{Files, Path}
 import java.util.Locale
+import java.util.concurrent.locks.ReentrantLock
 import scala.collection.mutable
 import scala.util.Try
 import scala.util.control.NonFatal
@@ -20,16 +23,17 @@ import scala.util.control.NonFatal
   * permission policy loaded at startup. `atcDir` stores global configuration and
   * cross-session state (cached model lists and last selected model). */
 final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
+  private val lock = ReentrantLock()
   /** Persistent cache of discovered provider model lists across sessions. */
   val lists: ModelListStore = ModelListStore.in(atcDir)
-  @volatile private var snapshot: Models.Snapshot = buildSnapshot(start)
+  private val snapshotRef = StateRef(buildSnapshot(start))
 
   /** Active catalog combining configured models, resolved keys, and discovered lists. */
-  def catalog: ModelCatalog = snapshot.catalog
+  def catalog: ModelCatalog = snapshotRef.get.catalog
   /** Granting-layer catalog (without project overrides), cached per config load/reload. */
-  def grantingCatalog: ModelCatalog = snapshot.grantingCatalog
+  def grantingCatalog: ModelCatalog = snapshotRef.get.grantingCatalog
   /** Latest merged configuration after `/providers` or `/config` reloads. */
-  def configuration: Configuration = snapshot.configuration
+  def configuration: Configuration = snapshotRef.get.configuration
 
   private val clients = mutable.Map[Models.TransportKey, Models.CachedClient]()
   /** In-memory narrowing layer for session-scoped `/config` overrides. */
@@ -53,12 +57,12 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
   /** Cached model client for `spec`, instantiated once per transport key per session. When a
     * granting lookup (such as `classified`) asks for a spec whose transport differs from a
     * project-overridden client cached under the same ref, its distinct key isolates it. */
-  def client(spec: ModelSpec): ChatModel = synchronized:
+  def client(spec: ModelSpec): ChatModel = lock.withLock:
     val key = Models.TransportKey.of(spec)
     clients.getOrElseUpdate(key, Models.CachedClient(createClient(spec), spec.settings.webSearch.contains(true))).model
 
   /** Propagate sandbox mode changes so read-only and local modes disable provider web search. */
-  def useMode(mode: Mode): Unit = synchronized:
+  def useMode(mode: Mode): Unit = lock.withLock:
     networkMode = mode.allowsNetwork
     applyWebSearch()
 
@@ -73,7 +77,7 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
 
   /** Like [[initial]], also returning whether `-m` or config `model` explicitly selected it. */
   def initialWithSource(warn: String => Unit): (ChatModel, Boolean) =
-    val snap = snapshot
+    val snap = snapshotRef.get
     val cfg = snap.configuration
     val cat = snap.catalog
     def last = Models.last(atcDir).flatMap(ref => Try(cat.find(ref)).toOption)
@@ -102,7 +106,7 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
     * (`model`, `classifiedModel`). `None` when it is unset, or names no model:
     * then `warn` says so. */
   def configured(setting: String, reference: Option[String], warn: String => Unit): Option[ChatModel] =
-    val snap = snapshot
+    val snap = snapshotRef.get
     configured(setting, reference, warn, snap.catalog.find, snap.configuration)
 
   private def configured(
@@ -124,7 +128,7 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
     * data to another model that way: a reference that a granting layer set must name the same
     * model in the granting layers alone, and is otherwise ignored. */
   def classified(warn: String => Unit): Option[ChatModel] =
-    val snap = snapshot
+    val snap = snapshotRef.get
     val cfg = snap.configuration
     val cat = snap.catalog
     val setting = "classifiedModel"
@@ -161,52 +165,66 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
     findSpec(snap.catalog, key.ref).filter(s => Models.TransportKey.of(s) == key)
       .orElse(findSpec(snap.grantingCatalog, key.ref).filter(s => Models.TransportKey.of(s) == key))
 
-  /** Load the configuration again, with this session's settings over it, and
-    * rebuild the catalog. The clients made so far take up the new `webSearch`. */
-  def reload(): Unit = synchronized:
+  private def reloadLocked(): List[ChatModel] =
     val global = atcDir / "config.json"
     val files = Config.load(args.cwd, args.config, global, start.bundledGlobal, trustProject = args.approveAll)
     val nextConfig =
       if session.isEmpty then files
       else Configuration.combine(files.layers :+ ConfigLayer.session(ujson.Obj.from(session)), files.keys)
     val nextSnapshot = buildSnapshot(nextConfig)
-    snapshot = nextSnapshot
+    snapshotRef.set(nextSnapshot)
     // Evict cached clients whose ref was deleted or whose transport/model definition changed.
     // `webSearch` and `displayName` changes are handled in place by `applyWebSearch()` and `describe()`.
     val stale = clients.collect:
       case (key, cached) if matchingSpec(nextSnapshot, key).isEmpty => key -> cached.model
-    stale.foreach: (key, existing) =>
-      clients.remove(key)
-      try existing.close()
-      catch case NonFatal(_) => ()
-    applyWebSearch()
+    val staleModels = stale.values.toList
+    stale.foreach((key, _) => clients.remove(key))
+    try applyWebSearch()
+    catch
+      case NonFatal(e) =>
+        closeQuietly(staleModels)
+        throw e
+    staleModels
+
+  private def closeQuietly(modelsToClose: List[ChatModel], trace: Boolean = false): Unit =
+    modelsToClose.foreach: model =>
+      try model.close()
+      catch case NonFatal(error) => if trace then Debug.trace(error)
+
+  /** Load the configuration again, with this session's settings over it, and
+    * rebuild the catalog. The clients made so far take up the new `webSearch`. */
+  def reload(): Unit =
+    val stale = lock.withLock(reloadLocked())
+    closeQuietly(stale)
 
   private def applyWebSearch(): Unit =
-    val snap = snapshot
+    val snap = snapshotRef.get
     for (key, cached) <- clients do
       val wantsSearch = matchingSpec(snap, key).fold(cached.specWebSearch)(_.settings.webSearch.contains(true))
       cached.model.useWebSearch(networkMode && wantsSearch)
 
   /** Set a top-level `key` for this session only and load the configuration
     * again. A value that leaves the configuration invalid is not kept. */
-  def setForSession(key: String, value: ujson.Value): Unit = synchronized:
-    val before = session
-    session = session.updated(key, value)
-    try reload()
-    catch
-      case NonFatal(e) =>
-        session = before
-        throw e
+  def setForSession(key: String, value: ujson.Value): Unit =
+    val stale = lock.withLock:
+      val before = session
+      session = session.updated(key, value)
+      try reloadLocked()
+      catch
+        case NonFatal(e) =>
+          session = before
+          throw e
+    closeQuietly(stale)
 
   /** Remember a model choice for the next start ([[Models.rememberLast]]). */
   def rememberLast(ref: String): Unit = Models.rememberLast(atcDir, ref)
 
-  def close(): Unit = synchronized:
-    val toClose = clients.values.map(_.model).toList
-    clients.clear()
-    toClose.foreach: model =>
-      try model.close()
-      catch case NonFatal(error) => Debug.trace(error)
+  def close(): Unit =
+    val toClose = lock.withLock:
+      val list = clients.values.map(_.model).toList
+      clients.clear()
+      list
+    closeQuietly(toClose, trace = true)
 
 object Models:
   private final case class Snapshot(

@@ -1,6 +1,7 @@
 package atc.perms
 
 import atc.TextFiles
+import atc.concurrent.StateRef
 import atc.platform.{Interruptible, Platform, PlatformPath}
 import atc.platform.PlatformPath./
 
@@ -52,21 +53,16 @@ object GitIgnore:
     val ignoredDirs = TrieMap[Path, Boolean]()
 
   private final class Rules(root: Path, policy: Policy) extends GitIgnore:
-    private val stateLock = Object()
-    @volatile private var state: CacheState = CacheState(policy.sessionFileGrants)
+    private val state = StateRef(CacheState(policy.sessionFileGrants))
 
     private def currentState(): CacheState =
       val current = policy.sessionFileGrants
-      val existing = state
+      val existing = state.get
       if current eq existing.grants then existing
       else
-        stateLock.synchronized:
-          val again = state
+        state.updateAndGet: again =>
           if current eq again.grants then again
-          else
-            val fresh = CacheState(current)
-            state = fresh
-            fresh
+          else CacheState(current)
 
     private def rulesOf(st: CacheState, dir: Path): List[Rule] = st.cache.get(dir) match
       case Some(rules) => rules

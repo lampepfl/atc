@@ -1,12 +1,14 @@
 package atc.llm
 
 import atc.{Debug, Main, Threads}
+import atc.concurrent.StateRef
 import atc.config.ModelSpec
 
 import java.io.{BufferedReader, IOException, InputStream, InputStreamReader, OutputStream}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.concurrent.{CompletableFuture, ExecutionException, TimeUnit, TimeoutException}
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
 import scala.util.Using
 import scala.util.control.NonFatal
 
@@ -41,33 +43,30 @@ private[llm] abstract class CliSessionModel[H <: CliSessionModel.SessionHandle](
     fromToolResults: Boolean,
   ): Completion
 
-  /** A CLI session handle and the conversation state it holds. */
-  private final class Session(val handle: H, val setup: Setup):
-    /** The history of the last request, which the CLI has seen. */
-    var seen: List[Msg] = Nil
-    /** Marks the assistant turn that answered it. */
-    var reply: Option[Turn] = None
-    /** Its tool calls, which the CLI is waiting on. */
-    var pending: List[String] = Nil
+  /** A CLI session handle and the immutable conversation state it holds. */
+  private final case class Session(
+    handle: H,
+    setup: Setup,
+    seen: List[Msg] = Nil,
+    reply: Option[Turn] = None,
+    pending: List[String] = Nil,
+  )
 
-  private var session: Option[Session] = None
-  private var closed = false
+  private final case class Lifecycle(session: Option[Session] = None, closed: Boolean = false)
 
-  private[llm] def hasHealthySession: Boolean = synchronized(session.exists(_.handle.isHealthy))
+  private val lifecycle = StateRef(Lifecycle())
+
+  private[llm] def hasHealthySession: Boolean = lifecycle.get.session.exists(_.handle.isHealthy)
 
   override def close(): Unit =
-    val current = synchronized:
-      closed = true
-      val existing = session
-      session = None
-      existing
+    val current = lifecycle.modify(lc => (Lifecycle(None, closed = true), lc.session))
     current.foreach(_.handle.close())
 
-  private def end(ending: Option[Session]): Unit =
-    val toClose = synchronized:
-      if session == ending then session = None
-      ending
-    toClose.foreach(_.handle.close())
+  private def end(ending: Option[H]): Unit =
+    val toClose = lifecycle.modify: lc =>
+      if lc.session.exists(s => ending.exists(_ eq s.handle)) then (lc.copy(session = None), lc.session.map(_.handle))
+      else (lc, ending)
+    toClose.foreach(_.close())
 
   def complete(
     system: SystemPrompt,
@@ -78,27 +77,26 @@ private[llm] abstract class CliSessionModel[H <: CliSessionModel.SessionHandle](
   ): Completion =
     if cancelled() then throw CancelledException()
     val setup = Setup(system, tools, effort, webSearch)
-    val continued = synchronized:
-      if closed then throw IllegalStateException(closedMessage)
-      session.filter(_.setup == setup).flatMap(s => continuation(s, history).map(s -> _))
+    val currentLc = lifecycle.get
+    if currentLc.closed then throw IllegalStateException(closedMessage)
+    val continued = currentLc.session.filter(_.setup == setup).flatMap(s => continuation(s, history).map(s -> _))
     val (active, input, fresh) = continued match
       case Some((s, in)) => (s, in, false)
       case None =>
         Debug.log(s"$ref: new $sessionLabel session for ${history.size} messages")
-        end(synchronized(session))
+        end(lifecycle.get.session.map(_.handle))
         val started = Session(startSession(system, tools, thinking = true), setup)
         // Published first, so that `close` or the next session ends it if interrupted below.
-        val reject = synchronized:
-          if closed then true
-          else
-            session = Some(started)
-            false
-        if reject then
+        val (rejected, displaced) = lifecycle.modify: lc =>
+          if lc.closed then (lc, (true, None))
+          else (lc.copy(session = Some(started)), (false, lc.session.map(_.handle)))
+        displaced.foreach(_.close())
+        if rejected then
           started.handle.close()
           throw IllegalStateException(closedMessage)
         val (text, images) = Providers.transcriptWithImages(history)
         (started, Input.Prompt(text, images), true)
-    val guard = Providers.CancelGuard(() => end(Some(active)))
+    val guard = Providers.CancelGuard(() => end(Some(active.handle)))
     var completed = false
     try
       val completion = ModelRequest.withResource(guard): _ =>
@@ -117,15 +115,16 @@ private[llm] abstract class CliSessionModel[H <: CliSessionModel.SessionHandle](
           Some(NativeTurn(providerKey, ref, turn)),
           fromToolResults = fromToolResults,
         )
-        synchronized:
-          active.seen = history
-          active.reply = Some(turn)
-          active.pending = result.toolCalls.map(_.id)
+        lifecycle.update: lc =>
+          lc.session match
+            case Some(s) if s.handle eq active.handle =>
+              lc.copy(session = Some(s.copy(seen = history, reply = Some(turn), pending = result.toolCalls.map(_.id))))
+            case _ => lc
         guard.finished = true
         result
       completed = true
       completion
-    finally if !completed then end(Some(active))
+    finally if !completed then end(Some(active.handle))
 
   /** What `history` adds to what `s` has seen, when that is something the CLI can continue with:
     * the results of the calls it waits on, or the next user message after a finished answer. */
@@ -181,12 +180,13 @@ private[llm] object NdjsonTransport:
   def exited(label: String, diagnostics: () => String): IOException =
     IOException(s"$label exited${diagnostics().trim.linesIterator.toList.lastOption.fold("")(": " + _)}")
 
-  def send(out: OutputStream, message: ujson.Value, onError: () => IOException): Unit =
-    out.synchronized:
-      try
-        out.write((ujson.write(message) + "\n").getBytes(UTF_8))
-        out.flush()
-      catch case _: IOException => throw onError()
+  def send(out: OutputStream, lock: ReentrantLock, message: ujson.Value, onError: () => IOException): Unit =
+    lock.lock()
+    try
+      out.write((ujson.write(message) + "\n").getBytes(UTF_8))
+      out.flush()
+    catch case _: IOException => throw onError()
+    finally lock.unlock()
 
   def awaitReply[A](future: CompletableFuture[A], timeoutSeconds: Long, onTimeout: => IOException): A =
     try future.get(timeoutSeconds, TimeUnit.SECONDS)
@@ -202,7 +202,7 @@ private[llm] object NdjsonTransport:
     onMessage: ujson.Value => Unit,
     onFinish: () => Unit,
   ): Unit =
-    Threads.daemon(threadName): () =>
+    val _ = Threads.startVirtual(threadName): () =>
       try
         Using.resource(BufferedReader(InputStreamReader(in, UTF_8))): reader =>
           Iterator.continually(reader.readLine()).takeWhile(_ != null).map(_.nn).filter(_.trim.nonEmpty).foreach:
@@ -211,7 +211,6 @@ private[llm] object NdjsonTransport:
               catch case NonFatal(e) => Debug.log(s"$logTag: unreadable message ${text.take(200)}: ${Debug.message(e)}")
       catch case NonFatal(e) => if !isEnded() then Debug.log(s"$logTag: reading failed: ${Debug.message(e)}")
       finally onFinish()
-    .start()
 
 /** Shared MCP JSON-RPC payload encoders used by both `ClaudeCli` and `AntigravityMcp`. */
 private[llm] object McpJson:

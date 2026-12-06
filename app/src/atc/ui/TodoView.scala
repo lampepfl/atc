@@ -6,7 +6,7 @@ import Ansi.{Blue, Bold, Dim, Yellow}
 
 /** Tracks and renders the agent's TODO list panel: queues updates during a tool call so
   * the panel draws once at tool/turn/pop-up boundaries, and renders compact status diffs
-  * when only item statuses changed. Guarded by `screen`'s monitor. */
+  * when only item statuses changed. Guarded by `screen`'s lock. */
 private[ui] final class TodoView(screen: Screen):
   import screen.{Indent, ensureNewline, frame, g, styled, width, write}
 
@@ -16,11 +16,11 @@ private[ui] final class TodoView(screen: Screen):
   private var shown: List[Todo] = Nil
 
   /** Record a change; the panel is drawn once when the current tool call ends or before the next pop-up. */
-  def record(todos: List[Todo]): Unit = screen.synchronized:
+  def record(todos: List[Todo]): Unit = screen.withLock:
     pending = Some(todos)
 
   /** Synchronize displayed TODO state after `/new` or `/resume` without printing a panel. */
-  def reset(todos: List[Todo] = Nil): Unit = screen.synchronized:
+  def reset(todos: List[Todo] = Nil): Unit = screen.withLock:
     pending = None
     shown = todos
 

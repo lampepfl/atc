@@ -1,19 +1,22 @@
 package atc
 
 import atc.agent.{AgentUI, ContextManager, TurnOutcome}
+import atc.concurrent.Locks.withLock
 import atc.host.FileChange
 import atc.llm.TokenUsage
 import atc.sandbox.ExecutionResult
 
 import java.io.PrintStream
+import java.util.concurrent.locks.ReentrantLock
 
 /** Emits newline-delimited JSON (`JSONL`) events to `out` for non-interactive
   * `--output json` runs (`atc -p "..." --output json`). Keeps `stdout` strictly
   * machine-readable so pipelines and CI scripts can consume events with `jq`. */
 private[atc] final class JsonReporter(out: PrintStream) extends AgentUI:
+  private val lock = ReentrantLock()
   private val answer = StringBuilder()
 
-  private def emit(obj: ujson.Obj): Unit = synchronized:
+  private def emit(obj: ujson.Obj): Unit = lock.withLock:
     out.println(ujson.write(obj))
     out.flush()
 
@@ -22,7 +25,7 @@ private[atc] final class JsonReporter(out: PrintStream) extends AgentUI:
 
   override def assistantDelta(text: String): Unit =
     if text.nonEmpty then
-      synchronized:
+      lock.withLock:
         answer.append(text)
         emit(ujson.Obj("type" -> "delta", "text" -> text))
 
@@ -79,7 +82,7 @@ private[atc] final class JsonReporter(out: PrintStream) extends AgentUI:
     toolCalls: Int,
     usage: TokenUsage,
     context: ContextManager.ContextUsage,
-  ): Unit = synchronized:
+  ): Unit = lock.withLock:
     val text = answer.toString
     val ctx = ujson.Obj("tokens" -> ujson.Num(context.tokens.toDouble))
     context.window.foreach(w => ctx("window") = w)

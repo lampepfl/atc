@@ -1,6 +1,7 @@
 package atc.llm
 
 import atc.{LauncherEnvironment, Threads}
+import atc.concurrent.Locks.withLock
 import atc.config.KeyBindings
 import atc.platform.{ProcessTree, WindowsExecutable}
 
@@ -9,6 +10,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
 import java.util.Comparator
 import java.util.concurrent.{ConcurrentHashMap, TimeUnit}
+import java.util.concurrent.locks.ReentrantLock
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
 import scala.util.control.NonFatal
@@ -67,16 +69,16 @@ private[atc] object CliProcess:
       ProcessTree.untrack(process)
       cleanupDir(dir)
 
+    val errorsLock = ReentrantLock()
     val errors = StringBuilder()
-    val drain = Threads.daemon(stderrThreadName): () =>
+    val drain = Threads.startVirtual(stderrThreadName): () =>
       try
         Using.resource(BufferedReader(InputStreamReader(process.getErrorStream.nn, UTF_8))): in =>
           Iterator.continually(in.readLine()).takeWhile(_ != null).foreach: line =>
-            errors.synchronized:
+            errorsLock.withLock:
               errors.append(line.nn).append('\n')
               if errors.length > MaxStderrChars then errors.delete(0, errors.length - MaxStderrChars)
       catch case NonFatal(_) => ()
-    drain.start()
 
     def stopProcess(): Unit =
       try process.getOutputStream.nn.close()
@@ -91,7 +93,7 @@ private[atc] object CliProcess:
       if !process.isAlive then
         try drain.join(200)
         catch case _: InterruptedException => Thread.currentThread().interrupt()
-      errors.synchronized(errors.toString)
+      errorsLock.withLock(errors.toString)
 
     Handle(
       process.getOutputStream.nn,

@@ -5,6 +5,7 @@ import atc.lib.{Classified, FileEntry}
 import atc.perms.*
 
 import java.nio.file.{Files, Path}
+import scala.annotation.nowarn
 import scala.util.Try
 
 /** `Classified` semantics: the host implementation as a value, and the file
@@ -75,7 +76,8 @@ class ClassifiedSuite extends munit.FunSuite:
 
   test("the stop signals propagate through map and flatMap, never kept as a failure"):
     // Caught by hand rather than with `intercept`, so no fatal error reaches the runner.
-    for stop <- List[Throwable](ThreadDeath(), InterruptedException()) do
+    val stopSignals = List[Throwable](ThreadDeath(): @nowarn("cat=deprecation"), InterruptedException())
+    for stop <- stopSignals do
       def propagates(op: => Unit): Boolean =
         try { op; false }
         catch case t: Throwable => t eq stop

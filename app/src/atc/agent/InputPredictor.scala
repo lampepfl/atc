@@ -1,11 +1,10 @@
 package atc.agent
 
-import atc.{Debug, TextFiles, Threads}
+import atc.{Debug, TextFiles}
+import atc.concurrent.LatestTask
 import atc.llm.{ChatModel, ImageInput, Msg, TokenUsage}
 
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicLong
-import scala.annotation.tailrec
 import scala.util.control.NonFatal
 
 /** Predicts the next user input on one background worker using the agent model.
@@ -21,80 +20,30 @@ final class InputPredictor(
   /** `false` never guesses: [[start]] does nothing. `/config` switches it. */
   @volatile var enabled: Boolean = true,
 ):
-  private val generation = AtomicLong(0)
-  private final case class Job(generation: Long, model: ChatModel, history: List[Msg])
-  private val lock = Object()
-  private var pending: Option[Job] = None
-  private var worker: Option[Thread] = None
+  private final case class Job(model: ChatModel, history: List[Msg])
+
+  private val runner = LatestTask[Job, Option[String]](
+    threadName = "atc-predict",
+    compute = (job, _) =>
+      try InputPredictor.predict(job.model, job.history, spent)
+      catch
+        case NonFatal(e) =>
+          Debug.log(s"input prediction failed: $e")
+          Debug.trace(e)
+          None,
+    onResult = show,
+    onClear = () => show(None),
+    onError = e =>
+      Debug.log(s"displaying input prediction failed: $e")
+      Debug.trace(e),
+  )
 
   /** Forget the current guess (and any that is still being made). */
-  def invalidate(): Unit =
-    lock.synchronized:
-      generation.incrementAndGet()
-      pending = None
-      // The SDK call has no cancellation parameter. Interrupting is best-effort
-      // (some HTTP clients honor it); the single worker below is the hard bound.
-      worker.filter(_.isAlive).foreach(_.interrupt())
-      show(None)
+  def invalidate(): Unit = runner.cancel()
 
   /** Start guessing for the conversation as it stands now, replacing any
     * guess made from an earlier state. */
-  def start(): Unit = if enabled then
-    val gen = lock.synchronized:
-      val next = generation.incrementAndGet()
-      show(None)
-      next
-    val (m, h) = (model(), history())
-    lock.synchronized:
-      // An invalidate racing with the supplier calls wins and prevents even a
-      // stale request from being queued.
-      if generation.get == gen then
-        // Coalesce rapid starts to the newest conversation. At most one request
-        // runs and one job waits, even if an endpoint ignores interruption.
-        pending = Some(Job(gen, m, h))
-        worker.filter(_.isAlive) match
-          case Some(current) => current.interrupt()
-          case None =>
-            val next = Threads.daemon("atc-predict")(() => work())
-            worker = Some(next)
-            next.start()
-
-  /** Take the pending job and run it, until none is left. The worker clears its own
-    * slot under the lock, so [[start]] either hands it a job or starts a new worker. */
-  @tailrec private def work(): Unit =
-    val job = lock.synchronized:
-      val next = pending
-      pending = None
-      if next.isEmpty then worker = None
-      next
-    job match
-      case Some(next) =>
-        run(next)
-        work()
-      case None => ()
-
-  private def run(job: Job): Unit =
-    // Clear a previous job's interrupt before starting the next request.
-    Thread.interrupted()
-    val guess =
-      if generation.get != job.generation then None
-      else
-        try InputPredictor.predict(job.model, job.history, spent)
-        catch
-          case _: InterruptedException => None
-          case NonFatal(e) =>
-            Debug.log(s"input prediction failed: $e")
-            Debug.trace(e)
-            None
-    // Serialize the final generation check with invalidate/start's clear,
-    // so stale text cannot win a check-then-publish race.
-    lock.synchronized:
-      if generation.get == job.generation then
-        try show(guess)
-        catch
-          case NonFatal(e) =>
-            Debug.log(s"displaying input prediction failed: $e")
-            Debug.trace(e)
+  def start(): Unit = if enabled then runner.submit(Job(model(), history()))
 
 object InputPredictor:
   /** Exchanges (user message + the assistant's final answer) sent to the model. */

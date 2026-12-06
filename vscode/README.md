@@ -10,7 +10,7 @@ This extension runs a persistent `atc --ide` session directly inside VS Code wit
 
 ### 1. Install ATC
 
-JDK 17 or newer is required.
+JDK 21 or newer is required.
 
 **macOS and Linux:**
 

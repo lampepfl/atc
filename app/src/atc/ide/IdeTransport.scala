@@ -1,9 +1,12 @@
 package atc.ide
 
 import atc.{Debug, Threads}
+import atc.concurrent.Locks.withLock
 import atc.llm.ImageInput
 import atc.platform.PlatformPath
 import atc.platform.PlatformPath./
+
+import ox.channels.{Channel, ChannelClosed}
 
 import java.io.{InputStream, InputStreamReader, PrintStream, Reader}
 import java.nio.charset.StandardCharsets.UTF_8
@@ -15,11 +18,9 @@ import java.util.concurrent.{
   CompletableFuture,
   ConcurrentHashMap,
   ExecutionException,
-  Executors,
   ExecutorService,
-  LinkedBlockingQueue,
 }
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
 import java.util.concurrent.locks.ReentrantLock
 import scala.util.control.NonFatal
 
@@ -159,20 +160,21 @@ private[ide] final class IdeTransport(
     SecureRandom().nextBytes(bytes)
     HexFormat.of().nn.formatHex(bytes).nn
 
-  private val actions = LinkedBlockingQueue[IdeAction]()
+  private val actions = Channel.unlimited[IdeAction]
   private val pendingRequests = ConcurrentHashMap[String, PendingRequest]()
   private val nextRequestId = AtomicInteger(0)
   private val cancelGeneration = AtomicLong(0L)
   private val closing = AtomicBoolean(false)
 
-  // Dedicated daemon executors keep process termination waits and base64/ImageIO decoding off `atc-ide-reader`.
-  private val controlExecutor: ExecutorService =
-    Executors.newFixedThreadPool(2, Threads.daemon("atc-ide-control")(_))
-  private val steerDecodeExecutor: ExecutorService =
-    Executors.newSingleThreadExecutor(Threads.daemon("atc-ide-img-decode")(_))
+  // Virtual-thread workers keep process termination waits and base64/ImageIO decoding off `atc-ide-reader`.
+  private val controlExecutor: ExecutorService = Threads.virtualExecutor("atc-ide-control")
+  private val steerDecodeQueue = Channel.unlimited[Runnable]
+  private val steerDecodeStarted = AtomicBoolean(false)
+  private val steerDecodeWorker = AtomicReference[Thread | Null](null)
 
+  private val writeLock = ReentrantLock()
   private val popupLock = ReentrantLock()
-  private val turnStateLock = Object()
+  private val turnStateLock = ReentrantLock()
 
   @volatile private var busyFlag: Boolean = false
   @volatile private var activeGenerationFlag: Long = 0L
@@ -190,37 +192,42 @@ private[ide] final class IdeTransport(
   def isActiveCancelled: Boolean = isCancelled(activeGenerationFlag)
 
   /** Enter a busy turn or operation under `generation`, synchronized against mid-turn steering. */
-  def beginTurn(generation: Long): Unit = turnStateLock.synchronized:
+  def beginTurn(generation: Long): Unit = turnStateLock.withLock:
     activeGenerationFlag = generation
     busyFlag = true
 
   /** Leave the busy state atomically against mid-turn steering. */
-  def endTurn(): Unit = turnStateLock.synchronized:
+  def endTurn(): Unit = turnStateLock.withLock:
     busyFlag = false
 
   def attachSession(control: IdeTransport.SessionControl): Unit = sessionControl = Some(control)
   def detachSession(): Unit = sessionControl = None
 
   def offerAction(action: IdeAction): Unit =
-    actions.offer(action)
-    ()
+    val _ = actions.sendOrClosed(action)
 
-  def takeAction(): IdeAction = actions.take().nn
+  def takeAction(): IdeAction =
+    if isClosing then IdeAction.Quit
+    else
+      actions.receiveOrClosed() match
+        case _: ChannelClosed => IdeAction.Quit
+        case action: IdeAction => action
 
-  def emit(obj: ujson.Obj): Unit = IdeProtocol.writeLine(out, obj)
+  def emit(obj: ujson.Obj): Unit = writeLock.withLock(IdeProtocol.writeLine(out, obj))
 
   def start(): Unit =
-    val reader = Threads.daemon("atc-ide-reader")(() => readLoop())
+    val reader = Threads.startVirtual("atc-ide-reader")(() => readLoop())
     readerThread = Some(reader)
-    reader.start()
 
   def close(): Unit =
     closing.set(true)
     cancelGeneration.incrementAndGet()
     cancelAllPending("closed")
+    val _ = actions.doneOrClosed()
+    val _ = steerDecodeQueue.doneOrClosed()
     onShutdown()
     controlExecutor.shutdownNow()
-    steerDecodeExecutor.shutdownNow()
+    Option(steerDecodeWorker.get()).foreach(_.interrupt())
     readerThread.foreach(_.interrupt())
 
   /** Serialize interactive prompts (for example from concurrent `parallel` tool calls) and
@@ -282,21 +289,43 @@ private[ide] final class IdeTransport(
     cancelAllPending("closed")
     onShutdown()
     sessionControl.foreach(_.interruptActive())
-    actions.clear()
-    actions.offer(IdeAction.Quit)
-    ()
+    val _ = actions.doneOrClosed()
+
+  private def runAsyncTask(task: Runnable): Unit =
+    try task.run()
+    catch
+      case _: InterruptedException => ()
+      case NonFatal(e) if !closing.get() =>
+        emit(IdeProtocol.error(Debug.message(e)))
+        Debug.trace(e)
 
   private def submitAsync(executor: ExecutorService)(task: () => Unit): Unit =
     if !closing.get() then
-      try
-        executor.execute: () =>
-          try task()
-          catch
-            case _: InterruptedException => ()
-            case NonFatal(e) if !closing.get() =>
-              emit(IdeProtocol.error(Debug.message(e)))
-              Debug.trace(e)
+      try executor.execute(() => runAsyncTask(() => task()))
       catch case NonFatal(_) => ()
+
+  private def ensureSteerDecodeWorker(): Unit =
+    if steerDecodeStarted.compareAndSet(false, true) then
+      val worker = Threads.startVirtual("atc-ide-img-decode"): () =>
+        var running = true
+        try
+          while running do
+            try
+              steerDecodeQueue.receiveOrClosed() match
+                case _: ChannelClosed => running = false
+                case task: Runnable => runAsyncTask(task)
+            catch case _: InterruptedException => running = false
+        finally
+          steerDecodeWorker.compareAndSet(Thread.currentThread(), null)
+          steerDecodeStarted.set(false)
+          if running && !closing.get() then ensureSteerDecodeWorker()
+      steerDecodeWorker.set(worker)
+      if closing.get() then worker.interrupt()
+
+  private def enqueueSteerDecode(task: () => Unit): Unit =
+    if !closing.get() then
+      ensureSteerDecodeWorker()
+      val _ = steerDecodeQueue.sendOrClosed(() => task())
 
   private def readLoop(): Unit =
     val reader = BoundedLineReader(InputStreamReader(in, UTF_8), maxLineChars)
@@ -467,7 +496,7 @@ private[ide] final class IdeTransport(
       case _ => true
     val gen = cancelGeneration.get()
     if !hasImages then
-      turnStateLock.synchronized:
+      turnStateLock.withLock:
         sessionControl match
           case Some(session) if busyFlag =>
             session.steer(text, Nil)
@@ -476,15 +505,15 @@ private[ide] final class IdeTransport(
             offerAction(IdeAction.Prompt(text, None, gen))
     else
       // Never decode/resize base64 images on `atc-ide-reader`.
-      turnStateLock.synchronized:
+      turnStateLock.withLock:
         if sessionControl.isDefined && busyFlag then
-          submitAsync(steerDecodeExecutor): () =>
+          enqueueSteerDecode: () =>
             if !isCancelled(gen) then
               IdeProtocol.parseImagesValue(rawImages, () => isCancelled(gen)) match
                 case Left(err) => if !isCancelled(gen) then emit(IdeProtocol.error(err))
                 case Right(images) =>
                   if !isCancelled(gen) then
-                    turnStateLock.synchronized:
+                    turnStateLock.withLock:
                       sessionControl match
                         case Some(session) if busyFlag =>
                           session.steer(text, images)

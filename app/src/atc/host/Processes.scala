@@ -1,6 +1,7 @@
 package atc.host
 
 import atc.{TextFiles, Threads}
+import atc.concurrent.Locks.withLock
 import atc.lib.ProcessResult
 import atc.platform.{ProcessTree, WindowsExecutable}
 
@@ -8,6 +9,7 @@ import java.io.{IOException, InputStream}
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantLock
 import java.util.regex.Pattern
 import scala.jdk.CollectionConverters.*
 import scala.util.control.NonFatal
@@ -34,20 +36,24 @@ object Processes:
     * back until `goLive()` (keeping at most the last [[LiveBacklogChars]]),
     * then passed straight on. */
   private final class LiveGate(view: LiveOutput):
+    private val lock = ReentrantLock()
     private var live = false
     private var closed = false
     private val backlog = OutputBuffer.Tail(LiveBacklogChars)
-    def feed(text: String): Unit = synchronized:
+
+    def feed(text: String): Unit = lock.withLock:
       if !closed then
         if live then view.output(text)
         else backlog.append(text)
-    def goLive(): Unit = synchronized:
+
+    def goLive(): Unit = lock.withLock:
       if !closed && !live then
         live = true
         view.begin()
         val buffered = backlog.take()
         if buffered.nonEmpty then view.output(buffered)
-    def close(): Unit = synchronized:
+
+    def close(): Unit = lock.withLock:
       closed = true
       backlog.take()
       ()
@@ -65,6 +71,7 @@ object Processes:
     gate: Option[LiveGate],
   ):
     private val stdin = procs.head.getOutputStream.nn
+    private val stdinLock = ReentrantLock()
     @volatile private var stdoutDrain: Thread | Null = null
     @volatile private var stderrDrains: List[Thread] = Nil
     @volatile private var stdinClosed = false
@@ -80,25 +87,32 @@ object Processes:
       fed.await()
       write(text)
 
-    private def write(text: String): Unit = synchronized:
-      if stdinClosed then throw RuntimeException(s"the stdin of '$line' is closed")
+    private def write(text: String): Unit =
+      stdinLock.lock()
       try
-        stdin.write(text.getBytes(StandardCharsets.UTF_8))
-        stdin.flush()
-      catch
-        case e: IOException =>
-          throw RuntimeException(
-            s"could not write to '$line' (exited? ${exitCode.fold("no")(c => s"yes, code $c")}): ${e.getMessage}"
-          )
+        if stdinClosed then throw RuntimeException(s"the stdin of '$line' is closed")
+        try
+          stdin.write(text.getBytes(StandardCharsets.UTF_8))
+          stdin.flush()
+        catch
+          case e: IOException =>
+            throw RuntimeException(
+              s"could not write to '$line' (exited? ${exitCode.fold("no")(c => s"yes, code $c")}): ${e.getMessage}"
+            )
+      finally stdinLock.unlock()
+
     def closeStdin(): Unit =
       fed.await()
       closeInput()
 
-    private def closeInput(): Unit = synchronized:
-      if !stdinClosed then
-        stdinClosed = true
-        try stdin.close()
-        catch case _: IOException => ()
+    private def closeInput(): Unit =
+      stdinLock.lock()
+      try
+        if !stdinClosed then
+          stdinClosed = true
+          try stdin.close()
+          catch case _: IOException => ()
+      finally stdinLock.unlock()
 
     /** Consume and return unread stdout, or `""` when empty. */
     def read(): String = stdoutBuf.take()
@@ -261,11 +275,9 @@ object Processes:
         onExit(m.exitCode.getOrElse(-1))
       m
 
-    /** A started daemon thread named `name` with a sequential ID running `body`. */
+    /** A started virtual thread named `name` with a sequential ID running `body`. */
     private def started(name: String)(body: Runnable): Thread =
-      val thread = Threads.daemon(s"$name-${threadIds.incrementAndGet()}")(body)
-      thread.start()
-      thread
+      Threads.startVirtual(s"$name-${threadIds.incrementAndGet()}")(body)
 
   /** Run a pipeline to completion: start the stages (see [[ManagedProcess.start]]),
     * feed `stdin` to the first and close it, wait at most `timeoutMs` for every
@@ -284,16 +296,19 @@ object Processes:
     val m = ManagedProcess.start(pbs, stageLines, name, stdin, closeStdinAfter = true, live, keepHead = true, _ => ())
     var completed = false
     try
-      val firstWait = math.min(LiveAfterMs, timeoutMs)
-      if !m.awaitExit(firstWait) then
-        val remaining = timeoutMs - firstWait
-        if remaining > 0 then m.goLive()
-        if remaining <= 0 || !m.awaitExit(remaining) then
-          val (out, err) = m.tails
-          val stderr = if err.isEmpty then "" else s"\n[stderr]\n$err"
-          throw RuntimeException(
-            s"Process '$name' timed out after ${timeoutMs}ms (raise it with ExecOptions(timeoutMs = ...)); output so far:\n$out$stderr"
-          )
+      val exited =
+        if live.isDefined && timeoutMs > LiveAfterMs then
+          m.awaitExit(LiveAfterMs) || {
+            m.goLive()
+            m.awaitExit(timeoutMs - LiveAfterMs)
+          }
+        else m.awaitExit(timeoutMs)
+      if !exited then
+        val (out, err) = m.tails
+        val stderr = if err.isEmpty then "" else s"\n[stderr]\n$err"
+        throw RuntimeException(
+          s"Process '$name' timed out after ${timeoutMs}ms (raise it with ExecOptions(timeoutMs = ...)); output so far:\n$out$stderr"
+        )
       val res = m.result()
       completed = true
       res

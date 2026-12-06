@@ -15,7 +15,7 @@ This guide covers the build, architecture, implementation constraints and tests.
 
 ## Building and running
 
-Use JDK 17 or newer and the included Mill launcher. `build.mill` pins Mill, the Scala
+Use JDK 21 or newer and the included Mill launcher. `build.mill` pins Mill, the Scala
 nightly compiler and dependencies. Capture checking and safe mode require that compiler;
 compiler upgrades must pass the capability and sandbox suites.
 
@@ -88,7 +88,7 @@ only reserved in virtual address space.
 The **startup cache** cuts cold startup roughly in half (from 2.6 s to 1.3 s, with 30%
 less CPU over a session because the JDK 25 cache carries method profiles). It uses an AOT
 cache on Java 25+ (`-XX:AOTCacheOutput=` to build, `-XX:AOTCache=` to load) and a dynamic
-CDS archive on Java 19 to 24 (`-XX:ArchiveClassesAtExit=` / `-XX:SharedArchiveFile=`).
+CDS archive on Java 21 to 24 (`-XX:ArchiveClassesAtExit=` / `-XX:SharedArchiveFile=`).
 Because both formats bind strictly to the exact JARs, JDK, and JVM options (and stale CDS
 archives produce JVM errors rather than regenerating), launchers load a cache only when it
 is verified current. `~/.atc/jars/startup/key.txt` (`out/dist.dest/startup/` for

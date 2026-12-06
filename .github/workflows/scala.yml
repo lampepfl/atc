@@ -49,10 +49,10 @@ jobs:
       if: runner.os == 'Windows'
       shell: pwsh
       run: ./tests/atc_test.ps1
-    - name: Set up JDK 17
+    - name: Set up JDK 21
       uses: actions/setup-java@v6
       with:
-        java-version: '17'
+        java-version: '21'
         distribution: 'temurin'
     - name: Cache Mill and Coursier
       uses: coursier/cache-action@v9
@@ -139,10 +139,10 @@ jobs:
     - uses: actions/checkout@v7
       with:
         persist-credentials: false
-    - name: Set up JDK 17
+    - name: Set up JDK 21
       uses: actions/setup-java@v6
       with:
-        java-version: '17'
+        java-version: '21'
         distribution: 'temurin'
     - name: Check that the release tag matches Versions.atc
       env:

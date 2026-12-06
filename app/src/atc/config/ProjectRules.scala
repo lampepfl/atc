@@ -1,6 +1,7 @@
 package atc.config
 
 import atc.TextFiles
+import atc.concurrent.Locks.withLock
 import atc.perms.{
   ExecRequest, FileRequest, MemoryKey, MemoryPattern, MemoryRequest, NetRequest, PathPattern, PermissionRequest
 }
@@ -8,6 +9,7 @@ import atc.platform.PlatformPath
 import atc.platform.PlatformPath./
 
 import java.nio.file.{Files, LinkOption, Path}
+import java.util.concurrent.locks.ReentrantLock
 import scala.util.control.NonFatal
 
 /** "Always allow in this project": the grant of an approved request, saved to the project
@@ -21,7 +23,7 @@ object ProjectRules:
   final case class Plan(config: Path, key: String, entries: List[ujson.Value])
 
   private val GlobChars = "*?[]{}\\"
-  private val saveLock = Object()
+  private val saveLock = ReentrantLock()
 
   private enum Outcome:
     case Add(plan: Plan)
@@ -56,7 +58,7 @@ object ProjectRules:
     * foreign-owned `.atc` directories, and rolls back on failure. A project whose commands
     * and hosts were trusted stays trusted with the addition; an untrusted one stays untrusted. */
   def save(cwd: Path, request: PermissionRequest, globalDir: Path = Config.globalDir): String =
-    saveLock.synchronized:
+    saveLock.withLock:
       val root = targetRoot(cwd, globalDir).getOrElse(
         throw IllegalStateException("this grant cannot be saved to the project config")
       )

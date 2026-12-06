@@ -53,7 +53,7 @@ permission policies.
 
 ## Quick Start
 
-**Prerequisite:** JDK 17 or newer.
+**Prerequisite:** JDK 21 or newer.
 
 ### 1. Install ATC
 
@@ -77,7 +77,7 @@ and offers to upgrade whenever a newer release is published. Run `atc help` to l
 <details>
 <summary><strong>Windows (best-effort support)</strong></summary>
 
-In PowerShell with JDK 17+ installed, download the `atc.ps1` wrapper and run `setup` to install
+In PowerShell with JDK 21+ installed, download the `atc.ps1` wrapper and run `setup` to install
 `atc` in `%USERPROFILE%\.atc\bin`, add it to your `Path`, and download and verify the latest
 release:
 

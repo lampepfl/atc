@@ -13,6 +13,7 @@ object Versions:
   val openai = "4.117.0"
   val anthropic = "3.17.0"
   val okhttp = "4.12.1" // Matches the provider SDKs; call cancellation needs its public API.
+  val ox = "1.1.2"
   val munit = "1.3.6"
 
 val scalaNightlies = "https://repo.scala-lang.org/artifactory/maven-nightlies/"
@@ -23,7 +24,7 @@ trait AtcScalaModule extends ScalaModule, ScalafmtModule:
   def repositories = Seq(scalaNightlies)
   def scalacOptions = Seq(
     "-deprecation", "-feature", "-unchecked",
-    "-release:17",
+    "-release:21",
     "-language:experimental.modularity",
     "-Yexplicit-nulls",
     "-Wsafe-init",
@@ -56,6 +57,7 @@ object app extends AtcScalaModule:
     mvn"com.openai:openai-java:${Versions.openai}",
     mvn"com.anthropic:anthropic-java:${Versions.anthropic}",
     mvn"com.squareup.okhttp3:okhttp:${Versions.okhttp}",
+    mvn"com.softwaremill.ox::core:${Versions.ox}",
   )
   /** The REPL compiler needs the library and the Scala stdlib as jars/dirs on
     * its `-classpath` (the same artifacts the app runs with). */

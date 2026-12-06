@@ -36,8 +36,8 @@ import java.util.Locale
 private[atc] object IdeProtocol:
   val ProtocolVersion: Int = 1
 
-  /** Write one JSONL message to `out` atomically and flush immediately. */
-  def writeLine(out: PrintStream, obj: ujson.Obj): Unit = out.synchronized:
+  /** Write one JSONL message to `out` and flush immediately. Concurrent callers must serialize writes. */
+  def writeLine(out: PrintStream, obj: ujson.Obj): Unit =
     out.println(ujson.write(obj))
     out.flush()
 

@@ -11,6 +11,7 @@ import atc.commands.{
   SlashCommand,
   StatusCommands,
 }
+import atc.concurrent.Locks.withLock
 import atc.config.{Config, Configuration, ModelCatalog, ModelConfig, ProjectRules, ProviderEdits}
 import atc.host.{FileChange, Host}
 import atc.lib.Todo
@@ -23,10 +24,12 @@ import atc.sandbox.ExecutionResult
 import atc.skills.{Skill, SkillManager, Skills, SkillWritePreview}
 import atc.ui.{Format, Notifier}
 
+import ox.channels.{Channel, ChannelClosed}
+
 import java.nio.file.{Files, Path}
 import java.util.Locale
-import java.util.concurrent.{Executors, ExecutorService}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
+import java.util.concurrent.locks.ReentrantLock
 import scala.util.Try
 import scala.util.control.NonFatal
 
@@ -80,15 +83,13 @@ private[ide] final class IdeSession(
   @volatile private var customTitle: Option[String] = None
 
   private val nextToolId = AtomicInteger(0)
-  private val statePublishLock = Object()
-  private val staticCacheLock = Object()
+  private val statePublishLock = ReentrantLock()
+  private val staticCacheLock = ReentrantLock()
   private val listVersion = AtomicLong(0L)
   private var cachedStatic: Option[(StaticStateKey, CachedStaticState)] = None
   private var stateRevision: Long = 0L
   private val stateEmitPending = AtomicBoolean(false)
-  @volatile private var publishState: () => Unit = () => ()
-  private val stateExecutor: ExecutorService =
-    Executors.newSingleThreadExecutor(Threads.daemon("atc-ide-state")(_))
+  private val stateSignals = Channel.unlimited[Unit]
 
   private def askPermission(request: PermissionRequest): Decision =
     SessionCore.askAndPersist(
@@ -121,14 +122,9 @@ private[ide] final class IdeSession(
 
   private def scheduleStateEmit(): Unit =
     if !transport.isClosing && stateEmitPending.compareAndSet(false, true) then
-      try
-        stateExecutor.execute: () =>
-          if stateEmitPending.getAndSet(false) && !transport.isClosing then
-            try publishState()
-            catch
-              case _: InterruptedException => ()
-              case NonFatal(e) => Debug.trace(e)
-      catch case NonFatal(_) => stateEmitPending.set(false)
+      stateSignals.sendOrClosed(()) match
+        case _: ChannelClosed => stateEmitPending.set(false)
+        case () => ()
 
   private val frontend: SessionCore.Frontend = new SessionCore.Frontend:
     def askPermission(request: PermissionRequest): Decision = IdeSession.this.askPermission(request)
@@ -200,7 +196,31 @@ private[ide] final class IdeSession(
   private val conventions: List[(String, String)] = runtime.conventions
   val agent: Agent = runtime.agent
   val predictor: InputPredictor = runtime.predictor
-  publishState = () => emitState()
+
+  private val stateWorker = AtomicReference[Thread | Null](null)
+
+  private def startStateWorker(): Unit =
+    val worker = Threads.startVirtual("atc-ide-state"): () =>
+      var running = true
+      try
+        while running do
+          try
+            stateSignals.receiveOrClosed() match
+              case _: ChannelClosed => running = false
+              case () =>
+                if stateEmitPending.getAndSet(false) && !transport.isClosing then
+                  try emitState()
+                  catch
+                    case _: InterruptedException => running = false
+                    case NonFatal(e) => Debug.trace(e)
+          catch case _: InterruptedException => running = false
+      finally
+        stateWorker.compareAndSet(Thread.currentThread(), null)
+        if running && !transport.isClosing then startStateWorker()
+    stateWorker.set(worker)
+    if transport.isClosing then worker.interrupt()
+
+  startStateWorker()
 
   private def effectiveTitle: String =
     val dir = Option(cwd.getFileName).fold(PlatformPath.display(cwd))(_.toString)
@@ -209,7 +229,7 @@ private[ide] final class IdeSession(
   private def hasPendingInput: Boolean =
     agent.queuedInputCount > 0 || (!monitorsHeld && agent.monitorMessageCount > 0)
 
-  private def staticStateSnapshot(): CachedStaticState = staticCacheLock.synchronized:
+  private def staticStateSnapshot(): CachedStaticState = staticCacheLock.withLock:
     val cfg = models.configuration
     val catalog = models.catalog
     val granting = models.grantingCatalog
@@ -427,7 +447,9 @@ private[ide] final class IdeSession(
     def cleanup(action: => Unit): Unit =
       try action
       catch case NonFatal(e) => Debug.trace(e)
-    cleanup(stateExecutor.shutdownNow())
+    cleanup:
+      val _ = stateSignals.doneOrClosed()
+      Option(stateWorker.get()).foreach(_.interrupt())
     cleanup(checkpoint())
     cleanup(predictor.invalidate())
     cleanup(sandbox.close())
@@ -443,11 +465,11 @@ private[ide] final class IdeSession(
 
   /** Build and write a `state` snapshot atomically under `statePublishLock` so revision
     * numbers and wire order are strictly monotonic across background and loop threads. */
-  private def emitState(): Unit = statePublishLock.synchronized:
+  private def emitState(): Unit = statePublishLock.withLock:
     stateEmitPending.set(false)
     transport.emit(nextStateSnapshot())
 
-  private def emitReady(): Unit = statePublishLock.synchronized:
+  private def emitReady(): Unit = statePublishLock.withLock:
     stateEmitPending.set(false)
     val initialState = nextStateSnapshot()
     transport.emit(IdeProtocol.ready(Main.Version, PlatformPath.display(cwd), initialState))

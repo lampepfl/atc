@@ -1,6 +1,7 @@
 package atc.ui
 
 import atc.commands.SlashCommand
+import atc.concurrent.Locks.withLock
 import atc.llm.{ImageInput, Images}
 
 import org.jline.keymap.KeyMap
@@ -24,6 +25,7 @@ import org.jline.terminal.Terminal
 import org.jline.utils.{AttributedString, AttributedStringBuilder, AttributedStyle, InfoCmp}
 
 import java.nio.file.Path
+import java.util.concurrent.locks.ReentrantLock
 import scala.jdk.CollectionConverters.*
 import scala.util.control.NonFatal
 
@@ -49,7 +51,7 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
 
   /** What [[whileReading]] hands its widget; set and cleared under `actionLock`. */
   private var action: () => Unit = () => ()
-  private val actionLock = Object()
+  private val actionLock = ReentrantLock()
 
   /** The predicted next message (`suggest`), drawn as ghost text after what
     * is typed as long as that is a prefix of it, at the main prompt only. */
@@ -406,7 +408,7 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
 
   /** Run `body` under the reader's lock while it reads, where JLine's own redisplay cannot
     * interleave with it; false, without running it, when it is not reading. */
-  def whileReading(body: => Unit): Boolean = actionLock.synchronized:
+  def whileReading(body: => Unit): Boolean = actionLock.withLock:
     action = () => body
     try
       reader.callWidget("atc-run")

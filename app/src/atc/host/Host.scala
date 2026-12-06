@@ -1,5 +1,7 @@
 package atc.host
 
+import atc.Threads
+import atc.concurrent.StateRef
 import atc.config.Config
 import atc.lib.*
 import atc.llm.{ImageInput, Images}
@@ -8,8 +10,7 @@ import atc.perms.{GitIgnore, Policy, ScopeId}
 import atc.skills.Skill
 
 import java.nio.file.Path
-import java.util.concurrent.{ExecutionException, Executors, ThreadFactory, TimeUnit}
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.{ExecutionException, Semaphore, TimeUnit}
 import scala.util.{Failure, Success, Try}
 import scala.util.control.NonFatal
 
@@ -72,10 +73,10 @@ final class Host(
       finally killProcessesInScope(id)
 
   /** The `texts` of the tool call being evaluated; empty between calls and for `/run`. */
-  @volatile private var callTexts = Map.empty[String, String]
+  private val callTexts = StateRef(Map.empty[String, String])
 
   def texts: Map[String, String] =
-    val sent = callTexts
+    val sent = callTexts.get
     sent.withDefault: name =>
       val names =
         if sent.isEmpty then "this call sent no texts" else s"it sent ${sent.keys.toList.sorted.mkString(", ")}"
@@ -83,29 +84,22 @@ final class Host(
 
   /** Run `body`, the evaluation of one call, with its `texts`. */
   private[atc] def withTexts[T](sent: Map[String, String])(body: => T): T =
-    callTexts = sent
+    callTexts.set(sent)
     try body
-    finally callTexts = Map.empty
+    finally callTexts.set(Map.empty)
 
   /** Images attached by agent code via `viewImage` during the active tool evaluation. */
-  private val attachedImagesLock = Object()
-  private var attachedImages = List.newBuilder[ImageInput]
-  private var attachedImageCount = 0
-  private var collectingImages = false
+  private val imageCollection = StateRef[Host.ImageCollection](Host.ImageCollection.Idle)
 
   /** Begin collecting images for a new evaluation, discarding any leftovers. */
-  private[atc] def beginImageCollection(): Unit = attachedImagesLock.synchronized:
-    attachedImages = List.newBuilder[ImageInput]
-    attachedImageCount = 0
-    collectingImages = true
+  private[atc] def beginImageCollection(): Unit =
+    imageCollection.set(Host.ImageCollection.Collecting(Vector.empty))
 
   /** End image collection for the active evaluation and return the attached images in order. */
-  private[atc] def finishImageCollection(): List[ImageInput] = attachedImagesLock.synchronized:
-    val result = attachedImages.result()
-    attachedImages = List.newBuilder[ImageInput]
-    attachedImageCount = 0
-    collectingImages = false
-    result
+  private[atc] def finishImageCollection(): List[ImageInput] =
+    imageCollection.getAndSet(Host.ImageCollection.Idle) match
+      case Host.ImageCollection.Idle => Nil
+      case Host.ImageCollection.Collecting(imgs) => imgs.toList
 
   /** Run `body` collecting any images attached via `viewImage`. */
   private[atc] def collectImages[T](body: => T): (T, List[ImageInput]) =
@@ -124,24 +118,24 @@ final class Host(
       throw UnsupportedOperationException("viewImage cannot be called from a background monitor")
     if ClassifiedImpl.running then
       throw SecurityException("viewImage cannot be called inside a classified computation")
-    attachedImagesLock.synchronized:
-      if !collectingImages then
+    imageCollection.get match
+      case Host.ImageCollection.Idle =>
         throw UnsupportedOperationException("viewImage is only available during a tool evaluation")
-      if attachedImageCount >= Images.MaxImagesPerMessage then
+      case Host.ImageCollection.Collecting(imgs) if imgs.size >= Images.MaxImagesPerMessage =>
         throw IllegalStateException(
           s"viewImage: at most ${Images.MaxImagesPerMessage} images may be attached in one tool call"
         )
+      case _ => ()
     val evaluated = image
-    attachedImagesLock.synchronized:
-      if !collectingImages then
+    imageCollection.modify:
+      case Host.ImageCollection.Idle =>
         throw UnsupportedOperationException("viewImage is only available during a tool evaluation")
-      if attachedImageCount >= Images.MaxImagesPerMessage then
+      case Host.ImageCollection.Collecting(imgs) if imgs.size >= Images.MaxImagesPerMessage =>
         throw IllegalStateException(
           s"viewImage: at most ${Images.MaxImagesPerMessage} images may be attached in one tool call"
         )
-      attachedImages += evaluated
-      attachedImageCount += 1
-    evaluated
+      case Host.ImageCollection.Collecting(imgs) =>
+        (Host.ImageCollection.Collecting(imgs :+ evaluated), evaluated)
 
   // Read-only and full access use the same runtime objects; their Scala types
   // expose different operations to agent code.
@@ -157,29 +151,43 @@ final class Host(
 
   def network(using IOCap): Network = NetworkImpl(ScopeId.Base)
 
-  /** Run the tasks on up to [[Host.MaxParallel]] daemon threads of a pool that lives for
-    * this call only. A nested call, made from one of those threads, runs its tasks one after
-    * another on that thread. A fatal throwable from any task wins over ordinary failures, so
-    * that the REPL's stop signal reaches the evaluation thread. Interrupting the caller while
-    * it waits interrupts the workers, and the call returns once they have ended or after
+  /** Run the tasks on up to [[Host.MaxParallel]] concurrent virtual threads scoped to this
+    * call. A nested call, made from one of those workers, runs its tasks one after another on
+    * that thread. A fatal throwable from any task wins over ordinary failures, so that the
+    * REPL's stop signal reaches the evaluation thread. Interrupting the caller while it waits
+    * interrupts the workers, and the call returns once they have ended or after
     * [[Host.ParallelStopGraceMs]]: while it waits the evaluation's stop flag stays raised, so
     * their loops end before a later evaluation clears it. */
   def parallel[A, C <: caps.CapSet](tasks: Seq[() => A]): List[A] =
     if tasks.isEmpty then Nil
-    else if Thread.currentThread.isInstanceOf[Host.ParallelThread] then
+    else if Host.inParallel.get() then
       // `Try` lets fatal throwables through at once; the first other failure is rethrown in order.
       tasks.toList.map(task => Try(task())).map(_.get)
     else
-      val pool = Executors.newFixedThreadPool(math.min(tasks.size, Host.MaxParallel), Host.parallelThreads)
+      val pool = Threads.virtualExecutor("atc-parallel")
+      val permits = Semaphore(math.min(tasks.size, Host.MaxParallel), true)
       // Propagate monitor context and classified-execution state onto every worker thread.
       val monitor = HostMonitors.current.get()
       val classified = ClassifiedImpl.running
       def inRun(task: () => A): A =
-        HostMonitors.current.set(monitor)
-        try ClassifiedImpl.withRunning(classified)(task())
-        finally HostMonitors.current.remove()
+        try
+          Host.inParallel.set(true)
+          HostMonitors.current.set(monitor)
+          try ClassifiedImpl.withRunning(classified)(task())
+          finally
+            HostMonitors.current.remove()
+            Host.inParallel.remove()
+        finally permits.release()
       try
-        val futures = tasks.toList.map(task => pool.submit[A](() => inRun(task)))
+        // Acquire permits in submission order so tasks start FIFO and live virtual threads stay bounded.
+        val futures = tasks.toList.map: task =>
+          permits.acquire()
+          var submitted = false
+          try
+            val future = pool.submit[A](() => inRun(task))
+            submitted = true
+            future
+          finally if !submitted then permits.release()
         val outcomes = futures.map(future => Try(future.get()))
         val failures = outcomes.collect:
           case Failure(wrapped: ExecutionException) => Option(wrapped.getCause).getOrElse(wrapped)
@@ -222,11 +230,9 @@ object Host:
   /** Largest HTTP response body retained in memory. */
   val HttpMaxResponseBytes: Int = 8 * 1024 * 1024
 
-  /** A worker of `parallel`, so that a nested call can tell it runs inside a task. */
-  private final class ParallelThread(runnable: Runnable, name: String) extends Thread(runnable, name)
+  /** Whether the current thread is executing a `parallel` task (so nested calls run sequentially). */
+  private val inParallel: ThreadLocal[Boolean] = ThreadLocal.withInitial(() => false).nn
 
-  private val parallelThreadCount = AtomicInteger()
-  private val parallelThreads: ThreadFactory = runnable =>
-    val thread = ParallelThread(runnable, s"atc-parallel-${parallelThreadCount.incrementAndGet()}")
-    thread.setDaemon(true)
-    thread
+  private enum ImageCollection:
+    case Idle
+    case Collecting(images: Vector[ImageInput])

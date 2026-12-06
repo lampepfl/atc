@@ -1,5 +1,6 @@
 package atc.perms
 
+import atc.concurrent.StateRef
 import atc.platform.PlatformPath
 
 import java.nio.file.{Files, LinkOption, Path}
@@ -82,13 +83,23 @@ enum SessionGrant:
     case Command(pattern) => s"commands: $pattern"
     case Host(pattern) => s"hosts: $pattern"
 
+/** Immutable bundle of grants attached to a [[Scope]]. Replacing the whole bundle
+  * atomically avoids torn reads across grant categories while preserving reference
+  * equality on unchanged lists (such as `files`, checked by `GitIgnore`). */
+private[perms] final case class ScopeGrants(
+  files: List[(Path, Access)] = Nil,
+  memory: List[(String, Access)] = Nil,
+  commands: List[String] = Nil,
+  hosts: List[String] = Nil,
+)
+
 /** A permission scope opened by a `request*` call. Its grants add to those
   * of its ancestors; the base scope holds the session grants. */
-private[perms] final class Scope(val id: ScopeId, val parent: Option[Scope]):
-  @volatile var fileGrants: List[(Path, Access)] = Nil
-  @volatile var memoryGrants: List[(String, Access)] = Nil
-  @volatile var commands: List[String] = Nil
-  @volatile var hosts: List[String] = Nil
+private[perms] final class Scope(val id: ScopeId, val parent: Option[Scope], initial: ScopeGrants = ScopeGrants()):
+  private val state = StateRef(initial)
+  def grants: ScopeGrants = state.get
+  def updateGrants(f: ScopeGrants => ScopeGrants): Unit = state.update(f)
+  def clearGrants(): Unit = state.set(ScopeGrants())
   lazy val chain: List[Scope] = this :: parent.fold(Nil)(_.chain)
 
 /** The permission policy: configured rules + session grants + open scopes.
@@ -281,7 +292,7 @@ final class Policy(
     domainRules = rules,
     matchingFor = p => matchingRulesPartition(p)._1,
     within = PlatformPath.within,
-    scopeGrants = _.fileGrants,
+    scopeGrants = _.grants.files,
   )
 
   /** The lowest access any configured rule matching `p` allows: no rule saved for `p` can
@@ -314,8 +325,8 @@ final class Policy(
           val isDir = Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)
           fileDomain.widenedSubpaths(parentId, access)(_.pattern.descendantUnder(p, isDir))
       decide(FileRequest(p, access, current, reason, alsoChanges, ceiling(p)), s"${access.label} on '$shown'"):
-        base.synchronized:
-          if !base.fileGrants.contains(p -> access) then base.fileGrants ::= (p -> access)
+        base.updateGrants: g =>
+          if g.files.contains(p -> access) then g else g.copy(files = (p -> access) :: g.files)
       openScope(parent, fileGrants = List(p -> access))
 
   // ── memory ────────────────────────────────────────────────────────
@@ -324,7 +335,7 @@ final class Policy(
     domainRules = memoryRules,
     matchingFor = key => memoryRules.filter(_.pattern.matches(key)),
     within = MemoryKey.within,
-    scopeGrants = _.memoryGrants,
+    scopeGrants = _.grants.memory,
   )
 
   /** The lowest access any configured memory rule matching `key` allows: no saved rule can grant more. */
@@ -341,7 +352,7 @@ final class Policy(
     val currentScope = scope(scopeId)
     effectiveMemory(scopeId, MemoryScope.Project.label).canRead ||
     effectiveMemory(scopeId, MemoryScope.Global.label).canRead ||
-    currentScope.chain.exists(_.memoryGrants.exists((ns, acc) =>
+    currentScope.chain.exists(_.grants.memory.exists((ns, acc) =>
       acc >= Access.Read && effectiveMemory(scopeId, ns).canRead
     )) ||
     memoryRules.exists(r =>
@@ -370,8 +381,8 @@ final class Policy(
         MemoryRequest(namespace, access, current, reason, alsoChanges, memoryCeiling(namespace)),
         s"memory ${access.label} on '$namespace'",
       ):
-        base.synchronized:
-          if !base.memoryGrants.contains(namespace -> access) then base.memoryGrants ::= (namespace -> access)
+        base.updateGrants: g =>
+          if g.memory.contains(namespace -> access) then g else g.copy(memory = (namespace -> access) :: g.memory)
       openScope(parent, memoryGrants = List(namespace -> access))
 
   // ── commands ──────────────────────────────────────────────────────
@@ -395,7 +406,7 @@ final class Policy(
     * Deny patterns match without this restriction. */
   private def permits(s: Scope, cmd: GlobMatcher.NormalizedCommand): Boolean =
     compiledBaseCommands.exists(GlobMatcher.permitsCompiledCommand(cmd, _)) ||
-      s.chain.exists(_.commands.exists(p =>
+      s.chain.exists(_.grants.commands.exists(p =>
         GlobMatcher.permitsCompiledCommand(cmd, GlobMatcher.compileCommandPattern(p))
       ))
 
@@ -444,8 +455,7 @@ final class Policy(
           stages.filter: stage =>
             missingSet.contains(stage) || shownEnv.exists(assignment => missingSet.contains(s"$assignment $stage"))
       decide(ExecRequest(missing, reason, shownEnv, shownStages), s"commands ${missing.mkString(", ")}"):
-        base.synchronized:
-          base.commands = (base.commands ++ missing).distinct
+        base.updateGrants(g => g.copy(commands = (g.commands ++ missing).distinct))
     openScope(parent, commands = missing)
 
   /** Refuse a `requestExec` whose leading `NAME=` pattern collides with `denyEnv`. */
@@ -481,7 +491,7 @@ final class Policy(
 
   private def hostPermitted(s: Scope, rawHost: String, normHost: String): Boolean =
     compiledBaseHosts.exists((_, normPat) => GlobMatcher.matchesNormalizedHost(rawHost, normHost, normPat)) ||
-      s.chain.exists(_.hosts.exists(p =>
+      s.chain.exists(_.grants.hosts.exists(p =>
         GlobMatcher.matchesNormalizedHost(rawHost, normHost, GlobMatcher.normalizeHost(p))
       ))
 
@@ -497,8 +507,7 @@ final class Policy(
     val missing = hosts.filterNot(host => hostPermitted(parent, host, GlobMatcher.normalizeHost(host)))
     if missing.nonEmpty then
       decide(NetRequest(missing, reason), s"hosts ${missing.mkString(", ")}"):
-        base.synchronized:
-          base.hosts = (base.hosts ++ missing).distinct
+        base.updateGrants(g => g.copy(hosts = (g.hosts ++ missing).distinct))
     openScope(parent, hosts = missing)
 
   /** Requested patterns trimmed, without blanks or duplicates, and sorted, so that the
@@ -550,8 +559,7 @@ final class Policy(
     * (such as skill creation) so the model receives the same fenced decision summary
     * and replanning signal as `request*` permission prompts. */
   private[atc] def recordDecision(decision: Decision, what: String): Unit =
-    decisionLog.synchronized:
-      decisionLog += (decision -> what)
+    decisionLog.update(_ :+ (decision -> what))
 
   /** Every decision the user made at a prompt, in order, with what it was
     * about as a phrase (`write on '/tmp/x'`, `commands npm *`). The agent
@@ -560,12 +568,10 @@ final class Policy(
     * take an "allow once" for a standing grant, or a later "no" for a
     * revocation. The system prompt never changes with a decision, so every
     * request keeps its cached prefix. */
-  private val decisionLog = mutable.ListBuffer[(Decision, String)]()
-  def decisionCount: Int = decisionLog.synchronized:
-    decisionLog.length
+  private val decisionLog = StateRef(Vector.empty[(Decision, String)])
+  def decisionCount: Int = decisionLog.get.size
 
-  def decisionsSince(count: Int): List[(Decision, String)] = decisionLog.synchronized:
-    decisionLog.drop(count).toList
+  def decisionsSince(count: Int): List[(Decision, String)] = decisionLog.get.drop(count).toList
 
   private def openScope(
     parent: Scope,
@@ -574,11 +580,8 @@ final class Policy(
     commands: List[String] = Nil,
     hosts: List[String] = Nil
   ): ScopeId =
-    val s = Scope(ScopeId(nextId.getAndIncrement()), Some(parent))
-    s.fileGrants = fileGrants
-    s.memoryGrants = memoryGrants
-    s.commands = commands
-    s.hosts = hosts
+    val s =
+      Scope(ScopeId(nextId.getAndIncrement()), Some(parent), ScopeGrants(fileGrants, memoryGrants, commands, hosts))
     scopes.put(s.id, s)
     s.id
 
@@ -589,13 +592,8 @@ final class Policy(
     * outlived it). The configured rules, the deny lists, and the mode stay. */
   def resetSession(): Unit =
     scopes.filterInPlace((id, _) => id == ScopeId.Base)
-    base.synchronized:
-      base.fileGrants = Nil
-      base.memoryGrants = Nil
-      base.commands = Nil
-      base.hosts = Nil
-    decisionLog.synchronized:
-      decisionLog.clear()
+    base.clearGrants()
+    decisionLog.set(Vector.empty)
     matchingRulesCache.clear()
 
   def openScopeCount: Int = scopes.size - 1
@@ -623,21 +621,22 @@ final class Policy(
 
   /** Current session grants, in display order. Configuration rules are separate. */
   def sessionGrants: List[SessionGrant] =
-    base.fileGrants.reverse.distinct.map((path, access) => SessionGrant.File(path, access)) ++
-      base.memoryGrants.reverse.distinct.map((ns, access) => SessionGrant.Memory(ns, access)) ++
-      base.commands.distinct.map(SessionGrant.Command(_)) ++ base.hosts.distinct.map(SessionGrant.Host(_))
+    val g = base.grants
+    g.files.reverse.distinct.map((path, access) => SessionGrant.File(path, access)) ++
+      g.memory.reverse.distinct.map((ns, access) => SessionGrant.Memory(ns, access)) ++
+      g.commands.distinct.map(SessionGrant.Command(_)) ++ g.hosts.distinct.map(SessionGrant.Host(_))
 
   /** The session file grants. Every change replaces the list, so a caller can
     * tell by reference whether they changed. */
-  private[perms] def sessionFileGrants: List[(Path, Access)] = base.fileGrants
+  private[perms] def sessionFileGrants: List[(Path, Access)] = base.grants.files
 
   /** Remove a session grant from future permission checks. Existing processes are managed by /kill. */
-  def revoke(grant: SessionGrant): Unit = base.synchronized:
+  def revoke(grant: SessionGrant): Unit = base.updateGrants: g =>
     grant match
-      case SessionGrant.File(path, access) => base.fileGrants = base.fileGrants.filterNot(_ == (path -> access))
-      case SessionGrant.Memory(ns, access) => base.memoryGrants = base.memoryGrants.filterNot(_ == (ns -> access))
-      case SessionGrant.Command(pattern) => base.commands = base.commands.filterNot(_ == pattern)
-      case SessionGrant.Host(pattern) => base.hosts = base.hosts.filterNot(_ == pattern)
+      case SessionGrant.File(path, access) => g.copy(files = g.files.filterNot(_ == (path -> access)))
+      case SessionGrant.Memory(ns, access) => g.copy(memory = g.memory.filterNot(_ == (ns -> access)))
+      case SessionGrant.Command(pattern) => g.copy(commands = g.commands.filterNot(_ == pattern))
+      case SessionGrant.Host(pattern) => g.copy(hosts = g.hosts.filterNot(_ == pattern))
 
   /** Number of canonical paths currently memoized (tests and diagnostics). */
   private[atc] def matchingRulesCacheSize: Int = matchingRulesCache.size
@@ -653,6 +652,7 @@ final class Policy(
   def configSummary: String = renderSummary(withSession = false)
 
   private def renderSummary(withSession: Boolean): String =
+    val g = base.grants
     // Rules that only mark paths classified are folded into one line; there are
     // a dozen of them in a normal config and each says the same thing.
     val (classifiedOnly, explicit) = rules.partition(_.classifiedOnly)
@@ -666,22 +666,22 @@ final class Policy(
     lines ++= explicit.map(r => s"  ${r.describe}")
     if classifiedOnly.nonEmpty then
       lines += s"  classified patterns: ${classifiedOnly.map(_.pattern).mkString(", ")}"
-    if withSession && base.fileGrants.nonEmpty then
+    if withSession && g.files.nonEmpty then
       lines += "Session file grants:"
-      lines ++= base.fileGrants.reverse.distinct.map((p, a) => s"  ${PlatformPath.portable(p)}: ${a.label}")
+      lines ++= g.files.reverse.distinct.map((p, a) => s"  ${PlatformPath.portable(p)}: ${a.label}")
     val (classifiedMemOnly, explicitMem) = memoryRules.partition(_.classifiedOnly)
-    if explicitMem.nonEmpty || classifiedMemOnly.nonEmpty || (withSession && base.memoryGrants.nonEmpty) then
+    if explicitMem.nonEmpty || classifiedMemOnly.nonEmpty || (withSession && g.memory.nonEmpty) then
       lines += "Memory rules (strictest matching rule wins; unmatched namespaces are inaccessible):"
       lines ++= explicitMem.map(r => s"  ${r.describe}")
       if classifiedMemOnly.nonEmpty then
         lines += s"  classified patterns: ${classifiedMemOnly.map(_.pattern).mkString(", ")}"
-      if withSession && base.memoryGrants.nonEmpty then
+      if withSession && g.memory.nonEmpty then
         lines += "Session memory grants:"
-        lines ++= base.memoryGrants.reverse.distinct.map((ns, a) => s"  $ns: ${a.label}")
-    lines += s"Commands: ${listOf(baseCommands)}${session(base.commands)}"
+        lines ++= g.memory.reverse.distinct.map((ns, a) => s"  $ns: ${a.label}")
+    lines += s"Commands: ${listOf(baseCommands)}${session(g.commands)}"
     if denyCommands.nonEmpty then
       lines += s"  always refused: ${denyCommands.mkString(", ")}"
-    lines += s"Hosts:    ${listOf(baseHosts)}${session(base.hosts)}"
+    lines += s"Hosts:    ${listOf(baseHosts)}${session(g.hosts)}"
     if denyHosts.nonEmpty then
       lines += s"  always refused: ${denyHosts.mkString(", ")}"
     if environmentRules.nonEmpty || denyEnv.nonEmpty then

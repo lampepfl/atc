@@ -1,9 +1,17 @@
 package atc.ui
 
+import atc.{Debug, Threads}
+import atc.concurrent.Locks.withLock as acquireLock
+import atc.concurrent.StateRef
+
 import org.jline.terminal.Terminal
 import org.jline.utils.{InfoCmp, WCWidth}
 
 import java.io.PrintStream
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
+import java.util.concurrent.locks.ReentrantLock
+import scala.concurrent.duration.*
+import scala.util.control.NonFatal
 
 import Ansi.{ClearLine, Dim, Reset}
 
@@ -11,8 +19,8 @@ import Ansi.{ClearLine, Dim, Reset}
   * terminal width, and writes that track the last two characters so blocks
   * know whether they start a line or follow a blank one.
   *
-  * The screen is the TUI's lock. Every view writes inside `frame` (or holds
-  * the screen's monitor), and a frame flushes once when the outermost one ends. */
+  * The screen owns the TUI's `ReentrantLock`. Every view writes inside `frame`
+  * (or `withLock`), and a frame flushes once when the outermost one ends. */
 private[ui] final class Screen(
   val terminal: Terminal,
   val plain: Boolean,
@@ -21,6 +29,10 @@ private[ui] final class Screen(
   answer: Option[PrintStream] = None,
 ):
   private val out = terminal.writer()
+  private val lock = ReentrantLock()
+
+  /** Run `body` while holding the screen's lock (virtual-thread friendly, no monitor pinning). */
+  inline def withLock[A](inline body: A): A = lock.acquireLock(body)
 
   /** Colours the terminal supports; 0 (no styling at all) when there is no real terminal. */
   val colors: Int =
@@ -31,29 +43,21 @@ private[ui] final class Screen(
   def styled(s: String, codes: Int*): String = if colors <= 0 then s else Ansi.styled(s, codes*)
 
   val Indent = "  "
-  /** Terminal columns, measured once per resize (`resized`): `getSize` is a system
+  /** Terminal dimensions, measured once per resize (`resized`): `getSize` is a system
     * call, and the live views ask for the width for every line of every token. */
-  @volatile private var columns = 80
-  @volatile private var rows = 24
   private def measure(): (Int, Int) =
     val size = terminal.getSize
     val c = if size.getColumns <= 0 then 80 else size.getColumns
     val r = if size.getRows <= 0 then 24 else size.getRows
     (c, r)
-  locally:
-    val (c, r) = measure()
-    columns = c
-    rows = r
-  def width: Int = columns
+  private val dimensions = StateRef(measure())
+  def width: Int = dimensions.get._1
   /** Terminal rows, footer included; a live region must stay shorter to be redrawn. */
-  def height: Int = rows
+  def height: Int = dimensions.get._2
   /** Measure the terminal again; whether its size changed. */
   def resized(): Boolean =
-    val (c, r) = measure()
-    val changed = c != columns || r != rows
-    columns = c
-    rows = r
-    changed
+    val next = measure()
+    dimensions.getAndSet(next) != next
 
   // ── writing ───────────────────────────────────────────────────────
 
@@ -61,13 +65,13 @@ private[ui] final class Screen(
   @volatile private var _tail = "\n\n"
   def tail: String = _tail
   /** Record that external terminal activity (such as a line reader) left the cursor at a fresh line. */
-  def markNewline(): Unit = synchronized:
+  def markNewline(): Unit = withLock:
     _tail = "\n"
   private var outputDirty = false
   private var frameDepth = 0
 
   /** Flush complete updates rather than every gutter, style and text fragment. */
-  def frame[A](body: => A): A = synchronized:
+  def frame[A](body: => A): A = withLock:
     frameDepth += 1
     try body
     finally
@@ -225,40 +229,52 @@ private[ui] final class Screen(
 
   // ── spinner ───────────────────────────────────────────────────────
 
-  private var spinner: Option[Spinner] = None
+  private var spinnerGen = 0L
+  private var spinner: Option[ActiveSpinner] = None
 
   /** An animated "the agent is working" line (`prefix ⠋ text… 12 s`) that
     * lives on the current (empty) line until something else is written. */
-  private final class Spinner(prefix: String, text: String) extends Thread("atc-spinner"):
-    @volatile var running = true
+  private final class ActiveSpinner(val gen: Long, prefix: String, text: String):
     private val started = System.nanoTime()
-    override def run(): Unit =
-      var i = 0
-      while running do
+    private var step = 0
+    private val stopped = AtomicBoolean(false)
+    private val worker = AtomicReference[Thread | Null](null)
+
+    def start(): Unit =
+      val t = Threads.startVirtual("atc-spinner"): () =>
+        try
+          while !stopped.get() && tick() do ox.sleep(80.millis)
+        catch
+          case _: InterruptedException => ()
+          case NonFatal(e) => Debug.trace(e)
+      worker.set(t)
+      if stopped.get() then t.interrupt()
+
+    private def tick(): Boolean = withLock:
+      if stopped.get() || !spinner.exists(_.gen == gen) then false
+      else
         val secs = (System.nanoTime() - started) / 1_000_000_000L
         val elapsed = if secs >= 2 then s" $secs s" else ""
-        Screen.this.synchronized:
-          if running then
-            val line = fit(prefix + styled(s"${g.spinner(i % g.spinner.length)} $text${g.ellipsis}$elapsed", Dim), 0)
-            out.print(ClearLine + line)
-            out.flush()
-        i += 1
-        try Thread.sleep(80)
-        catch case _: InterruptedException => running = false
+        val line = fit(prefix + styled(s"${g.spinner(step % g.spinner.length)} $text${g.ellipsis}$elapsed", Dim), 0)
+        out.print(ClearLine + line)
+        out.flush()
+        step += 1
+        true
+
     def stopAndClear(): Unit =
-      running = false
-      interrupt()
+      stopped.set(true)
+      Option(worker.get()).foreach(_.interrupt())
       out.print(ClearLine) // back to the line start we began on; `_tail` still ends with "\n"
       if frameDepth == 0 then out.flush() else outputDirty = true
 
-  def spin(prefix: String, text: String): Unit = synchronized:
+  def spin(prefix: String, text: String): Unit = withLock:
     stopSpinner()
-    val s = Spinner(prefix, text)
-    s.setDaemon(true)
-    spinner = Some(s)
-    s.start()
+    spinnerGen += 1L
+    val active = ActiveSpinner(spinnerGen, prefix, text)
+    spinner = Some(active)
+    active.start()
 
-  def stopSpinner(): Unit = synchronized:
+  def stopSpinner(): Unit = withLock:
     spinner.foreach(_.stopAndClear())
     spinner = None
 

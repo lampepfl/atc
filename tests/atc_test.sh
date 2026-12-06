@@ -564,7 +564,7 @@ dispatch_bin="$TEST_TMP/dispatch-bin"
 mkdir -p "$CACHE_DIR"
 printf 'app\n' > "$APP_JAR"
 printf 'lib\n' > "$LIB_JAR"
-write_mock_java "$dispatch_bin/java" 'openjdk version "17.0.2" 2022-01-18'
+write_mock_java "$dispatch_bin/java" 'openjdk version "21.0.4" 2024-07-16 LTS'
 run_out="$(PATH="$dispatch_bin:$PATH" main -C /work -p 'hi there')"
 assert_contains "run passes the lib classpath" "-Datc.lib.classpath=$LIB_JAR" "$run_out"
 assert_contains "run uses the app jar" "$APP_JAR" "$run_out"
@@ -607,7 +607,7 @@ for bad in -Xmx -Xmxlots -Xms4gg -Xmx=4g; do
 done
 
 # ---------------------------------------------------------------------------
-echo "--- startup cache: AOT cache (Java 25+) / CDS archive (Java 19-24), keyed by jars + JDK ---"
+echo "--- startup cache: AOT cache (Java 25+) / CDS archive (Java 21-24), keyed by jars + JDK ---"
 
 # A java mock that reports the given version, logs every invocation to $JAVA_CALLS (and
 # every `-version` probe to $JAVA_VERSION_CALLS), and creates the cache file named by the
@@ -700,13 +700,11 @@ assert_contains "Java 21 runs with the CDS archive" "-XX:SharedArchiveFile=$STAR
 assert_eq "Java 21 gets no Unsafe opt-in (Java 23+ only)" "" "$(printf '%s\n' "$run_out" | grep -- 'sun-misc-unsafe' || true)"
 assert_eq "Java 21 gets no native-access opt-in (Java 24+ only)" "" "$(printf '%s\n' "$run_out" | grep -- 'enable-native-access' || true)"
 
-reset_java_calls
-rm -rf "$STARTUP_DIR"
-mock_java 'openjdk version "17.0.2" 2022-01-18' creates
-run_out="$(TMPDIR="$STARTUP_TMP" PATH="$cache_bin:$PATH" main)"
-assert_eq "Java 17 has no startup cache" "" "$(printf '%s\n' "$run_out" | grep -- 'AOTCache\|SharedArchiveFile' || true)"
-assert_eq "Java 17 does not train" "1" "$(java_calls)"
-assert_eq "Java 17 gets no Unsafe opt-in" "" "$(printf '%s\n' "$run_out" | grep -- 'sun-misc-unsafe' || true)"
+java17_bin="$TEST_TMP/java17-bin"
+write_mock_java "$java17_bin/java" 'openjdk version "17.0.2" 2022-01-18'
+assert_fails "Java 17 is refused" env PATH="$java17_bin:$PATH" bash -c "source '$WRAPPER'; main"
+assert_contains "Java 17 message" "Java 21+ is required. Found Java 17" \
+  "$(env PATH="$java17_bin:$PATH" bash -c "source '$WRAPPER'; main" 2>&1 >/dev/null || true)"
 
 reset_java_calls
 rm -rf "$STARTUP_DIR"
@@ -750,7 +748,7 @@ rm -rf "$STARTUP_DIR"
 java11_bin="$TEST_TMP/java11-bin"
 write_mock_java "$java11_bin/java" 'openjdk version "11.0.2" 2019-01-15'
 assert_fails "old Java is refused" env PATH="$java11_bin:$PATH" bash -c "source '$WRAPPER'; main"
-assert_contains "old Java message" "Java 17+ is required. Found Java 11" \
+assert_contains "old Java message" "Java 21+ is required. Found Java 11" \
   "$(env PATH="$java11_bin:$PATH" bash -c "source '$WRAPPER'; main" 2>&1 >/dev/null || true)"
 unset JAVA_CALLS JAVA_VERSION_CALLS
 
@@ -758,7 +756,7 @@ unset JAVA_CALLS JAVA_VERSION_CALLS
 echo "--- dev: a checkout's local build in place of the release ---"
 
 dev_bin="$TEST_TMP/dev-bin"
-write_mock_java "$dev_bin/java" 'openjdk version "17.0.2" 2022-01-18'
+write_mock_java "$dev_bin/java" 'openjdk version "21.0.4" 2024-07-16 LTS'
 
 CHECKOUT="$TEST_TMP/checkout"
 DIST="$CHECKOUT/out/dist.dest"
@@ -1249,7 +1247,7 @@ assert_eq "no temp file left after replacement" "" "$(ls "$TEST_TMP/selfbin"/atc
 echo "--- startup update flow (stubbed GitHub and Java) ---"
 
 startup_bin="$TEST_TMP/startup-bin"
-write_mock_java "$startup_bin/java" 'openjdk version "17.0.2"' '
+write_mock_java "$startup_bin/java" 'openjdk version "21.0.4"' '
 printf "app:%s\n" "$(cat "$ATC_CACHE_DIR/atc.jar")"
 printf "arg:%s\n" "$@"
 next_input=""
