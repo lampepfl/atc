@@ -263,17 +263,18 @@ private[ide] final class IdeTransport(
           ()
 
   def cancelAllPending(reason: String): Unit =
-    val cancelledIds = List.newBuilder[String]
+    val cancelled = List.newBuilder[(String, CompletableFuture[ujson.Obj])]
     val iter = pendingRequests.entrySet().nn.iterator().nn
     while iter.hasNext do
       val entry = iter.next().nn
       val id = entry.getKey.nn
       val pending = entry.getValue.nn
-      if pendingRequests.remove(id, pending) then
-        pending.future.cancel(true)
-        cancelledIds += id
-    val ids = cancelledIds.result()
-    if ids.nonEmpty then emit(IdeProtocol.promptCancelled(ids, reason))
+      if pendingRequests.remove(id, pending) then cancelled += (id -> pending.future)
+    val items = cancelled.result()
+    if items.nonEmpty then
+      // Emit prompt_cancelled before waking blocked callers so it always precedes tool_end/turn_end.
+      emit(IdeProtocol.promptCancelled(items.map(_._1), reason))
+      items.foreach(_._2.cancel(true))
 
   private def initiateShutdown(): Unit =
     closing.set(true)
