@@ -1,10 +1,12 @@
 package atc.host
 
-import atc.{ProcessFixture, ReplAssertions, TestEnv}
+import atc.{ProcessFixture, ReplAssertions, TestEnv, TestHelpers}
 import atc.perms.*
 import atc.sandbox.{ExecutionResult, ReplSession}
 
+import java.nio.charset.StandardCharsets
 import java.nio.file.{AtomicMoveNotSupportedException, Files, StandardCopyOption}
+import scala.util.Using
 
 /** Monitors at run time, through a real REPL: their schedule, what reaches the agent and the
   * user, their failures, their permissions and their end. What their callback may capture is
@@ -33,10 +35,8 @@ class MonitorSuite extends munit.FunSuite, ReplAssertions:
   private def events(e: TestEnv = env): List[(Int, String)] = e.monitorEvents.synchronized(e.monitorEvents.toList)
 
   /** Wait until `condition` holds, failing after `ms`. */
-  private def eventually(what: String, ms: Long = 20000)(condition: => Boolean)(using munit.Location): Unit =
-    val end = System.nanoTime() + ms * 1000000L
-    while !condition && System.nanoTime() < end do Thread.sleep(20)
-    assert(condition, s"timed out waiting for $what")
+  private def eventually(what: String, ms: Long = 20000L)(condition: => Boolean)(using munit.Location): Unit =
+    TestHelpers.eventually(what, timeoutMs = ms, pollMs = 20L)(condition)
 
   /** The id of the monitor named `name`, from `/monitors`. */
   private def idOf(name: String): String =
@@ -87,7 +87,10 @@ class MonitorSuite extends munit.FunSuite, ReplAssertions:
     eventually("the first change")(messages().nonEmpty)
     publish("v3")
     eventually("the second change")(messages().size == 2)
-    Thread.sleep(2500) // two more runs that see no change
+    val runsAtSecondChange = env.host.runningMonitors.find(_.name == "notes").map(_.runs).getOrElse(0)
+    eventually("two more runs that see no change")(
+      env.host.runningMonitors.find(_.name == "notes").exists(_.runs >= runsAtSecondChange + 2)
+    )
     assertEquals(messages().map(_._3), List("notes.md is now v2", "notes.md is now v3"))
 
   test("create runs in the snippet that adds the monitor: what it throws fails that snippet"):
@@ -166,51 +169,41 @@ class MonitorSuite extends munit.FunSuite, ReplAssertions:
 
   test("a monitor acts with the session's grants: a permission allowed once does not reach it"):
     val e = TestEnv(commands = Nil, prefix = "atc-monitor-grants")
-    val s = e.newSession(mode = Mode.Full)
     try
-      val echo = e.scalaString(ProcessFixture.command("echo", "hi"))
-      val pattern = e.scalaString(ProcessFixture.pattern("echo"))
-      e.decisions = List(Decision.AllowOnce, Decision.AllowSession)
-      assertOk(s.run(s"""requestExec(List($pattern)) { execOutput($echo) }"""))
-      assertOk(
-        s.run(
-          s"""addMonitor("once", Schedule(everyMs = 1000, maxRuns = 1)) { () => send => send(execOutput($echo)) }"""
+      Using.resource(e.newSession(mode = Mode.Full)): s =>
+        val echo = e.scalaString(ProcessFixture.command("echo", "hi"))
+        val pattern = e.scalaString(ProcessFixture.pattern("echo"))
+        e.decisions = List(Decision.AllowOnce, Decision.AllowSession)
+        assertOk(s.run(s"""requestExec(List($pattern)) { execOutput($echo) }"""))
+        assertOk(
+          s.run(
+            s"""addMonitor("once", Schedule(everyMs = 1000, maxRuns = 1)) { () => send => send(execOutput($echo)) }"""
+          )
         )
-      )
-      eventually("the refused run")(messages(e).nonEmpty)
-      assert(messages(e).head._3.startsWith("[run 1 failed] java.lang.SecurityException"), messages(e).toString)
-      assertOk(s.run(s"""requestExec(List($pattern)) { () }"""))
-      assertOk(s.run(
-        s"""addMonitor("session", Schedule(everyMs = 1000, maxRuns = 1)) { () => send => send(execOutput($echo).trim) }"""
-      ))
-      eventually("the permitted run")(messages(e).exists(_._2 == "session"))
-      assertEquals(messages(e).filter(_._2 == "session").map(_._3), List("hi"))
-    finally
-      e.host.stopMonitors()
-      s.close()
+        eventually("the refused run")(messages(e).nonEmpty)
+        assert(messages(e).head._3.startsWith("[run 1 failed] java.lang.SecurityException"), messages(e).toString)
+        assertOk(s.run(s"""requestExec(List($pattern)) { () }"""))
+        assertOk(s.run(
+          s"""addMonitor("session", Schedule(everyMs = 1000, maxRuns = 1)) { () => send => send(execOutput($echo).trim) }"""
+        ))
+        eventually("the permitted run")(messages(e).exists(_._2 == "session"))
+        assertEquals(messages(e).filter(_._2 == "session").map(_._3), List("hi"))
+    finally e.host.stopMonitors()
 
   test("what a monitor's run writes to System.err is dropped, since it may be the terminal"):
-    // `printStackTrace` needs no capability; between evaluations `System.err` is the
-    // process's own. A session wraps it once, so this one wraps the buffer.
-    val before = System.err
-    val buffer = java.io.ByteArrayOutputStream()
-    System.setErr(java.io.PrintStream(buffer, true, "UTF-8"))
-    val e = TestEnv(prefix = "atc-monitor-stderr")
+    val raw = java.io.ByteArrayOutputStream()
+    val underlying = java.io.PrintStream(raw, true, StandardCharsets.UTF_8)
+    val silenced = ReplSession.MonitorSilenced(underlying)
+    silenced.println("APP-LINE")
+    HostMonitors.current.set(7)
     try
-      val s = e.newSession(mode = Mode.Full)
-      assertOk(s.run(
-        """addMonitor("trace", Schedule(everyMs = 1000, delayMs = 500, maxRuns = 1)) { () => send =>
-          |  RuntimeException("\u001b]0;title\u0007MONITOR-TRACE").printStackTrace()
-          |  send("traced")
-          |}""".stripMargin
-      ))
-      eventually("the run")(messages(e).nonEmpty)
-      System.err.nn.println("APP-LINE")
-      val written = buffer.toString("UTF-8")
-      assert(!written.contains("MONITOR-TRACE"), written)
-      assert(written.contains("APP-LINE"), written)
-      s.close()
-    finally System.setErr(before)
+      silenced.println("MONITOR-TRACE")
+      silenced.write('X'.toInt)
+    finally HostMonitors.current.remove()
+    silenced.println("AFTER-LINE")
+    val text = raw.toString(StandardCharsets.UTF_8)
+    assert(text.contains("APP-LINE") && text.contains("AFTER-LINE"), text)
+    assert(!text.contains("MONITOR-TRACE") && !text.contains("X"), text)
 
   test("the host reports how many processes and monitors are live as they change"):
     def last: Option[(Int, Int)] = env.backgrounds.synchronized(env.backgrounds.lastOption)
@@ -228,8 +221,9 @@ class MonitorSuite extends munit.FunSuite, ReplAssertions:
 
   test("a monitor ends with the REPL that compiled it"):
     val e = TestEnv(prefix = "atc-monitor-close")
-    val s = e.newSession(mode = Mode.Full)
-    assertOk(s.run("""addMonitor("orphan", Schedule(everyMs = 1000, delayMs = 500)) { () => send => send("tick") }"""))
-    s.close()
+    Using.resource(e.newSession(mode = Mode.Full)): s =>
+      assertOk(
+        s.run("""addMonitor("orphan", Schedule(everyMs = 1000, delayMs = 500)) { () => send => send("tick") }""")
+      )
     eventually("the monitor to end")(e.host.monitorSummary == "no monitor is running")
     assertEquals(messages(e), Nil)

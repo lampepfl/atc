@@ -1,5 +1,6 @@
 package atc.host
 
+import atc.perms.EnvironmentRule
 import atc.platform.Platform
 
 import scala.annotation.tailrec
@@ -53,9 +54,7 @@ private[atc] object CommandLine:
     case Pipe, In, Out, Append, MergeErr
 
   /** A name `withEnv` accepts: the portable shell form, so `NAME=` ends at the first `=`. */
-  private val VariableName = "[A-Za-z_][A-Za-z0-9_]*".r
-
-  def isVariableName(name: String): Boolean = VariableName.matches(name)
+  def isVariableName(name: String): Boolean = EnvironmentRule.ValidNameRe.matches(name)
 
   /** How a variable a command runs with is matched and shown: `NAME=value`, the value
     * rendered like an argument. Program words of that shape are refused, so this rendering
@@ -92,7 +91,7 @@ private[atc] object CommandLine:
     * produces an actionable error. */
   private def tokenize(line: String): List[Token] =
     val tokens = List.newBuilder[Token]
-    val current = StringBuilder()
+    val current = java.lang.StringBuilder()
     var inWord = false
     var quoted = false
     var index = 0
@@ -100,7 +99,7 @@ private[atc] object CommandLine:
     def flush(): Unit =
       if inWord then
         tokens += Token.Word(current.toString)
-        current.clear()
+        current.setLength(0)
         inWord = false
         quoted = false
 
@@ -117,7 +116,7 @@ private[atc] object CommandLine:
         case '\'' =>
           val end = line.indexOf('\'', index + 1)
           if end < 0 then throw IllegalArgumentException(s"unterminated single quote in command line: $line")
-          current.append(line.slice(index + 1, end))
+          current.append(line, index + 1, end)
           inWord = true
           quoted = true
           index = end + 1
@@ -160,10 +159,10 @@ private[atc] object CommandLine:
             noShell(line, "<<", "feed text with ExecOptions(stdin = ...)")
           operator(Token.In, 1)
         case '>' =>
-          if inWord && !quoted && current.toString == "2" then
+          if inWord && !quoted && current.length == 1 && current.charAt(0) == '2' then
             val endsMerge = index + 3 >= line.length || " \t\n\r|<>&;".contains(line.charAt(index + 3))
             if line.startsWith(">&1", index) && endsMerge then
-              current.clear()
+              current.setLength(0)
               inWord = false
               tokens += Token.MergeErr
               index += 3

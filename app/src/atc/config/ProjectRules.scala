@@ -4,9 +4,10 @@ import atc.TextFiles
 import atc.perms.{
   ExecRequest, FileRequest, MemoryKey, MemoryPattern, MemoryRequest, NetRequest, PathPattern, PermissionRequest
 }
-import atc.platform.{OwnerOnlyFiles, PlatformPath}
+import atc.platform.PlatformPath
+import atc.platform.PlatformPath./
 
-import java.nio.file.{Files, LinkOption, Path, StandardOpenOption}
+import java.nio.file.{Files, LinkOption, Path}
 import scala.util.control.NonFatal
 
 /** "Always allow in this project": the grant of an approved request, saved to the project
@@ -29,10 +30,7 @@ object ProjectRules:
 
   /** Display `config` relative to `cwd` when inside it, otherwise with `~` shortening. */
   def displayTarget(cwd: Path, config: Path): String =
-    val here = PlatformPath.canonical(cwd)
-    if PlatformPath.within(config, here) && config.getNameCount > here.getNameCount then
-      PlatformPath.portable(config.subpath(here.getNameCount, config.getNameCount).nn)
-    else PlatformPath.display(config)
+    PlatformPath.displayRelative(cwd, config)
 
   /** The plan for saving `request` in the project `cwd` belongs to (creating `.atc/config.json`
     * in `cwd` when there is none), or `None` when it cannot be saved there or would add
@@ -42,11 +40,11 @@ object ProjectRules:
     try
       targetRoot(cwd, globalDir).flatMap: root =>
         val config = Config.projectPath(root)
-        if checkWritableTarget(root).isLeft then None
+        if ConfigEdits.checkWritableProjectConfig(root).isLeft then None
         else
           val existing =
             if Files.exists(config, LinkOption.NOFOLLOW_LINKS) then
-              ConfigLayer.parse(Files.readString(config).nn, config.toString)
+              ConfigLayer.parse(ConfigLayer.readText(config), config.toString)
             else ujson.Obj()
           evaluate(root, config, existing, request) match
             case Outcome.Add(p) => Some(p)
@@ -62,7 +60,7 @@ object ProjectRules:
       val root = targetRoot(cwd, globalDir).getOrElse(
         throw IllegalStateException("this grant cannot be saved to the project config")
       )
-      checkWritableTarget(root).left.foreach(reason => throw IllegalArgumentException(reason))
+      ConfigEdits.checkWritableProjectConfig(root).left.foreach(reason => throw IllegalArgumentException(reason))
       val config = Config.projectPath(root)
       val atc = config.getParent.nn
       val existed = Files.exists(config, LinkOption.NOFOLLOW_LINKS)
@@ -80,8 +78,7 @@ object ProjectRules:
         case Outcome.Ineligible =>
           throw IllegalStateException("this grant cannot be saved to the project config")
         case Outcome.AlreadyPresent(_, key) =>
-          if trusted || key == "files" || key == "memory" then s"already in $shown"
-          else s"already in $shown; its commands and hosts apply in later sessions once you trust the project"
+          trustNotice("already in", shown, trusted, key)
         case Outcome.Add(p) =>
           val updatedText = ObjectText.withAppended(
             beforeText.getOrElse("{\n}\n"),
@@ -90,86 +87,38 @@ object ProjectRules:
             after = afterFor(p.key),
             where = config.toString,
           )
-          // Validate schema, types and file/memory rules in memory before touching disk.
-          val afterObj = ConfigLayer.parse(updatedText, config.toString)
-          val afterConfig = ConfigLayer.settings(afterObj, config.toString)
-          afterConfig.files.foreach(rule => ConfigValidation.validateRule(LayeredRule(rule, Some(root))))
-          afterConfig.memory.foreach(rule =>
-            ConfigValidation.validateMemoryRule(LayeredMemoryRule(rule, projectOnly = true))
-          )
-          val updatedBytes = TextFiles.strictUtf8(updatedText)
-          var createdAtc = false
-          var createdConfig = false
-          var wroteConfig = false
-          try
-            checkWritableTarget(root).left.foreach(reason => throw IllegalArgumentException(reason))
-            if !existed then
-              if !atcExisted then
-                Files.createDirectory(atc)
-                createdAtc = true
-              checkWritableTarget(root).left.foreach(reason => throw IllegalArgumentException(reason))
-              Files.write(
-                config,
-                updatedBytes,
-                StandardOpenOption.CREATE_NEW,
-                StandardOpenOption.WRITE,
-                LinkOption.NOFOLLOW_LINKS,
-              )
-              createdConfig = true
-            else
-              OwnerOnlyFiles.replace(config, updatedBytes, keepPermissions = true)
-              wroteConfig = true
+          val afterObj = validateUpdatedConfig(updatedText, config, root)
+          ConfigEdits.writeProjectConfig(root, existed, atcExisted, originalBytes, TextFiles.strictUtf8(updatedText)):
             if trusted && p.key != "files" && p.key != "memory" then ProjectTrust.trust(root, afterObj, keys, globalDir)
-          catch
-            case NonFatal(e) =>
-              def restoring(step: => Unit): Unit =
-                try step
-                catch case NonFatal(failure) => e.addSuppressed(failure)
-              if wroteConfig then
-                originalBytes.foreach: bytes =>
-                  restoring:
-                    if !PlatformPath.isLink(atc) && !PlatformPath.isLink(config) then
-                      OwnerOnlyFiles.replace(config, bytes, keepPermissions = true)
-              else
-                if createdConfig then restoring(Files.deleteIfExists(config))
-                if createdAtc then restoring(Files.deleteIfExists(atc))
-              throw e
-          if trusted || p.key == "files" || p.key == "memory" then s"saved to $shown"
-          else s"saved to $shown; its commands and hosts apply in later sessions once you trust the project"
+          trustNotice("saved to", shown, trusted, p.key)
+
+  private def validateUpdatedConfig(updatedText: String, config: Path, root: Path): ujson.Obj =
+    val afterObj = ConfigLayer.parse(updatedText, config.toString)
+    val afterConfig = ConfigLayer.settings(afterObj, config.toString)
+    afterConfig.files.foreach(rule => ConfigValidation.validateRule(LayeredRule(rule, Some(root))))
+    afterConfig.memory.foreach(rule =>
+      ConfigValidation.validateMemoryRule(LayeredMemoryRule(rule, projectOnly = true))
+    )
+    afterObj
+
+  private def trustNotice(verb: String, shown: String, trusted: Boolean, key: String): String =
+    if trusted || key == "files" || key == "memory" then s"$verb $shown"
+    else s"$verb $shown; its commands and hosts apply in later sessions once you trust the project"
 
   /** Resolve the project root for saving grants: prefers an enclosing project config distinct
     * from `globalDir`, falling back to `cwd`. Returns `None` in the home directory (whose
     * `.atc` is the global config) and anywhere inside `globalDir`. */
   private def targetRoot(cwd: Path, globalDir: Path): Option[Path] =
-    val candidate = Config.projectRoot(cwd)
-      .filterNot(r => Config.samePath(r.resolve(".atc").nn, globalDir))
-      .getOrElse(cwd)
+    val candidate = Config.nonGlobalProjectRoot(cwd, globalDir).getOrElse(cwd)
     val root = PlatformPath.canonical(candidate)
-    val atc = root.resolve(".atc").nn
+    val atc = root / ".atc"
     val config = Config.projectPath(root)
     val canonicalGlobal = PlatformPath.canonical(globalDir)
     val isGlobal =
       Config.samePath(atc, globalDir) ||
-        Config.samePath(config, globalDir.resolve("config.json").nn) ||
+        Config.samePath(config, globalDir / "config.json") ||
         PlatformPath.within(root, canonicalGlobal)
     Option.when(!isGlobal)(root)
-
-  /** Refuse symlinked, special, mis-typed, or foreign-owned `.atc` / `.atc/config.json`. */
-  private def checkWritableTarget(root: Path): Either[String, Unit] =
-    val atc = root.resolve(".atc").nn
-    val config = Config.projectPath(root)
-    if PlatformPath.isLink(atc) then Left(s"$atc is a symbolic link; atc does not write a project config through it")
-    else if PlatformPath.isLink(config) then
-      Left(s"$config is a symbolic link; atc does not write a project config through it")
-    else if Files.exists(atc, LinkOption.NOFOLLOW_LINKS) && !Files.isDirectory(atc, LinkOption.NOFOLLOW_LINKS) then
-      Left(s"$atc is not a directory")
-    else if Files.exists(config, LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(config, LinkOption.NOFOLLOW_LINKS)
-    then Left(s"$config is not a regular file")
-    else if OwnerOnlyFiles.foreignOwner(atc).isDefined then
-      Left(s"$atc belongs to another user; atc does not write there")
-    else if OwnerOnlyFiles.foreignOwner(config).isDefined then
-      Left(s"$config belongs to another user; atc does not write there")
-    else Right(())
 
   private def evaluate(root: Path, config: Path, existing: ujson.Obj, request: PermissionRequest): Outcome =
     def strings(key: String, values: List[String]): Outcome =
@@ -217,7 +166,7 @@ object ProjectRules:
         if existing.value.get("files").exists(_.arrOpt.isEmpty) then Outcome.Ineligible
         else
           val target = PlatformPath.canonical(req.path)
-          val atc = root.resolve(".atc").nn
+          val atc = root / ".atc"
           if !PlatformPath.within(target, root) || PlatformPath.within(target, atc) || req.ceiling < req.access then
             Outcome.Ineligible
           else

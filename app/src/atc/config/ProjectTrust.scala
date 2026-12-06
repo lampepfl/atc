@@ -2,12 +2,15 @@ package atc.config
 
 import atc.{Debug, TextFiles}
 import atc.platform.{OwnerOnlyFiles, PlatformPath}
+import atc.platform.PlatformPath./
 
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{Files, Path}
+import java.nio.file.{Files, Path, StandardOpenOption}
 import java.security.MessageDigest
 import java.util.{HexFormat, Locale}
+import java.util.concurrent.ConcurrentHashMap
 import scala.collection.mutable
+import scala.util.Using
 import scala.util.control.NonFatal
 
 /** Whether the user trusts what a project's configuration adds beyond its own files: the
@@ -40,16 +43,15 @@ object ProjectTrust:
 
     /** What the user is asked to trust, one row per kind, with every entry. */
     def describe: List[String] =
-      List(
-        Option.when(commands.nonEmpty)(s"pre-approves the commands ${commands.mkString(", ")}"),
-        Option.when(hosts.nonEmpty)(s"allows the hosts ${hosts.mkString(", ")}"),
-        Option.when(environment.nonEmpty)(
-          s"pre-approves child environment overrides: ${atc.perms.EnvironmentRule.describe(environment)}"
-        ),
-        classifiedModel.map(model => s"sends classified data to the model ${classifiedDesc(model, classifiedAs)}"),
-        Option.when(keys.nonEmpty)(s"binds the keys ${keys.mkString(", ")} in .atc/keys.properties"),
-        Option.when(webSearch)(WebSearchText),
-      ).flatten
+      val snap = Snapshot.from(this)
+      GrantRows.flatMap:
+        case GrantRow.Items(prefix, suffix, _, fromSnapshot) =>
+          val items = fromSnapshot(snap)
+          Option.when(items.nonEmpty)(s"$prefix${items.mkString(", ")}$suffix")
+        case GrantRow.Single(prefix, fromSnapshot) =>
+          fromSnapshot(snap).map(v => s"$prefix$v")
+        case GrantRow.Flag(text, fromSnapshot) =>
+          Option.when(fromSnapshot(snap))(text)
 
   /** Non-secret snapshot of previously trusted grants, persisted beside the fingerprint so
     * later changes can be shown as a compact diff. Secret key values are never recorded. */
@@ -86,14 +88,13 @@ object ProjectTrust:
       obj
 
     def fromJson(obj: collection.Map[String, ujson.Value]): Snapshot =
-      def strings(key: String) = obj.get(key).flatMap(_.arrOpt).fold(Nil)(_.toList.flatMap(_.strOpt))
       Snapshot(
-        commands = strings("commands"),
-        hosts = strings("hosts"),
-        environment = strings("env"),
+        commands = jsonStrings(obj, "commands"),
+        hosts = jsonStrings(obj, "hosts"),
+        environment = jsonStrings(obj, "env"),
         classifiedModel = obj.get("classifiedModel").flatMap(_.strOpt),
-        classifiedAs = strings("classifiedAs"),
-        keys = strings("keys"),
+        classifiedAs = jsonStrings(obj, "classifiedAs"),
+        keys = jsonStrings(obj, "keys"),
         webSearch = obj.get("webSearch").contains(ujson.True),
       )
 
@@ -145,54 +146,99 @@ object ProjectTrust:
           (Plain(label) :: entries.flatMap(entry => List(Plain(", "), entry)).drop(1)) ++
             Option.when(tail.nonEmpty)(Plain(tail))
 
-      val beforeClassified = before.classifiedModel.map(classifiedDesc(_, before.classifiedAs))
-      val nowClassified = now.classifiedModel.map(classifiedDesc(_, now.classifiedAs))
-      val classifiedRow = (beforeClassified, nowClassified) match
-        case (None, None) => None
-        case (Some(b), Some(n)) if b == n => Some(List(Plain(s"sends classified data to the model $n")))
-        case (Some(b), Some(n)) =>
-          Some(List(
-            Plain("sends classified data to the model "),
-            Added(n),
-            Plain(", "),
-            Removed(b),
-            Plain(s" (in $config)"),
-          ))
-        case (None, Some(n)) => Some(List(Added(s"sends classified data to the model $n"), Plain(s" (in $config)")))
-        case (Some(b), None) => Some(List(Removed(s"sends classified data to the model $b"), Plain(s" (in $config)")))
+      GrantRows.flatMap:
+        case GrantRow.Items(prefix, unchangedSuffix, changedSuffix, fromSnapshot) =>
+          grouped(prefix, fromSnapshot(before), fromSnapshot(now), unchangedSuffix, changedSuffix(config, keysFile))
+        case GrantRow.Single(prefix, fromSnapshot) =>
+          (fromSnapshot(before), fromSnapshot(now)) match
+            case (None, None) => None
+            case (Some(b), Some(n)) if b == n => Some(List(Plain(s"$prefix$n")))
+            case (Some(b), Some(n)) =>
+              Some(List(Plain(prefix), Added(n), Plain(", "), Removed(b), Plain(s" (in $config)")))
+            case (None, Some(n)) => Some(List(Added(s"$prefix$n"), Plain(s" (in $config)")))
+            case (Some(b), None) => Some(List(Removed(s"$prefix$b"), Plain(s" (in $config)")))
+        case GrantRow.Flag(text, fromSnapshot) =>
+          (fromSnapshot(before), fromSnapshot(now)) match
+            case (false, false) => None
+            case (true, true) => Some(List(Plain(text)))
+            case (false, true) => Some(List(Added(text), Plain(s" (in $config)")))
+            case (true, false) => Some(List(Removed(text), Plain(s" (in $config)")))
 
-      val webSearchRow = (before.webSearch, now.webSearch) match
-        case (false, false) => None
-        case (true, true) => Some(List(Plain(WebSearchText)))
-        case (false, true) => Some(List(Added(WebSearchText), Plain(s" (in $config)")))
-        case (true, false) => Some(List(Removed(WebSearchText), Plain(s" (in $config)")))
+  /** Presentation-neutral summary for a project-trust prompt, shared by terminal and IDE UIs. */
+  final case class PromptSummary(
+    what: String,
+    file: Path,
+    changed: Boolean,
+    rows: List[List[DiffPart]],
+    notes: List[String],
+  )
 
-      List(
-        grouped("pre-approves the commands ", before.commands, now.commands, "", s" (in $config)"),
-        grouped("allows the hosts ", before.hosts, now.hosts, "", s" (in $config)"),
-        grouped(
-          "pre-approves child environment overrides: ",
-          before.environment,
-          now.environment,
-          "",
-          s" (in $config)"
-        ),
-        classifiedRow,
-        grouped("binds the keys ", before.keys, now.keys, " in .atc/keys.properties", s" in $keysFile"),
-        webSearchRow,
-      ).flatten
+  /** Build the prompt header target, diff rows, and all applicable explanatory notes for `pending`. */
+  def promptSummary(pending: Pending): PromptSummary =
+    val (what, file) =
+      if Files.isRegularFile(Config.projectPath(pending.root)) then
+        "project config" -> Config.projectPath(pending.root)
+      else "project key file" -> Config.keysPath(pending.root)
+    val rows = pending.diff
+    val hasVisibleDiff = rows.exists(_.exists { case _: DiffPart.Plain => false; case _ => true })
+    val hasHidden =
+      pending.grants.keys.nonEmpty || pending.grants.classifiedModel.isDefined ||
+        pending.previous.exists(p => p.keys.nonEmpty || p.classifiedModel.isDefined)
+    val notes =
+      if !pending.changed then Nil
+      else
+        List(
+          Option.when(pending.previous.isEmpty)(
+            "The previous approval did not record individual grants; showing all current grants."
+          ),
+          Option.when(pending.previous.isDefined && !hasVisibleDiff)(
+            "The listed grants are unchanged; a key value or classified-model provider setting changed."
+          ),
+          Option.when(hasHidden && (pending.previous.isEmpty || hasVisibleDiff))(
+            "Key values and classified-model provider settings are not shown and may also have changed."
+          ),
+        ).flatten
+    PromptSummary(what, file, pending.changed, rows, notes)
+
+  private enum GrantRow:
+    case Items(
+      prefix: String,
+      unchangedSuffix: String,
+      changedSuffix: (String, String) => String,
+      fromSnapshot: Snapshot => List[String],
+    )
+    case Single(prefix: String, fromSnapshot: Snapshot => Option[String])
+    case Flag(text: String, fromSnapshot: Snapshot => Boolean)
 
   private val WebSearchText = "turns on the provider's web search, which the allowed hosts do not limit"
+
+  private val GrantRows: List[GrantRow] = List(
+    GrantRow.Items("pre-approves the commands ", "", (config, _) => s" (in $config)", _.commands),
+    GrantRow.Items("allows the hosts ", "", (config, _) => s" (in $config)", _.hosts),
+    GrantRow.Items("pre-approves child environment overrides: ", "", (config, _) => s" (in $config)", _.environment),
+    GrantRow.Single(
+      "sends classified data to the model ",
+      s => s.classifiedModel.map(classifiedDesc(_, s.classifiedAs)),
+    ),
+    GrantRow.Items("binds the keys ", " in .atc/keys.properties", (_, keysFile) => s" in $keysFile", _.keys),
+    GrantRow.Flag(WebSearchText, _.webSearch),
+  )
+
+  private val JvmLocks = ConcurrentHashMap[Path, AnyRef]()
+
+  private def jsonStrings(obj: collection.Map[String, ujson.Value], key: String): List[String] =
+    obj.get(key).flatMap(_.arrOpt).fold(Nil)(_.toList.flatMap(_.strOpt))
 
   private def classifiedDesc(model: String, as: List[String]): String =
     if as.isEmpty then model else s"$model, which it defines as ${as.mkString(" and ")}"
 
-  private case class Recorded(fingerprint: String, grants: Option[Snapshot])
+  private final case class Recorded(fingerprint: String, grants: Option[Snapshot])
 
   /** The untrusted grants of the project `cwd` belongs to, with the store in `atcDir`; `None`
     * when it has none or they are trusted. */
   def pending(cwd: Path, atcDir: Path): Option[Pending] =
-    Config.projectRoot(cwd).flatMap(root => pending(root, readConfig(root, atcDir), readKeys(root, atcDir), atcDir))
+    Config.nonGlobalProjectRoot(cwd, atcDir)
+      .flatMap(root => pending(root, readConfig(root, atcDir), readKeys(root, atcDir), atcDir))
 
   /** As [[pending]], for the project at `root` whose config reads as `config` and whose key file
     * binds `keys`. In the home directory the "project" is the global config itself, which is the
@@ -203,7 +249,7 @@ object ProjectTrust:
     keys: Map[String, String],
     atcDir: Path,
   ): Option[Pending] =
-    if Config.samePath(root.resolve(".atc").nn, atcDir) then None
+    if Config.samePath(root / ".atc", atcDir) then None
     else
       val grants = of(config, keys)
       val recorded = read(atcDir).get(key(root))
@@ -213,14 +259,15 @@ object ProjectTrust:
 
   /** Trust what the project `cwd` belongs to grants now. */
   def trust(cwd: Path, atcDir: Path): Unit =
-    Config.projectRoot(cwd).foreach(root => record(root, of(readConfig(root, atcDir), readKeys(root, atcDir)), atcDir))
+    Config.nonGlobalProjectRoot(cwd, atcDir)
+      .foreach(root => record(root, of(readConfig(root, atcDir), readKeys(root, atcDir)), atcDir))
 
   /** Trust the grants `pending` describes, and not a later version of the files. */
   def trust(pending: Pending, atcDir: Path): Unit = record(pending.root, pending.grants, atcDir)
 
   /** Trust the exact `config` and `keys` for `root` without re-reading from disk. */
   private[config] def trust(root: Path, config: ujson.Obj, keys: Map[String, String], atcDir: Path): Unit =
-    if !Config.samePath(root.resolve(".atc").nn, atcDir) then record(root, of(config, keys), atcDir)
+    if !Config.samePath(root / ".atc", atcDir) then record(root, of(config, keys), atcDir)
 
   /** Write the starter project config in `dir` ([[Config.initProject]]) and trust it, since ATC
     * wrote what it grants. A key file that `dir` already had and the user has not trusted keeps
@@ -228,24 +275,37 @@ object ProjectTrust:
   def initProject(dir: Path, atcDir: Path): List[Path] =
     val root = dir.toAbsolutePath.nn.normalize.nn
     val waiting = pending(root, atcDir).exists(p => Config.samePath(p.root, root))
-    val created = Config.initProject(root, atcDir.resolve("config.json").nn)
+    val created = Config.initProject(root, atcDir / "config.json")
     if created.nonEmpty && !waiting then record(root, of(readConfig(root, atcDir), readKeys(root, atcDir)), atcDir)
     created
 
+  /** Run `step` holding a JVM lock and an OS file lock on `trusted-projects.json.lock` so
+    * concurrent sessions never lose updates when recording trust. */
+  private def locked[T](atcDir: Path)(step: => T): T =
+    val file = atcDir / StoreFile
+    val lockPath = file.toAbsolutePath.nn.resolveSibling(s"${file.getFileName}.lock").nn
+    Option(lockPath.getParent).foreach(OwnerOnlyFiles.createDirectories)
+    val lockKey = PlatformPath.canonical(lockPath)
+    val jvmLock = JvmLocks.computeIfAbsent(lockKey, _ => Object()).nn
+    jvmLock.synchronized:
+      val channel = OwnerOnlyFiles.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE)
+      Using.resource(channel)(c => Using.resource(c.lock().nn)(_ => step))
+
   private def record(root: Path, grants: Grants, atcDir: Path): Unit =
-    val existing = read(atcDir)
-    val k = key(root)
-    if grants.isEmpty then
-      if existing.contains(k) then writeStore(existing - k, atcDir)
-    else
-      writeStore(existing.updated(k, Recorded(grants.fingerprint, Some(Snapshot.from(grants)))), atcDir)
+    locked(atcDir):
+      val existing = read(atcDir)
+      val k = key(root)
+      if grants.isEmpty then
+        if existing.contains(k) then writeStore(existing - k, atcDir)
+      else
+        writeStore(existing.updated(k, Recorded(grants.fingerprint, Some(Snapshot.from(grants)))), atcDir)
 
   private def writeStore(store: Map[String, Recorded], atcDir: Path): Unit =
     val entries = store.toList.sortBy(_._1).map: (path, entry) =>
       path -> entry.grants.fold[ujson.Value](ujson.Str(entry.fingerprint)): snap =>
         ujson.Obj("fingerprint" -> entry.fingerprint, "grants" -> Snapshot.toJson(snap))
     val text = ujson.write(ujson.Obj.from(entries), indent = 2)
-    OwnerOnlyFiles.replace(atcDir.resolve(StoreFile).nn, TextFiles.strictUtf8(text + "\n"), keepPermissions = false)
+    OwnerOnlyFiles.replace(atcDir / StoreFile, TextFiles.strictUtf8(text + "\n"), keepPermissions = false)
 
   /** `layer` without the settings that need trust. */
   def withoutGrants(layer: ConfigLayer): ConfigLayer =
@@ -303,21 +363,20 @@ object ProjectTrust:
 
   private def readConfig(root: Path, atcDir: Path): ujson.Obj =
     val config = Config.projectPath(root)
-    val global = atcDir.resolve("config.json").nn
+    val global = atcDir / "config.json"
     if Files.isRegularFile(config) && !Config.samePath(config, global) then
-      ConfigLayer.parse(Files.readString(config).nn, config.toString)
+      ConfigLayer.parse(ConfigLayer.readText(config), config.toString)
     else ujson.Obj()
 
   private[config] def readKeys(root: Path, atcDir: Path): Map[String, String] =
     val keyFile = Config.keysPath(root)
-    val global = atcDir.resolve("keys.properties").nn
+    val global = atcDir / "keys.properties"
     if Files.isRegularFile(keyFile) && !Config.samePath(keyFile, global) then KeyBindings.read(keyFile)
     else Map.empty
 
   private def of(json: ujson.Obj, bindings: Map[String, String]): Grants =
-    def strings(key: String) = json.value.get(key).flatMap(_.arrOpt).fold(Nil)(_.toList.flatMap(_.strOpt))
-    val commands = strings("commands")
-    val hosts = strings("hosts")
+    val commands = jsonStrings(json.value, "commands")
+    val hosts = jsonStrings(json.value, "hosts")
     val keys = bindings.toList.sortBy(_._1)
     val classified = json.value.get("classifiedModel").flatMap(_.strOpt)
     val webSearch = webSearchEntries(json).nonEmpty
@@ -362,7 +421,7 @@ object ProjectTrust:
 
   /** The recorded fingerprints; an unreadable store trusts nothing. */
   private def read(atcDir: Path): Map[String, Recorded] =
-    val file = atcDir.resolve(StoreFile).nn
+    val file = atcDir / StoreFile
     try
       if !Files.isRegularFile(file) then Map.empty
       else

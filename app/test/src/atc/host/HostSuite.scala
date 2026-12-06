@@ -1,6 +1,6 @@
 package atc.host
 
-import atc.{ProcessFixture, ScalaSource, TestEnv}
+import atc.{ProcessFixture, ScalaSource, TestEnv, TestImages}
 import atc.lib.{Todo, TodoStatus}
 import atc.perms.*
 import atc.platform.{PathGlob, Platform, PlatformPath}
@@ -36,9 +36,7 @@ class HostSuite extends munit.FunSuite:
   import env.given
   import env.host.*
 
-  override def beforeEach(context: BeforeEach): Unit =
-    env.clearOutput()
-    env.decisions = Nil
+  override def beforeEach(context: BeforeEach): Unit = env.reset()
 
   test("plain read/write within cwd, relative paths"):
     assertEquals(read("src/A.scala"), "object A")
@@ -1002,11 +1000,7 @@ class HostSuite extends munit.FunSuite:
     assertEquals(found.matches, Nil, "truncated partial line must not be emitted as a complete match")
 
   test("viewImage enforces read permissions, refuses classified files, and respects the per-call cap"):
-    System.setProperty("java.awt.headless", "true")
-    val imgBuf = java.awt.image.BufferedImage(12, 8, java.awt.image.BufferedImage.TYPE_INT_RGB)
-    val baos = java.io.ByteArrayOutputStream()
-    javax.imageio.ImageIO.write(imgBuf, "png", baos)
-    val pngBytes = baos.toByteArray.nn
+    val pngBytes = TestImages.pngBytes(12, 8)
 
     val envWithSecrets = TestEnv(TestEnv.withSecrets)
     import envWithSecrets.given
@@ -1042,3 +1036,43 @@ class HostSuite extends munit.FunSuite:
 
     // Calling outside an active evaluation is rejected.
     intercept[UnsupportedOperationException](envWithSecrets.host.viewImage("shot.png"))
+
+  test("FileEntry mutators reject a caller FileSystem whose permission scope has closed"):
+    val scopedEnv = TestEnv(
+      mkRules = TestEnv.withSecrets,
+      prefix = "atc-host-closed-caller",
+    )
+    scopedEnv.file("open.txt", "initial")
+    val entry = scopedEnv.fs.access("open.txt")
+    val dirEntry = scopedEnv.fs.access("closed-dir")
+    val secretEntry = scopedEnv.fs.access("secrets/out.txt")
+
+    var escapedFs: atc.lib.FileSystem | Null = null
+    scopedEnv.host.requestFiles(".", atc.lib.Access.Read, "capture scope")(using scopedEnv.user, scopedEnv.fs):
+      escapedFs = summon[atc.lib.FileSystem]
+    val closedFs = escapedFs.nn
+
+    val mutators: List[() => Unit] = List(
+      () => entry.write("mutated")(using closedFs),
+      () => entry.writeBytes("mutated".getBytes("UTF-8"))(using closedFs),
+      () => entry.append("more")(using closedFs),
+      () => entry.delete()(using closedFs),
+      () => dirEntry.mkdir()(using closedFs),
+      () => secretEntry.writeClassified(ClassifiedImpl.wrap("secret"))(using closedFs),
+    )
+    mutators.foreach: op =>
+      val err = intercept[SecurityException](op())
+      assert(err.getMessage.nn.contains("not open"), err.getMessage)
+    assertEquals(scopedEnv.contents("open.txt"), "initial")
+    assert(!scopedEnv.existsOnDisk("closed-dir"))
+    assert(!scopedEnv.existsOnDisk("secrets/out.txt"))
+
+  test("find, grepRecursive, and search report their own operation name on access denials"):
+    val deniedEnv = TestEnv(mkRules = _ => Nil, prefix = "atc-host-op-names")
+    import deniedEnv.given
+    val findErr = intercept[SecurityException](deniedEnv.host.find(".", "*"))
+    assert(findErr.getMessage.nn.contains("find "), findErr.getMessage)
+    val grepErr = intercept[SecurityException](deniedEnv.host.grepRecursive(".", "abc"))
+    assert(grepErr.getMessage.nn.contains("grepRecursive "), grepErr.getMessage)
+    val searchErr = intercept[SecurityException](deniedEnv.host.search(".", "abc", "*", atc.lib.SearchOptions()))
+    assert(searchErr.getMessage.nn.contains("search "), searchErr.getMessage)

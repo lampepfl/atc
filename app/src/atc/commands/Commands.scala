@@ -1,10 +1,9 @@
 package atc.commands
 
 import atc.{App, Debug}
-import atc.agent.Prompts
 import atc.commands.SlashCommand as Cmd
 import atc.perms.Mode
-import atc.skills.Skill
+import atc.skills.{Skill, Skills}
 import atc.ui.Tui
 
 import java.util.Locale
@@ -29,6 +28,21 @@ final class Commands(app: App):
 
   private def skills: List[Skill] = app.loadSkills()
 
+  private val completionSource = Commands.CompletionSource(
+    labels = () => models.catalog.labels,
+    efforts = () => modelCommands.effortChoices,
+    classifiedLabels = () => modelCommands.classifiedLabels,
+    scopes = () => configCommands.availableScopeNames,
+    skillNames = () => skills.map(_.slashName),
+    grantTargets = () => "all" :: (1 to policy.sessionGrants.size).map(_.toString).toList,
+    processIds = () => "all" :: host.runningProcessIds,
+    monitorIds = () => "all" :: host.runningMonitorIds,
+    outputIds = () => "last" :: tui.outputHistory.ids.map(_.toString),
+    skillTargets = skillCommands.targetsFor,
+    memoryTargets = memoryCommands.targetsFor,
+    imageTargets = imageCommands.targetsFor,
+  )
+
   /** Combined command and skill entries (including aliases) for the interactive `/` prompt popup. */
   def commandTable: List[Tui.CommandEntry] =
     SlashCommand.values.toList.map(c => Tui.CommandEntry(c.usage, c.help, c.aliases.toList)) ++
@@ -36,42 +50,29 @@ final class Commands(app: App):
 
   /** Completion candidates for the words typed so far: command names, then a command's choices. */
   def complete(words: List[String]): List[String] =
-    Commands.complete(
-      words,
-      models.catalog.labels,
-      modelCommands.effortChoices,
-      modelCommands.classifiedLabels,
-      configCommands.availableScopeNames,
-      skills.map(_.slashName),
-      "all" :: (1 to policy.sessionGrants.size).map(_.toString).toList,
-      "all" :: host.runningProcessIds,
-      "all" :: host.runningMonitorIds,
-      "last" :: tui.outputHistory.ids.map(_.toString),
-      skillTargets = skillCommands.targetsFor,
-      memoryTargets = memoryCommands.targetsFor,
-      imageTargets = imageCommands.targetsFor,
-    )
+    Commands.complete(words, completionSource)
 
   /** Handle a slash command line; returns [[Commands.Action]] indicating whether to continue,
     * quit, or send a skill-expanded prompt to the agent. */
   def run(line: String): Commands.Action =
-    SlashCommand.parse(line) match
-      case Left(typed) =>
-        skills.find(_.slashName == typed) match
+    val (head, arg) = SlashCommand.splitFirst(line)
+    val typed = head.toLowerCase(Locale.ROOT)
+    SlashCommand.resolve(typed) match
+      case None =>
+        val all = app.loadAllSkills()
+        Skills.active(all).find(_.slashName == typed) match
           case Some(skill) =>
-            val parts = line.trim.split("\\s+", 2)
-            val arg = if parts.length > 1 then parts(1).trim else ""
             tui.info(s"running skill ${skill.slashName}")
             Commands.Action.SendPrompt(skill.expand(arg))
           case None =>
-            app.loadAllSkills().find(s => s.slashName == typed && !s.enabled) match
+            all.find(s => s.slashName == typed && !s.enabled) match
               case Some(disabled) =>
                 tui.error(s"Skill ${disabled.slashName} is disabled. Run /skills enable ${disabled.name} to enable it.")
               case None =>
                 tui.error(s"unknown command $typed (try /help)")
             Commands.Action.Continue
-      case Right((Cmd.Quit, _)) => Commands.Action.Quit
-      case Right((cmd, arg)) =>
+      case Some(Cmd.Quit) => Commands.Action.Quit
+      case Some(cmd) =>
         try dispatch(cmd, arg)
         catch
           case NonFatal(error) =>
@@ -129,33 +130,36 @@ final class Commands(app: App):
     case Cmd.Quit => () // `run` ends the loop instead
 
 object Commands:
+  private val SkillTargetSubs: Set[String] = Set("enable", "disable", "delete")
+  private val MemoryTargetSubs: Set[String] = Set("list", "show", "delete", "rm", "forget", "clear")
+  private val ImageTargetSubs: Set[String] = Set("rm", "remove")
+
   /** Outcome of executing one slash command line. */
   enum Action:
     case Continue
     case Quit
     case SendPrompt(prompt: String)
 
-  /** As [[Commands.complete]], with the model labels and the agent model's efforts, each read
-    * only for the command that offers them. A command is named as [[SlashCommand.parse]] reads
-    * it, so its aliases complete too. */
-  def complete(words: List[String], labels: => List[String], efforts: => List[String]): List[String] =
-    complete(words, labels, efforts, labels, ConfigCommands.ScopeNames)
-
-  def complete(
-    words: List[String],
-    labels: => List[String],
-    efforts: => List[String],
-    classifiedLabels: => List[String],
-    scopes: => List[String],
-    skillNames: => List[String] = Nil,
-    grantTargets: => List[String] = Nil,
-    processIds: => List[String] = Nil,
-    monitorIds: => List[String] = Nil,
-    outputIds: => List[String] = Nil,
+  /** Lazy completion providers for [[Commands.complete]]; each supplier is evaluated only
+    * when completing an argument position that uses it. */
+  final case class CompletionSource(
+    labels: () => List[String] = () => Nil,
+    efforts: () => List[String] = () => Nil,
+    classifiedLabels: () => List[String] = () => Nil,
+    scopes: () => List[String] = () => ConfigCommands.ScopeNames,
+    skillNames: () => List[String] = () => Nil,
+    grantTargets: () => List[String] = () => Nil,
+    processIds: () => List[String] = () => Nil,
+    monitorIds: () => List[String] = () => Nil,
+    outputIds: () => List[String] = () => Nil,
     skillTargets: String => List[String] = _ => Nil,
     memoryTargets: String => List[String] = _ => Nil,
     imageTargets: String => List[String] = _ => Nil,
-  ): List[String] = words match
+  )
+
+  /** Completion candidates for `words` using lazy suppliers in `source`. A command is
+    * named as [[SlashCommand.parse]] reads it, so its aliases complete too. */
+  def complete(words: List[String], source: CompletionSource = CompletionSource()): List[String] = words match
     case typed :: Nil =>
       val lower = typed.toLowerCase(Locale.ROOT)
       val matchingAliases =
@@ -164,33 +168,31 @@ object Commands:
           SlashCommand.values.toList.flatMap: cmd =>
             if cmd.name.startsWith(lower) then Nil
             else cmd.aliases.filter(_.startsWith(lower)).toList
-      SlashCommand.names ++ matchingAliases ++ skillNames
+      SlashCommand.names ++ matchingAliases ++ source.skillNames()
     case typed :: args =>
       SlashCommand.parse(typed).toOption.fold(Nil): (command, _) =>
         (command, args) match
-          case (Cmd.Model, _ :: Nil) => labels
-          case (Cmd.Effort, _ :: Nil) => efforts
-          case (Cmd.ClassifiedModel, _ :: Nil) => "none" +: classifiedLabels
+          case (Cmd.Model, _ :: Nil) => source.labels()
+          case (Cmd.Effort, _ :: Nil) => source.efforts()
+          case (Cmd.ClassifiedModel, _ :: Nil) => "none" +: source.classifiedLabels()
           case (Cmd.Mode, _ :: Nil) => Mode.values.toList.map(_.label)
           case (Cmd.Perms, _ :: Nil) => List("revoke")
-          case (Cmd.Perms, sub :: _ :: Nil) if sub.toLowerCase(Locale.ROOT) == "revoke" => grantTargets
+          case (Cmd.Perms, sub :: _ :: Nil) if sub.toLowerCase(Locale.ROOT) == "revoke" => source.grantTargets()
           case (Cmd.Skills, _ :: Nil) => SkillCommands.Subcommands
-          case (Cmd.Skills, sub :: _ :: Nil)
-              if Set("enable", "disable", "delete")(sub.toLowerCase(Locale.ROOT)) =>
-            skillTargets(sub)
+          case (Cmd.Skills, sub :: _ :: Nil) if SkillTargetSubs(sub.toLowerCase(Locale.ROOT)) =>
+            source.skillTargets(sub)
           case (Cmd.Memory, _ :: Nil) => MemoryCommands.Subcommands
-          case (Cmd.Memory, sub :: _ :: Nil)
-              if Set("list", "show", "delete", "rm", "forget", "clear")(sub.toLowerCase(Locale.ROOT)) =>
-            memoryTargets(sub)
+          case (Cmd.Memory, sub :: _ :: Nil) if MemoryTargetSubs(sub.toLowerCase(Locale.ROOT)) =>
+            source.memoryTargets(sub)
           case (Cmd.Image, _ :: Nil) => ImageCommands.Subcommands
-          case (Cmd.Image, sub :: _ :: Nil) if Set("rm", "remove")(sub.toLowerCase(Locale.ROOT)) =>
-            imageTargets(sub)
-          case (Cmd.Kill, _ :: Nil) => processIds
+          case (Cmd.Image, sub :: _ :: Nil) if ImageTargetSubs(sub.toLowerCase(Locale.ROOT)) =>
+            source.imageTargets(sub)
+          case (Cmd.Kill, _ :: Nil) => source.processIds()
           case (Cmd.Monitors, _ :: Nil) => List("stop")
-          case (Cmd.Monitors, sub :: _ :: Nil) if sub.toLowerCase(Locale.ROOT) == "stop" => monitorIds
-          case (Cmd.Output, _ :: Nil) => outputIds
+          case (Cmd.Monitors, sub :: _ :: Nil) if sub.toLowerCase(Locale.ROOT) == "stop" => source.monitorIds()
+          case (Cmd.Output, _ :: Nil) => source.outputIds()
           case (Cmd.Config, _ :: Nil) => "show" :: ConfigCommands.Setting.values.toList.map(_.key)
           case (Cmd.Config, key :: _ :: Nil) => ConfigCommands.Setting.named(key).fold(Nil)(_.choices)
-          case (Cmd.Config, key :: _ :: _ :: Nil) if ConfigCommands.Setting.named(key).isDefined => scopes
+          case (Cmd.Config, key :: _ :: _ :: Nil) if ConfigCommands.Setting.named(key).isDefined => source.scopes()
           case _ => Nil
     case Nil => Nil

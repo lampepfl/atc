@@ -13,7 +13,6 @@ import dotty.tools.dotc.reporting.Diagnostic
 
 import java.io.{ByteArrayOutputStream, OutputStream, PrintStream}
 import java.nio.charset.StandardCharsets
-import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 import java.util.concurrent.{CountDownLatch, TimeUnit}
@@ -24,17 +23,18 @@ object ReplSession:
     * from the stop check, or the `ExceptionInInitializerError` it surfaces as in a
     * top-level definition): it is the last thing printed and says nothing to the model.
     * Only a trace that ends the output goes: the snippet may print such a line itself. */
-  private val ElidedTraceLine = """^\.\.\. \d+ (more|elided)$""".r
-
   private[atc] def withoutStopTrace(output: String): String =
-    val lines = output.linesIterator.toVector
-    val start = lines.lastIndexWhere: line =>
-      line.startsWith("java.lang.ThreadDeath") || line.startsWith("java.lang.ExceptionInInitializerError")
-    def traceLine(line: String) =
-      val text = line.trim
-      text.isEmpty || text.startsWith("at ") || text.startsWith("Caused by:") || ElidedTraceLine.matches(text)
-    if start < 0 || !lines.drop(start + 1).forall(traceLine) then output
-    else lines.take(start).mkString("\n").stripTrailing()
+    if !output.contains("ThreadDeath") && !output.contains("ExceptionInInitializerError") then output
+    else
+      val lines = output.linesIterator.toVector
+      val start = lines.lastIndexWhere: line =>
+        line.startsWith("java.lang.ThreadDeath") || line.startsWith("java.lang.ExceptionInInitializerError")
+      def traceLine(line: String) =
+        val text = line.trim
+        text.isEmpty || text.startsWith("at ") || text.startsWith("Caused by:") ||
+        ExecutionResult.ElidedFrame.matches(text)
+      if start < 0 || !lines.drop(start + 1).forall(traceLine) then output
+      else lines.take(start).mkString("\n").stripTrailing()
 
   val MaxOutputBytes: Int = 4 * 1024 * 1024
   val TruncationMarker: String = "\n... [output truncated: exceeded 4 MiB capture limit]"
@@ -223,7 +223,7 @@ object ReplSession:
     * code outside evaluations too, when `System.err` is the terminal, and `printStackTrace`
     * writes there without a capability (agent code cannot name `System.out`). It encodes as
     * the JDK encodes `System.err`. */
-  private final class MonitorSilenced(stream: PrintStream)
+  private[atc] final class MonitorSilenced(stream: PrintStream)
       extends PrintStream(
         new java.io.FilterOutputStream(stream):
           override def write(b: Int): Unit = if !Host.inMonitor then stream.write(b)
@@ -241,16 +241,17 @@ object ReplSession:
   /** Wrap `System.err` in [[MonitorSilenced]], once. Under the evaluation lock it is the
     * process's own, not an evaluation's capture. */
   private def silenceMonitors(): Unit =
-    try
-      if outputLock.tryLock(OutputLockWaitMs, TimeUnit.MILLISECONDS) then
-        try
-          System.err match
-            case _: MonitorSilenced => ()
-            case err => System.setErr(MonitorSilenced(err.nn))
-        finally outputLock.unlock()
-    catch
-      case _: InterruptedException =>
-        Thread.currentThread().interrupt()
+    if !System.err.isInstanceOf[MonitorSilenced] then
+      try
+        if outputLock.tryLock(OutputLockWaitMs, TimeUnit.MILLISECONDS) then
+          try
+            System.err match
+              case _: MonitorSilenced => ()
+              case err => System.setErr(MonitorSilenced(err.nn))
+          finally outputLock.unlock()
+      catch
+        case _: InterruptedException =>
+          Thread.currentThread().interrupt()
 
   /** The lock is JVM-wide (so is `System.out`): a new session cannot recover
     * from a stuck evaluation either, only a restart of the process can. */
@@ -262,9 +263,12 @@ object ReplSession:
     * the new state, the captured output, the message of what escaped the driver (`thrown`),
     * whether agent code threw an exception the REPL rendered (`failed`), and any images
     * attached via `viewImage`. */
+  private final case class Captured(output: String, replOutput: String)
+
   private final case class Evaluated(
     state: State,
     output: String,
+    replOutput: String,
     thrown: Option[String],
     failed: Boolean,
     images: List[ImageInput] = Nil,
@@ -277,14 +281,29 @@ object ReplSession:
 
 /** One persistent REPL with its own sandbox class loader and host. */
 final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Option[String] = None)
-    extends MonitorRepl:
+    extends MonitorRepl,
+      AutoCloseable:
   import ReplSession.*
 
   private val outputCapture = BoundedOutputStream(MaxOutputBytes)
-  /** Where agent-visible output goes: REPL results, diagnostics, and (via the
-    * host's `print`) the agent's own `println` calls. */
-  val printStream: PrintStream = PrintStream(outputCapture, true, StandardCharsets.UTF_8)
+  private val replCapture = BoundedOutputStream(MaxOutputBytes)
+  private val replTee = new OutputStream:
+    override def write(b: Int): Unit =
+      outputCapture.write(b)
+      replCapture.write(b)
+    override def write(b: Array[Byte], off: Int, len: Int): Unit =
+      outputCapture.write(b, off, len)
+      replCapture.write(b, off, len)
+  /** Where REPL results, diagnostics, and redirected stdout/stderr go. */
+  val printStream: PrintStream = PrintStream(replTee, true, StandardCharsets.UTF_8)
   val clock: ExecutionClock = ExecutionClock()
+
+  /** Append output from the agent's own `print`/`println` calls to the model-visible
+    * capture without mixing it into [[ExecutionResult.replOutput]]. */
+  def recordAgentPrint(text: String): Unit =
+    printStream.flush()
+    val bytes = text.getBytes(StandardCharsets.UTF_8)
+    outputCapture.write(bytes, 0, bytes.length)
 
   @volatile private var validating: Boolean = false
   private val sandboxPlugin = SandboxPlugin(config.safeMode, () => validating)
@@ -293,6 +312,8 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
     OpenReplDriver(compilerArgs(classpath), printStream, Some(Sandbox.newLoader()), config.maxEchoChars, sandboxPlugin)
   private var state: State = driver.initialState
   @volatile private var evalThread: Thread | Null = null
+  /** Previous worker of this session that could not be stopped and may still touch `state.context`. */
+  @volatile private var stuckWorker: Thread | Null = null
   /** Set while a stop (interrupt or timeout) is in flight for the current run. */
   @volatile private var stopRequested: Boolean = false
   @volatile private var closed: Boolean = false
@@ -302,27 +323,51 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
     * line-wrapper (see `preambleChunks`); a `preambleOverride` runs as one round.
     * Each round installs this session's host under the evaluation lock; installing it
     * before would replace the host of a session that holds the lock. */
-  def init(): this.type =
+  def init(): this.type = init(() => false)
+
+  /** Load the preamble with cooperative cancellation checked between setup rounds.
+    * If `cancelled()` becomes true before initialization completes, closes this session
+    * and throws `InterruptedException`. */
+  def init(cancelled: () => Boolean): this.type =
     silenceMonitors()
     val chunks = preambleOverride.map(List(_)).getOrElse(preambleChunks(config.mode))
-    chunks.foreach(setUp("Sandbox preamble", _))
-    if config.safeMode then setUp("Safe mode import", SafeModeImport)
+    val rounds: List[(String, String)] =
+      chunks.map("Sandbox preamble" -> _) ++
+        (if config.safeMode then List("Safe mode import" -> SafeModeImport) else Nil)
+    for (what, code) <- rounds do
+      if cancelled() || closed || Thread.currentThread().isInterrupted then
+        close()
+        throw InterruptedException("Sandbox initialization cancelled")
+      setUp(what, code)
+    if cancelled() || closed || Thread.currentThread().isInterrupted then
+      close()
+      throw InterruptedException("Sandbox initialization cancelled")
     validating = true
     this
 
   /** Evaluate one set-up round, failing loudly: nothing the agent writes has run yet. */
   private def setUp(what: String, code: String): Unit =
-    val (out, thrown) = withOutputCapture() {
+    var compileFailed = false
+    var evalThrew = false
+    val (captured, thrown) = withOutputCapture():
       // Runtime's bootstrap slot is process-global. The same JVM may host more
       // than one session, so select this session's host while holding the same
       // process-wide lock that serializes evaluation and lazy wrapper loading.
       Sandbox.installHost(host)
-      host.repl = this
-      state = driver.run(code)(using state)
-    }
+      driver.resetEvaluationThrew()
+      ParseResult(code.stripTrailing() + "\n")(using state) match
+        case p: Parsed =>
+          state = driver.runParseResult(p)(using state)
+          compileFailed = p.reporter.hasErrors || state.context.reporter.hasErrors
+          evalThrew = driver.evaluationThrew
+        case Newline => ()
+        case SyntaxErrors(_, errors, _) =>
+          throw IllegalStateException(s"$what failed to compile:\n${formatDiagnostics(errors)}")
+        case other =>
+          throw IllegalStateException(s"$what failed to parse: $other")
     thrown.foreach(throw _)
-    if out.toLowerCase(Locale.ROOT).contains("error") then
-      throw IllegalStateException(s"$what failed to compile:\n$out")
+    if compileFailed || evalThrew then
+      throw IllegalStateException(s"$what failed to compile:\n${captured.output}")
 
   /** End the session: stop a running evaluation (best effort) and refuse
     * further runs. The compiler and its class loader are not released here:
@@ -357,24 +402,32 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
   def run(code: String, texts: Map[String, String], cancelled: () => Boolean): ExecutionResult =
     host.withTexts(texts)(run(code, cancelled))
 
+  private def hasStuckWorker: Boolean = stuckWorker match
+    case w: Thread if w.isAlive => true
+    case _ =>
+      stuckWorker = null
+      false
+
   /** [[run]] for a caller with a stop flag of its own, `cancelled`: raised before this call,
     * when an `interrupt()` it caused may already have been cleared, it keeps the code from
     * running. */
   def run(code: String, cancelled: () => Boolean): ExecutionResult =
     if closed then ExecutionResult.failed("The sandbox session is closed; start a new one.")
+    else if hasStuckWorker then ExecutionResult.failed(StuckEvaluationMessage)
     else
       clock.reset() // per run, whichever way it ends (callers read `clock.paused` afterwards)
       // Cleared before parsing, so that a stop arriving while the code is parsed
       // still prevents it from running; one that arrived earlier shows in `cancelled`.
       stopRequested = false
-      if cancelled() || closed then stopRequested = true
-      // The parser runs here, on the caller's thread, and recurses with the nesting of the code.
-      // Code nested thousands deep must fail like any other code the compiler cannot take, not
-      // end the program with a stack overflow.
-      val parsed =
-        try Right(ParseResult(code.stripTrailing() + "\n")(using state))
-        catch case _: StackOverflowError => Left(ExecutionResult.failed(TooDeeplyNestedMessage))
-      parsed.fold(identity, runParsed)
+      if cancelled() || closed then ExecutionResult.failed(InterruptedMessage)
+      else
+        // The parser runs here, on the caller's thread, and recurses with the nesting of the code.
+        // Code nested thousands deep must fail like any other code the compiler cannot take, not
+        // end the program with a stack overflow.
+        val parsed =
+          try Right(ParseResult(code.stripTrailing() + "\n")(using state))
+          catch case _: StackOverflowError => Left(ExecutionResult.failed(TooDeeplyNestedMessage))
+        parsed.fold(identity, runParsed)
 
   private def runParsed(result: ParseResult): ExecutionResult =
     result match
@@ -400,7 +453,7 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
     var newState = state
     var threw = false
     var images: List[ImageInput] = Nil
-    val (output, thrown) = withOutputCapture(onEnter = started.countDown()) {
+    val (captured, thrown) = withOutputCapture(onEnter = started.countDown()):
       // An interrupt may have landed while we waited for the output lock. `run`
       // cleared `stopRequested` at the top, so it is true only if `interrupt()`
       // fired during this run. Then the cancelled code must not execute, and the
@@ -421,18 +474,17 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
           newState = driver.runParseResult(res)(using state)
           threw = driver.evaluationThrew
         finally images = host.finishImageCollection()
-    }
     // What escapes the driver may be the agent's own exception, thrown by a `toString` the
     // REPL called to show a value. Its message is agent code and is read here, on the
     // evaluation thread and within its limits, not by the caller.
     val problem = thrown.map: e =>
       try Option(e.getMessage).filter(_.nonEmpty).getOrElse(e.toString)
       catch case NonFatal(_) => e.getClass.getName.nn
-    Evaluated(newState, output, problem, threw, images)
+    Evaluated(newState, captured.output, captured.replOutput, problem, threw, images)
 
   /** Take over the new state and turn the evaluation into the agent-visible result. */
   private def adopt(res: ParseResult, evaluated: Evaluated): ExecutionResult =
-    val Evaluated(newState, output, thrown, failed, images) = evaluated
+    val Evaluated(newState, output, replOutput, thrown, failed, images) = evaluated
     val previousIndex = state.objectIndex
     state = newState
     if stopRequested then
@@ -448,13 +500,13 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
           // The driver did not return a state, but it had compiled and loaded this line's
           // wrapper: the next line must not take the same index and find that class.
           skipInvalidWrapper(previousIndex)
-          ExecutionResult(false, output, Some(problem), images)
+          ExecutionResult(false, output, Some(problem), images, Some(replOutput))
         case None =>
           val compileFailed = res match
             case p: Parsed => p.reporter.hasErrors
             case TypeOf(expr) if expr.nonEmpty => newState.context.reporter.hasErrors
             case _ => false
-          ExecutionResult(!compileFailed && !failed, output, None, images)
+          ExecutionResult(!compileFailed && !failed, output, None, images, Some(replOutput))
 
   /** Exclude the stopped wrapper while preserving every earlier definition. The driver may
     * already have advanced its index; advancing again would leave an unregistered valid index. */
@@ -466,75 +518,83 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
     )
 
   private def dispatchWithTimeout(res: ParseResult, limitMs: Long): ExecutionResult =
-    if stopRequested || closed then return ExecutionResult.failed(InterruptedMessage)
-    val previousIndex = state.objectIndex
-    val resultRef = AtomicReference[Evaluated]()
-    val started = CountDownLatch(1)
-    val worker = Threads.daemon("atc-repl-eval")(() => resultRef.set(evaluate(res, started)))
-    // Keep fatal errors (including `ThreadDeath`) off the terminal's stderr, which JLine owns.
-    worker.setUncaughtExceptionHandler((_, error) =>
-      if !error.isInstanceOf[ThreadDeath] then atc.Debug.trace(error)
-    )
-    evalThread = worker
-    worker.start()
-    if stopRequested || closed then worker.interrupt()
-    var callerInterrupted = false
-    def uninterruptibly[T](default: T)(op: => T): T =
-      try op
-      catch
-        case _: InterruptedException =>
-          callerInterrupted = true
-          interrupt()
-          default
-    try
-      // The timeout is execution time: it starts once the worker owns the output
-      // stream (a stuck previous evaluation may hold it for up to OutputLockWaitMs,
-      // after which the worker gives up and reports that instead), and does not
-      // count time the host spends waiting for the user.
-      while worker.isAlive && !stopRequested && !uninterruptibly(false)(started.await(50, TimeUnit.MILLISECONDS)) do ()
-      val start = System.nanoTime()
-      var remaining = limitMs
-      while worker.isAlive && remaining > 0 && !stopRequested do
-        uninterruptibly(())(worker.join(math.min(remaining, 200L)))
-        // Paused time can exceed the elapsed time (a stuck earlier evaluation pauses the same
-        // clock), and without a limit, Long.MaxValue minus a negative span would overflow.
-        remaining = limitMs - (System.nanoTime() - start - clock.paused).max(0L) / 1_000_000L
-      // A stop from the user has interrupted the worker already. It gets the grace a timeout
-      // gives, then the call returns even when the worker is in host code that ignores it.
-      if stopRequested then uninterruptibly(())(worker.join(2000))
-      if worker.isAlive then
-        val timedOut = !stopRequested
-        if timedOut then
-          interrupt()
-          uninterruptibly(())(worker.join(2000))
-        val evaluated = resultRef.get()
-        if evaluated != null then state = evaluated.state
-        skipInvalidWrapper(previousIndex)
-        // What the snippet printed before the limit is still useful to the model: the
-        // worker's own output when it stopped, else a snapshot of the capture it is
-        // still writing to.
-        val output =
-          if !timedOut then "" // the turn ends anyway, as after an interrupt that stopped
-          else ReplSession.withoutStopTrace(if evaluated != null then evaluated.output else capturedSoFar)
-        val note = if worker.isAlive then "; the evaluation could not be stopped and is still running" else ""
-        val problem =
-          if timedOut then s"Execution timed out after ${limitMs}ms (completed effects are not rolled back)"
-          else InterruptedMessage
-        ExecutionResult(false, output, Some(problem + note))
-      else
-        resultRef.get() match
-          case null =>
-            // The worker died without a result; its wrapper may be half-initialized.
-            skipInvalidWrapper(previousIndex)
-            ExecutionResult.failed(if stopRequested then InterruptedMessage else NoResultMessage)
-          case evaluated => adopt(res, evaluated)
-    finally
-      evalThread = null
-      if callerInterrupted then Thread.currentThread().interrupt()
+    if stopRequested || closed then ExecutionResult.failed(InterruptedMessage)
+    else
+      val previousIndex = state.objectIndex
+      val resultRef = AtomicReference[Evaluated]()
+      val started = CountDownLatch(1)
+      val worker = Threads.daemon("atc-repl-eval")(() => resultRef.set(evaluate(res, started)))
+      // Keep fatal errors (including `ThreadDeath`) off the terminal's stderr, which JLine owns.
+      worker.setUncaughtExceptionHandler((_, error) =>
+        if !error.isInstanceOf[ThreadDeath] then atc.Debug.trace(error)
+      )
+      evalThread = worker
+      worker.start()
+      if stopRequested || closed then worker.interrupt()
+      var callerInterrupted = false
+      def uninterruptibly[T](default: T)(op: => T): T =
+        try op
+        catch
+          case _: InterruptedException =>
+            callerInterrupted = true
+            interrupt()
+            default
+      try
+        // The timeout is execution time: it starts once the worker owns the output
+        // stream (a stuck previous evaluation may hold it for up to OutputLockWaitMs,
+        // after which the worker gives up and reports that instead), and does not
+        // count time the host spends waiting for the user.
+        while worker.isAlive && !stopRequested && !uninterruptibly(false)(started.await(50, TimeUnit.MILLISECONDS)) do
+          (
+        )
+        val start = System.nanoTime()
+        var remaining = limitMs
+        while worker.isAlive && remaining > 0 && !stopRequested do
+          uninterruptibly(())(worker.join(math.min(remaining, 200L)))
+          // Paused time can exceed the elapsed time (a stuck earlier evaluation pauses the same
+          // clock), and without a limit, Long.MaxValue minus a negative span would overflow.
+          remaining = limitMs - (System.nanoTime() - start - clock.paused).max(0L) / 1_000_000L
+        // A stop from the user has interrupted the worker already. It gets the grace a timeout
+        // gives, then the call returns even when the worker is in host code that ignores it.
+        if stopRequested then uninterruptibly(())(worker.join(2000))
+        if worker.isAlive then
+          val timedOut = !stopRequested
+          if timedOut then
+            interrupt()
+            uninterruptibly(())(worker.join(2000))
+          val evaluated = resultRef.get()
+          if evaluated != null then state = evaluated.state
+          skipInvalidWrapper(previousIndex)
+          // What the snippet printed before the limit is still useful to the model: the
+          // worker's own output when it stopped, else a snapshot of the capture it is
+          // still writing to.
+          val (output, replOutput) =
+            if !timedOut then ("", "") // the turn ends anyway, as after an interrupt that stopped
+            else
+              val rawOut = if evaluated != null then evaluated.output else capturedFrom(outputCapture)
+              val rawRepl = if evaluated != null then evaluated.replOutput else capturedFrom(replCapture)
+              (ReplSession.withoutStopTrace(rawOut), ReplSession.withoutStopTrace(rawRepl))
+          val stillAlive = worker.isAlive
+          if stillAlive then stuckWorker = worker
+          val note = if stillAlive then "; the evaluation could not be stopped and is still running" else ""
+          val problem =
+            if timedOut then s"Execution timed out after ${limitMs}ms (completed effects are not rolled back)"
+            else InterruptedMessage
+          ExecutionResult(false, output, Some(problem + note), replOutput = Some(replOutput))
+        else
+          resultRef.get() match
+            case null =>
+              // The worker died without a result; its wrapper may be half-initialized.
+              skipInvalidWrapper(previousIndex)
+              ExecutionResult.failed(if stopRequested then InterruptedMessage else NoResultMessage)
+            case evaluated => adopt(res, evaluated)
+      finally
+        evalThread = null
+        if callerInterrupted then Thread.currentThread().interrupt()
 
   /** Run `run` with System.out/err captured; `onEnter` fires as soon as the
     * wait for the (process-wide) output stream is over, either way. */
-  private def withOutputCapture(onEnter: => Unit = ())(run: => Unit): (String, Option[Throwable]) =
+  private def withOutputCapture(onEnter: => Unit = ())(run: => Unit): (Captured, Option[Throwable]) =
     val acquired =
       try outputLock.tryLock(OutputLockWaitMs, TimeUnit.MILLISECONDS)
       catch
@@ -542,10 +602,11 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
         // be free, so retry once, uninterruptibly, before reporting a blocked evaluation.
         case _: InterruptedException => outputLock.tryLock()
     onEnter
-    if !acquired then ("", Some(RuntimeException(StuckEvaluationMessage)))
+    if !acquired then (Captured("", ""), Some(RuntimeException(StuckEvaluationMessage)))
     else
       try
         outputCapture.resetCapture()
+        replCapture.resetCapture()
         val oldOut = System.out
         val oldErr = System.err
         System.setOut(printStream)
@@ -559,13 +620,11 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
             System.setOut(oldOut)
             System.setErr(oldErr)
             printStream.flush()
-        (capturedSoFar, thrown)
+        (Captured(capturedFrom(outputCapture), capturedFrom(replCapture)), thrown)
       finally outputLock.unlock()
 
-  /** The output captured so far. Only trailing whitespace is dropped: the UI removes the
-    * agent's own prints (already shown live) from this text and needs an exact match. */
-  private def capturedSoFar: String =
-    val (raw, wasTruncated) = outputCapture.snapshot()
+  private def capturedFrom(stream: BoundedOutputStream): String =
+    val (raw, wasTruncated) = stream.snapshot()
     val captured = raw.stripTrailing()
     if wasTruncated then captured + TruncationMarker else captured
 

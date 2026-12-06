@@ -1,11 +1,11 @@
 import * as esbuild from 'esbuild';
-import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 
 const watch = process.argv.includes('--watch');
+const production = !watch;
 
 mkdirSync('dist/webview', { recursive: true });
 mkdirSync('dist/test-lib', { recursive: true });
-copyFileSync('webview/styles.css', 'dist/webview/styles.css');
 writeFileSync('dist/test-lib/package.json', '{"type":"module"}\n');
 
 /** @type {esbuild.BuildOptions} */
@@ -17,6 +17,7 @@ const extensionConfig = {
   target: 'node18',
   outfile: 'dist/extension.js',
   external: ['vscode'],
+  minify: production,
   sourcemap: true,
   logLevel: 'info',
 };
@@ -29,17 +30,30 @@ const webviewConfig = {
   format: 'iife',
   target: 'es2022',
   outfile: 'dist/webview/main.js',
+  minify: production,
   sourcemap: true,
+  logLevel: 'info',
+};
+
+/** @type {esbuild.BuildOptions} */
+const stylesConfig = {
+  entryPoints: ['webview/styles.css'],
+  bundle: true,
+  outfile: 'dist/webview/styles.css',
+  minify: production,
+  sourcemap: !production,
   logLevel: 'info',
 };
 
 /** @type {esbuild.BuildOptions} */
 const testHelpersConfig = {
   entryPoints: [
+    'src/format.ts',
     'src/launcher.ts',
     'src/atcClient.ts',
     'src/starter.ts',
     'src/hostSecurity.ts',
+    'src/pathPolicyCore.ts',
     'webview/markdown.ts',
     'webview/highlight.ts',
   ],
@@ -54,16 +68,19 @@ const testHelpersConfig = {
 };
 
 if (watch) {
-  const [extCtx, webCtx] = await Promise.all([
+  const contexts = await Promise.all([
     esbuild.context(extensionConfig),
     esbuild.context(webviewConfig),
+    esbuild.context(stylesConfig),
+    esbuild.context(testHelpersConfig),
   ]);
-  await Promise.all([extCtx.watch(), webCtx.watch()]);
-  console.log('[esbuild] watching extension and webview...');
+  await Promise.all(contexts.map((ctx) => ctx.watch()));
+  console.log('[esbuild] watching extension, webview, styles, and test helpers...');
 } else {
   await Promise.all([
     esbuild.build(extensionConfig),
     esbuild.build(webviewConfig),
+    esbuild.build(stylesConfig),
     esbuild.build(testHelpersConfig),
   ]);
 }

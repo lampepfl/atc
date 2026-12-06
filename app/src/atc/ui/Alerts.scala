@@ -5,7 +5,7 @@ import atc.agent.TurnOutcome
 
 import org.jline.terminal.Terminal
 
-import java.util.concurrent.{Executors, ScheduledFuture, TimeUnit}
+import java.util.concurrent.{Executors, ScheduledExecutorService, ScheduledFuture, TimeUnit}
 
 /** Notifications for moments when atc waits for the user, and the terminal
   * focus they depend on. An alert is sent only after a wait in which the user
@@ -36,10 +36,14 @@ private[ui] final class Alerts(
   private var generation = 0L
   private var pending: Option[(Long, ScheduledFuture[?], String)] = None
   @volatile private var closed = false
-  @volatile private var timerStarted = false
-  private lazy val timer =
-    timerStarted = true
-    Executors.newSingleThreadScheduledExecutor(Threads.daemon("atc-alert")(_)).nn
+  /** Lazily created alert scheduler, guarded by `this`. */
+  private var timer: Option[ScheduledExecutorService] = None
+
+  private def ensureTimer(): ScheduledExecutorService =
+    timer.getOrElse:
+      val created = Executors.newSingleThreadScheduledExecutor(Threads.daemon("atc-alert")(_)).nn
+      timer = Some(created)
+      created
 
   /** Tell the user that a question or permission request waits for them. */
   def alert(body: String): Unit = schedule(body, questionDelayMillis)
@@ -54,7 +58,7 @@ private[ui] final class Alerts(
         generation += 1
         val gen = generation
         val task: Runnable = () => takeIf(gen).foreach(send)
-        pending = Some((gen, timer.schedule(task, delayMillis, TimeUnit.MILLISECONDS).nn, body))
+        pending = Some((gen, ensureTimer().schedule(task, delayMillis, TimeUnit.MILLISECONDS).nn, body))
 
   /** The user typed or answered, so they have seen what waits. */
   def touch(): Unit = take()
@@ -68,7 +72,9 @@ private[ui] final class Alerts(
   /** Cancel the pending alert and return its text. */
   private def take(): Option[String] = synchronized:
     generation += 1
-    val body = pending.map((_, future, body) => { future.cancel(false); body })
+    val body = pending.map: (_, future, body) =>
+      future.cancel(false)
+      body
     pending = None
     body
 
@@ -86,7 +92,7 @@ private[ui] final class Alerts(
 
   /** Whether the terminal can report focus changes (`ESC[I` / `ESC[O`). */
   val focusSupported: Boolean = !plain && terminal.hasFocusSupport
-  private val focusLock = new AnyRef
+  private val focusLock = Object()
   @volatile private var reporting = false
 
   def reportFocus(on: Boolean): Unit = if focusSupported then
@@ -121,7 +127,8 @@ private[ui] final class Alerts(
     if newBlock then prose.clear()
     if prose.length < Alerts.ProseChars then prose.append(text)
 
-  def turnError(message: String): Unit = synchronized { error = message }
+  def turnError(message: String): Unit = synchronized:
+    error = message
 
   /** What the ended turn said or why it stopped ([[Alerts.turnText]]). */
   def turnText(stats: Tui.TurnStats): String = synchronized(Alerts.turnText(stats, prose.toString, error))
@@ -129,10 +136,13 @@ private[ui] final class Alerts(
   def turnEnded(stats: Tui.TurnStats): Unit = schedule(turnText(stats), turnDelayMillis)
 
   def close(): Unit =
-    synchronized:
+    val toShutdown = synchronized:
       closed = true
       take()
-    if timerStarted then timer.shutdownNow()
+      val t = timer
+      timer = None
+      t
+    toShutdown.foreach(_.shutdownNow())
     reportFocus(false)
 
 private[ui] object Alerts:

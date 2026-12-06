@@ -13,6 +13,7 @@ final class EchoModel(val alias: String, override val ref: String, override val 
   val modelId = "echo"
   val providerKey = "echo"
   val webSearch = false
+  override val supportsPrediction = false
   private val counter = AtomicInteger()
 
   def complete(
@@ -52,9 +53,7 @@ final class EchoModel(val alias: String, override val ref: String, override val 
       case Some(Msg.Continuation(text)) => reply(s"echo: $text")
       case Some(Msg.Monitor(text)) => reply(s"echo: $text")
       case Some(Msg.ToolResults(results)) =>
-        val rendered = results.map: r =>
-          if r.images.isEmpty then r.output
-          else List(r.output, r.images.map(_.placeholder).mkString("\n")).filter(_.nonEmpty).mkString("\n")
+        val rendered = results.map(r => ImageInput.withPlaceholders(r.output, r.images, "\n", "\n"))
         reply("Result:\n" + rendered.mkString("\n"))
       case _ => Completion("", Nil, None, TokenUsage(), "end_turn", CompletionStop.Complete)
 

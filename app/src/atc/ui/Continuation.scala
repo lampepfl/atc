@@ -1,5 +1,7 @@
 package atc.ui
 
+import atc.commands.SlashCommand
+
 import java.util.Locale
 
 /** When Enter continues the input on another line instead of submitting it.
@@ -8,7 +10,7 @@ import java.util.Locale
   * newline and indent it by the open-bracket depth). */
 object Continuation:
   /** Lines that start with one of these are Scala code (`/run`, `/scala`). */
-  val CodeCommands: Set[String] = Set("/run", "/scala")
+  val CodeCommands: Set[String] = (SlashCommand.Run.name :: SlashCommand.Run.aliases.toList).toSet
 
   /** Whether `buffer` (everything typed so far) should continue on Enter, and
     * the bracket depth to indent the next line by. Enter on an empty line
@@ -60,15 +62,23 @@ object Continuation:
             case '"' | '\n' => stack = stack.tail; i += 1
             case _ => i += 1
         case Some("*/") =>
-          if code.startsWith("*/", i) then { stack = stack.tail; i += 2 }
-          else if code.startsWith("/*", i) then { stack ::= "*/"; i += 2 }
+          if code.startsWith("*/", i) then
+            stack = stack.tail
+            i += 2
+          else if code.startsWith("/*", i) then
+            stack ::= "*/"
+            i += 2
           else i += 1
         case _ =>
           if code.startsWith("//", i) then
             val eol = code.indexOf('\n', i)
             i = if eol < 0 then n else eol
-          else if code.startsWith("/*", i) then { stack ::= "*/"; i += 2 }
-          else if code.startsWith("\"\"\"", i) then { stack ::= "\"\"\""; i += 3 }
+          else if code.startsWith("/*", i) then
+            stack ::= "*/"
+            i += 2
+          else if code.startsWith("\"\"\"", i) then
+            stack ::= "\"\"\""
+            i += 3
           else
             at(i) match
               case '"' => stack ::= "\""; i += 1

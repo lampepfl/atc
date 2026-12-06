@@ -33,6 +33,8 @@ trait HostOutput:
   def monitorEvent(id: Int, text: String): Unit = ()
   /** Publish updated live spawned-process and monitor counts; invoked with no host locks held. */
   def backgroundChanged(processes: Int, monitors: Int): Unit = ()
+  /** Notify the session that project skills changed on disk (e.g. after `createSkill`). */
+  def skillsChanged(): Unit = ()
 
 /** REPL coordination hook for background monitors. Because the REPL stop flag is shared
   * across threads running its classes, an interrupt leaves it raised until the next evaluation. */

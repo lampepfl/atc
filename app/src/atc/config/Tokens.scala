@@ -10,6 +10,11 @@ import java.util.Locale
   * overestimates actual provider capacity regardless of vendor convention. */
 opaque type Tokens = Int
 object Tokens:
+  /** Config field names whose schema type is [[Tokens]] (opaque over `Int`, so runtime
+    * validation checks the field name to accept suffixed strings like `"256k"`). Keep in
+    * sync with every `Tokens` / `Option[Tokens]` field in `Config.scala`. */
+  private[config] val TokenFieldNames: Set[String] = Set("contextWindow")
+
   /** Construct a positive token count; throws `IllegalArgumentException` if non-positive. */
   def apply(n: Int): Tokens =
     if n < 1 then throw IllegalArgumentException(s"Token count out of range: $n")

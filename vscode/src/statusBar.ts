@@ -1,16 +1,7 @@
 import * as vscode from 'vscode';
 import { AtcClient } from './atcClient';
+import { formatCompactTokens } from './format';
 import { ConnectionStatus, StateEvent } from './protocol';
-
-function formatCompactTokens(n: number): string {
-  if (n >= 1_000_000) {
-    return `${(n / 1_000_000).toFixed(1)}M`;
-  }
-  if (n >= 1_000) {
-    return `${(n / 1_000).toFixed(1)}k`;
-  }
-  return String(n);
-}
 
 /** Native VS Code Status Bar indicator for ATC mode, model, context usage, and live activity. */
 export class AtcStatusBar implements vscode.Disposable {

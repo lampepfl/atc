@@ -173,7 +173,7 @@ class ApiReferenceSuite extends munit.FunSuite:
     assertEquals(ApiReference.help(Mode.Full, "nothing"), "No API name `nothing`.")
 
   test(
-    "parser relies solely on special comments, supports @order/@nocode/@views/@code/@show, and rejects bad directives"
+    "parser relies solely on special comments, supports @order/@modes/@code/@show, and rejects bad directives"
   ):
     val fileB =
       """// @order 20
@@ -188,12 +188,6 @@ class ApiReferenceSuite extends munit.FunSuite:
         |  //   Full details line 2.
         |  // @code CUSTOM SIGNATURE(a = 1)
         |  def realCodeIsIgnored(): Unit = ()
-        |
-        |  // @api proseOnly
-        |  // @views full, help
-        |  // @short Conceptual note without code.
-        |  // @nocode
-        |  val alsoIgnored = 42
         |""".stripMargin
 
     val fileA =
@@ -216,21 +210,42 @@ class ApiReferenceSuite extends munit.FunSuite:
     val fullOut = catalog.render(Mode.Full, compact = false)
     assert(fullOut.indexOf("First") < fullOut.indexOf("Second"), fullOut)
     assert(!fullOut.contains("IgnoredScalaTrait") && !fullOut.contains("unannotatedHelper"), fullOut)
-    assert(!fullOut.contains("realCodeIsIgnored") && !fullOut.contains("alsoIgnored"), fullOut)
+    assert(!fullOut.contains("realCodeIsIgnored"), fullOut)
     assert(fullOut.contains("TYPE Box:\n  RAW MEMBER LINE"), fullOut)
     assert(fullOut.contains("CUSTOM SIGNATURE(a = 1)"), fullOut)
-    assert(fullOut.contains("/** Conceptual note without code. */"), fullOut)
 
-    // `@views full, help` hides `proseOnly` from compact, while `Second` (@modes full) vanishes in ReadOnly.
     val compactOut = catalog.render(Mode.Full, compact = true)
-    assert(!compactOut.contains("Conceptual note without code."), compactOut)
     assert(compactOut.contains("/** Short summary. … */"), compactOut)
 
+    // `Second` (@modes full) vanishes in ReadOnly.
     val roOut = catalog.render(Mode.ReadOnly, compact = true)
     assert(roOut.contains("TYPE Box:\n  RAW MEMBER LINE") && !roOut.contains("Second"), roOut)
 
-    // Validation catches unknown directives, missing code specs, and unclosed @show blocks.
-    intercept[IllegalArgumentException](ApiReference.parse(Seq("bad.scala" -> "// @api x\n// @bogus 1\n// @nocode\n")))
+    // Validation catches unknown/removed directives, missing code specs, and unclosed @show blocks.
+    intercept[IllegalArgumentException](ApiReference.parse(Seq("bad.scala" -> "// @api x\n// @bogus 1\n// @code x\n")))
+    intercept[IllegalArgumentException](ApiReference.parse(Seq("bad.scala" ->
+      "// @api x\n// @views full\n// @code x\n")))
+    intercept[IllegalArgumentException](ApiReference.parse(Seq("bad.scala" -> "// @api x\n// @nocode\n")))
     intercept[IllegalArgumentException](ApiReference.parse(Seq("bad.scala" -> "// @api x\n// @short hi\ndef x = 1\n")))
     intercept[IllegalArgumentException](ApiReference.parse(Seq("bad.scala" -> "// @api x\n// @show\ndef x = 1\n")))
-    intercept[IllegalArgumentException](ApiReference.parse(Seq("bad.scala" -> "// @api Missing.member\n// @nocode\n")))
+    intercept[IllegalArgumentException](
+      ApiReference.parse(Seq("bad.scala" -> "// @api Missing.member\n// @code def member: Unit\n"))
+    )
+
+  test("ordinary // @foo comments inside @show..@end are captured verbatim and internal lib files are excluded"):
+    val src =
+      """// @section Demo
+        |// @api sample
+        |// @short Example entry.
+        |// @show
+        |  // @note ordinary comment inside shown code
+        |  def sample(x: Int): Int = x
+        |// @end
+        |""".stripMargin
+    val rendered = ApiReference.parse(Seq("demo.scala" -> src)).render(Mode.Full, compact = false)
+    assert(rendered.contains("// @note ordinary comment inside shown code"), rendered)
+    assert(rendered.contains("def sample(x: Int): Int = x"), rendered)
+
+    val bundledNames = ApiReference.bundledSources.map(_._1)
+    assert(!bundledNames.exists(_.endsWith("Runtime.scala")), bundledNames.toString)
+    assert(!bundledNames.exists(_.endsWith("JsonCodec.scala")), bundledNames.toString)

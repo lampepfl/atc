@@ -44,10 +44,10 @@ enum Json:
   // @code def apply(i: Int): Json
   def apply(key: String): Json = this match
     case Obj(fields) => fields.findLast(_._1 == key).fold(Null)(_._2)
-    case _           => Null
+    case _ => Null
   def apply(i: Int): Json = this match
-    case Arr(items) if i >= 0 && i < items.length => items(i)
-    case _                                        => Null
+    case Arr(items) if i >= 0 => items.drop(i).headOption.getOrElse(Null)
+    case _ => Null
 
   // @api Json.isNull
   // @code def isNull: Boolean
@@ -57,45 +57,45 @@ enum Json:
   // @code def str: String
   def str: String = this match
     case Str(v) => v
-    case _      => expected("a string")
+    case _ => expected("a string")
 
   // @api Json.num
   // @code def num: Double
   def num: Double = this match
     case Num(v) => v
-    case _      => expected("a number")
+    case _ => expected("a number")
 
   // @api Json.int
   // @full A whole number (`3.0` is fine, `3.5` throws).
   // @code def int: Int
   def int: Int = this match
     case Num(v) if v.isWhole && v >= Int.MinValue && v <= Int.MaxValue => v.toInt
-    case _                                                            => expected("a whole number")
+    case _ => expected("a whole number")
 
   // @api Json.bool
   // @code def bool: Boolean
   def bool: Boolean = this match
     case Bool(v) => v
-    case _       => expected("a boolean")
+    case _ => expected("a boolean")
 
   // @api Json.arr
   // @code def arr: List[Json]
   def arr: List[Json] = this match
     case Arr(items) => items
-    case _          => expected("an array")
+    case _ => expected("an array")
 
   // @api Json.obj
   // @code def obj: List[(String, Json)]
   def obj: List[(String, Json)] = this match
     case Obj(fields) => fields
-    case _          => expected("an object")
+    case _ => expected("an object")
 
   // @api Json.keys
   // @full Field names of an object (empty otherwise).
   // @code def keys: List[String]
   def keys: List[String] = this match
     case Obj(fields) => fields.map(_._1)
-    case _           => Nil
+    case _ => Nil
 
   // @api Json.updated
   // @full This object with `key` set to `value` (at its existing position, or appended).
@@ -105,10 +105,16 @@ enum Json:
       val last = fields.lastIndexWhere(_._1 == key)
       if last < 0 then Obj(fields :+ (key, value))
       else
-        Obj(fields.zipWithIndex.flatMap: (f, i) =>
-          if i == last then Some((key, value))
-          else if f._1 == key then None
-          else Some(f))
+        val out = List.newBuilder[(String, Json)]
+        var idx = 0
+        var rest = fields
+        while rest.nonEmpty do
+          val f = rest.head
+          if idx == last then out += ((key, value))
+          else if f._1 != key then out += f
+          idx += 1
+          rest = rest.tail
+        Obj(out.result())
     case _ => expected("an object")
 
   // @api Json.removed
@@ -116,7 +122,7 @@ enum Json:
   // @code def removed(key: String): Json
   def removed(key: String): Json = this match
     case Obj(fields) => Obj(fields.filterNot(_._1 == key))
-    case _           => expected("an object")
+    case _ => expected("an object")
 
   // @api Json.render
   // @full Compact JSON text (`toString` uses `render`).
@@ -130,7 +136,7 @@ enum Json:
 
   override def toString: String = render
   private def expected(what: String): Nothing =
-    throw IllegalArgumentException(s"expected $what, got ${JsonCodec.kind(this)}: ${render.take(120)}")
+    throw IllegalArgumentException(s"expected $what, got ${JsonCodec.kind(this)}: ${JsonCodec.renderPrefix(this, 120)}")
 
 // @api Json
 // @code object Json

@@ -1,0 +1,168 @@
+:root {
+  --atc-radius: 8px;
+  --atc-radius-sm: 5px;
+  --atc-border: color-mix(in srgb, var(--vscode-foreground) 13%, transparent);
+  --atc-border-subtle: color-mix(in srgb, var(--vscode-foreground) 8%, transparent);
+  --atc-border-strong: color-mix(in srgb, var(--vscode-foreground) 20%, transparent);
+  --atc-canvas: var(--vscode-sideBar-background, var(--vscode-editor-background));
+  --atc-surface: var(--vscode-editor-background);
+  --atc-surface-raised: color-mix(in srgb, var(--vscode-foreground) 5%, var(--atc-canvas));
+  --atc-inset: color-mix(in srgb, var(--vscode-foreground) 4.5%, transparent);
+  --atc-chip-bg: color-mix(in srgb, var(--vscode-foreground) 8.5%, transparent);
+  --atc-hover: var(--vscode-list-hoverBackground, color-mix(in srgb, var(--vscode-foreground) 7%, transparent));
+  --atc-fg: var(--vscode-foreground);
+  --atc-editor-fg: var(--vscode-editor-foreground, var(--vscode-foreground));
+  --atc-muted: var(--vscode-descriptionForeground, color-mix(in srgb, var(--vscode-foreground) 62%, transparent));
+  --atc-faint: color-mix(in srgb, var(--vscode-foreground) 42%, transparent);
+  --atc-rail: color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
+  --atc-dot: color-mix(in srgb, var(--vscode-foreground) 45%, transparent);
+  --atc-accent: var(--vscode-textLink-foreground, #3794ff);
+  --atc-green: var(--vscode-charts-green, #4ec970);
+  --atc-cyan: var(--vscode-charts-blue, #3794ff);
+  --atc-teal: color-mix(in srgb, var(--atc-green) 48%, var(--atc-cyan));
+  --atc-yellow: var(--vscode-charts-yellow, #d29922);
+  --atc-red: var(--vscode-charts-red, #f14c4c);
+  --atc-purple: var(--vscode-charts-purple, #b180d7);
+  --atc-mono: var(--vscode-editor-font-family, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+
+  /* Authentic VS Code Dark Modern syntax token palette */
+  --tok-kw: #569cd6;
+  --tok-ctrl: #c586c0;
+  --tok-type: #4ec9b0;
+  --tok-fn: #dcdcaa;
+  --tok-string: #ce9178;
+  --tok-interp: #9cdcfe;
+  --tok-num: #b5cea8;
+  --tok-comment: #6a9955;
+  --tok-annot: #dcdcaa;
+  --tok-cap: #c586c0;
+}
+
+/* Authentic VS Code Light Modern syntax token palette */
+body.vscode-light,
+body.vscode-high-contrast-light {
+  --atc-border: color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
+  --atc-border-subtle: color-mix(in srgb, var(--vscode-foreground) 9%, transparent);
+  --atc-surface-raised: var(--vscode-editor-background, #ffffff);
+  --atc-inset: color-mix(in srgb, var(--vscode-foreground) 4.5%, transparent);
+  --atc-chip-bg: color-mix(in srgb, var(--vscode-foreground) 7.5%, transparent);
+  --tok-kw: #0000ff;
+  --tok-ctrl: #af00db;
+  --tok-type: #267f99;
+  --tok-fn: #795e26;
+  --tok-string: #a31515;
+  --tok-interp: #001080;
+  --tok-num: #098658;
+  --tok-comment: #008000;
+  --tok-annot: #795e26;
+  --tok-cap: #af00db;
+}
+
+body.vscode-high-contrast {
+  --tok-kw: #569cd6;
+  --tok-ctrl: #d670d6;
+  --tok-type: #4ec9b0;
+  --tok-fn: #dcdcaa;
+  --tok-string: #ce9178;
+  --tok-interp: #9cdcfe;
+  --tok-num: #b5cea8;
+  --tok-comment: #7ca668;
+  --tok-annot: #dcdcaa;
+  --tok-cap: #d670d6;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0 !important;
+  padding: 0 !important;
+  width: 100%;
+  height: 100%;
+  background: var(--atc-canvas);
+  color: var(--atc-fg);
+  font-family: var(--vscode-font-family);
+  font-size: var(--vscode-font-size, 13px);
+  line-height: 1.5;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+.hidden {
+  display: none !important;
+}
+
+/* Override VS Code's built-in webview `code { color: textPreformat }` */
+code {
+  color: inherit;
+  font-family: var(--atc-mono);
+}
+
+pre,
+pre code {
+  color: var(--atc-editor-fg);
+  background: transparent;
+  font-family: var(--atc-mono);
+  padding: 0;
+  margin: 0;
+}
+
+/* ── Shared Buttons ──────────────────────────────────────────────── */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border: 1px solid transparent;
+  border-radius: var(--atc-radius-sm);
+  padding: 5px 11px;
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+  font-weight: 500;
+  line-height: 1.3;
+  transition: background 100ms ease, border-color 100ms ease;
+}
+
+.btn-sm {
+  padding: 5px 10px;
+  font-size: 11.5px;
+}
+
+.btn-xs {
+  padding: 3px 8px;
+  font-size: 11px;
+}
+
+.btn-primary {
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+}
+
+.btn-primary:hover {
+  background: var(--vscode-button-hoverBackground);
+}
+
+.btn-secondary {
+  background: var(--vscode-button-secondaryBackground);
+  color: var(--vscode-button-secondaryForeground);
+}
+
+.btn-secondary:hover {
+  background: var(--vscode-button-secondaryHoverBackground);
+}
+
+.btn-danger {
+  background: color-mix(in srgb, var(--atc-red) 16%, transparent);
+  color: var(--atc-red);
+  border-color: color-mix(in srgb, var(--atc-red) 42%, transparent);
+}
+
+.btn-danger:hover {
+  background: color-mix(in srgb, var(--atc-red) 26%, transparent);
+}

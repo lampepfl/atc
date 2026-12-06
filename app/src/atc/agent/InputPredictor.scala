@@ -1,8 +1,7 @@
 package atc.agent
 
 import atc.{Debug, TextFiles, Threads}
-import atc.llm.{ChatModel, EchoModel, Msg, TokenUsage}
-import atc.ui.Ansi
+import atc.llm.{ChatModel, ImageInput, Msg, TokenUsage}
 
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
@@ -26,7 +25,7 @@ final class InputPredictor(
   private final case class Job(generation: Long, model: ChatModel, history: List[Msg])
   private val lock = Object()
   private var pending: Option[Job] = None
-  private var worker: Thread | Null = null
+  private var worker: Option[Thread] = None
 
   /** Forget the current guess (and any that is still being made). */
   def invalidate(): Unit =
@@ -35,7 +34,7 @@ final class InputPredictor(
       pending = None
       // The SDK call has no cancellation parameter. Interrupting is best-effort
       // (some HTTP clients honor it); the single worker below is the hard bound.
-      Option(worker).filter(_.isAlive).foreach(_.interrupt())
+      worker.filter(_.isAlive).foreach(_.interrupt())
       show(None)
 
   /** Start guessing for the conversation as it stands now, replacing any
@@ -53,11 +52,11 @@ final class InputPredictor(
         // Coalesce rapid starts to the newest conversation. At most one request
         // runs and one job waits, even if an endpoint ignores interruption.
         pending = Some(Job(gen, m, h))
-        Option(worker).filter(_.isAlive) match
+        worker.filter(_.isAlive) match
           case Some(current) => current.interrupt()
           case None =>
             val next = Threads.daemon("atc-predict")(() => work())
-            worker = next
+            worker = Some(next)
             next.start()
 
   /** Take the pending job and run it, until none is left. The worker clears its own
@@ -66,7 +65,7 @@ final class InputPredictor(
     val job = lock.synchronized:
       val next = pending
       pending = None
-      if next.isEmpty then worker = null
+      if next.isEmpty then worker = None
       next
     job match
       case Some(next) =>
@@ -117,7 +116,7 @@ object InputPredictor:
 
   /** One synchronous guess. `None` when the model has nothing to offer. */
   def predict(model: ChatModel, history: List[Msg], spent: TokenUsage => Unit): Option[String] =
-    if model.isInstanceOf[EchoModel] then None
+    if !model.supportsPrediction then None
     else
       val transcript = render(history)
       if transcript.isEmpty then None
@@ -130,14 +129,9 @@ object InputPredictor:
     * records. Quoting keeps embedded newlines and fake role labels inside the
     * record instead of letting transcript content reshape the prediction prompt. */
   def render(history: List[Msg]): String =
-    val texts = history.reverseIterator.collect {
-      case Msg.User(t, imgs) =>
-        val summary =
-          if imgs.isEmpty then t
-          else List(t, imgs.map(_.placeholder).mkString(" ")).filter(_.nonEmpty).mkString(" ")
-        ("User", summary)
+    val texts = history.reverseIterator.collect:
+      case Msg.User(t, imgs) => ("User", ImageInput.withPlaceholders(t, imgs, " ", " "))
       case Msg.Assistant(t, _, _) if t.trim.nonEmpty => ("Agent", t)
-    }
     // Roughly the last N exchanges: an exchange is a user line plus the answers to it.
     val keep = texts.take(Exchanges * 2).toList.reverse.map((role, text) => s"$role: ${ujson.write(cut(text))}")
     if keep.isEmpty then "" else keep.mkString("\n\n") + "\n\nNext user message:"
@@ -162,27 +156,27 @@ object InputPredictor:
     else false
 
   private def unquote(text: String): String =
-    if text.length >= 2 && "\"'`".contains(text.head) && text.last == text.head then
-      text.drop(1).dropRight(1).trim
-    else text
+    TextFiles.unquote(text, "\"'`").trim
 
   /** The first non-empty line, unquoted and capped; empty answers, command lines and no-prediction markers are hidden. */
   def clean(answer: String): Option[String] =
-    answer.linesIterator.map(line => safeLine(Ansi.sanitize(AnsiEscape.replaceAllIn(line, "")))).find(_.nonEmpty).map {
-      line =>
+    answer.linesIterator
+      .map(line => safeLine(AnsiEscape.replaceAllIn(line, "")))
+      .find(_.nonEmpty)
+      .map: line =>
         val unwrapped = unquote(line)
         val unprefixed =
           if unwrapped.regionMatches(true, 0, "User:", 0, "User:".length) then unwrapped.drop("User:".length).trim
           else unwrapped
         val unquoted = unquote(unprefixed)
         TextFiles.takeChars(unquoted, MaxChars).trim
-    }.filter(text => text.nonEmpty && !text.equalsIgnoreCase(NoPrediction) && !isCommandLike(text))
+      .filter(text => text.nonEmpty && !text.equalsIgnoreCase(NoPrediction) && !isCommandLike(text))
 
   /** Prediction text can be inserted into the terminal input buffer. Reduce it
     * to visible single-line text: whitespace becomes a space, terminal controls
     * and Unicode formatting controls (including bidi overrides and tag code points) are removed. */
   private def safeLine(line: String): String =
-    val out = new java.lang.StringBuilder(line.length)
+    val out = java.lang.StringBuilder(line.length)
     line.codePoints().forEach: cp =>
       if Character.isWhitespace(cp) || Character.isSpaceChar(cp) then out.append(' ')
       else if !Character.isISOControl(cp) && Character.getType(cp) != Character.FORMAT then out.appendCodePoint(cp)

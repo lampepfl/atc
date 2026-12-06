@@ -9,7 +9,6 @@ import scala.collection.mutable
   * A placeholder is ordinary buffer text: it can be moved, killed and yanked whole, and
   * one that was edited no longer stands for anything and is sent as it reads. */
 private[ui] final class PastedText:
-  /** Placeholder to pasted text, in the order pasted. */
   private val held = mutable.LinkedHashMap[String, String]()
   private var cachedPattern: Option[Pattern] = None
 
@@ -31,14 +30,8 @@ private[ui] final class PastedText:
   def expand(line: String): String =
     pattern.fold(line)(_.matcher(line).nn.replaceAll(found => Matcher.quoteReplacement(held(found.group().nn))).nn)
 
-  /** The placeholder that ends at `cursor` (UTF-16 offset) in `line`, which Backspace removes whole. */
-  def endingAt(line: String, cursor: Int): Option[String] =
-    if cursor <= 0 || cursor > line.length then None
-    else endingWith(line.substring(0, cursor).nn)
-
   /** The placeholder that ends `prefix` (code-point safe when callers slice via `Buffer.substring(0, cursor)`). */
-  def endingWith(prefix: String): Option[String] =
-    held.keysIterator.find(prefix.endsWith)
+  def endingWith(prefix: String): Option[String] = held.keysIterator.find(prefix.endsWith)
 
   /** What matches the placeholders, to expand and to highlight them; `None` without any. */
   def pattern: Option[Pattern] =

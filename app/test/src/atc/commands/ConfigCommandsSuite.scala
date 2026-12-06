@@ -1,7 +1,7 @@
 package atc.commands
 
 import atc.TestEnv
-import atc.config.{Config, ProjectTrust}
+import atc.config.{Config, ConfigEdits, ProjectTrust}
 
 import java.nio.file.Files
 
@@ -41,7 +41,7 @@ class ConfigCommandsSuite extends munit.FunSuite:
     def refused(config: java.nio.file.Path): Unit =
       val root = config.getParent.nn.getParent.nn
       val e = intercept[IllegalArgumentException]:
-        ConfigCommands.editConfigs(root, atcDir, List(config))(Config.setTopLevel(config, "model", ujson.Str("x")))(())
+        ConfigEdits.editConfigs(root, atcDir, List(config))(Config.setTopLevel(config, "model", ujson.Str("x")))(())
       assert(e.getMessage.nn.contains("is a symbolic link"), e.getMessage)
       assertEquals(Files.readString(victim), """{ "model": "kept" }""")
     val linkedFile = TestEnv.tempDir("atc-project")
@@ -56,7 +56,7 @@ class ConfigCommandsSuite extends munit.FunSuite:
     // The global config is the user's own: a link they made there is written through.
     val global = atcDir.resolve("config.json").nn
     Files.createSymbolicLink(global, victim)
-    ConfigCommands.editConfigs(
+    ConfigEdits.editConfigs(
       linkedFile,
       atcDir,
       List(global)
@@ -73,16 +73,16 @@ class ConfigCommandsSuite extends munit.FunSuite:
       root
     def webSearch(root: java.nio.file.Path) = Config.setTopLevel(Config.projectPath(root), "webSearch", ujson.True)
     val trusted = project(trusted = true)
-    ConfigCommands.editConfigs(trusted, atcDir, List(Config.projectPath(trusted)))(webSearch(trusted))(())
+    ConfigEdits.editConfigs(trusted, atcDir, List(Config.projectPath(trusted)))(webSearch(trusted))(())
     assertEquals(ProjectTrust.pending(trusted, atcDir), None, "the user's own edit keeps it trusted")
     val untrusted = project(trusted = false)
-    ConfigCommands.editConfigs(untrusted, atcDir, List(Config.projectPath(untrusted)))(webSearch(untrusted))(())
+    ConfigEdits.editConfigs(untrusted, atcDir, List(Config.projectPath(untrusted)))(webSearch(untrusted))(())
     assert(ProjectTrust.pending(untrusted, atcDir).isDefined, "and does not trust one that was not")
     val config = Config.projectPath(trusted)
     val before = Files.readString(config)
     val global = atcDir.resolve("config.json").nn
     intercept[IllegalStateException]:
-      ConfigCommands.editConfigs(trusted, atcDir, List(config, global)) {
+      ConfigEdits.editConfigs(trusted, atcDir, List(config, global)) {
         Config.setTopLevel(config, "hosts", ujson.Arr("example.com"))
         Config.setTopLevel(global, "model", ujson.Str("m"))
       }(throw IllegalStateException("the reload failed"))
@@ -98,7 +98,7 @@ class ConfigCommandsSuite extends munit.FunSuite:
     val global = atcDir.resolve("config.json").nn
     assume(TestEnv.trySymbolicLink(global, target), "symbolic links are unavailable")
     intercept[IllegalStateException]:
-      ConfigCommands.editConfigs(atcDir, atcDir, List(global)) {
+      ConfigEdits.editConfigs(atcDir, atcDir, List(global)) {
         Config.setTopLevel(global, "model", ujson.Str("after"))
       }(throw IllegalStateException("reload failed"))
     assert(Files.isSymbolicLink(global), "rollback must preserve the symbolic link")

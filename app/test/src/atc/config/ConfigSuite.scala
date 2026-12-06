@@ -458,14 +458,10 @@ class ConfigSuite extends munit.FunSuite:
     val file = dir.resolve(Config.KeysFile).nn
     Files.writeString(file, "SHARED_KEY=value\n")
     Files.setPosixFilePermissions(file, java.nio.file.attribute.PosixFilePermissions.fromString("rw-r--r--"))
-    val captured = java.io.ByteArrayOutputStream()
-    val stderr = System.err
-    System.setErr(java.io.PrintStream(captured, true, "UTF-8"))
-    val keys =
-      try KeyBindings.load(List(file))
-      finally System.setErr(stderr)
+    val keys = KeyBindings.load(List(file))
     assertEquals(keys.get("SHARED_KEY"), Some("value"))
-    val warning = captured.toString("UTF-8")
+    assertEquals(keys.warnings.size, 1, keys.warnings.toString)
+    val warning = keys.warnings.head
     assert(warning.contains("a]0;xb") && warning.contains("can be read by other users"), warning)
     assert(!warning.exists(c => c == '\u001b' || c == '\u0007'), warning)
 
@@ -842,22 +838,20 @@ class ConfigSuite extends munit.FunSuite:
     assertEquals(Files.readString(file), """{ "model": "a" }""")
 
   test("a config or key write with a lone surrogate fails and leaves the file unchanged"):
-    val dir = Files.createTempDirectory("atc-strict-utf8").nn
+    val dir = TestEnv.tempDir("atc-strict-utf8")
     val config = writeCfg(dir, "config.json", """{ "model": "a" }""")
     val keys = dir.resolve("keys.properties").nn
-    try
-      intercept[CharacterCodingException](Config.editFile(config)(_ + "\uD800"))
-      assertEquals(Files.readString(config), """{ "model": "a" }""")
-      intercept[CharacterCodingException](KeyBindings.bind(keys, "A_KEY", "\uD800"))
-      assert(!Files.exists(keys))
-      KeyBindings.bind(keys, "A_KEY", "one")
-      val bound = Files.readString(keys)
-      intercept[CharacterCodingException](KeyBindings.bind(keys, "A_KEY", "two\uD800"))
-      assertEquals(Files.readString(keys), bound)
-      val entries = Files.list(dir).nn
-      try assertEquals(entries.count(), 2L)
-      finally entries.close()
-    finally List(config, keys, dir).foreach(Files.deleteIfExists)
+    intercept[CharacterCodingException](Config.editFile(config)(_ + "\uD800"))
+    assertEquals(Files.readString(config), """{ "model": "a" }""")
+    intercept[CharacterCodingException](KeyBindings.bind(keys, "A_KEY", "\uD800"))
+    assert(!Files.exists(keys))
+    KeyBindings.bind(keys, "A_KEY", "one")
+    val bound = Files.readString(keys)
+    intercept[CharacterCodingException](KeyBindings.bind(keys, "A_KEY", "two\uD800"))
+    assertEquals(Files.readString(keys), bound)
+    val entries = Files.list(dir).nn
+    try assertEquals(entries.count(), 2L)
+    finally entries.close()
 
   test("notifications accepts the known methods only"):
     assertEquals(upickle.default.read[Config]("{}").notifications, "auto")
@@ -937,6 +931,16 @@ class ConfigSuite extends munit.FunSuite:
       Map("x-literal" -> "plain", "x-secret" -> "from-file", "x-session" -> "${ATC_SESSION}"),
     )
     assertEquals(KeyBindings.empty.headers(ProviderConfig(api = Some("openai"))), Map.empty)
+
+  test("provider header names must follow RFC 9110 token syntax and values must be single-line"):
+    val valid = Config(providers = Map("p" -> ProviderConfig(Some("openai"), headers = Map("X-Custom_1.0" -> "ok"))))
+    ConfigValidation.validate(valid)
+    for badName <- List("", "Bad Name", "Bad:Header", "X-Test\r\n", "X-Test\u0000", "X(bad)") do
+      val bad = Config(providers = Map("p" -> ProviderConfig(Some("openai"), headers = Map(badName -> "v"))))
+      intercept[IllegalArgumentException](ConfigValidation.validate(bad))
+    for badValue <- List("a\nb", "a\rb", "a\u0000b") do
+      val bad = Config(providers = Map("p" -> ProviderConfig(Some("openai"), headers = Map("X-Ok" -> badValue))))
+      intercept[IllegalArgumentException](ConfigValidation.validate(bad))
 
   // ── efforts and listed models ───────────────────────────────────
 
@@ -1084,3 +1088,74 @@ class ConfigSuite extends munit.FunSuite:
         |} }""".stripMargin
     )
     assert(dupModel.contains("unique ignoring case"), dupModel)
+
+  // ── Schema parity with vscode/schemas/atc-config.schema.json ────────────
+
+  private def locateConfigSchema(): Option[Path] =
+    atc.platform.PlatformPath
+      .ancestors(Path.of("").toAbsolutePath.nn.normalize.nn)
+      .map(_.resolve("vscode").nn.resolve("schemas").nn.resolve("atc-config.schema.json").nn)
+      .find(Files.isRegularFile(_))
+
+  test("Config case classes, Access, Mode, APIs, and efforts stay in parity with atc-config.schema.json"):
+    val schemaPath = locateConfigSchema().getOrElse(fail("Could not locate vscode/schemas/atc-config.schema.json"))
+    val schema = ujson.read(Files.readString(schemaPath).nn).obj
+    val defs = schema("definitions").obj
+
+    def schemaKeys(obj: ujson.Obj): Set[String] =
+      obj("properties").obj.keySet.toSet - "$schema"
+    def enumStrings(obj: ujson.Obj): Set[String] =
+      obj("enum").arr.collect { case ujson.Str(s) => s }.toSet
+
+    assertEquals(schemaKeys(schema), Config().productElementNames.toSet, "top-level Config keys")
+    assertEquals(schemaKeys(defs("provider").obj), ProviderConfig().productElementNames.toSet, "ProviderConfig keys")
+    assertEquals(
+      schemaKeys(defs("provider").obj("properties").obj("reasoningStyle").obj),
+      ReasoningStyle().productElementNames.toSet,
+      "ReasoningStyle keys",
+    )
+    assertEquals(schemaKeys(defs("model").obj), ModelConfig().productElementNames.toSet, "ModelConfig keys")
+    assertEquals(schemaKeys(defs("fileRule").obj), FileRuleConfig(".").productElementNames.toSet, "FileRuleConfig keys")
+    assertEquals(
+      schemaKeys(defs("memoryRule").obj),
+      MemoryRuleConfig("project").productElementNames.toSet,
+      "MemoryRuleConfig keys",
+    )
+
+    val expectedAccess = Set("none", "read", "write", "ro", "rw")
+    for defName <- List("fileRule", "memoryRule") do
+      val values = enumStrings(defs(defName).obj("properties").obj("access").obj)
+      assertEquals(values, expectedAccess, s"$defName.access enum")
+      values.foreach(Access.parse)
+
+    val modeValues = enumStrings(schema("properties").obj("mode").obj)
+    assert(Set("readonly", "local", "full").subsetOf(modeValues), s"mode enum missing core values: $modeValues")
+    modeValues.foreach(Mode.parse)
+
+    assertEquals(
+      enumStrings(defs("provider").obj("properties").obj("api").obj),
+      ProviderConfig.Apis.keySet,
+      "provider.api enum",
+    )
+    val expectedEfforts = ModelConfig.ReasoningEfforts.toSet
+    assertEquals(
+      enumStrings(defs("model").obj("properties").obj("reasoning").obj),
+      expectedEfforts,
+      "model.reasoning enum",
+    )
+    assertEquals(
+      enumStrings(defs("model").obj("properties").obj("efforts").obj("items").obj),
+      expectedEfforts,
+      "model.efforts enum",
+    )
+    assertEquals(
+      enumStrings(schema("properties").obj("effort").obj),
+      expectedEfforts + ModelConfig.DefaultEffort,
+      "top-level effort enum",
+    )
+
+  test("KeyBindings.allocateKeyVariable skips already-bound variable names"):
+    val empty = KeyBindings.empty
+    assertEquals(KeyBindings.allocateKeyVariable("my-proxy", empty), "MY_PROXY_API_KEY")
+    val existing = KeyBindings(List(Path.of("keys.properties").nn -> Map("MY_PROXY_API_KEY" -> "secret")))
+    assertEquals(KeyBindings.allocateKeyVariable("my-proxy", existing), "MY_PROXY_API_KEY_2")

@@ -2,6 +2,7 @@ package atc
 
 import atc.config.{Config, ProjectTrust}
 import atc.ide.{IdeProtocol, IdeServer}
+import atc.platform.PlatformPath./
 import atc.ui.{Ansi, Tui}
 
 import java.io.{FileDescriptor, FileOutputStream, PrintStream}
@@ -72,17 +73,20 @@ object Main:
         Debug.trace(e)
         1
 
-  private def runIde(args: Cli.Args): Int =
-    // Capture the protocol streams before redirecting System.out to stderr so stray
-    // JVM/SDK writes or REPL stream swaps can never corrupt stdout JSONL framing.
-    // Use an explicit UTF-8 PrintStream on FileDescriptor.out so non-ASCII text never
-    // depends on the platform stdout encoding (JDK 18+ stdout.encoding / Windows / LANG=C).
-    val protocolIn = System.in.nn
-    val protocolOut = PrintStream(FileOutputStream(FileDescriptor.out), true, UTF_8)
+  /** Capture the process's stdout as an explicit UTF-8 stream and redirect `System.out`
+    * to stderr so stray JVM/SDK writes or REPL stream swaps can never corrupt JSONL framing,
+    * and non-ASCII output never depends on the platform stdout encoding. */
+  private def captureUtf8Stdout(): PrintStream =
+    val out = PrintStream(FileOutputStream(FileDescriptor.out), true, UTF_8)
     System.setOut(System.err)
+    out
+
+  private def runIde(args: Cli.Args): Int =
+    val protocolIn = System.in.nn
+    val protocolOut = captureUtf8Stdout()
     try IdeServer(args, protocolIn, protocolOut).run()
     catch
-      case App.Exit(code) => code
+      case SessionCore.Exit(code) => code
       case e: Throwable =>
         val msg = Debug.message(e)
         IdeProtocol.writeLine(protocolOut, IdeProtocol.error(msg))
@@ -93,15 +97,15 @@ object Main:
   private def run(args: Cli.Args): Int =
     // Open Tui outside App construction so signal handlers and the footer clean up even if
     // configuration or model initialization fails. In `--output json` mode, keep stdout strictly
-    // reserved for JSONL events by routing plain TUI messages to stderr.
-    val json = Option.when(args.outputJson)(JsonReporter(System.out.nn))
+    // reserved for JSONL events by capturing UTF-8 stdout and routing plain TUI messages to stderr.
+    val json = Option.when(args.outputJson)(JsonReporter(captureUtf8Stdout()))
+    val historyPath = Config.globalDir / "history"
     val tui =
-      if args.outputJson then
-        Tui.plainOn(System.err.nn, Config.globalDir.resolve("history").nn)
-      else Tui(Config.globalDir.resolve("history").nn, nonInteractive = args.prompt.nonEmpty)
+      if args.outputJson then Tui.plainOn(System.err.nn, historyPath)
+      else Tui(historyPath, nonInteractive = args.prompt.nonEmpty)
     try App(args, tui, json).run()
     catch
-      case App.Exit(code) => code
+      case SessionCore.Exit(code) => code
       case e: Throwable =>
         val msg = Debug.message(e)
         json.foreach(_.error(msg))

@@ -1,6 +1,7 @@
 package atc.perms
 
-import atc.platform.{Interruptible, PathGlob, PlatformPath}
+import atc.platform.{Interruptible, PathGlob, Platform, PlatformPath}
+import atc.platform.PlatformPath./
 
 import java.nio.file.{Path, Paths}
 import java.util.regex.Pattern
@@ -27,7 +28,9 @@ final class PathPattern private (val raw: String, private val kind: PathPattern.
   import PathPattern.*
 
   def matches(p: Path): Boolean = kind match
-    case Kind.Component(glob, _) =>
+    case Kind.ComponentLiteral(literal) =>
+      (0 until p.getNameCount).exists(i => Platform.samePathName(p.getName(i).toString, literal))
+    case Kind.ComponentGlob(glob) =>
       (0 until p.getNameCount).exists(i => glob.matcher(Interruptible(p.getName(i).toString)).matches())
     case Kind.Anchored(root, matchers) =>
       PlatformPath.within(p, root) && {
@@ -41,37 +44,38 @@ final class PathPattern private (val raw: String, private val kind: PathPattern.
   /** [[matches]] for a path whose parent this pattern does not match. A component glob can then
     * match only the path's last name, since every other name is also the parent's. */
   private[perms] def matchesChild(p: Path): Boolean = kind match
-    case Kind.Component(glob, _) =>
+    case Kind.ComponentLiteral(literal) =>
+      Option(p.getFileName).exists(name => Platform.samePathName(name.toString, literal))
+    case Kind.ComponentGlob(glob) =>
       Option(p.getFileName).exists(name => glob.matcher(Interruptible(name.toString)).matches())
     case _ => matches(p)
 
   /** How this pattern can match paths strictly beneath `p`, or `None` when it already matches `p`
     * or cannot match any descendant of `p`. */
-  private[perms] def descendantUnder(p: Path, isDirectory: Boolean): Option[PathPattern.Descendant] =
+  private[perms] def descendantUnder(p: Path, isDirectory: Boolean): Option[Descendant[Path]] =
     if matches(p) then None
     else
       kind match
         case Kind.Exact(target) if target != p && PlatformPath.within(target, p) =>
-          Some(PathPattern.Descendant.Exact(target))
+          Some(Descendant.Exact(target, PlatformPath.portable(p.relativize(target).nn)))
         case Kind.Anchored(root, _) if PlatformPath.within(root, p) =>
-          Some(PathPattern.Descendant.Anchored(root, raw))
+          Some(Descendant.Anchored(root, raw))
         case Kind.Anchored(root, _) if isDirectory && PlatformPath.within(p, root) =>
-          Some(PathPattern.Descendant.Anchored(p, raw))
-        case Kind.Component(_, literal) if isDirectory =>
-          Some(PathPattern.Descendant.Component(raw, literal))
+          Some(Descendant.Anchored(p, raw))
+        case Kind.ComponentLiteral(literal) if isDirectory =>
+          Some(Descendant.LiteralComponent(p / literal, literal))
+        case Kind.ComponentGlob(_) if isDirectory =>
+          Some(Descendant.GlobComponent(raw))
         case _ => None
 
   override def toString: String = raw
 
 object PathPattern:
-  private[perms] enum Descendant:
-    case Exact(target: Path)
-    case Anchored(root: Path, raw: String)
-    case Component(raw: String, literal: Option[String])
-
   private enum Kind:
-    /** Matched against each name of the path; `literal` is set when the pattern has no glob characters. */
-    case Component(glob: Pattern, literal: Option[String])
+    /** Literal component name compared without regex using platform case semantics. */
+    case ComponentLiteral(literal: String)
+    /** Glob component pattern matched against each path name. */
+    case ComponentGlob(glob: Pattern)
     /** `root` is an absolute, real path; matchers are applied to the path relative to it. */
     case Anchored(root: Path, matchers: List[Pattern])
     case Exact(path: Path)
@@ -86,12 +90,14 @@ object PathPattern:
     val path = if trimmed.isEmpty then "." else trimmed
     requireValid(PlatformPath.driveRelativeValidationError(path))
     if path == "." || path == ".." then
-      val resolved = if path == "." then base else base.resolve("..").nn
+      val resolved = if path == "." then base else base / ".."
       new PathPattern(pattern, Kind.Exact(PlatformPath.canonical(resolved)))
     else if !PlatformPath.hasSeparator(path) then
       val isLiteral = !globChars.exists(path.contains(_))
-      if isLiteral then requireValid(PlatformPath.validationError(path))
-      new PathPattern(pattern, Kind.Component(PathGlob.pattern(path), Option.when(isLiteral)(path)))
+      if isLiteral then
+        requireValid(PlatformPath.validationError(path))
+        new PathPattern(pattern, Kind.ComponentLiteral(path))
+      else new PathPattern(pattern, Kind.ComponentGlob(PathGlob.pattern(path)))
     else
       // Windows refuses `*`, `?` and several other glob characters in a Path,
       // so never hand the glob-bearing suffix to Paths.get. Split it as text,
@@ -101,7 +107,7 @@ object PathPattern:
       val (prefix, rest) = splitGlob(normalized)
       requireValid(PlatformPath.validationError(prefix))
       val literal = Paths.get(PlatformPath.native(prefix)).nn
-      val root = if literal.isAbsolute then literal else base.resolve(literal).nn
+      val root = if literal.isAbsolute then literal else base / literal
       if PlatformPath.isUnc(root) && !PlatformPath.sameRoot(root, base.toAbsolutePath.nn) then
         throw IllegalArgumentException(
           s"invalid Windows path: network share '${root.getRoot}' is outside the base share"

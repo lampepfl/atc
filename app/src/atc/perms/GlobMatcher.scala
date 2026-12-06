@@ -10,8 +10,8 @@ import scala.util.Try
   * everything else is literal. Adapted from TACIT. */
 object GlobMatcher:
   private val WindowsExecutableSuffixes = List(".exe", ".com", ".cmd", ".bat")
-  private val AssignmentNameRe = "[A-Za-z_][A-Za-z0-9_]*".r
-  private val AssignmentNamePatternRe = "[A-Za-z_*][A-Za-z0-9_*]*".r
+
+  // ── wildcard globbing ─────────────────────────────────────────────
 
   /** Full-string glob matching without regex compilation. A `*` matches any characters, line
     * terminators included: a rendered argument may hold U+2028, and a deny pattern must still
@@ -48,15 +48,53 @@ object GlobMatcher:
     while patternIndex < pattern.length && pattern.charAt(patternIndex) == '*' do patternIndex += 1
     patternIndex == pattern.length
 
+  // ── command & assignment matching ─────────────────────────────────
+
+  private[perms] final case class CompiledCommandPattern(
+    raw: String,
+    normalized: String,
+    startsWithAssignment: Boolean,
+  )
+
+  private[perms] final case class NormalizedCommand(
+    primary: String,
+    withSuffix: Option[String],
+    startsWithAssignment: Boolean,
+  )
+
+  private[perms] def compileCommandPattern(pattern: String): CompiledCommandPattern =
+    val trimmed = pattern.trim
+    CompiledCommandPattern(
+      raw = pattern,
+      normalized = normalizeCommand(trimmed, isPattern = true),
+      startsWithAssignment = assignmentEnd(trimmed, allowWildcardName = true).isDefined,
+    )
+
+  private[perms] def normalizeCommandLine(commandLine: String): NormalizedCommand =
+    val trimmed = commandLine.trim
+    val primary = normalizeCommand(trimmed, isPattern = false)
+    val withSuffix =
+      if Platform.isWindows then
+        val alt = normalizeCommand(trimmed, isPattern = false, stripSuffix = false)
+        Option.when(alt != primary)(alt)
+      else None
+    NormalizedCommand(primary, withSuffix, assignmentEnd(trimmed, allowWildcardName = true).isDefined)
+
+  private[perms] def matchesCompiledCommand(cmd: NormalizedCommand, pattern: CompiledCommandPattern): Boolean =
+    matchesWhole(cmd.primary, pattern.normalized) ||
+      cmd.withSuffix.exists(matchesWhole(_, pattern.normalized))
+
+  private[perms] def permitsCompiledCommand(cmd: NormalizedCommand, pattern: CompiledCommandPattern): Boolean =
+    cmd.startsWithAssignment == pattern.startsWithAssignment &&
+      (permitsNormalized(cmd.primary, pattern.normalized) ||
+        cmd.withSuffix.exists(permitsNormalized(_, pattern.normalized)))
+
   /** Command-line matching. A pattern containing `*` matches as a glob. One without `*` matches
     * the command line it equals and any command line it is a word prefix of: `"ls"` permits
     * `ls -la` and `"git status"` permits `git status --short`, while `"git diff*"` also permits
     * `git difftool`. */
   def matchesCommand(commandLine: String, pattern: String): Boolean =
-    val normPattern = normalizeCommand(pattern.trim, isPattern = true)
-    matchesWhole(normalizeCommand(commandLine.trim, isPattern = false), normPattern) ||
-    (Platform.isWindows &&
-      matchesWhole(normalizeCommand(commandLine.trim, isPattern = false, stripSuffix = false), normPattern))
+    matchesCompiledCommand(normalizeCommandLine(commandLine), compileCommandPattern(pattern))
 
   /** [[matchesCommand]] for an allow pattern. A line and a pattern that both begin with
     * `NAME=value` match in two parts: the assignment against the pattern's assignment, then the
@@ -66,9 +104,9 @@ object GlobMatcher:
     * value and the command (`FOO=*curl*`) still refuses `FOO=1 curl x`. */
   def permitsCommand(commandLine: String, pattern: String): Boolean =
     val normPattern = normalizeCommand(pattern.trim, isPattern = true)
-    permitsNormalized(normalizeCommand(commandLine.trim, isPattern = false), normPattern) ||
-    (Platform.isWindows &&
-      permitsNormalized(normalizeCommand(commandLine.trim, isPattern = false, stripSuffix = false), normPattern))
+    val cmd = normalizeCommandLine(commandLine)
+    permitsNormalized(cmd.primary, normPattern) ||
+    cmd.withSuffix.exists(permitsNormalized(_, normPattern))
 
   private def permitsNormalized(command: String, p: String): Boolean =
     def matchesPart(value: String, pat: String): Boolean =
@@ -166,7 +204,7 @@ object GlobMatcher:
     * A program word never has that shape; the command parser refuses it. */
   private def assignmentEnd(value: String, allowWildcardName: Boolean): Option[Int] =
     val equals = value.indexOf('=')
-    val nameRe = if allowWildcardName then AssignmentNamePatternRe else AssignmentNameRe
+    val nameRe = if allowWildcardName then EnvironmentRule.ValidNamePatternRe else EnvironmentRule.ValidNameRe
     if equals <= 0 || !nameRe.matches(value.substring(0, equals)) then None
     else Some(wordEnd(value, equals + 1))
 
@@ -182,6 +220,8 @@ object GlobMatcher:
           command.length > s.length && command.regionMatches(true, command.length - s.length, s, 0, s.length)
         )
     executableSuffix.fold(command)(extension => command.dropRight(extension.length)) + suffix
+
+  // ── host & IP normalization ───────────────────────────────────────
 
   /** Normalize a concrete host or host pattern without resolving DNS names. Exact numeric literals
     * are canonicalized (including octal/hex IPv4 spellings and IPv6 zone IDs); globs keep their
@@ -287,12 +327,13 @@ object GlobMatcher:
   /** Host matching: normalized plain glob on the host name (case-insensitive), matching both
     * expanded and RFC 5952 compressed IPv6 spellings (and IPv4-mapped IPv6 forms) against wildcards. */
   def matchesHost(host: String, pattern: String): Boolean =
-    val normHost = normalizeHost(host)
-    val normPattern = normalizeHost(pattern)
+    matchesNormalizedHost(host, normalizeHost(host), normalizeHost(pattern))
+
+  private[perms] def matchesNormalizedHost(rawHost: String, normHost: String, normPattern: String): Boolean =
     if matches(normHost, normPattern) then true
     else if !normPattern.contains('*') then false
     else if normHost.contains(':') then matches(compressIpv6(normHost), normPattern)
-    else if (host.contains(':') || normPattern.contains(':')) && literalIpAddress(normHost).isDefined then
+    else if (rawHost.contains(':') || normPattern.contains(':')) && literalIpAddress(normHost).isDefined then
       (normHost :: ipv4MappedHexForms(normHost)).exists(s =>
         matches(s"::ffff:$s", normPattern) || matches(s"0:0:0:0:0:ffff:$s", normPattern)
       )

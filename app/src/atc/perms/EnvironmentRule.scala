@@ -17,7 +17,10 @@ final case class EnvironmentRule(name: String, values: List[String]):
     s"$name ($patterns)"
 
 object EnvironmentRule:
-  private val NamePatternRe = "[A-Za-z_*][A-Za-z0-9_*]*".r
+  /** Portable shell environment variable name (no wildcards). */
+  private[atc] val ValidNameRe = "[A-Za-z_][A-Za-z0-9_]*".r
+  /** Environment variable name glob pattern (`*` allowed in `env` / `denyEnv` rules). */
+  private[atc] val ValidNamePatternRe = "[A-Za-z_*][A-Za-z0-9_*]*".r
 
   /** Whether `variable` matches the variable-name glob `pattern` (case-insensitive on Windows). */
   def matchesName(variable: String, pattern: String): Boolean =
@@ -29,7 +32,7 @@ object EnvironmentRule:
 
   /** Validate a variable-name glob pattern (used by `env` keys and `denyEnv` entries). */
   def validateNamePattern(pattern: String, where: String): String =
-    if !NamePatternRe.matches(pattern) then
+    if !ValidNamePatternRe.matches(pattern) then
       throw IllegalArgumentException(s"$where: invalid environment variable name pattern '$pattern'")
     pattern
 

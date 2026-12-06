@@ -88,7 +88,7 @@ final class Host(
     finally callTexts = Map.empty
 
   /** Images attached by agent code via `viewImage` during the active tool evaluation. */
-  private val attachedImagesLock = new AnyRef
+  private val attachedImagesLock = Object()
   private var attachedImages = List.newBuilder[ImageInput]
   private var attachedImageCount = 0
   private var collectingImages = false
@@ -117,8 +117,9 @@ final class Host(
       (value, finishImageCollection())
     finally if result.isEmpty then finishImageCollection()
 
-  /** Validate evaluation context and record an image produced by `viewImage`. */
-  private[host] def attachImage(image: ImageInput): Unit =
+  /** Validate evaluation context and record an image produced by `viewImage`.
+    * Evaluates `image` only after context and capacity checks pass. */
+  private[host] def attachImage(image: => ImageInput): ImageInput =
     if Host.inMonitor then
       throw UnsupportedOperationException("viewImage cannot be called from a background monitor")
     if ClassifiedImpl.running then
@@ -130,8 +131,17 @@ final class Host(
         throw IllegalStateException(
           s"viewImage: at most ${Images.MaxImagesPerMessage} images may be attached in one tool call"
         )
-      attachedImages += image
+    val evaluated = image
+    attachedImagesLock.synchronized:
+      if !collectingImages then
+        throw UnsupportedOperationException("viewImage is only available during a tool evaluation")
+      if attachedImageCount >= Images.MaxImagesPerMessage then
+        throw IllegalStateException(
+          s"viewImage: at most ${Images.MaxImagesPerMessage} images may be attached in one tool call"
+        )
+      attachedImages += evaluated
       attachedImageCount += 1
+    evaluated
 
   // Read-only and full access use the same runtime objects; their Scala types
   // expose different operations to agent code.

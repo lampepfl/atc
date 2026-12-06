@@ -25,7 +25,7 @@ private[ui] final class ToolHistory(maxChars: Int = 8 * 1024 * 1024, maxEntries:
     millis: Long,
     live: String,
     changes: List[FileChange]
-  ): Entry =
+  ): Entry = synchronized:
     nextId += 1
     val limit = math.min(maxChars / 2, 2 * 1024 * 1024)
     val output = cap(result.render, limit)
@@ -48,12 +48,12 @@ private[ui] final class ToolHistory(maxChars: Int = 8 * 1024 * 1024, maxEntries:
     entry
 
   /** The retained calls, oldest first. */
-  def entries: Vector[Entry] = retained
+  def entries: Vector[Entry] = synchronized(retained)
   /** Retained call IDs, newest first, for `/output` Tab completion. */
-  def ids: List[Int] = retained.reverseIterator.map(_.id).toList
-  def get(id: Int): Option[Entry] = retained.find(_.id == id)
-  def latest: Option[Entry] = retained.lastOption
-  def clear(): Unit =
+  def ids: List[Int] = synchronized(retained.reverseIterator.map(_.id).toList)
+  def get(id: Int): Option[Entry] = synchronized(retained.find(_.id == id))
+  def latest: Option[Entry] = synchronized(retained.lastOption)
+  def clear(): Unit = synchronized:
     retained = Vector.empty
     totalChars = 0L
 

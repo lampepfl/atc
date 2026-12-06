@@ -60,8 +60,11 @@ object ProcessFixture:
   private val javaExecutable: String =
     Path.of(sys.props("java.home"), "bin", if Platform.isWindows then "java.exe" else "java").nn.toString
   private val classpath: String = sys.props("java.class.path").nn
-  private val base: List[String] =
-    List(javaExecutable, "-Dfile.encoding=UTF-8", "-cp", classpath, "atc.TestProcess")
+  private val base: List[String] = javaCommand("atc.TestProcess", jvmArgs = List("-Dfile.encoding=UTF-8"))
+
+  /** Build a `java` invocation targeting `mainClass` on the current test classpath. */
+  def javaCommand(mainClass: String, args: List[String] = Nil, jvmArgs: List[String] = Nil): List[String] =
+    (List(javaExecutable) ++ jvmArgs ++ List("-cp", classpath, mainClass)) ++ args
 
   def line(argv: String*): String = CommandLine.Stage(argv.toList).line
 

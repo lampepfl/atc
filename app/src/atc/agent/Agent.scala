@@ -7,9 +7,7 @@ import atc.llm.*
 import atc.perms.{Decision, Policy}
 import atc.sandbox.{ExecutionResult, ReplSession}
 import atc.skills.Skill
-import atc.ui.Format
 
-import java.util.Locale
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.annotation.tailrec
@@ -44,14 +42,14 @@ final class Agent(
   private val request = ModelRequest()
   private val queuedInput = ConcurrentLinkedQueue[Agent.QueuedInput]()
   /** Monitor messages for the model, in the form it reads them. */
-  private val monitorMessages = ConcurrentLinkedQueue[String]()
-  private val monitorLock = new AnyRef
-  private val usageLock = new AnyRef
+  private val monitorMessages = mutable.ArrayDeque[String]()
+  private val monitorLock = Object()
+  private val usageLock = Object()
   private val sink: StreamSink = StreamSink(ui.assistantDelta, ui.assistantNote, ui.thinkingDelta)
 
   /** The schema of the tools offered to the model. The active runner replaces it
     * at the start of every turn; [[fixedTokens]] reads it between turns too. */
-  private var tools = ScalaToolRunner.tools
+  @volatile private var tools = ScalaToolRunner.tools
 
   /** Every model call since the last `clear()`, grouped by purpose
     * ([[Agent.Turns]], [[Agent.Chat]], ...) in order of first use. Access is
@@ -122,28 +120,34 @@ final class Agent(
   def takeQueuedSteering(): List[Agent.QueuedInput] =
     Iterator.continually(queuedInput.poll()).takeWhile(_ != null).map(_.nn).toList
 
+  private def drainMonitorMessages(): List[String] =
+    monitorLock.synchronized:
+      if monitorMessages.isEmpty then Nil
+      else
+        val drained = monitorMessages.toList
+        monitorMessages.clear()
+        drained
+
   private def acceptQueuedInput(): Unit =
     var input = queuedInput.poll()
     while input != null do
       conversation.steer(input.text, input.images)
       ui.inputAccepted(input.text, input.images)
       input = queuedInput.poll()
-    var message = monitorMessages.poll()
-    while message != null do
+    for message <- drainMonitorMessages() do
       conversation.deliver(message)
       ui.monitorMessage(message)
-      message = monitorMessages.poll()
 
   /** Queue monitor `id`'s message. Unlike a correction it does not cut a model request short:
     * the next request carries it, and between turns the application starts one for it. The
     * oldest messages go when too many wait. */
   def monitorMessage(id: Int, name: String, text: String): Unit =
     monitorLock.synchronized:
-      while monitorMessages.size >= Agent.MaxMonitorMessages do monitorMessages.poll()
-      monitorMessages.add(AgentMessages.monitorMessage(id, name, text))
+      while monitorMessages.size >= Agent.MaxMonitorMessages do monitorMessages.removeHead()
+      monitorMessages.append(AgentMessages.monitorMessage(id, name, text))
       ()
 
-  def monitorMessageCount: Int = monitorMessages.size()
+  def monitorMessageCount: Int = monitorLock.synchronized(monitorMessages.size)
 
   /** Everything spent on the model(s) since the last `clear()`. */
   def usage: TokenUsage = usageLock.synchronized(usageBy.values.foldLeft(TokenUsage())(_ + _))
@@ -262,53 +266,50 @@ final class Agent(
     * has been received; a cancellation, an incomplete reply or a transcript
     * that cannot fit the model throws and leaves it unchanged. */
   def compact(focus: String, cancelled: () => Boolean): Agent.CompactOutcome =
-    compactHistory(focus, cancelled, inTurn = false)
+    compactHistory(focus, cancelled, inTurn = false, fixed = fixedTokens)
 
-  private def compactHistory(focus: String, cancelled: () => Boolean, inTurn: Boolean): Agent.CompactOutcome =
+  private def compactHistory(
+    focus: String,
+    cancelled: () => Boolean,
+    inTurn: Boolean,
+    fixed: Long,
+  ): Agent.CompactOutcome =
     val current = model
+    val modelCtx = ContextManager.ModelContext.from(current)
     val estimate = ContextManager.estimateTokens(_, current.providerKey, current.ref)
     def size(messages: List[Msg]): Long = messages.map(estimate).sum
-    val budget = current.contextWindow.fold(0L): window =>
-      val allowance = ContextManager.inputAllowance(window, current.maxOutputTokens)
-      val usableHistory = ((allowance.toDouble / context.calibration).toLong - fixedTokens).max(0L)
-      (usableHistory.toDouble * config.compactKeepRatio).toLong
+    val budget = context.compactionBudget(fixed, modelCtx, config.compactKeepRatio)
     val (older, recent) = ContextManager.splitForCompaction(history, budget, estimate)
-    if older.isEmpty then return Agent.CompactOutcome.NothingToCompact
-    val input = ContextCompaction.transcript(older, focus)
-    // The transcript goes to the same model as one message. Refuse before paying for a
-    // request the provider would reject, and name the way out in the message.
-    current.contextWindow.foreach: window =>
-      val allowance = ContextManager.inputAllowance(window, current.maxOutputTokens)
-      val needed = ((ContextManager.estimateTokens(ContextCompaction.prompt) + size(input)) * context.calibration).round
-      if needed > allowance then
-        throw IllegalStateException(
-          s"the transcript to summarize (about ${Format.count(needed)} tokens) exceeds the ${current.alias} " +
-            s"input allowance (${Format.count(allowance.max(0L))}); run /compact with a model that has a larger context " +
-            "window, or start over with /new"
-        )
-    val retained = retainedContext
-    ui.status(AgentMessages.compactingStatus)
-    val result = request.run(cancelled) {
-      current.complete(ContextCompaction.prompt, input, Nil, StreamSink(_ => ()), cancelled)
-    }
-    recordUsage(Agent.Compaction, result.usage)
-    if cancelled() then throw CancelledException()
-    if result.stop != CompletionStop.Complete || result.toolCalls.nonEmpty || result.text.trim.isEmpty then
-      throw IllegalStateException("the model did not produce a complete summary")
-    val replacement = ContextCompaction.replacement(result.text.trim, retained)
-    // Mid-turn, the current exchange itself may have been summarized: the request must
-    // still end with a user-role message asking the model to carry on from the summary.
-    val continuation =
-      if inTurn && recent.isEmpty then List(Msg.Continuation(AgentMessages.compactionContinuation)) else Nil
-    val olderSize = size(older)
-    val replacementSize = size(replacement ++ continuation)
-    if replacementSize >= olderSize then Agent.CompactOutcome.SummaryNotSmaller
+    if older.isEmpty then Agent.CompactOutcome.NothingToCompact
     else
-      val tokensBefore = contextUsage.tokens
-      conversation.useHistory(replacement ++ recent ++ continuation)
-      val tokensAfter = contextUsage.tokens
-      compactRetryAt = 0
-      Agent.CompactOutcome.Compacted(older.size, recent.size, tokensBefore, tokensAfter)
+      val olderSize = size(older)
+      val recentSize = size(recent)
+      val input = ContextCompaction.transcript(older, focus)
+      // The transcript goes to the same model as one message. Refuse before paying for a
+      // request the provider would reject, and name the way out in the message.
+      context.transcriptFits(ContextManager.estimateTokens(ContextCompaction.prompt), size(input), modelCtx)
+        .left.foreach(msg => throw IllegalStateException(msg))
+      val retained = retainedContext
+      ui.status(AgentMessages.compactingStatus)
+      val result = request.run(cancelled):
+        current.complete(ContextCompaction.prompt, input, Nil, StreamSink(_ => ()), cancelled)
+      recordUsage(Agent.Compaction, result.usage)
+      if cancelled() then throw CancelledException()
+      if result.stop != CompletionStop.Complete || result.toolCalls.nonEmpty || result.text.trim.isEmpty then
+        throw IllegalStateException("the model did not produce a complete summary")
+      val replacement = ContextCompaction.replacement(result.text.trim, retained)
+      // Mid-turn, the current exchange itself may have been summarized: the request must
+      // still end with a user-role message asking the model to carry on from the summary.
+      val continuation =
+        if inTurn && recent.isEmpty then List(Msg.Continuation(AgentMessages.compactionContinuation)) else Nil
+      val replacementSize = size(replacement ++ continuation)
+      if replacementSize >= olderSize then Agent.CompactOutcome.SummaryNotSmaller
+      else
+        val tokensBefore = ((fixed + olderSize + recentSize) * context.calibration).round
+        conversation.useHistory(replacement ++ recent ++ continuation)
+        val tokensAfter = ((fixed + replacementSize + recentSize) * context.calibration).round
+        compactRetryAt = 0
+        Agent.CompactOutcome.Compacted(older.size, recent.size, tokensBefore, tokensAfter)
 
   /** Run one user turn; returns when the model gives its final answer or the user interrupts. */
   def turn(
@@ -372,14 +373,15 @@ final class Agent(
       if cancelled() then interrupted()
       else
         acceptQueuedInput()
-        autoCompact()
+        val (prompt, fixed) = promptAndFixedTokens
+        autoCompact(fixed)
         acceptQueuedInput() // input typed during a compaction ended it; the request must include it
         val prepared =
-          context.prepare(fixedTokens, history, ContextManager.ModelContext.from(model), retainedContext)
+          context.prepare(fixed, history, ContextManager.ModelContext.from(model), retainedContext)
         conversation.useHistory(prepared.history)
         prepared.warnings.foreach(ui.warn)
         ui.status(AgentMessages.thinkingStatus)
-        completeRound() match
+        completeRound(prompt) match
           // Queued input cancelled the request; wait briefly for cooperative worker teardown
           // before starting the next round, then let `steer` close the open edge.
           case None if !cancelled() && !queuedInput.isEmpty =>
@@ -388,7 +390,7 @@ final class Agent(
           case None => interrupted()
           case Some(raw) =>
             recordUsage(Agent.Turns, raw.usage)
-            context.calibrate(raw.calibrationInput, prepared.estimatedInput)
+            raw.calibrationInput.foreach(context.calibrate(_, prepared.estimatedInput))
 
             val accepted = CompletionPolicy(raw)
             conversation.append(accepted.message)
@@ -426,19 +428,14 @@ final class Agent(
       * after the final answer, where nothing would read the summary in a `-p` run. A
       * failure is a warning and trimming still fits the request; Ctrl-C interrupts the
       * turn like any other request, while queued input skips the attempt. */
-    private def autoCompact(): Unit =
+    private def autoCompact(fixed: Long): Unit =
       if config.autoCompactThreshold > 0 && !stop() then
-        val usage = contextUsage
-        // Trimming fits every request into the window less the output reserve; a threshold
-        // above that allowance would never be reached, and history would be cut, not summarized.
-        val due = usage.window.exists: window =>
-          val allowance = ContextManager.inputAllowance(window, model.maxOutputTokens)
-          allowance > 0 &&
-          usage.tokens.toDouble >= (window.toDouble * config.autoCompactThreshold).min(allowance.toDouble)
-        if due && usage.tokens >= compactRetryAt then
+        val modelCtx = ContextManager.ModelContext.from(model)
+        val usage = context.contextUsage(fixed, history, modelCtx)
+        if context.shouldAutoCompact(usage, modelCtx, config.autoCompactThreshold, compactRetryAt) then
           def retryLater(): Unit = compactRetryAt = usage.tokens + usage.window.getOrElse(0) / 10
           try
-            compactHistory("", stop, inTurn = true) match
+            compactHistory("", stop, inTurn = true, fixed = fixed) match
               case Agent.CompactOutcome.Compacted(compacted, kept, before, after) =>
                 ui.info(AgentMessages.compactedInfo(compacted, kept, before, after))
               case Agent.CompactOutcome.NothingToCompact => ()
@@ -453,10 +450,9 @@ final class Agent(
               retryLater()
               ui.warn(AgentMessages.compactionFailedWarning(Debug.describe(e)))
 
-    private def completeRound(): Option[Completion] =
+    private def completeRound(prompt: SystemPrompt): Option[Completion] =
       val active = AtomicBoolean(true)
       val current = model
-      val prompt = systemPrompt
       val messages = history
       val guarded = StreamSink(
         text => if active.get() then sink.text(text),

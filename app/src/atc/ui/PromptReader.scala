@@ -1,7 +1,7 @@
 package atc.ui
 
+import atc.commands.SlashCommand
 import atc.llm.{ImageInput, Images}
-import atc.platform.OwnerOnlyFiles
 
 import org.jline.keymap.KeyMap
 import org.jline.reader.{
@@ -23,9 +23,7 @@ import org.jline.reader.impl.history.DefaultHistory
 import org.jline.terminal.Terminal
 import org.jline.utils.{AttributedString, AttributedStringBuilder, AttributedStyle, InfoCmp}
 
-import java.nio.file.attribute.{PosixFileAttributeView, PosixFilePermissions}
-import java.nio.file.{FileAlreadyExistsException, Files, LinkOption, Path}
-import java.util.Locale
+import java.nio.file.Path
 import scala.jdk.CollectionConverters.*
 import scala.util.control.NonFatal
 
@@ -46,6 +44,9 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
   @volatile var onPasteImage: () => Either[String, ImageInput] = () => Left("No image in clipboard.")
   /** Bracketed paste at the main prompt: detect dragged/pasted local image file paths. */
   @volatile var onPastedPaths: String => Option[Either[String, List[ImageInput]]] = _ => None
+  /** Remaining image attachment slots for this message (staged + inline). */
+  @volatile var remainingImageSlots: () => Int = () => (Images.MaxImagesPerMessage - pastedImages.size).max(0)
+
   /** What [[whileReading]] hands its widget; set and cleared under `actionLock`. */
   private var action: () => Unit = () => ()
   private val actionLock = Object()
@@ -102,6 +103,8 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
   private val pasted = PastedText()
   /** Inline image attachments inserted via clipboard paste or dragged file paths during this read. */
   private val pastedImages = PastedImages()
+  /** Number of inline images currently attached to the active prompt read. */
+  def pastedImageCount: Int = pastedImages.size
   /** Whether a long paste gets a placeholder: not in a code block, which is there to be
     * read and edited, nor in a secret, whose every character shows as `*`. */
   private var collapsePastes = false
@@ -117,81 +120,35 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
           .foreach(depth => throw EOFError(-1, -1, "incomplete", "", depth, null))
       super.parse(line, cursor, context)
 
-  /** The slash commands and skills offered under the prompt while typing a `/` command:
-    * Tab cycles through matches (completing to the matched alias when matched via one),
-    * ↑/↓ move the selection, and Enter runs it. */
-  @volatile var commandList: List[Tui.CommandEntry] = Nil
+  private val popup = CommandPopup()
+  /** The slash commands and skills offered under the prompt while typing a `/` command. */
+  def commandList: List[Tui.CommandEntry] = popup.commandList
+  def commandList_=(value: List[Tui.CommandEntry]): Unit = popup.commandList = value
+
   /** The main prompt is reading, not an answer, a secret or a block: it lists commands and shows ghost text. */
   private var mainPrompt = false
   /** Reading a secret (`readSecret`): disables `\`+Enter continuation so trailing backslashes stay literal. */
   private var secretMode = false
-  /** The buffer the selection was made for; typing resets the selection. */
-  private var listedFor = ""
-  private var selected = 0
-  /** ↑/↓ recalled the buffer from history: it is not listed until edited, so they keep browsing. */
-  private var recalled = false
-  /** Tab is going through the list: what was typed before the first Tab. The list stays
-    * the one for that text while the buffer holds the selected name, until another edit. */
-  private var cycleBase: Option[String] = None
 
-  /** The listed commands for the current buffer, and the selected index. */
-  private def listState(): (List[PromptReader.MatchedCommand], Int) =
-    val buffer = reader.getBuffer.toString
-    val edited = buffer != listedFor
-    if edited then
-      listedFor = buffer
-      recalled = false
-      cycleBase = None
-    val rows = if mainPrompt then PromptReader.matchingCommands(cycleBase.getOrElse(buffer), commandList) else Nil
-    if edited then selected = rows.indexWhere(row => PromptReader.matchesCompletion(row, buffer)).max(0)
-    (if recalled then Nil else rows, selected)
+  private def warnTooManyImages(): Unit =
+    reader.printAbove(
+      screen.styled(
+        s"${screen.g.warn} At most ${Images.MaxImagesPerMessage} images may be attached to one message.",
+        Ansi.Yellow,
+      )
+    )
 
-  /** The selected command match while the list is shown. */
-  private def selectedCommand(): Option[PromptReader.MatchedCommand] =
-    val (rows, index) = listState()
-    rows.lift(index)
-
-  /** Replace the buffer with `text`, as part of the selection made for the buffer it replaces. */
-  private def fill(text: String): Unit =
-    val buf = reader.getBuffer
-    buf.clear()
-    buf.write(text)
-    if cycleBase.isDefined then listedFor = text
-
-  /** ↑/↓: move the selection, and while Tab goes through the list fill it in as Tab does. */
-  private def moveSelection(delta: Int): Boolean =
-    val (rows, index) = listState()
-    rows.nonEmpty && {
-      selected = Math.floorMod(index + delta, rows.size)
-      if cycleBase.isDefined then fill(rows(selected).completion)
-      true
-    }
-
-  /** Tab (`delta` 1) and Shift-Tab (-1) on the list. The only match is filled in with the
-    * space its arguments follow. Among several, the first Tab fills in the selected name
-    * and each further one the next, around the list, as a shell's menu completion does.
-    * The names get no space, which would read as a choice made; typing one makes it.
-    * A first Tab on a name already typed in full, and a first Shift-Tab, move at once. */
-  private def cycleSelection(delta: Int): Boolean =
-    val (rows, index) = listState()
-    rows match
-      case Nil => false
-      case _ :: Nil if cycleBase.isEmpty => fillSelected(withSpace = true)
-      case _ =>
-        val buffer = reader.getBuffer.toString
-        val moves = cycleBase.isDefined || delta < 0 || PromptReader.matchesCompletion(rows(index), buffer)
-        if cycleBase.isEmpty then cycleBase = Some(buffer)
-        if moves then selected = Math.floorMod(index + delta, rows.size)
-        fill(rows(selected).completion)
-        true
-
-  /** Replace the buffer with the selected command or alias, plus a space when it takes arguments. */
-  private def fillSelected(withSpace: Boolean): Boolean =
-    selectedCommand() match
-      case Some(cmd) =>
-        fill(if withSpace && cmd.takesArgs then cmd.completion + " " else cmd.completion)
-        true
-      case None => false
+  /** Insert `images` as inline placeholder chips at the cursor (optionally replacing the pasted
+    * text span `[replaceFrom, cursor)`), enforcing [[remainingImageSlots]]. */
+  private def insertImages(images: List[ImageInput], replaceFrom: Int = -1): Unit =
+    if images.size > remainingImageSlots() then warnTooManyImages()
+    else
+      val buf = reader.getBuffer
+      val chips = images.map(pastedImages.add).mkString(" ")
+      if replaceFrom >= 0 then buf.backspace(buf.cursor - replaceFrom)
+      val at = buf.cursor
+      if at > 0 && !Character.isWhitespace(buf.atChar(at - 1)) then buf.write(" ")
+      buf.write(chips)
 
   /** JLine draws `post` under the buffer; the list is ours when `post` holds
     * `commandRows`, and other users of it (completion lists, history search)
@@ -199,9 +156,9 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
     * `doCleanup` leaves behind when the read ends. */
   private final class Reader extends LineReaderImpl(terminal, terminal.getName, java.util.HashMap[String, Object]()):
     private val commandRows: java.util.function.Supplier[AttributedString] = () =>
-      val (rows, index) = listState()
+      val (rows, index) = popup.listState(getBuffer.toString, mainPrompt)
       val size = getTerminal.getSize
-      PromptReader.renderCommands(
+      CommandPopup.renderCommands(
         rows.map(r => r.usage -> r.help),
         index,
         screen.g.pointer,
@@ -210,7 +167,7 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
       )
     override protected def redisplay(flush: Boolean): Unit =
       if post == null || (post eq commandRows) then
-        post = if !closing && listState()._1.nonEmpty then commandRows else null
+        post = if !closing && popup.listState(getBuffer.toString, mainPrompt)._1.nonEmpty then commandRows else null
       super.redisplay(flush)
     override protected def doCleanup(nl: Boolean): Unit =
       closing = true
@@ -230,19 +187,7 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
           if mainPrompt && !plain && !before.startsWith("/") then onPastedPaths(chunk) else None
         imageResult match
           case Some(Right(images)) if images.nonEmpty =>
-            val room = (Images.MaxImagesPerMessage - pastedImages.size).max(0)
-            if images.size > room then
-              reader.printAbove(
-                screen.styled(
-                  s"${screen.g.warn} At most ${Images.MaxImagesPerMessage} images may be attached to one message.",
-                  Ansi.Yellow,
-                )
-              )
-            else
-              val chips = images.map(pastedImages.add).mkString(" ")
-              buf.backspace(buf.cursor - start)
-              if start > 0 && !Character.isWhitespace(buf.atChar(start - 1)) then buf.write(" ")
-              buf.write(chips)
+            insertImages(images, replaceFrom = start)
           case Some(Left(warning)) =>
             reader.printAbove(screen.styled(s"${screen.g.warn} ${Ansi.sanitize(warning)}", Ansi.Yellow))
           case _ =>
@@ -264,7 +209,7 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
 
   val reader: LineReaderImpl = Reader()
 
-  locally:
+  private def configureReader(): Unit =
     reader.setHistory(DefaultHistory())
     reader.setHighlighter(ghostHighlighter)
     reader.setCompleter(commandCompleter)
@@ -272,123 +217,109 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
     reader.setVariable(LineReader.HISTORY_FILE, historyPath)
     reader.setVariable(LineReader.INDENTATION, 2)
     reader.option(LineReader.Option.DISABLE_EVENT_EXPANSION, true)
-
     // Continuation lines: a bar under the prompt, padded (`%P`) to the prompt's
     // width. ASCII, because JLine turns box glyphs in a prompt into DEC
     // line-drawing escapes.
     reader.setVariable(LineReader.SECONDARY_PROMPT_PATTERN, "%P " + screen.styled("| ", Cyan, Bold))
 
-    /** The key map the bindings below go into. */
-    val keyMap = reader.getKeyMaps.get(LineReader.MAIN)
+  private def bindInteractiveKeys(keyMap: KeyMap[Binding]): Unit =
+    // At the main prompt only: the key map is shared with answers and secrets, where the
+    // line this submits would be taken as the answer, the instructions or the key.
+    // On the command list the key goes back through it instead, as Tab goes forward.
+    val cycle: Widget = () =>
+      val buf = reader.getBuffer
+      if mainPrompt && buf.length == 0 then
+        buf.write(PromptReader.CycleModeLine)
+        reader.callWidget(LineReader.ACCEPT_LINE)
+      else popup.cycleSelection(buf, mainPrompt, -1)
+      true
+    reader.getWidgets.put("atc-cycle-mode", cycle)
+    // JLine binds Ctrl-O to accept-line-and-down-history, which would send a half-typed
+    // request; here it switches the view, as it does during a turn.
+    reader.getWidgets.put("atc-toggle-view", (() => { onToggle(); true }): Widget)
+    keyMap.bind(Reference("atc-toggle-view"), "\u000f")
+    // Ctrl-V (and Alt-V, helpful on Windows Terminal where Ctrl-V pastes text) reads an
+    // image from the OS clipboard at the main prompt and inserts an inline placeholder chip.
+    val pasteImage: Widget = () =>
+      if mainPrompt then
+        if remainingImageSlots() <= 0 then warnTooManyImages()
+        else
+          onPasteImage() match
+            case Right(img) => insertImages(List(img))
+            case Left(msg) => reader.printAbove(screen.styled(Ansi.sanitize(msg), Ansi.Dim))
+      true
+    reader.getWidgets.put("atc-paste-image", pasteImage)
+    keyMap.bind(Reference("atc-paste-image"), "\u0016", "\u001bv")
+    /** What `capability` sends according to the terminfo, when it says, then the usual `fallbacks`. */
+    def key(capability: InfoCmp.Capability, fallbacks: String*): List[String] =
+      (Option(KeyMap.key(terminal, capability)).toList ++ fallbacks).distinct.filter(_.nonEmpty)
+    keyMap.bind(Reference("atc-cycle-mode"), key(InfoCmp.Capability.back_tab, "\u001b[Z")*) // Shift-Tab
+    def fallback(previous: Binding | Null): Boolean = previous match
+      case r: Reference => reader.callWidget(r.name); true
+      case w: Widget => w.apply()
+      case _ => true
+    /** Bind `keys` to `action`; when it declines, they do what they did before. */
+    def intercept(name: String, keys: List[String], previous: Binding | Null)(action: () => Boolean): Unit =
+      reader.getWidgets.put(name, (() => action() || fallback(previous)): Widget)
+      keyMap.bind(Reference(name), keys*)
+    // Tab goes through the command list while it is shown; Tab and → accept
+    // the ghost text (when the cursor is at the end and there is some);
+    // otherwise they do what they did before.
+    def acceptGhost(): Boolean =
+      val buf = reader.getBuffer
+      ghost(buf.toString) match
+        case Some(rest) if buf.cursor == buf.length => buf.write(rest); true
+        case _ => false
+    intercept("atc-accept-suggestion-tab", List("\t"), keyMap.getBound("\t")): () =>
+      popup.cycleSelection(reader.getBuffer, mainPrompt, 1) || acceptGhost()
+    intercept(
+      "atc-accept-suggestion-right",
+      key(InfoCmp.Capability.key_right, "\u001b[C", "\u001bOC"),
+      Reference(LineReader.FORWARD_CHAR),
+    )(() => acceptGhost())
+    // ↑ and ↓ move through the command list while it is shown, and otherwise
+    // browse the history as before.
+    def arrow(name: String, keys: List[String], delta: Int): Unit =
+      val previous = keyMap.getBound(keys.head)
+      intercept(name, keys, previous): () =>
+        popup.moveSelection(reader.getBuffer, mainPrompt, delta) || {
+          fallback(previous)
+          popup.markRecalled(reader.getBuffer.toString, mainPrompt)
+          true
+        }
+    arrow("atc-command-up", key(InfoCmp.Capability.key_up, "\u001b[A", "\u001bOA"), -1)
+    arrow("atc-command-down", key(InfoCmp.Capability.key_down, "\u001b[B", "\u001bOB"), 1)
 
-    if !plain && keyMap != null then
-      // At the main prompt only: the key map is shared with answers and secrets, where the
-      // line this submits would be taken as the answer, the instructions or the key.
-      // On the command list the key goes back through it instead, as Tab goes forward.
-      val cycle: Widget = () =>
-        if mainPrompt && reader.getBuffer.length == 0 then
-          reader.getBuffer.write(PromptReader.CycleModeLine)
-          reader.callWidget(LineReader.ACCEPT_LINE)
-        else cycleSelection(-1)
-        true
-      reader.getWidgets.put("atc-cycle-mode", cycle)
-      // JLine binds Ctrl-O to accept-line-and-down-history, which would send a half-typed
-      // request; here it switches the view, as it does during a turn.
-      reader.getWidgets.put("atc-toggle-view", (() => { onToggle(); true }): Widget)
-      keyMap.bind(Reference("atc-toggle-view"), "\u000f")
-      // Ctrl-V (and Alt-V, helpful on Windows Terminal where Ctrl-V pastes text) reads an
-      // image from the OS clipboard at the main prompt and inserts an inline placeholder chip.
-      val pasteImage: Widget = () =>
-        if mainPrompt then
-          if pastedImages.size >= Images.MaxImagesPerMessage then
-            reader.printAbove(
-              screen.styled(
-                s"${screen.g.warn} At most ${Images.MaxImagesPerMessage} images may be attached to one message.",
-                Ansi.Yellow,
-              )
-            )
-          else
-            onPasteImage() match
-              case Right(img) =>
-                val chip = pastedImages.add(img)
-                val buf = reader.getBuffer
-                if buf.cursor > 0 && !Character.isWhitespace(buf.atChar(buf.cursor - 1)) then buf.write(" ")
-                buf.write(chip)
-              case Left(msg) =>
-                reader.printAbove(screen.styled(Ansi.sanitize(msg), Ansi.Dim))
-        true
-      reader.getWidgets.put("atc-paste-image", pasteImage)
-      keyMap.bind(Reference("atc-paste-image"), "\u0016", "\u001bv")
-      /** What `capability` sends according to the terminfo, when it says, then the usual `fallbacks`. */
-      def key(capability: InfoCmp.Capability, fallbacks: String*): List[String] =
-        (Option(KeyMap.key(terminal, capability)).toList ++ fallbacks).distinct.filter(_.nonEmpty)
-      keyMap.bind(Reference("atc-cycle-mode"), key(InfoCmp.Capability.back_tab, "\u001b[Z")*) // Shift-Tab
-      def fallback(previous: Binding | Null): Boolean = previous match
-        case r: Reference => reader.callWidget(r.name); true
-        case w: Widget => w.apply()
-        case _ => true
-      /** Bind `keys` to `action`; when it declines, they do what they did before. */
-      def intercept(name: String, keys: List[String], previous: Binding | Null)(action: () => Boolean): Unit =
-        reader.getWidgets.put(name, (() => action() || fallback(previous)): Widget)
-        keyMap.bind(Reference(name), keys*)
-      // Tab goes through the command list while it is shown; Tab and → accept
-      // the ghost text (when the cursor is at the end and there is some);
-      // otherwise they do what they did before.
-      def acceptGhost(): Boolean =
-        val buf = reader.getBuffer
-        ghost(buf.toString) match
-          case Some(rest) if buf.cursor == buf.length => buf.write(rest); true
-          case _ => false
-      intercept("atc-accept-suggestion-tab", List("\t"), keyMap.getBound("\t")): () =>
-        cycleSelection(1) || acceptGhost()
-      intercept(
-        "atc-accept-suggestion-right",
-        key(InfoCmp.Capability.key_right, "\u001b[C", "\u001bOC"),
-        Reference(LineReader.FORWARD_CHAR),
-      )(() => acceptGhost())
-      // ↑ and ↓ move through the command list while it is shown, and otherwise
-      // browse the history as before.
-      def arrow(name: String, keys: List[String], delta: Int): Unit =
-        val previous = keyMap.getBound(keys.head)
-        intercept(name, keys, previous): () =>
-          moveSelection(delta) || {
-            fallback(previous)
-            listState()
-            recalled = true
-            true
-          }
-      arrow("atc-command-up", key(InfoCmp.Capability.key_up, "\u001b[A", "\u001bOA"), -1)
-      arrow("atc-command-down", key(InfoCmp.Capability.key_down, "\u001b[B", "\u001bOB"), 1)
-
+  private def bindNewlineKeys(keyMap: KeyMap[Binding]): Unit =
     // Multi-line input by key (the parser handles open brackets, block mode and
     // pastes): Enter on a line ending in `\` turns the backslash into a newline
     // (typed by hand, or how terminals set up to send `\`+Enter for Shift+Enter
     // arrive), and a Shift+Enter / Alt+Enter the terminal reports as such
     // inserts one directly. Bound in every mode: piped input uses it too.
-    if keyMap != null then
-      val newline: Widget = () =>
-        if !secretMode then reader.getBuffer.write("\n")
+    val newline: Widget = () =>
+      if !secretMode then reader.getBuffer.write("\n")
+      true
+    val enter: Widget = () =>
+      val buf = reader.getBuffer
+      if !secretMode && buf.cursor > 0 && buf.cursor == buf.length && buf.atChar(buf.length - 1) == '\\' then
+        buf.backspace()
+        buf.write("\n")
+        // VS Code's Shift+Enter (as Claude Code's terminal setup binds it)
+        // sends `\`, CR, LF: drop the LF, or it would submit the new empty line.
+        if reader.getLastBinding == "\r" && reader.peekCharacter(50) == '\n' then reader.readCharacter()
         true
-      val enter: Widget = () =>
-        val buf = reader.getBuffer
-        if !secretMode && buf.cursor > 0 && buf.cursor == buf.length && buf.atChar(buf.length - 1) == '\\' then
-          buf.backspace()
-          buf.write("\n")
-          // VS Code's Shift+Enter (as Claude Code's terminal setup binds it)
-          // sends `\`, CR, LF: drop the LF, or it would submit the new empty line.
-          if reader.getLastBinding == "\r" && reader.peekCharacter(50) == '\n' then reader.readCharacter()
-          true
-        else
-          fillSelected(withSpace = false)
-          reader.callWidget(LineReader.ACCEPT_LINE)
-          true
-      reader.getWidgets.put("atc-newline", newline)
-      reader.getWidgets.put("atc-enter", enter)
-      keyMap.bind(Reference("atc-enter"), "\r", "\n")
-      // Shift+Enter as CSI u (kitty, Ghostty, WezTerm, foot, iTerm2 with it
-      // on), as xterm's modifyOtherKeys, and Alt/Option+Enter as ESC CR.
-      keyMap.bind(Reference("atc-newline"), "\u001b[13;2u", "\u001b[27;2;13~", "\u001b\r")
+      else
+        popup.fillSelected(buf, mainPrompt, withSpace = false)
+        reader.callWidget(LineReader.ACCEPT_LINE)
+        true
+    reader.getWidgets.put("atc-newline", newline)
+    reader.getWidgets.put("atc-enter", enter)
+    keyMap.bind(Reference("atc-enter"), "\r", "\n")
+    // Shift+Enter as CSI u (kitty, Ghostty, WezTerm, foot, iTerm2 with it
+    // on), as xterm's modifyOtherKeys, and Alt/Option+Enter as ESC CR.
+    keyMap.bind(Reference("atc-newline"), "\u001b[13;2u", "\u001b[27;2;13~", "\u001b\r")
 
+  private def installLifecycleWidgets(): Unit =
     // Called in raw mode: after `readLine` enters it (and installs its SIGINT
     // handler, which it restores on leaving), and on Enter before it leaves it.
     // In raw mode JLine's Unix terminals turn a Ctrl-C byte into both SIGINT and
@@ -414,19 +345,19 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
             clear.apply()
           ): Widget,
         )
-
     if alerts.focusSupported then
       reader.getWidgets.put(LineReader.FOCUS_IN, (() => { alerts.focusChanged(true); true }): Widget)
       reader.getWidgets.put(LineReader.FOCUS_OUT, (() => { alerts.focusChanged(false); true }): Widget)
       reader.getWidgets.put(LineReader.CALLBACK_FINISH, (() => { alerts.reportFocus(false); true }): Widget)
-
     reader.getWidgets.put("atc-run", (() => { action(); true }): Widget)
 
-  private def resetCommandPopup(): Unit =
-    listedFor = ""
-    selected = 0
-    recalled = false
-    cycleBase = None
+  locally:
+    configureReader()
+    val keyMap = reader.getKeyMaps.get(LineReader.MAIN)
+    if keyMap != null then
+      if !plain then bindInteractiveKeys(keyMap)
+      bindNewlineKeys(keyMap)
+    installLifecycleWidgets()
 
   /** Read a line with `typed` already in the buffer (the turn's type-ahead). */
   def read(prompt: String, typed: String): String = read(prompt, typed, commands = !blockMode)
@@ -436,7 +367,7 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
     mainPrompt = commands && !plain
     pasted.clear()
     pastedImages.clear()
-    resetCommandPopup()
+    popup.reset()
     collapsePastes = !blockMode
     try reader.readLine(prompt, null: String | Null, null: MaskingCallback | Null, typed)
     finally
@@ -456,7 +387,7 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
     secretMode = true
     pasted.clear()
     pastedImages.clear()
-    resetCommandPopup()
+    popup.reset()
     try withoutHistory(PromptReader.answerOf(reader.readLine(prompt, Character.valueOf('*'))))
     finally
       secretMode = false
@@ -510,79 +441,10 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
 private[ui] object PromptReader:
   /** The line `readLine` returns when the user presses Shift-Tab on an empty
     * prompt: the app treats it as the `/mode` command (cycle the sandbox mode). */
-  val CycleModeLine: String = "/mode"
+  val CycleModeLine: String = SlashCommand.Mode.name
 
   /** How a placeholder for pasted text is drawn, to tell it from text that was typed. */
   private val PlaceholderStyle = AttributedStyle.DEFAULT.foreground(AttributedStyle.CYAN).nn
-
-  /** A command row matched for the current `/` prefix: `usage` as displayed in the popup
-    * (e.g. `/quit (/exit)` when matched via an alias), `help`, the `completion` token Tab
-    * or Enter fills in, and whether the command `takesArgs`. */
-  private[ui] final case class MatchedCommand(
-    usage: String,
-    help: String,
-    completion: String,
-    takesArgs: Boolean,
-  )
-
-  /** The command a usage line names: `/model` for `/model [ref]`. */
-  private[ui] def commandName(usage: String): String = usage.takeWhile(_ != ' ')
-
-  /** Whether `typed` matches `row`'s completion token in any case. */
-  private def matchesCompletion(row: MatchedCommand, typed: String): Boolean =
-    row.completion.equalsIgnoreCase(typed)
-
-  /** Matching rows of `commands` for a prompt holding `buffer` (a single word starting with `/`):
-    * commands whose primary name starts with `buffer` keep their plain `usage` and complete to
-    * the primary name; commands matched only through an alias display `usage (/alias)` and
-    * complete to that alias. */
-  private[ui] def matchingCommands(buffer: String, commands: List[Tui.CommandEntry]): List[MatchedCommand] =
-    if !buffer.startsWith("/") || buffer.exists(_.isWhitespace) then Nil
-    else
-      val typed = buffer.toLowerCase(Locale.ROOT)
-      commands.flatMap: cmd =>
-        val primary = commandName(cmd.usage)
-        val takesArgs = cmd.usage != primary
-        if primary.toLowerCase(Locale.ROOT).startsWith(typed) then
-          List(MatchedCommand(cmd.usage, cmd.help, primary, takesArgs))
-        else
-          cmd.aliases
-            .filter(_.toLowerCase(Locale.ROOT).startsWith(typed))
-            .map(alias => MatchedCommand(s"${cmd.usage} ($alias)", cmd.help, alias, takesArgs))
-
-  /** At most `height` of `rows`, scrolled to show `selected`, in aligned columns
-    * cut to `width`; the selected row is highlighted and marked with `marker`. */
-  private[ui] def renderCommands(
-    rows: List[(String, String)],
-    selected: Int,
-    marker: String,
-    width: Int,
-    height: Int,
-  ): AttributedString =
-    def clean(s: String): String = Ansi.sanitize(s).replace('\n', ' ').replace('\t', ' ')
-    val cleanRows = rows.map((u, h) => clean(u) -> clean(h))
-    val first = (selected - height + 1).max(0).min((cleanRows.size - height).max(0))
-    val usageWidth = cleanRows.map((u, _) => Screen.displayWidth(u)).maxOption.getOrElse(0)
-    val markerWidth = Screen.displayWidth(marker)
-    val text = AttributedStringBuilder()
-    cleanRows.zipWithIndex.slice(first, first + height).foreach: (row, index) =>
-      val (usage, help) = row
-      val chosen = index == selected
-      val line = AttributedStringBuilder()
-      line.append(
-        if chosen then marker + " " else " " * (markerWidth + 1),
-        AttributedStyle.BOLD.foreground(AttributedStyle.CYAN)
-      )
-      val paddedUsage = usage + (" " * (usageWidth - Screen.displayWidth(usage)).max(0))
-      line.append(
-        paddedUsage,
-        if chosen then AttributedStyle.BOLD.foreground(AttributedStyle.CYAN) else AttributedStyle.DEFAULT
-      )
-      line.append("  ")
-      line.append(help, if chosen then AttributedStyle.DEFAULT else AttributedStyle.DEFAULT.faint())
-      if index > first then text.append("\n")
-      text.append(line.toAttributedString.nn.columnSubSequence(0, (width - 1).max(1)))
-    text.toAttributedString.nn
 
   /** What `read` returns, trimmed; `None` when it is empty or cancelled. A cancelled read's
     * interrupt is consumed, so another prompt can read. */
@@ -593,29 +455,3 @@ private[ui] object PromptReader:
         Thread.interrupted()
         None
       case _: EndOfFileException => None
-
-  /** Prepare the prompt-history file without following a final symlink and
-    * make it owner-only on POSIX systems: user prompts can contain secrets.
-    * Returning a path under the resolved parent also prevents a parent symlink
-    * from being swapped after this check. */
-  private[ui] def secureHistoryFile(path: Path): Path =
-    val absolute = path.toAbsolutePath.nn.normalize.nn
-    val parent = Option(absolute.getParent).getOrElse(
-      throw IllegalArgumentException(s"history path has no parent: $path")
-    )
-    Files.createDirectories(parent)
-    val resolved = parent.toRealPath().nn.resolve(absolute.getFileName.nn).nn
-    if Files.isSymbolicLink(resolved) then
-      throw IllegalArgumentException(s"refusing a symbolic link as the history file: $path")
-    if !Files.exists(resolved, LinkOption.NOFOLLOW_LINKS) then
-      try OwnerOnlyFiles.create(resolved, Array.emptyByteArray)
-      catch case _: FileAlreadyExistsException => () // a concurrent ATC created it; validate below
-    if !Files.isRegularFile(resolved, LinkOption.NOFOLLOW_LINKS) then
-      throw IllegalArgumentException(s"history path is not a regular file: $path")
-    val posix = Files.getFileAttributeView(
-      resolved,
-      classOf[PosixFileAttributeView],
-      LinkOption.NOFOLLOW_LINKS,
-    )
-    if posix != null then posix.setPermissions(PosixFilePermissions.fromString("rw-------"))
-    resolved

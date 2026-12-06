@@ -2,9 +2,9 @@ package atc.skills
 
 import atc.TextFiles
 import atc.platform.{OwnerOnlyFiles, PlatformPath}
+import atc.platform.PlatformPath./
 
 import java.io.IOException
-import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{FileVisitResult, Files, LinkOption, Path, SimpleFileVisitor}
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.Locale
@@ -24,15 +24,15 @@ object SkillManager:
     else
       val parsed: Either[String, (Option[Skill.Source], String)] = cleaned.indexOf(':') match
         case idx if idx > 0 =>
-          val prefix = cleaned.substring(0, idx).trim.toLowerCase(Locale.ROOT)
+          val prefix = cleaned.substring(0, idx).trim
           val rest = cleaned.substring(idx + 1).trim
-          prefix match
-            case "user" | "global" => Right((Some(Skill.Source.Global), rest))
-            case "project" => Right((Some(Skill.Source.Project), rest))
-            case other => Left(s"Unknown skill scope '$other' (use user:<name> or project:<name>).")
+          parseSource(prefix) match
+            case Some(src) => Right((Some(src), rest))
+            case None =>
+              Left(s"Unknown skill scope '${prefix.toLowerCase(Locale.ROOT)}' (use user:<name> or project:<name>).")
         case _ => Right((None, cleaned))
       parsed.flatMap: (scopeOpt, rawName) =>
-        val name = rawName.stripPrefix("/").toLowerCase(Locale.ROOT)
+        val name = Skills.normalizeName(rawName)
         if name.isEmpty then Left("Specify a skill name.")
         else
           val matches = all.filter(s => s.name == name && scopeOpt.forall(_ == s.source))
@@ -52,7 +52,7 @@ object SkillManager:
 
   /** Resolve a skill by exact `(name, source)` pair (used by interactive UI actions). */
   def findExact(all: List[Skill], name: String, source: Skill.Source): Option[Skill] =
-    val normalized = name.trim.stripPrefix("/").toLowerCase(Locale.ROOT)
+    val normalized = Skills.normalizeName(name)
     all.find(s => s.name == normalized && s.source == source)
 
   /** Parse a protocol scope string (`"user"` / `"global"` / `"project"`). */
@@ -86,12 +86,13 @@ object SkillManager:
       throw IllegalArgumentException(
         s"Skill '/${skill.name}' exceeds the ${Skills.MaxFileBytes / 1024} KiB size limit."
       )
-    val raw = String(bytes, UTF_8)
-    val hasBom = raw.startsWith("\uFEFF")
-    val withoutBom = if hasBom then raw.substring(1) else raw
+    val raw = TextFiles.decodeStrictUtf8(bytes).getOrElse:
+      throw IllegalArgumentException(s"Skill '/${skill.name}' is not valid UTF-8 and cannot be modified safely.")
+    val bomLen = TextFiles.bomLength(raw)
+    val withoutBom = raw.substring(bomLen)
     val updatedBody = updateEnabledFrontmatter(withoutBom, enabled)
-    val finalText = if hasBom then "\uFEFF" + updatedBody else updatedBody
-    val outBytes = finalText.getBytes(UTF_8)
+    val finalText = if bomLen > 0 then raw.substring(0, bomLen) + updatedBody else updatedBody
+    val outBytes = TextFiles.strictUtf8(finalText)
     if outBytes.length > Skills.MaxFileBytes then
       throw IllegalArgumentException(
         s"Updated skill '/${skill.name}' would exceed the ${Skills.MaxFileBytes / 1024} KiB size limit."
@@ -120,8 +121,8 @@ object SkillManager:
     if OwnerOnlyFiles.foreignOwner(entry).nonEmpty then
       throw SecurityException(s"Refusing to delete skill owned by another user: $display")
 
-    if Files.isSymbolicLink(entry) then
-      // Remove only the symlink itself; never traverse into or delete the symlink target.
+    if PlatformPath.isLink(entry) then
+      // Remove only the link itself; never traverse into or delete the link target.
       Files.delete(entry)
     else if Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS) then
       deleteTreeSafely(entry)
@@ -135,30 +136,23 @@ object SkillManager:
     * and newline style. Setting `enabled = true` omits the default `enabled` key (and removes an
     * empty frontmatter fence); setting `enabled = false` records `enabled: false`. */
   private[skills] def updateEnabledFrontmatter(text: String, enabled: Boolean): String =
-    val eol = if text.contains("\r\n") then "\r\n" else "\n"
-    val trailingNewline = text.endsWith("\n")
     val split = TextFiles.splitLines(text)
-    val lines = split.lines
+    val eol = split.lineEnding
 
     def isEnabledKey(line: String): Boolean =
       val lower = line.trim.toLowerCase(Locale.ROOT)
       lower.startsWith("enabled:") || lower.startsWith("disabled:")
 
-    if lines.headOption.exists(_.trim == "---") then
-      val end = lines.indexWhere(_.trim == "---", 1)
-      if end > 0 then
-        val header = lines.slice(1, end).filterNot(isEnabledKey)
-        val bodyLines = lines.drop(end + 1)
+    Skills.splitFrontmatterLines(split.lines) match
+      case Some((rawHeader, bodyLines)) =>
+        val header = rawHeader.filterNot(isEnabledKey)
         val newLines =
           if enabled then
             if header.forall(_.trim.isEmpty) then bodyLines.dropWhile(_.trim.isEmpty)
             else ("---" +: header :+ "---") ++ bodyLines
-          else
-            ("---" +: (header :+ "enabled: false") :+ "---") ++ bodyLines
-        val joined = newLines.mkString(eol)
-        if trailingNewline && !joined.endsWith(eol) then joined + eol else joined
-      else prependWhenDisabled(text, enabled, eol)
-    else prependWhenDisabled(text, enabled, eol)
+          else ("---" +: (header :+ "enabled: false") :+ "---") ++ bodyLines
+        TextFiles.LineSplit(newLines, eol, split.trailingLineEnding).join
+      case None => prependWhenDisabled(text, enabled, eol)
 
   private def prependWhenDisabled(text: String, enabled: Boolean, eol: String): String =
     if enabled then text
@@ -166,12 +160,12 @@ object SkillManager:
 
   private def skillsDirFor(source: Skill.Source, globalDir: Path, projectRoot: Option[Path]): Path =
     source match
-      case Skill.Source.Global => globalDir.resolve("skills").nn
+      case Skill.Source.Global => globalDir / "skills"
       case Skill.Source.Project =>
         val root = projectRoot.getOrElse(
           throw IllegalArgumentException("No project directory is active for project skills.")
         )
-        root.resolve(".atc").nn.resolve("skills").nn
+        root / ".atc" / "skills"
 
   private def verifyEntryDirectChild(skill: Skill, entry: Path, skillsRoot: Path): Unit =
     if !Files.isDirectory(skillsRoot) || OwnerOnlyFiles.foreignOwner(skillsRoot).nonEmpty then
@@ -185,7 +179,7 @@ object SkillManager:
       throw SecurityException(s"Refusing to touch path outside skills directory: ${PlatformPath.display(entry)}")
     if skill.source == Skill.Source.Project then
       val canonicalRoot = PlatformPath.canonical(skillsRoot)
-      if !Files.isSymbolicLink(absEntry) then
+      if !PlatformPath.isLink(absEntry) then
         val canonicalEntry = PlatformPath.canonical(absEntry)
         if !PlatformPath.within(canonicalEntry, canonicalRoot) then
           throw SecurityException(
@@ -224,9 +218,14 @@ object SkillManager:
         override def preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult =
           if OwnerOnlyFiles.foreignOwner(dir).nonEmpty then
             throw SecurityException(s"Refusing to delete foreign-owned directory: ${PlatformPath.display(dir)}")
-          if !Files.isSymbolicLink(dir) && !PlatformPath.within(PlatformPath.canonical(dir), canonicalRoot) then
-            throw SecurityException(s"Refusing to traverse outside skill directory: ${PlatformPath.display(dir)}")
-          FileVisitResult.CONTINUE
+          if PlatformPath.isLink(dir) then
+            // Record only the link itself for unlinking; never recurse into link/junction targets.
+            ownedPaths += dir
+            FileVisitResult.SKIP_SUBTREE
+          else
+            if !PlatformPath.within(PlatformPath.canonical(dir), canonicalRoot) then
+              throw SecurityException(s"Refusing to traverse outside skill directory: ${PlatformPath.display(dir)}")
+            FileVisitResult.CONTINUE
 
         override def visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult =
           if OwnerOnlyFiles.foreignOwner(file).nonEmpty then

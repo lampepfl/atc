@@ -1,14 +1,14 @@
 package atc.commands
 
-import atc.{App, Debug, FirstRun, Setup}
-import atc.config.{Config, ModelCatalog, ObjectText, ProviderConfig, ProviderEdits, ProviderPreset}
+import atc.{App, Debug, FirstRun, SessionCore, Setup}
+import atc.config.{Config, ModelCatalog, ModelSpec, ProviderConfig, ProviderEdits, ProviderPreset}
 import atc.llm.ChatModel
-import atc.platform.{OwnerOnlyFiles, PlatformPath}
+import atc.platform.PlatformPath
 import atc.ui.Format
 
 import upickle.default.writeJs
 
-import java.nio.file.{Files, Path}
+import java.nio.file.Path
 import scala.annotation.tailrec
 import scala.util.control.NonFatal
 
@@ -67,7 +67,9 @@ final class ProvidersMenu(app: App, modelCommands: ModelCommands):
         val showAll = "Offer every model it lists (drop its model entries)" ->
           (() =>
             val edits = ProviderEdits.showAll(name)
-            val files = byFile(edits, None).keys.toList.map(PlatformPath.display).sorted.mkString(" and ")
+            val files = SessionCore
+              .providerEditFiles(models.configuration.layers, edits, Config.globalPath)
+              .keys.toList.map(PlatformPath.display).sorted.mkString(" and ")
             val entriesLabel = Format.plural(p.models.size, "model entry", "model entries")
             val question = s"Drop the $entriesLabel of $name and their settings from $files?"
             unused() && tui.chooseOrBack(question, List("Drop them")).isDefined &&
@@ -103,29 +105,25 @@ final class ProvidersMenu(app: App, modelCommands: ModelCommands):
           Nil
     val choices = ProviderEdits.choices(p, listed)
     val used = modelCommands.inUse.filter(_._1.provider == name)
-    def isUsed(c: Choice) = used.exists: (m, _) =>
-      c match
-        case Choice.Configured(alias, _) => m.alias == alias
-        case Choice.Listed(spec) => spec.modelId == m.modelId
-    val labels = choices.map {
+    def matchesChoice(m: ModelSpec, c: Choice): Boolean = c match
+      case Choice.Configured(alias, _) => m.alias == alias
+      case Choice.Listed(spec) => spec.modelId == m.modelId
+    def isUsed(c: Choice): Boolean = used.exists((m, _) => matchesChoice(m, c))
+    val labels = choices.map:
       case Choice.Configured(alias, m) => s"$alias  ${m.displayName.orElse(m.name).getOrElse("")}".trim
       case Choice.Listed(spec) => spec.displayName.fold(spec.modelId)(n => s"$n  (${spec.modelId})")
-    }
-    val checked = choices.indices.filter { i =>
+    val checked = choices.indices.filter: i =>
       choices(i) match
         case Choice.Configured(_, m) => m.enabled
         case c => isUsed(c)
-    }.toSet
+    .toSet
     if choices.isEmpty then
       tui.error(s"$name has no models to choose from")
       false
     else
       tui.chooseMany(s"Models $name offers", labels, checked).exists: ticked =>
         val chosen = ticked.map(choices)
-        val droppedUsed = used.find: (m, _) =>
-          !chosen.exists:
-            case Choice.Configured(alias, _) => m.alias == alias
-            case Choice.Listed(spec) => spec.modelId == m.modelId
+        val droppedUsed = used.find((m, _) => !chosen.exists(matchesChoice(m, _)))
         droppedUsed match
           case Some((m, role)) =>
             tui.error(s"${m.ref} is $role; switch to another model first")
@@ -145,50 +143,36 @@ final class ProvidersMenu(app: App, modelCommands: ModelCommands):
       val ui = Setup.firstRunUi(tui)
       val keys = models.configuration.keys
       val outcome = addable.lift(index) match
-        case Some(preset) => FirstRun.provider(ui, preset, keys, ChatModel.listModels, Setup.signIn)
+        case Some(preset) => FirstRun.provider(ui, preset, keys, ChatModel.listModels, Some(Setup.signIn))
         case None =>
           val taken = models.configuration.settings.providers.keySet ++ ProviderPreset.all.map(_.name)
           FirstRun.custom(ui, FirstRun.CustomServers(index - addable.size), taken, keys, ChatModel.listModels)
       outcome match
         case Some(ready) =>
           // The key is bound first, since the reload builds the new model with it; a failed
-          // edit puts the key file back as it was when this setup wrote one.
+          // edit restores the key file (or deletes it if it did not exist before).
           val keyFile = Config.globalKeysPath
-          val keysBefore =
-            if ready.key.isDefined && Files.exists(keyFile) then Some(Files.readAllBytes(keyFile).nn) else None
-          Setup.saveKeyAndModels(ready)
+          val binding = for variable <- ready.provider.keyVariable; value <- ready.key yield variable -> value
           val edit = ProviderEdits.Edit(List("providers", ready.provider.name), Some(writeJs(ready.provider.config)))
-          if applyEdits(List(edit), s"${ready.provider.label} added", into = Some(Config.globalPath)) then
-            modelCommands.switchModel(ready.model.ref)
-          else if ready.key.isDefined then
-            try
-              keysBefore match
-                case Some(bytes) => OwnerOnlyFiles.replace(keyFile.toRealPath().nn, bytes, keepPermissions = false)
-                case None => Files.deleteIfExists(keyFile)
-            catch
-              case NonFatal(e) => tui.error(s"Could not restore ${PlatformPath.display(keyFile)}: ${Debug.message(e)}")
+          val saved = SessionCore.withBoundKey(
+            keyFile,
+            binding,
+            onRestoreError = e => tui.error(s"Could not restore ${PlatformPath.display(keyFile)}: ${Debug.message(e)}"),
+          ):
+            models.lists.save(ready.endpoint, ready.models)
+            if applyEdits(List(edit), s"${ready.provider.label} added", into = Some(Config.globalPath)) then Right(())
+            else Left("failed")
+          if saved.isRight then modelCommands.switchModel(ready.model.ref)
         case None => tui.info("No provider added.")
 
-  /** The files `edits` go to, `into` or those [[ProviderEdits.files]] names, each with its edits. */
-  private def byFile(edits: List[ProviderEdits.Edit], into: Option[Path]): Map[Path, List[ProviderEdits.Edit]] =
-    val layers = models.configuration.layers
-    edits.flatMap(e => into.fold(ProviderEdits.files(layers, e, Config.globalPath))(List(_)).map(_ -> e))
-      .groupMap(_._1)(_._2)
-
-  /** Write `edits` to their files ([[byFile]]) and reload the models. A change that leaves an
+  /** Write `edits` to their files and reload the models. A change that leaves an
     * invalid config is undone. */
   private def applyEdits(edits: List[ProviderEdits.Edit], done: String, into: Option[Path] = None): Boolean =
-    val files = byFile(edits, into)
     try
-      ConfigCommands.editConfigs(app.cwd, Config.globalDir, files.keys.toList) {
-        files.foreach: (path, es) =>
-          Config.editFile(path): text =>
-            es.foldLeft(text)((t, e) => ObjectText.withMember(t, e.path, e.value, path.toString))
-      } {
+      SessionCore.applyProviderEdits(app.cwd, Config.globalDir, models.configuration.layers, edits, into): paths =>
         modelCommands.reload()
-        val shown = files.keys.toList.map(PlatformPath.display).sorted.mkString(", ")
+        val shown = paths.map(PlatformPath.display).sorted.mkString(", ")
         tui.success(s"$done (saved to $shown)")
-      }
       true
     catch
       case NonFatal(e) =>

@@ -23,6 +23,8 @@ class ClassifiedSuite extends munit.FunSuite:
   env.file(".env", "API_KEY=abc")
   env.file("config/.env", "NESTED=1")
 
+  override def beforeEach(context: BeforeEach): Unit = env.reset()
+
   private def secret(rel: String): FileEntry = access(env.root.resolve(rel).toString)
 
   // ── ClassifiedImpl as a value ────────────────────────────────────

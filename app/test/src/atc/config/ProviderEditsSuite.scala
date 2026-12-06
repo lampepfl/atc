@@ -165,3 +165,14 @@ class ProviderEditsSuite extends munit.FunSuite:
     val oneOff =
       provider.copy(models = provider.models.updated("a", ModelConfig(name = Some("model-a"), enabled = false)))
     assertEquals(ProviderEdits.offered(oneOff, Nil), "1 of 2 models on")
+
+  test("validateProviderName and validateHttpUrl enforce custom provider constraints"):
+    assertEquals(ProviderEdits.validateProviderName(" my-server "), Right("my-server"))
+    assert(ProviderEdits.validateProviderName("1bad").isLeft)
+    assert(ProviderEdits.validateProviderName("OpenAI").isLeft)
+    assert(ProviderEdits.validateProviderName("local", Set("LOCAL")).isLeft)
+
+    assertEquals(ProviderEdits.validateHttpUrl(" https://api.example.com/v1/ "), Right("https://api.example.com/v1"))
+    assertEquals(ProviderEdits.validateHttpUrl("http://127.0.0.1:8080"), Right("http://127.0.0.1:8080"))
+    assert(ProviderEdits.validateHttpUrl("ftp://example.com").isLeft)
+    assert(ProviderEdits.validateHttpUrl("not a url").isLeft)

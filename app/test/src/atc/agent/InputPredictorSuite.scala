@@ -1,8 +1,9 @@
 package atc.agent
 
+import atc.TestHelpers
 import atc.llm.*
 
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import scala.collection.mutable.ListBuffer
 
@@ -15,10 +16,12 @@ class InputPredictorSuite extends munit.FunSuite:
     val prompts: ListBuffer[String] = ListBuffer()
     val systems: ListBuffer[Option[String]] = ListBuffer()
     val entered = CountDownLatch(1)
+    val workerThread = AtomicReference[Thread]()
     def complete(s: SystemPrompt, h: List[Msg], t: List[ToolSpec], sink: StreamSink, c: () => Boolean): Completion =
       Completion("", Nil, None, TokenUsage(), "end_turn", CompletionStop.Complete)
     val thinkingAsked: ListBuffer[Boolean] = ListBuffer()
     def simple(system: Option[String], prompt: String, thinking: Boolean): Reply =
+      workerThread.set(Thread.currentThread())
       prompts += prompt
       systems += system
       thinkingAsked += thinking
@@ -122,8 +125,7 @@ class InputPredictorSuite extends munit.FunSuite:
     val quick = OneShot("continue")
     val p1 = InputPredictor(() => quick, () => history, s => shown.synchronized(shown += s))
     p1.start()
-    val deadline = System.nanoTime() + 5_000_000_000L
-    while shown.synchronized(!shown.contains(Some("continue"))) && System.nanoTime() < deadline do Thread.sleep(10)
+    TestHelpers.eventually("prediction offer")(shown.synchronized(shown.contains(Some("continue"))))
     assertEquals(shown.synchronized(shown.toList), List(None, Some("continue")))
     // invalidated while the model is still thinking: withdrawn, never shown
     shown.clear()
@@ -134,7 +136,7 @@ class InputPredictorSuite extends munit.FunSuite:
     assert(slow.entered.await(5, TimeUnit.SECONDS))
     p2.invalidate()
     gate.countDown()
-    Thread.sleep(200)
+    Option(slow.workerThread.get()).foreach(_.join(5000))
     assertEquals(shown.synchronized(shown.toList), List(None, None))
 
   test("a disabled predictor never asks the model"):
@@ -142,7 +144,6 @@ class InputPredictorSuite extends munit.FunSuite:
     val shown = ListBuffer[Option[String]]()
     val p = InputPredictor(() => m, () => List(user("hi"), agent("hello")), shown += _, enabled = false)
     p.start()
-    Thread.sleep(200)
     assert(m.prompts.isEmpty)
     assert(shown.isEmpty)
 
@@ -180,12 +181,10 @@ class InputPredictorSuite extends munit.FunSuite:
     predictor.start()
     current = List(user("third"), agent("three"))
     predictor.start()
-    Thread.sleep(100)
     assertEquals(model.calls.get, 1) // no second thread/request while the first is hung
     assertEquals(model.maxActive.get, 1)
     model.releaseFirst.countDown()
-    val deadline = System.nanoTime() + 5_000_000_000L
-    while shown.synchronized(!shown.contains(Some("latest"))) && System.nanoTime() < deadline do Thread.sleep(10)
+    TestHelpers.eventually("coalesced latest prediction")(shown.synchronized(shown.contains(Some("latest"))))
     assertEquals(model.calls.get, 2) // only the newest of the two queued starts ran
     assertEquals(model.maxActive.get, 1)
     assert(model.prompts.synchronized(model.prompts.last.contains("third")), model.prompts.toString)

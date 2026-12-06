@@ -1,9 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-  <!-- ATC control tower + capability radar arcs -->
-  <path d="M12 2v3" />
-  <path d="M7.5 6.5L16.5 6.5L15 11H9L7.5 6.5Z" />
-  <path d="M10 11L8.5 21H15.5L14 11" />
-  <path d="M6 21H18" />
-  <path d="M5.2 4.2a9 9 0 0 0 0 8.6" />
-  <path d="M18.8 4.2a9 9 0 0 1 0 8.6" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="4 3 32 32" fill="none">
+  <!-- Monochrome Activity Bar silhouette derived from the ATC website logo -->
+  <g stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M20 9.5v3.7" />
+    <path d="M13.8 13.2h12.4l-2 6H15.8l-2-6Z" />
+    <path d="M17.2 19.2 15.4 32h9.2l-1.8-12.8" />
+    <path d="M12.2 32h15.6" />
+    <path d="M10.8 10.6a11.5 11.5 0 0 0 0 11.2" />
+    <path d="M29.2 10.6a11.5 11.5 0 0 1 0 11.2" />
+  </g>
+  <circle cx="20" cy="7" r="2.3" fill="currentColor" />
 </svg>

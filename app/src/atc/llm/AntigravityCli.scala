@@ -1,22 +1,15 @@
 package atc.llm
 
-import atc.{Debug, Main, Threads}
+import atc.Main
+import atc.platform.PlatformPath./
 
-import java.io.{BufferedReader, IOException, InputStream, InputStreamReader, OutputStream}
+import java.io.IOException
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
 import java.util.Locale
-import java.util.concurrent.{
-  CompletableFuture,
-  ExecutionException,
-  LinkedBlockingQueue,
-  TimeUnit,
-  TimeoutException,
-}
+import java.util.concurrent.{CompletableFuture, LinkedBlockingQueue}
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import scala.collection.mutable
-import scala.util.Using
-import scala.util.control.NonFatal
 
 /** One running `agy acp` speaking the Agent Client Protocol (ACP) v1 over stdio JSON-RPC.
   *
@@ -26,7 +19,7 @@ import scala.util.control.NonFatal
   * them to the CLI; each incoming `tools/call` is queued as [[AntigravityCli.Event.ToolCallEvent]]
   * and its HTTP response waits until [[answer]] supplies the result ATC's sandbox produced. */
 private[atc] final class AntigravityCli private (
-  process: AntigravityCli.Process,
+  process: CliProcess.Handle,
   allowedTools: Set[String],
   allowWebSearch: Boolean,
   mcp: Option[AntigravityMcp],
@@ -62,9 +55,17 @@ private[atc] final class AntigravityCli private (
   def mcpEndpoint: Option[AntigravityMcp.Endpoint] = mcp.map(_.endpoint)
 
   /** The isolated workspace directory the CLI runs in, passed as `cwd` to `session/new`. */
-  def workspace: String = process.cwd
+  def workspace: String = process.directory.toAbsolutePath.nn.toString
 
-  private def begin(): Unit = Threads.daemon("atc-antigravity")(() => readAll()).start()
+  private def begin(): Unit =
+    NdjsonTransport.startReader(
+      threadName = "atc-antigravity",
+      logTag = "antigravity",
+      in = process.output,
+      isEnded = () => ended,
+      onMessage = receive,
+      onFinish = () => finish(err => Option(err.getOrElse(exited()).getMessage).getOrElse("Antigravity exited")),
+    )
 
   /** ACP `initialize` handshake. */
   def initialize(): ujson.Value =
@@ -133,7 +134,7 @@ private[atc] final class AntigravityCli private (
     try send(message)
     catch
       case _: IOException =>
-        synchronized { if promptRequest.contains(id) then promptRequest = None }
+        synchronized(if promptRequest.contains(id) then promptRequest = None)
         throw exited()
 
   /** Deliver the result of a pending MCP tool call. */
@@ -164,8 +165,7 @@ private[atc] final class AntigravityCli private (
         throw exited()
       case QueueItem.Item(event) => event
 
-  private def exited(): IOException =
-    IOException(s"Antigravity exited${process.diagnostics().trim.linesIterator.toList.lastOption.fold("")(": " + _)}")
+  private def exited(): IOException = NdjsonTransport.exited("Antigravity", process.diagnostics)
 
   def close(): Unit =
     ended = true
@@ -173,20 +173,28 @@ private[atc] final class AntigravityCli private (
     process.stop()
     mcp.foreach(_.close())
 
-  private def finish(callReason: IOException => String): Unit =
-    val (waitingReplies, waitingCalls) = synchronized:
-      gone = true
-      promptRequest = None
-      val rs = replies.values.toList
-      replies.clear()
-      val cs = pendingCalls.toList
-      pendingCalls.clear()
-      (rs, cs)
-    events.put(QueueItem.Ended)
-    val err = exited()
-    val reason = callReason(err)
-    waitingReplies.foreach(_.completeExceptionally(err))
-    waitingCalls.foreach((id, f) => f.complete(ToolResult(id, reason, isError = true)))
+  private def finish(callReason: Option[IOException] => String): Unit =
+    val (alreadyGone, waitingReplies, waitingCalls) = synchronized:
+      if gone then (true, Nil, Nil)
+      else
+        gone = true
+        promptRequest = None
+        val rs = replies.values.toList
+        replies.clear()
+        val cs = pendingCalls.toList
+        pendingCalls.clear()
+        (false, rs, cs)
+    if !alreadyGone then
+      events.put(QueueItem.Ended)
+      if waitingReplies.nonEmpty then
+        val err = exited()
+        waitingReplies.foreach(_.completeExceptionally(err))
+        if waitingCalls.nonEmpty then
+          val reason = callReason(Some(err))
+          waitingCalls.foreach((id, f) => f.complete(ToolResult(id, reason, isError = true)))
+      else if waitingCalls.nonEmpty then
+        val reason = callReason(None)
+        waitingCalls.foreach((id, f) => f.complete(ToolResult(id, reason, isError = true)))
 
   private def request(method: String, params: ujson.Obj): ujson.Value =
     val id = nextId.incrementAndGet()
@@ -196,26 +204,15 @@ private[atc] final class AntigravityCli private (
       replies(id) = done
     try
       val message = ujson.Obj("jsonrpc" -> "2.0", "id" -> id, "method" -> method, "params" -> params)
-      try send(message)
-      catch case _: IOException => throw exited()
-      done.get(RequestTimeoutSeconds, TimeUnit.SECONDS)
-    catch
-      case e: ExecutionException => throw Option(e.getCause).getOrElse(e)
-      case _: TimeoutException => throw IOException(s"Antigravity did not answer its $method request")
+      send(message)
+      NdjsonTransport.awaitReply(
+        done,
+        RequestTimeoutSeconds,
+        IOException(s"Antigravity did not answer its $method request"),
+      )
     finally synchronized(replies.remove(id))
 
-  private def send(message: ujson.Value): Unit = process.input.synchronized:
-    process.input.write((ujson.write(message) + "\n").getBytes(UTF_8))
-    process.input.flush()
-
-  private def readAll(): Unit =
-    try
-      Using.resource(BufferedReader(InputStreamReader(process.output, UTF_8))): in =>
-        Iterator.continually(in.readLine()).takeWhile(_ != null).map(_.nn).filter(_.trim.nonEmpty).foreach: text =>
-          try receive(ujson.read(text))
-          catch case NonFatal(e) => Debug.log(s"antigravity: unreadable message ${text.take(200)}: ${Debug.message(e)}")
-    catch case NonFatal(e) => if !ended then Debug.log(s"antigravity: reading failed: ${Debug.message(e)}")
-    finally finish(err => Option(err.getMessage).getOrElse("Antigravity exited"))
+  private def send(message: ujson.Value): Unit = NdjsonTransport.send(process.input, message, () => exited())
 
   private def receive(message: ujson.Value): Unit = message.objOpt.foreach: obj =>
     val method = obj.get("method").flatMap(_.strOpt)
@@ -335,19 +332,10 @@ private[atc] object AntigravityCli:
     webSearch: Boolean,
   )
 
-  /** A started CLI: its stdin, stdout, workspace directory, how to stop it, and what it wrote to stderr. */
-  final class Process(
-    val input: OutputStream,
-    val output: InputStream,
-    val cwd: String,
-    val stop: () => Unit,
-    val diagnostics: () => String,
-  )
-
   /** Start an ACP client over `process`. When `tools` is non-empty, starts an in-process
     * loopback HTTP MCP server offering `tools`. */
   def start(
-    process: Process,
+    process: CliProcess.Handle,
     tools: List[ToolSpec],
     allowWebSearch: Boolean,
   ): AntigravityCli =
@@ -397,8 +385,8 @@ private[atc] object AntigravityCli:
 
   /** Start `agy` in an isolated temporary directory containing only our custom agent definition,
     * so no files of the user's project can configure or be read by it. */
-  def launch(spec: LaunchSpec): Process =
-    val handle = CliProcess.launch(
+  def launch(spec: LaunchSpec): CliProcess.Handle =
+    CliProcess.launch(
       dirPrefix = "atc-antigravity",
       command = "agy" :: spec.args,
       removedEnv = Removed,
@@ -407,18 +395,11 @@ private[atc] object AntigravityCli:
         "Antigravity CLI (`agy`) is not on the PATH; install it from https://antigravity.google and sign in",
       stderrThreadName = "atc-antigravity-stderr",
       prepareDir = dir =>
-        val agentDir = dir.resolve(".agents").nn.resolve("agents").nn.resolve(AgentName).nn
+        val agentDir = dir / ".agents" / "agents" / AgentName
         Files.createDirectories(agentDir)
-        Files.writeString(agentDir.resolve("agent.md").nn, agentDefinition(spec.system, spec.webSearch), UTF_8)
+        Files.writeString(agentDir / "agent.md", agentDefinition(spec.system, spec.webSearch), UTF_8)
         ()
       ,
-    )
-    Process(
-      handle.input,
-      handle.output,
-      handle.directory.toAbsolutePath.nn.toString,
-      handle.stop,
-      handle.diagnostics,
     )
 
   private[atc] def isAuthError(code: Int, reason: String): Boolean =

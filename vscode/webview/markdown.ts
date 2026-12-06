@@ -3,6 +3,17 @@ import { escapeHtml, highlightScala } from './highlight';
 const WORKSPACE_PATH_RE =
   /^(?:\.\/)?[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+\.[A-Za-z0-9_-]+(?::(\d+)(?:-\d+)?)?$|^(?:README|LICENSE|CLAUDE|AGENTS|Makefile|Dockerfile|build\.mill)(?:\.[A-Za-z0-9]+)?(?::(\d+)(?:-\d+)?)?$/;
 
+const MAX_BLOCKQUOTE_DEPTH = 16;
+
+const FENCE_OPEN_RE = /^(\s*)(`{3,}|~{3,})(.*)$/;
+const HR_RE = /^\s*(?:---+|___+|\*\*\*+)\s*$/;
+const HEADING_RE = /^(#{1,4})\s+(.+)$/;
+const BLOCKQUOTE_RE = /^\s*>\s?/;
+const UL_ITEM_RE = /^\s*[-*+]\s+/;
+const OL_ITEM_RE = /^\s*\d+\.\s+/;
+const PARA_BREAK_RE =
+  /^(\s*(`{3,}|~{3,})|#{1,4}\s|\s*[-*+]\s+|\s*\d+\.\s+|\s*>\s?|\s*(?:---+|___+|\*\*\*+)\s*$)/;
+
 function formatInline(raw: string): string {
   // Split out inline code spans first so markdown syntax inside code is untouched.
   const parts = raw.split(/(`[^`\n]+`)/g);
@@ -47,17 +58,18 @@ function renderCodeBlock(lang: string, code: string, options?: MarkdownRenderOpt
   const isScala = normalizedLang === 'scala' || normalizedLang === 'sc';
   const body = isScala ? highlightScala(code) : escapeHtml(code);
   const label = normalizedLang || 'code';
-  const encoded = encodeURIComponent(code);
   const action = options?.scalaCodeAction ?? 'insert';
+  // Code actions read text from the sibling `<pre><code>` at click time instead of duplicating
+  // `encodeURIComponent(code)` into multiple HTML attributes.
   const scalaBtn =
     isScala && action === 'insert'
-      ? `<button type="button" class="code-action-btn" data-insert-code="${encoded}" data-tip="Load into composer (/run)" data-tip-sub="Review or edit before running in the Scala REPL">Insert</button>`
+      ? `<button type="button" class="code-action-btn" data-insert-code data-tip="Load into composer (/run)" data-tip-sub="Review or edit before running in the Scala REPL">Insert</button>`
       : '';
   return `<div class="code-block">
     <span class="code-lang">${escapeHtml(label)}</span>
     <div class="code-block-actions">
       ${scalaBtn}
-      <button type="button" class="code-action-btn" data-copy-code="${encoded}" data-tip="Copy code to clipboard">Copy</button>
+      <button type="button" class="code-action-btn" data-copy-code data-tip="Copy code to clipboard">Copy</button>
     </div>
     <pre class="code-pre"><code>${body}</code></pre>
   </div>`;
@@ -76,8 +88,7 @@ function splitTableRow(line: string): string[] {
     .map((cell) => cell.trim());
 }
 
-/** XSS-safe Markdown renderer supporting fenced code, Scala highlighting, tables, lists, blockquotes, and clickable workspace paths. */
-export function renderMarkdown(source: string, options?: MarkdownRenderOptions): string {
+function renderMarkdownInternal(source: string, options: MarkdownRenderOptions | undefined, depth: number): string {
   const lines = source.replace(/\r\n/g, '\n').split('\n');
   const out: string[] = [];
   let i = 0;
@@ -86,7 +97,7 @@ export function renderMarkdown(source: string, options?: MarkdownRenderOptions):
     const line = lines[i]!;
 
     // Fenced code block (``` or ~~~, including blocks indented inside lists)
-    const fenceMatch = line.match(/^(\s*)(`{3,}|~{3,})(.*)$/);
+    const fenceMatch = line.match(FENCE_OPEN_RE);
     if (fenceMatch) {
       const indent = fenceMatch[1] ?? '';
       const fence = fenceMatch[2]!;
@@ -114,14 +125,14 @@ export function renderMarkdown(source: string, options?: MarkdownRenderOptions):
     }
 
     // Horizontal rule
-    if (/^\s*(?:---+|___+|\*\*\*+)\s*$/.test(line)) {
+    if (HR_RE.test(line)) {
       out.push('<hr class="md-hr" />');
       i++;
       continue;
     }
 
     // Heading
-    const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
+    const headingMatch = line.match(HEADING_RE);
     if (headingMatch) {
       const level = headingMatch[1]!.length;
       out.push(`<h${level} class="md-h md-h${level}">${formatInline(headingMatch[2]!)}</h${level}>`);
@@ -129,14 +140,18 @@ export function renderMarkdown(source: string, options?: MarkdownRenderOptions):
       continue;
     }
 
-    // Blockquote
-    if (/^\s*>\s?/.test(line)) {
+    // Blockquote (recursion depth capped to avoid pathological nesting)
+    if (BLOCKQUOTE_RE.test(line)) {
       const quoteLines: string[] = [];
-      while (i < lines.length && /^\s*>\s?/.test(lines[i]!)) {
-        quoteLines.push(lines[i]!.replace(/^\s*>\s?/, ''));
+      while (i < lines.length && BLOCKQUOTE_RE.test(lines[i]!)) {
+        quoteLines.push(lines[i]!.replace(BLOCKQUOTE_RE, ''));
         i++;
       }
-      out.push(`<blockquote class="md-quote">${renderMarkdown(quoteLines.join('\n'), options)}</blockquote>`);
+      if (depth >= MAX_BLOCKQUOTE_DEPTH) {
+        out.push(`<p class="md-p">${formatInline(quoteLines.join('\n')).replace(/\n/g, '<br />')}</p>`);
+      } else {
+        out.push(`<blockquote class="md-quote">${renderMarkdownInternal(quoteLines.join('\n'), options, depth + 1)}</blockquote>`);
+      }
       continue;
     }
 
@@ -158,10 +173,10 @@ export function renderMarkdown(source: string, options?: MarkdownRenderOptions):
     }
 
     // Unordered list
-    if (/^\s*[-*+]\s+/.test(line)) {
+    if (UL_ITEM_RE.test(line)) {
       const items: string[] = [];
-      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i]!)) {
-        items.push(`<li>${formatInline(lines[i]!.replace(/^\s*[-*+]\s+/, ''))}</li>`);
+      while (i < lines.length && UL_ITEM_RE.test(lines[i]!)) {
+        items.push(`<li>${formatInline(lines[i]!.replace(UL_ITEM_RE, ''))}</li>`);
         i++;
       }
       out.push(`<ul class="md-list">${items.join('')}</ul>`);
@@ -169,10 +184,10 @@ export function renderMarkdown(source: string, options?: MarkdownRenderOptions):
     }
 
     // Ordered list
-    if (/^\s*\d+\.\s+/.test(line)) {
+    if (OL_ITEM_RE.test(line)) {
       const items: string[] = [];
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i]!)) {
-        items.push(`<li>${formatInline(lines[i]!.replace(/^\s*\d+\.\s+/, ''))}</li>`);
+      while (i < lines.length && OL_ITEM_RE.test(lines[i]!)) {
+        items.push(`<li>${formatInline(lines[i]!.replace(OL_ITEM_RE, ''))}</li>`);
         i++;
       }
       out.push(`<ol class="md-list">${items.join('')}</ol>`);
@@ -185,7 +200,7 @@ export function renderMarkdown(source: string, options?: MarkdownRenderOptions):
     while (
       i < lines.length &&
       lines[i]!.trim() !== '' &&
-      !/^(\s*(`{3,}|~{3,})|#{1,4}\s|\s*[-*+]\s+|\s*\d+\.\s+|\s*>\s?|\s*(?:---+|\*\*\*+)\s*$)/.test(lines[i]!) &&
+      !PARA_BREAK_RE.test(lines[i]!) &&
       !(lines[i]!.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1]!))
     ) {
       para.push(lines[i]!);
@@ -195,6 +210,187 @@ export function renderMarkdown(source: string, options?: MarkdownRenderOptions):
   }
 
   return out.join('\n');
+}
+
+/** XSS-safe Markdown renderer supporting fenced code, Scala highlighting, tables, lists, blockquotes, and clickable workspace paths. */
+export function renderMarkdown(source: string, options?: MarkdownRenderOptions): string {
+  return renderMarkdownInternal(source, options, 0);
+}
+
+interface LineSpan {
+  text: string;
+  start: number;
+  end: number;
+  terminated: boolean;
+}
+
+function scanLineSpans(source: string): LineSpan[] {
+  const spans: LineSpan[] = [];
+  let pos = 0;
+  while (pos < source.length) {
+    const nl = source.indexOf('\n', pos);
+    if (nl === -1) {
+      spans.push({ text: source.slice(pos), start: pos, end: source.length, terminated: false });
+      break;
+    }
+    spans.push({ text: source.slice(pos, nl), start: pos, end: nl + 1, terminated: true });
+    pos = nl + 1;
+  }
+  return spans;
+}
+
+export interface MarkdownStreamSplit {
+  /** Top-level Markdown blocks that are guaranteed complete and ready to commit as immutable DOM nodes. */
+  committedBlocks: string[];
+  /** Character offset in `source` where the remaining open tail begins. */
+  tailStartOffset: number;
+  /** Trailing incomplete Markdown slice to re-render until finalized. */
+  tail: string;
+}
+
+/**
+ * Partition an uncommitted Markdown suffix (normalized to `\n` line endings) into finalized
+ * top-level blocks plus the open trailing block, enabling O(N) incremental streaming.
+ */
+export function splitMarkdownTail(source: string): MarkdownStreamSplit {
+  const spans = scanLineSpans(source);
+  const committedBlocks: string[] = [];
+  let tailStartOffset = 0;
+  let i = 0;
+
+  while (i < spans.length) {
+    const span = spans[i]!;
+    const line = span.text;
+
+    // Leading terminated blank lines can be skipped cleanly.
+    if (line.trim() === '') {
+      if (!span.terminated) {
+        break;
+      }
+      tailStartOffset = span.end;
+      i++;
+      continue;
+    }
+
+    // Fenced code block: complete only when closed by a terminated closing fence line.
+    const fenceMatch = line.match(FENCE_OPEN_RE);
+    if (fenceMatch) {
+      const fence = fenceMatch[2]!;
+      const fenceChar = fence[0]!;
+      const closeRe = new RegExp(`^\\s*${fenceChar === '~' ? '~' : '`'}{${fence.length},}\\s*$`);
+      let j = i + 1;
+      while (j < spans.length && !closeRe.test(spans[j]!.text)) {
+        j++;
+      }
+      if (j < spans.length && spans[j]!.terminated) {
+        committedBlocks.push(source.slice(span.start, spans[j]!.end));
+        tailStartOffset = spans[j]!.end;
+        i = j + 1;
+        continue;
+      }
+      break;
+    }
+
+    // Horizontal rule or heading: complete as soon as the line is newline-terminated.
+    if (HR_RE.test(line) || HEADING_RE.test(line)) {
+      if (span.terminated) {
+        committedBlocks.push(source.slice(span.start, span.end));
+        tailStartOffset = span.end;
+        i++;
+        continue;
+      }
+      break;
+    }
+
+    // Blockquote: complete only when followed by a terminated non-blockquote line.
+    if (BLOCKQUOTE_RE.test(line)) {
+      let j = i + 1;
+      while (j < spans.length && BLOCKQUOTE_RE.test(spans[j]!.text)) {
+        j++;
+      }
+      if (j < spans.length && spans[j]!.terminated) {
+        const blockEnd = spans[j - 1]!.end;
+        committedBlocks.push(source.slice(span.start, blockEnd));
+        tailStartOffset = blockEnd;
+        i = j;
+        continue;
+      }
+      break;
+    }
+
+    // GFM Table: complete only when followed by a terminated non-table line.
+    if (line.includes('|') && i + 1 < spans.length && isTableSeparator(spans[i + 1]!.text)) {
+      let j = i + 2;
+      while (j < spans.length && spans[j]!.text.includes('|') && spans[j]!.text.trim() !== '') {
+        j++;
+      }
+      if (j < spans.length && spans[j]!.terminated) {
+        const blockEnd = spans[j - 1]!.end;
+        committedBlocks.push(source.slice(span.start, blockEnd));
+        tailStartOffset = blockEnd;
+        i = j;
+        continue;
+      }
+      break;
+    }
+
+    // Unordered list: complete only when followed by a terminated non-UL line.
+    if (UL_ITEM_RE.test(line)) {
+      let j = i + 1;
+      while (j < spans.length && UL_ITEM_RE.test(spans[j]!.text)) {
+        j++;
+      }
+      if (j < spans.length && spans[j]!.terminated) {
+        const blockEnd = spans[j - 1]!.end;
+        committedBlocks.push(source.slice(span.start, blockEnd));
+        tailStartOffset = blockEnd;
+        i = j;
+        continue;
+      }
+      break;
+    }
+
+    // Ordered list: complete only when followed by a terminated non-OL line.
+    if (OL_ITEM_RE.test(line)) {
+      let j = i + 1;
+      while (j < spans.length && OL_ITEM_RE.test(spans[j]!.text)) {
+        j++;
+      }
+      if (j < spans.length && spans[j]!.terminated) {
+        const blockEnd = spans[j - 1]!.end;
+        committedBlocks.push(source.slice(span.start, blockEnd));
+        tailStartOffset = blockEnd;
+        i = j;
+        continue;
+      }
+      break;
+    }
+
+    // Paragraph: complete only when terminated by a subsequent terminated break line (blank line or block start).
+    let j = i + 1;
+    while (
+      j < spans.length &&
+      spans[j]!.text.trim() !== '' &&
+      !PARA_BREAK_RE.test(spans[j]!.text) &&
+      !(spans[j]!.text.includes('|') && j + 1 < spans.length && isTableSeparator(spans[j + 1]!.text))
+    ) {
+      j++;
+    }
+    if (j < spans.length && spans[j]!.terminated) {
+      const blockEnd = spans[j - 1]!.end;
+      committedBlocks.push(source.slice(span.start, blockEnd));
+      tailStartOffset = blockEnd;
+      i = j;
+      continue;
+    }
+    break;
+  }
+
+  return {
+    committedBlocks,
+    tailStartOffset,
+    tail: source.slice(tailStartOffset),
+  };
 }
 
 export interface ParsedMonitorMessage {

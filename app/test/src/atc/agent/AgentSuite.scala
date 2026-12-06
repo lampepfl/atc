@@ -31,6 +31,8 @@ class AgentSuite extends munit.FunSuite:
 
   override def beforeAll(): Unit = session
 
+  override def afterAll(): Unit = session.close()
+
   override def beforeEach(context: BeforeEach): Unit =
     env.clearOutput()
     env.requests.clear()
@@ -103,7 +105,7 @@ class AgentSuite extends munit.FunSuite:
   test("exec through policy"):
     agent.turn(
       session,
-      s"run: println(exec(${ujson.write(echoCommand)}, List(\"from-exec\")).stdout.trim)",
+      s"run: println(exec(${env.scalaString(echoCommand)}, List(\"from-exec\")).stdout.trim)",
       () => false,
     )
     assert(lastSucceeded, lastToolText)

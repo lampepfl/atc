@@ -1,5 +1,6 @@
 package atc.config
 
+import java.net.{URI, URISyntaxException}
 import java.nio.file.Path
 import java.util.Locale
 import scala.collection.mutable
@@ -37,19 +38,45 @@ object ProviderEdits:
     if on == all then s"$on model${if on == 1 then "" else "s"} on"
     else s"$on of $all model${if all == 1 then "" else "s"} on"
 
+  private val LineBreaks = "[\r\n]+".r
+  private val ProviderNameRegex = "[A-Za-z][A-Za-z0-9._-]*".r
+
+  /** Validate a custom provider name against syntax rules, `existingProviders`, and all built-in
+    * [[ProviderPreset]] names (case-insensitively) so custom servers cannot hijack preset metadata. */
+  def validateProviderName(raw: String, existingProviders: Set[String] = Set.empty): Either[String, String] =
+    val name = raw.trim
+    if !ProviderNameRegex.matches(name) then
+      Left(s"'$name' cannot be a provider name: start with a letter, then letters, digits, '.', '_' or '-'.")
+    else if ProviderPreset.all.exists(_.name.equalsIgnoreCase(name)) then
+      Left(s"Provider name '$name' is taken by a built-in preset; choose another.")
+    else if existingProviders.exists(_.equalsIgnoreCase(name)) then
+      Left(s"Provider name '$name' is already taken; choose another.")
+    else Right(name)
+
+  /** Validate an HTTP or HTTPS provider base URL, trimming whitespace and trailing `/`. */
+  def validateHttpUrl(raw: String): Either[String, String] =
+    val url = raw.trim.stripSuffix("/")
+    val valid =
+      try
+        val uri = URI(url)
+        Option(uri.getScheme).exists(s => s.equalsIgnoreCase("http") || s.equalsIgnoreCase("https")) &&
+        Option(uri.getHost).exists(_.nonEmpty)
+      catch case _: URISyntaxException => false
+    if valid then Right(url) else Left(s"'$url' is not a valid http or https URL.")
+
   /** Compute the minimal set of edits leaving exactly `chosen` enabled: existing entries
     * toggle `enabled`, while newly chosen discovered models materialize as full entries. */
   def shortlist(providerName: String, provider: ProviderConfig, choices: List[Choice], chosen: Set[Choice])
     : List[Edit] =
     val models = List("providers", providerName, "models")
-    val taken = mutable.Set.from(provider.models.keys)
+    val takenLower = mutable.Set.from(provider.models.keysIterator.map(_.toLowerCase(Locale.ROOT)))
     choices.flatMap:
       case c @ Choice.Configured(alias, m) =>
         val on = chosen.contains(c)
         Option.when(on != m.enabled)(Edit(models :+ alias :+ "enabled", Option.when(!on)(ujson.False)))
       case c @ Choice.Listed(spec) if chosen.contains(c) =>
-        val alias = aliasFor(spec.modelId, taken.toSet)
-        taken += alias
+        val alias = aliasForLower(spec.modelId, takenLower)
+        takenLower += alias.toLowerCase(Locale.ROOT)
         Some(Edit(models :+ alias, Some(entry(alias, spec))))
       case _ => None
 
@@ -57,7 +84,9 @@ object ProviderEdits:
     * so an OpenRouter id such as `vendor/model` becomes `model`, or `vendor-model`
     * when taken (compared case-insensitively to match config validation). */
   def aliasFor(id: String, taken: Set[String]): String =
-    val takenLower = taken.map(_.toLowerCase(Locale.ROOT))
+    aliasForLower(id, taken.map(_.toLowerCase(Locale.ROOT)))
+
+  private def aliasForLower(id: String, takenLower: collection.Set[String]): String =
     val cleaned = id.filterNot(_.isControl).trim
     val tail = cleaned.split('/').lastOption.map(_.trim).getOrElse("")
     val dashed = cleaned.replace('/', '-').trim
@@ -67,11 +96,9 @@ object ProviderEdits:
 
   private def entry(alias: String, spec: ModelSpec): ujson.Value =
     val s = spec.settings
-    val displayName = s.displayName.map(_.replaceAll("[\r\n]+", " ").trim).filter(_.nonEmpty)
-    val efforts = s.efforts.map: list =>
-      list.map(_.trim.toLowerCase(Locale.ROOT)).filter(ModelConfig.ReasoningEfforts.contains).distinct
-    val reasoning = s.reasoning.map(_.trim.toLowerCase(Locale.ROOT))
-      .filter(r => ModelConfig.ReasoningEfforts.contains(r) && efforts.forall(_.contains(r)))
+    val displayName = s.displayName.map(LineBreaks.replaceAllIn(_, " ").trim).filter(_.nonEmpty)
+    val efforts = s.efforts.map(ModelConfig.normalizeEfforts)
+    val reasoning = s.reasoning.flatMap(ModelConfig.normalizeEffort).filter(r => efforts.forall(_.contains(r)))
     ujson.Obj.from(
       Option.when(alias != spec.modelId)("name" -> ujson.Str(spec.modelId)).toList ++
         displayName.map("displayName" -> ujson.Str(_)) ++

@@ -5,7 +5,7 @@ import atc.config.{ModelSpec, Tokens}
 
 import java.io.IOException
 import java.nio.charset.StandardCharsets.UTF_8
-import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
+import java.util.concurrent.atomic.AtomicReference
 import scala.annotation.tailrec
 import scala.util.Using
 import scala.util.control.NonFatal
@@ -21,33 +21,15 @@ import scala.util.control.NonFatal
   * the history the process has seen. Any other history (compaction, a context cut, an interrupt, a
   * model switch, a restored session), or another system prompt, tool list or effort, starts a new
   * process that is given the history as a transcript. */
-final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => ClaudeCli.Process)
-    extends SpecModel(spec, AnthropicModel.Efforts):
+final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => CliProcess.Handle)
+    extends CliSessionModel[ClaudeCli](spec, AnthropicModel.Efforts):
   def this(spec: ModelSpec) = this(spec, ClaudeCli.launch)
 
   import ClaudeCodeModel.*
 
   val providerKey: String = "claude-code"
-
-  /** What a CLI process was started with. Web search is fixed by its command line. */
-  private final case class Setup(system: String, tools: List[ToolSpec], effort: Option[String], webSearch: Boolean)
-
-  /** A CLI process and the conversation it holds. */
-  private final class Session(val cli: ClaudeCli, val setup: Setup):
-    /** The history of the last request, which the CLI has seen. */
-    var seen: List[Msg] = Nil
-    /** Marks the assistant turn that answered it. */
-    var reply: Option[Turn] = None
-    /** Its tool calls, which the CLI is waiting on. */
-    var pending: List[String] = Nil
-
-  /** What a request sends to its session. */
-  private enum Input:
-    case Prompt(text: String, images: List[ImageInput])
-    case Results(results: List[ToolResult])
-
-  private var session: Option[Session] = None
-  private var closed = false
+  protected val sessionLabel: String = "Claude Code"
+  protected val closedMessage: String = "ClaudeCodeModel has been closed"
 
   /** The window the CLI reported. A new session asks for it until the CLI has answered once. */
   @volatile private var reported: Option[Int] = None
@@ -56,87 +38,17 @@ final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => ClaudeCli.P
     * session has started; a listed model has it from the listing). */
   override def contextWindow: Option[Int] = super.contextWindow.orElse(reported)
 
-  override def close(): Unit =
-    val current = synchronized:
-      closed = true
-      val existing = session
-      session = None
-      existing
-    current.foreach(_.cli.close())
+  override protected def beforePrompt(cli: ClaudeCli, fresh: Boolean): Unit =
+    if fresh && settings.contextWindow.isEmpty && reported.isEmpty then
+      reported = windowOf(_ => cli.contextWindow(), modelId).map(_.toInt)
 
-  private def end(ending: Option[Session]): Unit =
-    val toClose = synchronized:
-      if session == ending then session = None
-      ending
-    toClose.foreach(_.cli.close())
-
-  def complete(
-    system: SystemPrompt,
-    history: List[Msg],
-    tools: List[ToolSpec],
+  protected def readResponse(
+    cli: ClaudeCli,
     sink: StreamSink,
-    cancelled: () => Boolean
-  ): Completion =
-    val setup = Setup(system, tools, effort, webSearch)
-    val continued = synchronized:
-      if closed then throw IllegalStateException("ClaudeCodeModel has been closed")
-      session.filter(_.setup == setup).flatMap(s => continuation(s, history).map(s -> _))
-    val (active, input, fresh) = continued match
-      case Some((s, in)) => (s, in, false)
-      case None =>
-        Debug.log(s"$ref: new Claude Code session for ${history.size} messages")
-        end(synchronized(session))
-        val started = Session(start(system, tools, thinking = true), setup)
-        // Published first, so that `close` or the next session ends it if interrupted below.
-        val reject = synchronized:
-          if closed then true
-          else { session = Some(started); false }
-        if reject then
-          started.cli.close()
-          throw IllegalStateException("ClaudeCodeModel has been closed")
-        val (text, images) = Providers.transcriptWithImages(history)
-        (started, Input.Prompt(text, images), true)
-    val guard = Providers.CancelGuard(() => end(Some(active)))
-    var completed = false
-    try
-      val completion = ModelRequest.withResource(guard): _ =>
-        if fresh && settings.contextWindow.isEmpty && reported.isEmpty then
-          reported = windowOf(_ => active.cli.contextWindow(), modelId).map(_.toInt)
-        input match
-          case Input.Prompt(text, images) => active.cli.prompt(text, images)
-          case Input.Results(results) => results.foreach(active.cli.answer)
-        val turn = Turn(Turns.incrementAndGet())
-        val result = read(active.cli, sink, cancelled, Some(NativeTurn(providerKey, ref, turn)))
-        synchronized:
-          active.seen = history
-          active.reply = Some(turn)
-          active.pending = result.toolCalls.map(_.id)
-        guard.finished = true
-        result
-      completed = true
-      completion
-    finally if !completed then end(Some(active))
-
-  /** What `history` adds to what `s` has seen, when that is something the CLI can continue with:
-    * the results of the calls it waits on, or the next user message after a finished answer. */
-  private def continuation(s: Session, history: List[Msg]): Option[Input] =
-    val seen = s.seen.length
-    if !s.cli.isHealthy || seen == 0 || history.length <= seen + 1 || !history.startsWith(s.seen) then None
-    else
-      history(seen) match
-        case Msg.Assistant(_, _, native) if s.reply.exists(r => replay[Turn](native).contains(r)) =>
-          history.drop(seen + 1) match
-            case List(Msg.ToolResults(results))
-                if s.pending.nonEmpty && results.size == s.pending.size &&
-                  results.map(_.callId).toSet == s.pending.toSet =>
-              Some(Input.Results(results))
-            case added if s.pending.isEmpty && added.forall(userText(_).isDefined) =>
-              Some(Input.Prompt(
-                added.flatMap(userText).filter(_.nonEmpty).mkString("\n\n"),
-                added.flatMap(_.userImages)
-              ))
-            case _ => None
-        case _ => None
+    cancelled: () => Boolean,
+    native: Option[NativeTurn],
+    fromToolResults: Boolean,
+  ): Completion = read(cli, sink, cancelled, native)
 
   /** Read one response: until it calls tools, or until the CLI's turn ends. */
   private def read(cli: ClaudeCli, sink: StreamSink, cancelled: () => Boolean, native: Option[NativeTurn])
@@ -250,14 +162,6 @@ final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => ClaudeCli.P
 
     loop()
 
-  def simple(system: Option[String], prompt: String, thinking: Boolean): Reply =
-    val cli = start(system.getOrElse(Providers.DefaultInstructions), Nil, thinking)
-    try
-      cli.prompt(prompt)
-      val completion = read(cli, StreamSink(_ => ()), () => false, None)
-      Reply(completion.text, completion.usage)
-    finally cli.close()
-
   /** The models Claude Code offers the signed-in account, from its `initialize` answer,
     * each with the context window the CLI gives it. Neither makes a model request. */
   private[atc] def listModels(): List[ModelSpec] =
@@ -275,12 +179,10 @@ final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => ClaudeCli.P
     val reader = Threads.daemon("atc-claude-auth-status"): () =>
       try
         Using.resource(process.output): in =>
-          output.set(String(in.readAllBytes().nn, UTF_8))
+          output.set(String(in.readNBytes(MaxAuthStatusBytes).nn, UTF_8))
       catch case NonFatal(_) => ()
     reader.start()
-    try
-      reader.join(Providers.ListTimeout.toMillis)
-      if reader.isAlive then process.stop()
+    try reader.join(Providers.ListTimeout.toMillis)
     finally process.stop()
     val loggedIn =
       try SdkJson.boolField(ujson.read(output.get()), "loggedIn")
@@ -288,7 +190,7 @@ final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => ClaudeCli.P
     if loggedIn.contains(false) then
       throw IOException("Claude Code is not signed in; run `claude auth login` in a terminal, then try again")
 
-  private def start(system: String, tools: List[ToolSpec], thinking: Boolean): ClaudeCli =
+  protected def startSession(system: String, tools: List[ToolSpec], thinking: Boolean): ClaudeCli =
     val cli = ClaudeCli.start(launch(arguments(tools, thinking)), tools)
     var initialized = false
     try
@@ -332,10 +234,7 @@ final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => ClaudeCli.P
 
 private[atc] object ClaudeCodeModel:
   private val AllowedEfforts: Set[String] = AnthropicModel.Efforts.toSet
-
-  /** Marks an assistant turn a CLI session produced; the payload of its [[NativeTurn]]. */
-  final case class Turn(id: Long)
-  private val Turns = AtomicLong()
+  private val MaxAuthStatusBytes = 64 * 1024
 
   /** The window the CLI reports for `id`; `None` when it does not answer. */
   private def windowOf(window: String => Option[Long], id: String): Option[Tokens] =
@@ -344,8 +243,6 @@ private[atc] object ClaudeCodeModel:
       case NonFatal(e) =>
         Debug.log(s"claude-code: no context window for $id: ${Debug.message(e)}")
         None
-
-  private def userText(m: Msg): Option[String] = m.userText
 
   /** `input` is the whole prompt, as for the Anthropic adapter. */
   private def usageOf(u: ujson.Value): TokenUsage =
@@ -368,10 +265,6 @@ private[atc] object ClaudeCodeModel:
       output = reported.output.max(current.output),
       cacheRead = if hasInput then reported.cacheRead else current.cacheRead,
     )
-
-  /** The first message of a new session: the request itself, or the history as a transcript
-    * followed by the latest user message. */
-  private[atc] def transcript(history: List[Msg]): String = Providers.transcript(history)
 
   /** The models of an `initialize` answer, as listed models of `spec`'s provider, with the
     * context window `window` reports for a model id. `default` stands for one of the others

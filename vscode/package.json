@@ -7,7 +7,7 @@
   "license": "Apache-2.0",
   "icon": "media/atc-icon.png",
   "galleryBanner": {
-    "color": "#0f172a",
+    "color": "#073140",
     "theme": "dark"
   },
   "homepage": "https://lampepfl.github.io/atc/",
@@ -243,12 +243,12 @@
         {
           "command": "atc.configureSettings",
           "when": "view == atc.chatView",
-          "group": "1_actions@4"
+          "group": "1_actions@5"
         },
         {
           "command": "atc.switchClassifiedModel",
           "when": "view == atc.chatView",
-          "group": "1_actions@5"
+          "group": "1_actions@6"
         },
         {
           "command": "atc.restart",
@@ -374,7 +374,7 @@
   "scripts": {
     "build": "node esbuild.mjs",
     "watch": "node esbuild.mjs --watch",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc -p tsconfig.host.json --noEmit && tsc -p tsconfig.webview.json --noEmit",
     "test:unit": "npm run build && node --test test/unit.test.mjs",
     "test": "npm run build && node --test test/unit.test.mjs test/integration.test.mjs",
     "package": "npm run build && vsce package --no-dependencies"

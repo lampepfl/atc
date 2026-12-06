@@ -1,7 +1,8 @@
 package atc.ide
 
+import atc.TextFiles
 import atc.agent.{ContextManager, SessionSnapshot, SessionStore, TurnOutcome}
-import atc.commands.SlashCommand
+import atc.commands.{ConfigCommands, SlashCommand}
 import atc.config.{
   KeyBindings,
   ModelConfig,
@@ -13,8 +14,8 @@ import atc.config.{
   Tokens,
 }
 import atc.host.FileChange
-import atc.lib.{TaskNotes, Todo}
-import atc.llm.{ImageInput, Images, Msg, SdkJson, TokenUsage}
+import atc.lib.{MonitorInfo, TaskNotes, Todo}
+import atc.llm.{ChatModel, ImageInput, Images, Msg, SdkJson, TokenUsage}
 import atc.perms.{
   Decision, ExecRequest, FileRequest, MemoryRequest, NetRequest, PermissionRequest, Policy, SessionGrant
 }
@@ -42,6 +43,42 @@ private[atc] object IdeProtocol:
 
   // ── server -> client events ───────────────────────────────────────
 
+  /** Aggregate raw image payload budget staying safely below the 64 MiB JSONL line cap after base64 expansion. */
+  val MaxTotalRawImageBytes: Int = 45 * 1024 * 1024
+
+  /** Setting definitions derived from [[ConfigCommands.Setting.values]] so IDE clients stay in sync. */
+  def settingSpecsJson: ujson.Arr =
+    ujson.Arr.from(ConfigCommands.Setting.values.map: s =>
+      val isToggle = s.choices == List("true", "false")
+      val obj = ujson.Obj(
+        "key" -> s.key,
+        "help" -> s.help,
+        "kind" -> (if isToggle then "toggle" else "select"),
+      )
+      if !isToggle then obj("choices") = ujson.Arr.from(s.choices)
+      obj)
+
+  /** Canonical reasoning effort levels supported by the backend. */
+  def reasoningEffortsJson: ujson.Arr =
+    ujson.Arr.from(ModelConfig.ReasoningEfforts)
+
+  /** Image attachment limits enforced by [[Images]] and the IDE JSONL transport. */
+  def imageLimitsJson: ujson.Obj =
+    ujson.Obj(
+      "maxImagesPerMessage" -> Images.MaxImagesPerMessage,
+      "maxRawBytesPerImage" -> Images.MaxRawInputBytes,
+      "maxTotalRawBytes" -> MaxTotalRawImageBytes,
+    )
+
+  /** Build a `state` event tagged with a monotonically increasing `revision`. */
+  def state(revision: Long, fields: (String, ujson.Value)*): ujson.Obj =
+    ujson.Obj.from(
+      List[(String, ujson.Value)](
+        "type" -> ujson.Str("state"),
+        "revision" -> ujson.Num(revision.toDouble),
+      ) ++ fields
+    )
+
   def ready(version: String, cwd: String, state: ujson.Obj): ujson.Obj =
     ujson.Obj(
       "type" -> "ready",
@@ -49,7 +86,15 @@ private[atc] object IdeProtocol:
       "version" -> version,
       "cwd" -> cwd,
       "state" -> state,
+      "settingSpecs" -> settingSpecsJson,
+      "reasoningEfforts" -> reasoningEffortsJson,
+      "imageLimits" -> imageLimitsJson,
     )
+
+  def configWritten(path: String, scope: Option[String] = None): ujson.Obj =
+    val obj = ujson.Obj("type" -> "config_written", "path" -> path)
+    scope.foreach(s => obj("scope") = s)
+    obj
 
   def setupRequired(
     version: String,
@@ -201,11 +246,11 @@ private[atc] object IdeProtocol:
   def processEvent(text: String): ujson.Obj =
     ujson.Obj("type" -> "process_event", "text" -> PermissionRequest.visible(text))
 
+  def todosJson(items: List[Todo]): ujson.Arr =
+    ujson.Arr.from(items.map(t => ujson.Obj("text" -> t.text, "status" -> t.status.toString)))
+
   def todos(items: List[Todo]): ujson.Obj =
-    ujson.Obj(
-      "type" -> "todos",
-      "items" -> ujson.Arr.from(items.map(t => ujson.Obj("text" -> t.text, "status" -> t.status.toString))),
-    )
+    ujson.Obj("type" -> "todos", "items" -> todosJson(items))
 
   def title(value: String): ujson.Obj =
     ujson.Obj("type" -> "title", "title" -> value)
@@ -265,10 +310,50 @@ private[atc] object IdeProtocol:
 
   def sessionCleared(): ujson.Obj = ujson.Obj("type" -> "session_cleared")
 
+  private val SavedImagePlaceholder =
+    raw"^\[image: ((?:[^\]\n]+, )?image/(?:png|jpeg|gif|webp)(?:, \d+x\d+)?)\]$$".r
+
+  private def imagePlaceholderLabel(img: ImageInput): String =
+    val label = img.label.trim
+    List(
+      Option.when(label.nonEmpty)(label),
+      Some(img.mediaType),
+      Option.when(img.width > 0 && img.height > 0)(s"${img.width}x${img.height}"),
+    ).flatten.mkString(", ")
+
+  /** Split trailing `[image: ...]` placeholder lines written by [[SessionStore]] back into
+    * clean user text and placeholder labels for restored IDE chat bubbles. */
+  private def extractSavedImagePlaceholders(text: String): (String, List[String]) =
+    if !text.endsWith("]") || !text.contains("[image: ") then (text, Nil)
+    else
+      val lines = text.split("\n", -1)
+      var idx = lines.length - 1
+      val reversedLabels = List.newBuilder[String]
+      var matching = true
+      while idx >= 0 && matching do
+        lines(idx).nn match
+          case SavedImagePlaceholder(label) =>
+            reversedLabels += label.nn
+            idx -= 1
+          case _ => matching = false
+      val labels = reversedLabels.result().reverse
+      if labels.isEmpty then (text, Nil)
+      else if idx < 0 then ("", labels)
+      else if lines(idx).nn.isEmpty then (lines.take(idx).mkString("\n"), labels)
+      else (text, Nil)
+
   /** Serialize restored conversation messages for display in the IDE after `/resume`. */
   def historyRestored(snapshot: SessionSnapshot): ujson.Obj =
     val entries = snapshot.history.map:
-      case Msg.User(text, _) => ujson.Obj("role" -> "user", "text" -> text)
+      case Msg.User(text, images) =>
+        val (cleanText, labels) =
+          if images.nonEmpty then (text, images.map(imagePlaceholderLabel))
+          else extractSavedImagePlaceholders(text)
+        val obj = ujson.Obj("role" -> "user", "text" -> cleanText)
+        if labels.nonEmpty then
+          obj("imageLabels") = ujson.Arr.from(labels)
+          obj("imageCount") = labels.size
+        obj
       case Msg.Continuation(text) => ujson.Obj("role" -> "continuation", "text" -> text)
       case Msg.Monitor(text) => ujson.Obj("role" -> "monitor", "text" -> text)
       case Msg.Assistant(text, calls, _) =>
@@ -290,6 +375,7 @@ private[atc] object IdeProtocol:
   def sessionsList(
     sessions: List[(SessionStore.Summary, Boolean)],
     now: Instant = Instant.now().nn,
+    requestId: Option[String] = None,
   ): ujson.Obj =
     val items = sessions.map: (summary, isCurrentDir) =>
       val obj = ujson.Obj(
@@ -304,7 +390,9 @@ private[atc] object IdeProtocol:
       )
       summary.cwd.foreach(dir => obj("cwd") = dir)
       obj
-    ujson.Obj("type" -> "sessions_list", "sessions" -> ujson.Arr.from(items))
+    val obj = ujson.Obj("type" -> "sessions_list", "sessions" -> ujson.Arr.from(items))
+    requestId.filter(_.nonEmpty).foreach(id => obj("requestId") = id)
+    obj
 
   // ── server -> client blocking prompts ─────────────────────────────
 
@@ -321,7 +409,7 @@ private[atc] object IdeProtocol:
       "id" -> id,
       "kind" -> kind,
       "title" -> request.title,
-      "reason" -> PermissionRequest.visible(request.reason.replaceAll("\\s+", " ").trim),
+      "reason" -> PermissionRequest.visible(TextFiles.collapseWhitespace(request.reason)),
       "details" -> ujson.Arr.from(request.details),
       "saveTarget" -> saveTarget.fold[ujson.Value](ujson.Null)(ujson.Str(_)),
     )
@@ -446,28 +534,30 @@ private[atc] object IdeProtocol:
   def usageByPurposeJson(entries: List[(String, TokenUsage)]): ujson.Arr =
     ujson.Arr.from(
       entries.map: (purpose, u) =>
-        ujson.Obj(
-          "purpose" -> purpose,
-          "input" -> ujson.Num(u.input.toDouble),
-          "output" -> ujson.Num(u.output.toDouble),
-          "cacheRead" -> ujson.Num(u.cacheRead.toDouble),
-        )
+        val obj = usageJson(u)
+        obj("purpose") = purpose
+        obj
     )
 
-  def modelSpecJson(spec: ModelSpec, label: String): ujson.Obj =
-    val obj = ujson.Obj(
-      "ref" -> spec.ref,
-      "label" -> label,
-      "provider" -> spec.provider,
-      "alias" -> spec.alias,
-      "modelId" -> spec.modelId,
-    )
-    spec.displayName.foreach(d => obj("displayName") = d)
-    spec.settings.reasoning.foreach(r => obj("reasoning") = r)
-    spec.settings.efforts.foreach(es => obj("efforts") = ujson.Arr.from(es))
-    spec.settings.contextWindow.foreach(cw => obj("contextWindow") = Tokens.format(cw))
-    spec.settings.webSearch.foreach(ws => obj("webSearch") = ws)
+  private def appendModelSettings(obj: ujson.Obj, settings: ModelConfig): ujson.Obj =
+    settings.displayName.foreach(d => obj("displayName") = d)
+    settings.reasoning.foreach(r => obj("reasoning") = r)
+    settings.efforts.foreach(es => obj("efforts") = ujson.Arr.from(es))
+    settings.contextWindow.foreach(cw => obj("contextWindow") = Tokens.format(cw))
+    settings.webSearch.foreach(ws => obj("webSearch") = ws)
     obj
+
+  def modelSpecJson(spec: ModelSpec, label: String): ujson.Obj =
+    appendModelSettings(
+      ujson.Obj(
+        "ref" -> spec.ref,
+        "label" -> label,
+        "provider" -> spec.provider,
+        "alias" -> spec.alias,
+        "modelId" -> spec.modelId,
+      ),
+      spec.settings,
+    )
 
   def providerPresetJson(
     preset: ProviderPreset,
@@ -495,17 +585,14 @@ private[atc] object IdeProtocol:
     obj
 
   def configuredModelJson(alias: String, model: ModelConfig): ujson.Obj =
-    val obj = ujson.Obj(
-      "alias" -> alias,
-      "modelId" -> model.name.getOrElse(alias),
-      "enabled" -> model.enabled,
+    appendModelSettings(
+      ujson.Obj(
+        "alias" -> alias,
+        "modelId" -> model.name.getOrElse(alias),
+        "enabled" -> model.enabled,
+      ),
+      model,
     )
-    model.displayName.foreach(d => obj("displayName") = d)
-    model.reasoning.foreach(r => obj("reasoning") = r)
-    model.efforts.foreach(es => obj("efforts") = ujson.Arr.from(es))
-    model.contextWindow.foreach(cw => obj("contextWindow") = Tokens.format(cw))
-    model.webSearch.foreach(ws => obj("webSearch") = ws)
-    obj
 
   def providerSummaryJson(
     name: String,
@@ -551,19 +638,17 @@ private[atc] object IdeProtocol:
       obj("inUse") = inUse
       obj
     case ProviderEdits.Choice.Listed(spec) =>
-      val obj = ujson.Obj(
-        "id" -> spec.modelId,
-        "alias" -> spec.alias,
-        "modelId" -> spec.modelId,
-        "enabled" -> inUse,
-        "configured" -> false,
-        "inUse" -> inUse,
+      appendModelSettings(
+        ujson.Obj(
+          "id" -> spec.modelId,
+          "alias" -> spec.alias,
+          "modelId" -> spec.modelId,
+          "enabled" -> inUse,
+          "configured" -> false,
+          "inUse" -> inUse,
+        ),
+        spec.settings,
       )
-      spec.displayName.foreach(d => obj("displayName") = d)
-      spec.settings.reasoning.foreach(r => obj("reasoning") = r)
-      spec.settings.efforts.foreach(es => obj("efforts") = ujson.Arr.from(es))
-      spec.settings.contextWindow.foreach(cw => obj("contextWindow") = Tokens.format(cw))
-      obj
 
   def taskJson(task: TaskNotes): ujson.Obj =
     ujson.Obj(
@@ -571,6 +656,55 @@ private[atc] object IdeProtocol:
       "constraints" -> ujson.Arr.from(task.constraints),
       "completed" -> ujson.Arr.from(task.completed),
       "remaining" -> ujson.Arr.from(task.remaining),
+    )
+
+  def activeModelJson(
+    model: ChatModel,
+    label: String,
+    description: String,
+    displayName: Option[String],
+    efforts: List[String],
+  ): ujson.Obj =
+    val obj = ujson.Obj(
+      "ref" -> model.ref,
+      "label" -> label,
+      "description" -> description,
+      "modelId" -> model.modelId,
+      "webSearch" -> model.webSearch,
+      "effort" -> model.effort.getOrElse(ModelConfig.DefaultEffort),
+      "efforts" -> ujson.Arr.from(efforts),
+    )
+    displayName.foreach(d => obj("displayName") = d)
+    obj
+
+  def processesJson(running: List[(Int, String)], summary: String): ujson.Obj =
+    ujson.Obj(
+      "count" -> running.size,
+      "ids" -> ujson.Arr.from(running.map((id, _) => s"p$id")),
+      "items" -> ujson.Arr.from(
+        running.map((id, cmd) => ujson.Obj("id" -> s"p$id", "command" -> PermissionRequest.visible(cmd)))
+      ),
+      "summary" -> summary,
+    )
+
+  def monitorsJson(
+    running: List[MonitorInfo],
+    summary: String,
+    held: Boolean,
+    pendingMessages: Int,
+  ): ujson.Obj =
+    ujson.Obj(
+      "count" -> running.size,
+      "ids" -> ujson.Arr.from(running.map(m => s"m${m.id}")),
+      "items" -> ujson.Arr.from(
+        running.map: m =>
+          val obj = ujson.Obj("id" -> s"m${m.id}", "name" -> PermissionRequest.visible(m.name), "runs" -> m.runs)
+          m.lastError.foreach(err => obj("lastError") = PermissionRequest.visible(err))
+          obj
+      ),
+      "summary" -> summary,
+      "held" -> held,
+      "pendingMessages" -> pendingMessages,
     )
 
   def grantsJson(grants: List[SessionGrant]): ujson.Arr =
@@ -670,8 +804,15 @@ private[atc] object IdeProtocol:
   // ── client -> server decoding ─────────────────────────────────────
 
   /** Decode an optional `"images"` attachment array from a client `prompt` or `steer` message. */
-  def parseImages(obj: ujson.Obj): Either[String, List[ImageInput]] =
-    obj.value.get("images") match
+  def parseImages(obj: ujson.Obj, cancelled: () => Boolean = () => false): Either[String, List[ImageInput]] =
+    parseImagesValue(obj.value.get("images"), cancelled)
+
+  /** Decode a raw JSON `"images"` field value off the reader thread, aborting early if `cancelled` fires. */
+  def parseImagesValue(
+    raw: Option[ujson.Value],
+    cancelled: () => Boolean = () => false,
+  ): Either[String, List[ImageInput]] =
+    raw match
       case None | Some(ujson.Null) => Right(Nil)
       case Some(ujson.Arr(items)) =>
         if items.size > Images.MaxImagesPerMessage then
@@ -680,7 +821,7 @@ private[atc] object IdeProtocol:
           val out = List.newBuilder[ImageInput]
           var failure: Option[String] = None
           val iter = items.iterator
-          while iter.hasNext && failure.isEmpty do
+          while iter.hasNext && failure.isEmpty && !cancelled() do
             iter.next() match
               case item: ujson.Obj =>
                 val data = item.value.get("data").flatMap(_.strOpt).getOrElse("")

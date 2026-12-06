@@ -2,14 +2,14 @@ package atc.host
 
 import atc.{TextFiles, Threads}
 import atc.lib.ProcessResult
-import atc.platform.WindowsExecutable
+import atc.platform.{ProcessTree, WindowsExecutable}
 
 import java.io.{IOException, InputStream}
 import java.nio.charset.StandardCharsets
-import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, TimeUnit}
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.regex.Pattern
 import scala.jdk.CollectionConverters.*
-import scala.util.Using
 import scala.util.control.NonFatal
 
 /** Running external processes with bounded, deadlock-free output capture. */
@@ -36,29 +36,28 @@ object Processes:
   private final class LiveGate(view: LiveOutput):
     private var live = false
     private var closed = false
-    private val backlog = StringBuilder()
+    private val backlog = OutputBuffer.Tail(LiveBacklogChars)
     def feed(text: String): Unit = synchronized:
       if !closed then
         if live then view.output(text)
-        else
-          backlog.append(text)
-          if backlog.length > LiveBacklogChars then backlog.delete(0, backlog.length - LiveBacklogChars)
+        else backlog.append(text)
     def goLive(): Unit = synchronized:
       if !closed && !live then
         live = true
         view.begin()
-        if backlog.nonEmpty then view.output(backlog.toString)
-        backlog.clear()
+        val buffered = backlog.take()
+        if buffered.nonEmpty then view.output(buffered)
     def close(): Unit = synchronized:
       closed = true
-      backlog.clear()
+      backlog.take()
+      ()
 
   /** A started pipeline: its stages, the stdout of the last and the stderr of
     * every stage draining into bounded buffers, optionally a live view, and a
     * watcher that reports the exit. Both a foreground `exec` (start, wait,
     * result) and a background `spawn` (talk to it, read as it goes) are built on it. */
   final class ManagedProcess private (
-    procs: List[java.lang.Process],
+    private val procs: List[java.lang.Process],
     stageLines: List[String],
     val line: String,
     private val stdoutBuf: OutputBuffer,
@@ -66,7 +65,8 @@ object Processes:
     gate: Option[LiveGate],
   ):
     private val stdin = procs.head.getOutputStream.nn
-    @volatile private var drains: List[Thread] = Nil
+    @volatile private var stdoutDrain: Thread | Null = null
+    @volatile private var stderrDrains: List[Thread] = Nil
     @volatile private var stdinClosed = false
     /** Released once the input given at the start is written, so later input comes after it. */
     private val fed = CountDownLatch(1)
@@ -123,7 +123,7 @@ object Processes:
       var found = tryMatch()
       while found.isEmpty do
         if !isAlive then
-          drains.headOption.foreach(_.join(500)) // let the last stdout chunks land
+          Option(stdoutDrain).foreach(_.join(500)) // let the last stdout chunks land
           found = tryMatch()
           if found.isEmpty then
             throw RuntimeException(
@@ -146,9 +146,16 @@ object Processes:
         if process.isAlive then process.waitFor(remaining, TimeUnit.MILLISECONDS)
       !isAlive
 
+    private def joinDrains(timeoutMs: Long = 5000L): Unit =
+      val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+      (Option(stdoutDrain).toList ++ stderrDrains).foreach: thread =>
+        if thread.isAlive then
+          val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+          if remainingMs > 0L then thread.join(remainingMs)
+
     /** Let the drains deliver the last chunks; then everything unread, consumed. */
     def result(): ProcessResult =
-      drains.foreach(_.join(5000))
+      joinDrains()
       ProcessResult(
         exitCode.getOrElse(-1),
         stdoutBuf.take() + stdoutBuf.marker,
@@ -165,41 +172,23 @@ object Processes:
     def goLive(): Unit = gate.foreach(_.goLive())
     def closeLive(): Unit = gate.foreach(_.close())
 
-    private def descendants(): List[ProcessHandle] =
-      procs.flatMap(process => Using.resource(process.descendants().nn)(_.iterator().nn.asScala.toList)).distinct
-
     /** Terminate every descendant and pipeline stage, give them a moment, then
       * force what is left. Wrapper scripts on Windows commonly start the real
       * server as a child; killing only cmd/npm/gradlew would leak that server. */
-    def kill(): Unit =
-      val children = descendants()
-      children.reverse.foreach(_.destroy())
-      procs.foreach(_.destroy())
-      // Kept below ReplSession's 2000ms stop grace so a timed-out/interrupted worker
-      // finishes killing its child process before the caller gives up joining it.
-      val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1000)
-      var interrupted = false
-      while !interrupted && (procs.exists(_.isAlive) || children.exists(_.isAlive)) &&
-        System.nanoTime() - deadline < 0
-      do
-        try Thread.sleep(20)
-        catch case _: InterruptedException => interrupted = true
-      val remaining = (children ++ descendants()).distinct
-      remaining.reverse.filter(_.isAlive).foreach(_.destroyForcibly())
-      procs.filter(_.isAlive).foreach(_.destroyForcibly())
-      if interrupted then Thread.currentThread().interrupt()
-      ManagedProcess.live.remove(this)
-      ()
+    def kill(): Unit = ManagedProcess.killAll(List(this))
 
   object ManagedProcess:
-    /** Every started, not yet exited process tree of this JVM: killed at
-      * shutdown so an agent's dev server cannot outlive atc. */
-    private val live = ConcurrentHashMap.newKeySet[ManagedProcess]().nn
-    java.lang.Runtime.getRuntime.nn.addShutdownHook(Thread(() =>
-      live.forEach: process =>
-        try process.kill()
-        catch case NonFatal(_) => ()
-    ))
+    private val threadIds = AtomicInteger()
+
+    /** Terminate every descendant and pipeline stage across `processes`, wait once up to
+      * 1000ms for graceful exit across the whole batch, then force-kill anything still alive. */
+    def killAll(processes: Iterable[ManagedProcess]): Unit =
+      val allProcs = processes.iterator.flatMap(_.procs).toList
+      if allProcs.nonEmpty then
+        // Kept below ReplSession's 2000ms stop grace so a timed-out/interrupted worker
+        // finishes killing its child processes before the caller gives up joining it.
+        ProcessTree.terminateAll(allProcs, graceMs = 1000L)
+        ProcessTree.untrackAll(allProcs)
 
     /** Start the stages (one `ProcessBuilder` each; the caller may already have
       * redirected the first's input / the last's output to files), feed `stdin`
@@ -259,22 +248,22 @@ object Processes:
             text.finish()
             try stream.close()
             catch case _: IOException => ()
-      m.drains = drainer(procs.last.getInputStream.nn, m.stdoutBuf) ::
-        procs.zip(m.stderrBufs).map((process, buffer) => drainer(process.getErrorStream.nn, buffer))
-      ManagedProcess.live.add(m)
+      m.stdoutDrain = drainer(procs.last.getInputStream.nn, m.stdoutBuf)
+      m.stderrDrains = procs.zip(m.stderrBufs).map((process, buffer) => drainer(process.getErrorStream.nn, buffer))
+      ProcessTree.trackAll(procs)
       started("atc-process-exit"): () =>
         procs.foreach: process =>
           try process.waitFor()
           catch case _: InterruptedException => ()
-        m.drains.foreach(_.join(5000))
+        m.joinDrains()
         m.stdoutBuf.end() // wakes a `readUntil` that is waiting for output that will never come
-        ManagedProcess.live.remove(m)
+        ProcessTree.untrackAll(procs)
         onExit(m.exitCode.getOrElse(-1))
       m
 
-    /** A started daemon thread named `name` running `body`. */
+    /** A started daemon thread named `name` with a sequential ID running `body`. */
     private def started(name: String)(body: Runnable): Thread =
-      val thread = Threads.daemon(name)(body)
+      val thread = Threads.daemon(s"$name-${threadIds.incrementAndGet()}")(body)
       thread.start()
       thread
 

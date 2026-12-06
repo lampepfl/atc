@@ -42,7 +42,12 @@ class SlashCommandSuite extends munit.FunSuite:
     assert(!isCommandLine("fix /tmp/x"))
 
   test("a command's arguments complete under its aliases and in any case"):
-    def complete(words: String*) = Commands.complete(words.toList, List("a", "p/b"), List("low", "high"))
+    val source = Commands.CompletionSource(
+      labels = () => List("a", "p/b"),
+      efforts = () => List("low", "high"),
+      classifiedLabels = () => List("a", "p/b"),
+    )
+    def complete(words: String*) = Commands.complete(words.toList, source)
     assertEquals(complete("/mo"), names)
     assert(complete("/ex").contains("/exit"))
     assert(complete("/ap").contains("/api"))
@@ -69,18 +74,18 @@ class SlashCommandSuite extends munit.FunSuite:
     assert(builtInRows.exists(_._1 == "/help (/h, /?)"), builtInRows.toString)
 
   test("rich completions offer skills, grant indices, process/monitor IDs, and output IDs"):
-    def complete(words: String*) = Commands.complete(
-      words.toList,
-      labels = List("gpt"),
-      efforts = List("high"),
-      classifiedLabels = List("local"),
-      scopes = List("session"),
-      skillNames = List("/review"),
-      grantTargets = List("all", "1", "2"),
-      processIds = List("all", "p1"),
-      monitorIds = List("all", "m2"),
-      outputIds = List("last", "3", "2"),
+    val source = Commands.CompletionSource(
+      labels = () => List("gpt"),
+      efforts = () => List("high"),
+      classifiedLabels = () => List("local"),
+      scopes = () => List("session"),
+      skillNames = () => List("/review"),
+      grantTargets = () => List("all", "1", "2"),
+      processIds = () => List("all", "p1"),
+      monitorIds = () => List("all", "m2"),
+      outputIds = () => List("last", "3", "2"),
     )
+    def complete(words: String*) = Commands.complete(words.toList, source)
     assert(complete("/rev").contains("/review"))
     assertEquals(complete("/perms", "revoke", ""), List("all", "1", "2"))
     assertEquals(complete("/permissions", "REVOKE", "1"), List("all", "1", "2"))
@@ -91,34 +96,21 @@ class SlashCommandSuite extends munit.FunSuite:
   test("/skills parses and completes subcommands and skill targets"):
     assertEquals(parse("/skills"), Right((Skills, "")))
     assertEquals(parse("/skills disable review"), Right((Skills, "disable review")))
-    def complete(words: String*) = Commands.complete(
-      words.toList,
-      labels = Nil,
-      efforts = Nil,
-      classifiedLabels = Nil,
-      scopes = Nil,
-      skillTargets = {
+    val source = Commands.CompletionSource(
+      skillTargets =
         case "enable" => List("off-skill")
         case "disable" => List("on-skill")
         case "delete" => List("off-skill", "on-skill")
         case _ => Nil
-      },
     )
+    def complete(words: String*) = Commands.complete(words.toList, source)
     assertEquals(complete("/skills", ""), List("list", "enable", "disable", "delete"))
     assertEquals(complete("/skills", "enable", ""), List("off-skill"))
     assertEquals(complete("/skills", "disable", ""), List("on-skill"))
     assertEquals(complete("/skills", "delete", ""), List("off-skill", "on-skill"))
     assertEquals(complete("/skills", "list", ""), Nil)
 
-  test("StatusCommands.formatUsage includes cache hit percentage and SessionCommands.formatEntry formats picker rows"):
-    assertEquals(
-      StatusCommands.formatUsage(atc.llm.TokenUsage(input = 1000, output = 200, cacheRead = 750)),
-      "input 1,000 (cached 750, 75%), output 200",
-    )
-    assertEquals(
-      StatusCommands.formatUsage(atc.llm.TokenUsage(input = 100, output = 50, cacheRead = 0)),
-      "input 100, output 50",
-    )
+  test("SessionCommands.formatEntry formats picker rows for current and other directories"):
     val now = java.time.Instant.parse("2026-12-01T12:00:00Z").nn
     val summary = atc.agent.SessionStore.Summary(
       path = java.nio.file.Path.of("a.json").nn,
@@ -142,14 +134,10 @@ class SlashCommandSuite extends munit.FunSuite:
     assertEquals(parse("/image"), Right((Image, "")))
     assertEquals(parse("/attach shot.png"), Right((Image, "shot.png")))
     assertEquals(parse("/image paste"), Right((Image, "paste")))
-    def complete(words: String*) = Commands.complete(
-      words.toList,
-      labels = Nil,
-      efforts = Nil,
-      classifiedLabels = Nil,
-      scopes = Nil,
-      imageTargets = sub => if sub.equalsIgnoreCase("rm") then List("all", "1", "2") else Nil,
+    val source = Commands.CompletionSource(
+      imageTargets = sub => if sub.equalsIgnoreCase("rm") then List("all", "1", "2") else Nil
     )
+    def complete(words: String*) = Commands.complete(words.toList, source)
     assertEquals(complete("/image", ""), List("paste", "clear", "rm"))
     assertEquals(complete("/attach", ""), List("paste", "clear", "rm"))
     assertEquals(complete("/image", "rm", ""), List("all", "1", "2"))

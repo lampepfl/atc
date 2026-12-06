@@ -404,7 +404,7 @@ terminal output, files, processes, and network requests:
 ```
 
 `rs$line$3` is the REPL wrapper object for the preamble line that binds `user` (see
-[the capability design](doc/development.md#the-capability-design)). Reading files inside `map`
+[the capability design](doc/capabilities-and-sandbox.md#the-capability-design)). Reading files inside `map`
 compiles in every mode because reads need only the read-only view of `fs` and cannot exfiltrate the
 secret.
 
@@ -416,7 +416,7 @@ rejects capabilities belonging to a closed `request*` scope. During compilation,
 Scala 3 compiler plugin enforces a default-deny stdlib allowlist (blocking ambient I/O, processes,
 networking, reflection, concurrency, and unsafe `catch` clauses via resolved compiler symbols and
 types) in both safe and non-safe modes, and the sandbox class loader exposes only the JDK,
-`scala.*`, and `atc.lib.*`. See [doc/development.md](doc/development.md#defense-in-depth) for
+`scala.*`, and `atc.lib.*`. See [doc/capabilities-and-sandbox.md](doc/capabilities-and-sandbox.md#defense-in-depth) for
 details.
 
 ---
@@ -496,7 +496,7 @@ extending beyond the repository's files—pre-approved commands and hosts, `env`
 model, provider web search, and project `.atc/keys.properties`—take effect only after ATC displays
 them and you explicitly trust them; ATC re-prompts whenever those entries change. A project
 configuration owned by another user is ignored. Exact merge semantics are documented in
-[doc/development.md](doc/development.md#configuration-semantics).
+[doc/configuration-and-providers.md](doc/configuration-and-providers.md#configuration-semantics).
 
 ### Example configuration
 
@@ -546,7 +546,7 @@ persisted in the project config). `webSearch` enables provider-hosted web search
   `/classifiedmodel` to select one or set `none`.
 
 Every configuration option is documented in
-[doc/development.md](doc/development.md#configuration-reference).
+[doc/configuration-and-providers.md](doc/configuration-and-providers.md#configuration-reference).
 
 ### Files, commands, hosts, and environment
 
@@ -578,7 +578,7 @@ The global template blocks `LD_*`, `DYLD_*`, `PATH`, `BASH_ENV`, `GIT_CONFIG*`, 
 separate `NAME=value command` authorization (via `requestExec(commands, reason, env = ...)`), and
 the command itself always needs permission; treat `PATH`, `LD_PRELOAD`, and `GIT_CONFIG_*` with the
 same caution as arbitrary code execution. Pattern semantics and Windows details are documented in
-[doc/development.md](doc/development.md#file-rules-and-command-patterns).
+[doc/configuration-and-providers.md](doc/configuration-and-providers.md#file-rules-and-command-patterns).
 
 ### Conventions, skills, memory, and `/config`
 

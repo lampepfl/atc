@@ -69,39 +69,35 @@ private[host] trait HostMemory:
     listMemories("")
 
   def listMemories(prefix: String)(using mem: Memory): List[MemoryMeta] =
-    readablePlainEntries(scopeOf(mem), prefix, "listMemories", "listClassifiedMemories").map(_.toMeta)
+    readableEntries(scopeOf(mem), prefix, "listMemories", includeClassified = false, "listClassifiedMemories")
+      .map(_.toMeta)
 
   def searchMemory(query: String)(using mem: Memory): List[MemoryRecord] =
     searchMemory(query, "")
 
   def searchMemory(query: String, prefix: String)(using mem: Memory): List[MemoryRecord] =
-    val entries = readablePlainEntries(scopeOf(mem), prefix, "searchMemory", "searchClassifiedMemory")
+    val entries =
+      readableEntries(scopeOf(mem), prefix, "searchMemory", includeClassified = false, "searchClassifiedMemory")
     MemoryStore.search(query, entries).map(_.toRecord)
 
   // ── Classified reading, listing, and searching ────────────────────
 
   def recallClassified(key: String)(using mem: Memory): Classified[Option[MemoryRecord]] =
-    // Keep normalization, policy checks, and storage lookup inside ClassifiedImpl.attempt
-    // so secret-derived keys cannot leak a bit through exceptions.
-    ClassifiedImpl(ClassifiedImpl.attempt:
-      val normalized = MemoryKey.normalizeKey(key)
-      val scope = scopeOf(mem)
-      val perm = requireMemoryRead(scope, normalized, "recallClassified")
-      memoryStore.get(normalized).map(entry => entry.copy(classified = entry.classified || perm.classified).toRecord))
+    readClassifiedMemory(scopeOf(mem), key, normalize = true)
 
   def listClassifiedMemories()(using mem: Memory): Classified[List[MemoryMeta]] =
     listClassifiedMemories("")
 
   def listClassifiedMemories(prefix: String)(using mem: Memory): Classified[List[MemoryMeta]] =
     ClassifiedImpl(ClassifiedImpl.attempt:
-      readableAllEntries(scopeOf(mem), prefix, "listClassifiedMemories").map(_.toMeta))
+      readableEntries(scopeOf(mem), prefix, "listClassifiedMemories", includeClassified = true).map(_.toMeta))
 
   def searchClassifiedMemory(query: String)(using mem: Memory): Classified[List[MemoryRecord]] =
     searchClassifiedMemory(query, "")
 
   def searchClassifiedMemory(query: String, prefix: String)(using mem: Memory): Classified[List[MemoryRecord]] =
     ClassifiedImpl(ClassifiedImpl.attempt:
-      val entries = readableAllEntries(scopeOf(mem), prefix, "searchClassifiedMemory")
+      val entries = readableEntries(scopeOf(mem), prefix, "searchClassifiedMemory", includeClassified = true)
       MemoryStore.search(query, entries).map(_.toRecord))
 
   def searchClassifiedMemory(query: Classified[String])(using mem: Memory): Classified[List[MemoryRecord]] =
@@ -155,10 +151,17 @@ private[host] trait HostMemory:
         )
       entry.toRecord
 
-  private[host] def readClassifiedMemory(scope: ScopeId, normalizedKey: String): Classified[Option[MemoryRecord]] =
+  private[host] def readClassifiedMemory(
+    scope: ScopeId,
+    key: String,
+    normalize: Boolean = false,
+  ): Classified[Option[MemoryRecord]] =
+    // Keep normalization, policy checks, and storage lookup inside ClassifiedImpl.attempt
+    // so secret-derived keys cannot leak a bit through exceptions.
     ClassifiedImpl(ClassifiedImpl.attempt:
-      val perm = requireMemoryRead(scope, normalizedKey, "recallClassified")
-      memoryStore.get(normalizedKey).map(entry =>
+      val normalized = if normalize then MemoryKey.normalizeKey(key) else key
+      val perm = requireMemoryRead(scope, normalized, "recallClassified")
+      memoryStore.get(normalized).map(entry =>
         entry.copy(classified = entry.classified || perm.classified).toRecord
       ))
 
@@ -204,11 +207,12 @@ private[host] trait HostMemory:
     requireMemoryWrite(scope, normalizedKey, "forget")
     memoryStore.delete(normalizedKey)
 
-  private def readablePlainEntries(
+  private def readableEntries(
     scope: ScopeId,
     rawPrefix: String,
     operation: String,
-    classifiedAlternative: String,
+    includeClassified: Boolean,
+    classifiedAlternative: String = "",
   ): List[StoredMemory] =
     val prefix = MemoryKey.normalizePrefix(rawPrefix)
     val scopeOpt =
@@ -217,31 +221,18 @@ private[host] trait HostMemory:
         None
       else
         val perm = requireMemoryRead(scope, prefix, operation)
-        if perm.classified then
+        if !includeClassified && perm.classified then
           throw SecurityException(
             s"Access denied: memory namespace '$prefix' is classified; '$operation' would reveal its entries. Use $classifiedAlternative instead."
           )
         Some(MemoryKey.scopeOf(prefix))
-    memoryStore.list(scopeOpt, includeClassified = false).filter: entry =>
-      (prefix.isEmpty || MemoryKey.within(entry.key, prefix)) && {
-        val perm = policy.effectiveMemory(scope, entry.key)
-        perm.canRead && !perm.classified
-      }
-
-  private def readableAllEntries(scope: ScopeId, rawPrefix: String, operation: String): List[StoredMemory] =
-    val prefix = MemoryKey.normalizePrefix(rawPrefix)
-    val scopeOpt =
-      if prefix.isEmpty then
-        requireAnyMemoryRead(scope, operation)
-        None
-      else
-        requireMemoryRead(scope, prefix, operation)
-        Some(MemoryKey.scopeOf(prefix))
-    memoryStore.list(scopeOpt, includeClassified = true).flatMap: entry =>
+    memoryStore.list(scopeOpt, includeClassified = includeClassified).flatMap: entry =>
       if prefix.nonEmpty && !MemoryKey.within(entry.key, prefix) then None
       else
         val perm = policy.effectiveMemory(scope, entry.key)
-        Option.when(perm.canRead)(entry.copy(classified = entry.classified || perm.classified))
+        if !perm.canRead then None
+        else if !includeClassified then Option.when(!perm.classified)(entry)
+        else Some(entry.copy(classified = entry.classified || perm.classified))
 
   private def memoryDenied(target: String, operation: String, permission: Perm, hint: String): SecurityException =
     val guidance =

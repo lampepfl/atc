@@ -190,15 +190,8 @@ class ChatGPTSuite extends munit.FunSuite:
 
   /** Another process holding the lock beside `file` until its input is closed. */
   private def lockHolder(file: Path): Process =
-    val javaBin =
-      Path.of(sys.props("java.home"), "bin", if atc.platform.Platform.isWindows then "java.exe" else "java")
-    val holder = ProcessBuilder(
-      javaBin.toString,
-      "-cp",
-      sys.props("java.class.path"),
-      "atc.llm.ChatGPTLockHolder",
-      s"$file.lock",
-    ).redirectError(ProcessBuilder.Redirect.INHERIT).nn.start().nn
+    val holder = ProcessBuilder(atc.ProcessFixture.javaCommand("atc.llm.ChatGPTLockHolder", List(s"$file.lock"))*)
+      .redirectError(ProcessBuilder.Redirect.INHERIT).nn.start().nn
     val out = java.io.BufferedReader(java.io.InputStreamReader(holder.getInputStream.nn, UTF_8))
     assertEquals(out.readLine(), "locked")
     holder
@@ -211,7 +204,7 @@ class ChatGPTSuite extends munit.FunSuite:
       try
         val access =
           java.util.concurrent.CompletableFuture.supplyAsync(() => ChatGPTAuth(file, url, List(0)).current().access)
-        Thread.sleep(300) // it reads the expired tokens and waits for the lock
+        Thread.sleep(150) // let it read the expired tokens and block on the OS file lock
         saved(file, "theirs", "refresh-2", expiresIn = 3_600_000)
         holder.getOutputStream.nn.close()
         assertEquals(access.get(10, java.util.concurrent.TimeUnit.SECONDS), "theirs")
@@ -219,7 +212,11 @@ class ChatGPTSuite extends munit.FunSuite:
       finally holder.destroy()
 
   test("a browser sign-in waits for another process's refresh before saving"):
-    withServer(_ => (200, "application/json", tokenAnswer("signed-in", "refresh-new"))): (url, _) =>
+    val exchanged = java.util.concurrent.CountDownLatch(1)
+    withServer { _ =>
+      exchanged.countDown()
+      (200, "application/json", tokenAnswer("signed-in", "refresh-new"))
+    } { (url, _) =>
       val file = tempFile()
       val auth = ChatGPTAuth(file, url, List(0))
       val holder = lockHolder(file)
@@ -229,13 +226,15 @@ class ChatGPTSuite extends munit.FunSuite:
           val pasted = java.util.concurrent.CompletableFuture.supplyAsync(() =>
             login.paste(s"${asked("redirect_uri")}?code=c&state=${asked("state")}")
           )
-          Thread.sleep(300) // the code is exchanged; saving waits for the lock
+          assert(exchanged.await(5, java.util.concurrent.TimeUnit.SECONDS))
+          Thread.sleep(50) // saving now blocks on the lock held by `holder`
           assert(!pasted.isDone, "the sign-in was saved while another process held the lock")
           assertEquals(auth.load(), None)
           holder.getOutputStream.nn.close()
           assertEquals(pasted.get(10, java.util.concurrent.TimeUnit.SECONDS).map(_.access), Right("signed-in"))
         assertEquals(auth.load().map(_.access), Some("signed-in"))
       finally holder.destroy()
+    }
 
   test("a refresh token another process used gives way to the tokens it saved; otherwise sign in again"):
     val file = tempFile()
@@ -376,7 +375,7 @@ class ChatGPTSuite extends munit.FunSuite:
         saved(file, "token", "refresh", expiresIn = 3_600_000)
         val model = ChatGPTModel(backend(url), ChatGPTAuth(file, url, List(0)))
         try
-          val e = intercept[RuntimeException](model.simple(None, "hello", thinking = false))
+          val e = intercept[java.io.IOException](model.simple(None, "hello", thinking = false))
           assert(e.getMessage.contains(expected), e.getMessage)
         finally model.close()
 

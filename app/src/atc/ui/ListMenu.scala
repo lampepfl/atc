@@ -4,6 +4,7 @@ import org.jline.utils.NonBlockingReader
 
 import java.io.IOException
 import java.util.Locale
+import scala.util.control.NonFatal
 
 import Ansi.{Bold, Cyan, Dim}
 
@@ -55,6 +56,7 @@ private[ui] final class MenuState(
   val filterable: Boolean = labels.size > MenuState.MaxRows
   /** Short single-choice menus expose 1..N number hotkeys. */
   val numbered: Boolean = !multi && !filterable && labels.size >= 2 && labels.size <= 9
+  private val lowerLabels: IndexedSeq[String] = labels.map(_.toLowerCase(Locale.ROOT))
   private val validTicked: Set[Int] = ticked.filter(labels.indices.contains)
   private val order: IndexedSeq[Int] =
     if multi then labels.indices.filter(validTicked) ++ labels.indices.filterNot(validTicked) else labels.indices
@@ -118,7 +120,7 @@ private[ui] final class MenuState(
     val item = current
     query = text
     val words = text.toLowerCase(Locale.ROOT).split("\\s+").toList.filter(_.nonEmpty)
-    shown = order.filter(i => words.forall(labels(i).toLowerCase(Locale.ROOT).contains))
+    shown = order.filter(i => words.forall(lowerLabels(i).contains))
     at = item.map(shown.indexOf).filter(_ >= 0).getOrElse(0)
     first = 0
 
@@ -144,7 +146,13 @@ private[ui] object MenuState:
   * is no footer). A single choice ends on Enter; ticks are made with Space and kept with
   * Enter. Esc clears the filter, then leaves. The menu is drawn in a live region, kept
   * shorter than the screen, and replaced by one line saying what was chosen. */
-private[ui] final class ListMenu(screen: Screen, status: StatusLine, alerts: Alerts):
+private[ui] final class ListMenu(
+  screen: Screen,
+  status: StatusLine,
+  alerts: Alerts,
+  enterDelayNanos: Long = ListMenu.EnterDelayNanos,
+  clock: () => Long = () => System.nanoTime(),
+):
   import screen.styled
 
   /** The chosen items, `None` when the menu was left without a choice. Every row starts
@@ -181,8 +189,10 @@ private[ui] final class ListMenu(screen: Screen, status: StatusLine, alerts: Ale
             draw()
             read(state, () => page, draw)
           finally
-            screen.terminal.setAttributes(saved)
-            screen.frame(screen.writeStyle(Ansi.PasteOff + Ansi.ShowCursor))
+            try screen.terminal.setAttributes(saved)
+            catch case NonFatal(_) => ()
+            try screen.frame(screen.writeStyle(Ansi.PasteOff + Ansi.ShowCursor))
+            catch case NonFatal(_) => ()
       screen.frame:
         outcome match
           case MenuState.Outcome.Chosen(items) =>
@@ -209,13 +219,22 @@ private[ui] final class ListMenu(screen: Screen, status: StatusLine, alerts: Ale
       try in.read(timeout)
       catch
         case _: IOException => -1
-    // Enter counts once the menu has been open, and free of typed text it ignores, for
-    // `EnterDelayNanos`: a line the user was typing as the menu opened must not end on a choice.
-    var quietSince = System.nanoTime()
+    // Enter and hotkeys count once the menu has been open, and free of typed text it ignores, for
+    // `enterDelayNanos`: a line the user was typing as the menu opened must not end on a choice.
+    var quietSince = clock()
     var pasting = false
     var skipLf = false
     var size = (screen.width, screen.height)
     var outcome: MenuState.Outcome = MenuState.Outcome.Continue
+    def confirmReady(): Boolean =
+      val now = clock()
+      if now - quietSince < enterDelayNanos then
+        quietSince = now
+        false
+      else true
+    def dispatch(key: MenuKey): Unit =
+      outcome = state(key, page())
+      if outcome == MenuState.Outcome.Continue then draw(false)
     while outcome == MenuState.Outcome.Continue do
       val currentSize = (screen.width, screen.height)
       if currentSize != size then
@@ -233,26 +252,24 @@ private[ui] final class ListMenu(screen: Screen, status: StatusLine, alerts: Ale
             case _ if pasting => ()
             // Too early, and the wait starts over: a held key or an impatient second press
             // must not land on the row the menu opened on.
-            case MenuKey.Enter if System.nanoTime() - quietSince < ListMenu.EnterDelayNanos =>
-              quietSince = System.nanoTime()
-            case MenuKey.Text(t) if state.hotkey(t).isDefined =>
+            case MenuKey.Enter =>
+              if confirmReady() then
+                alerts.touch()
+                dispatch(MenuKey.Enter)
+            case key @ MenuKey.Text(t) if state.hotkey(t).isDefined =>
               alerts.touch()
-              if System.nanoTime() - quietSince < ListMenu.EnterDelayNanos then quietSince = System.nanoTime()
-              else
-                outcome = state(MenuKey.Text(t), page())
-                if outcome == MenuState.Outcome.Continue then draw(false)
+              if confirmReady() then dispatch(key)
             case MenuKey.Text(_) | MenuKey.Backspace if !state.filterable =>
               alerts.touch()
-              quietSince = System.nanoTime()
+              quietSince = clock()
             case MenuKey.Space if !state.filterable && !state.multi =>
               alerts.touch()
-              quietSince = System.nanoTime()
+              quietSince = clock()
             case MenuKey.FocusIn => alerts.focusChanged(true)
             case MenuKey.FocusOut => alerts.focusChanged(false)
             case key =>
               alerts.touch()
-              outcome = state(key, page())
-              if outcome == MenuState.Outcome.Continue then draw(false)
+              dispatch(key)
     outcome
 
 private[ui] object ListMenu:

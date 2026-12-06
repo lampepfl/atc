@@ -51,6 +51,44 @@ final class ContextManager:
     val reserve = model.contextWindow.map(w => outputReserve(w, model.maxOutputTokens))
     ContextBreakdown(total, fixed, hist, model.contextWindow, reserve, tokenCalibration)
 
+  /** Uncalibrated token budget reserved for recent verbatim exchanges during compaction. */
+  def compactionBudget(fixedTokens: Long, model: ModelContext, keepRatio: Double): Long =
+    model.contextWindow.fold(0L): window =>
+      val allowance = inputAllowance(window, model.maxOutputTokens)
+      val usableHistory = ((allowance.toDouble / tokenCalibration).toLong - fixedTokens).max(0L)
+      (usableHistory.toDouble * keepRatio).toLong
+
+  /** Check whether a compaction request fits within `model`'s input allowance.
+    * Returns `Right(())` if it fits (or if `model` has no configured window), or
+    * `Left(message)` naming the required tokens and allowance when it would overflow. */
+  def transcriptFits(promptTokens: Long, transcriptTokens: Long, model: ModelContext): Either[String, Unit] =
+    model.contextWindow match
+      case None => Right(())
+      case Some(window) =>
+        val allowance = inputAllowance(window, model.maxOutputTokens)
+        val needed = ((promptTokens + transcriptTokens) * tokenCalibration).round
+        if needed <= allowance then Right(())
+        else
+          Left(
+            s"the transcript to summarize (about ${atc.ui.Format.count(needed)} tokens) exceeds the ${model.alias} " +
+              s"input allowance (${atc.ui.Format.count(allowance.max(0L))}); run /compact with a model that has a larger context " +
+              "window, or start over with /new"
+          )
+
+  /** Whether automatic compaction should trigger given `usage`, `model`, `threshold`, and `retryAt`.
+    * Compares against `min(window * threshold, inputAllowance)` so thresholds above the input
+    * allowance still trigger compaction before ordinary trimming cuts history. */
+  def shouldAutoCompact(
+    usage: ContextUsage,
+    model: ModelContext,
+    threshold: Double,
+    retryAt: Long,
+  ): Boolean =
+    threshold > 0 && usage.tokens >= retryAt && usage.window.exists: window =>
+      val allowance = inputAllowance(window, model.maxOutputTokens)
+      allowance > 0 &&
+      usage.tokens.toDouble >= (window.toDouble * threshold).min(allowance.toDouble)
+
   /** Fit history to the model's input allowance. The result holds the history to send,
     * the uncalibrated estimate of that request, to pass to [[calibrate]] once the provider
     * has counted it, and warnings for the user. When messages are dropped, the first one
@@ -204,9 +242,10 @@ object ContextManager:
     estimate: Msg => Long = ContextManager.estimateTokens,
   ): (List[Msg], List[Msg]) =
     val suffixSizes = history.map(estimate).scanRight(0L)(_ + _).toVector
-    val start = history.zipWithIndex.collectFirst {
-      case (Msg.User(_, _), index) if suffixSizes(index) <= budget => index
-    }.getOrElse(history.size)
+    val start = history.zipWithIndex
+      .collectFirst:
+        case (Msg.User(_, _), index) if suffixSizes(index) <= budget => index
+      .getOrElse(history.size)
     history.splitAt(start)
 
   /** Cut history to an estimated token budget by dropping whole exchanges

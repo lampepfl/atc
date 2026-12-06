@@ -101,8 +101,9 @@ private[agent] final class Conversation:
     * already ends with an assistant message, and a second one would break the role
     * alternation that neutral replays require. */
   def interrupt(): Unit = synchronized:
-    if messages.nonEmpty && !messages.lastOption.exists(_.isInstanceOf[Msg.Assistant]) then
-      append(Msg.Assistant(AgentMessages.interrupted, Nil, None))
+    messages.lastOption match
+      case None | Some(_: Msg.Assistant) => ()
+      case Some(_) => append(Msg.Assistant(AgentMessages.interrupted, Nil, None))
 
 private[agent] object Conversation:
   /** Recent user requests kept besides the first one. */

@@ -4,9 +4,17 @@ import java.util.Locale
 
 /** Short human-readable numbers, durations and plurals for status and summary lines. */
 object Format:
+  /** Rounded whole percentage of `part` out of `total`, clamped at 0 when `total <= 0`. */
+  def percent(part: Long, total: Long): Long =
+    if total <= 0 then 0L else ((part * 100L + total / 2) / total).max(0L)
+
+  /** Rounded cache-hit percentage (`0..100`) when both `cacheRead` and `input` are positive. */
+  def cacheHitPercent(cacheRead: Long, input: Long): Option[Long] =
+    Option.when(cacheRead > 0 && input > 0)(math.min(100L, math.round(cacheRead.toDouble * 100.0 / input)))
+
   /** `context 45.2k/200k (23%)`, or `context ~45.2k` when the model's window is unknown. */
   def contextUsage(tokens: Long, window: Option[Int]): String = window match
-    case Some(w) if w > 0 => s"context ${count(tokens)}/${count(w)} (${(tokens * 100 + w / 2) / w}%)"
+    case Some(w) if w > 0 => s"context ${count(tokens)}/${count(w)} (${percent(tokens, w)}%)"
     case _ => s"context ~${count(tokens)}"
 
   /** `1 line`, `2 lines`. */

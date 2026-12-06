@@ -3,6 +3,7 @@ package atc.config
 import atc.{Debug, TextFiles}
 import atc.perms.{Policy, ScopeId}
 import atc.platform.{OwnerOnlyFiles, PlatformPath}
+import atc.platform.PlatformPath./
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
@@ -24,9 +25,7 @@ private[atc] object ProjectConventions:
     * (when distinct from `cwd`) and `cwd`, returning `(displayLabel, content)` pairs. */
   def load(cwd: Path, policy: Policy): List[(String, String)] =
     val canonicalCwd = PlatformPath.canonical(cwd)
-    val root = Config.projectRoot(cwd)
-      .filterNot(r => Config.samePath(r.resolve(".atc").nn, Config.globalDir))
-      .map(PlatformPath.canonical)
+    val root = Config.nonGlobalProjectRoot(cwd).map(PlatformPath.canonical)
     val dirs = (root.toList :+ canonicalCwd).distinct
     val seen = mutable.ListBuffer[Path]()
     val result = List.newBuilder[(String, String)]
@@ -37,7 +36,7 @@ private[atc] object ProjectConventions:
       name <- FileNames
       if remaining > 0
     do
-      val candidate = dir.resolve(name).nn
+      val candidate = dir / name
       if Files.exists(candidate) then
         try
           val canonical = PlatformPath.canonical(candidate)

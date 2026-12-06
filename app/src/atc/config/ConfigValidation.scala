@@ -17,6 +17,23 @@ object ConfigValidation:
   /** `2^63` as an exact `Double`; `Long.MaxValue.toDouble` rounds up to this value. */
   private val LongUpperBoundExclusive = 9223372036854775808.0
 
+  private val HeaderTokenPunctuation = "!#$%&'*+-.^_`|~"
+
+  private def isHeaderTokenChar(c: Char): Boolean =
+    val alnum =
+      (c >= 'a' && c <= 'z') ||
+        (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9')
+    alnum || HeaderTokenPunctuation.indexOf(c) >= 0
+
+  /** Whether `name` is a non-empty RFC 9110 HTTP field name (`1*tchar`). */
+  private[atc] def isValidHeaderName(name: String): Boolean =
+    name.nonEmpty && name.forall(isHeaderTokenChar)
+
+  private def leafField(path: String): String =
+    val dot = path.lastIndexOf('.')
+    if dot >= 0 then path.substring(dot + 1) else path
+
   /** Reject settings that would otherwise fail much later, in output slicing,
     * timeout accounting, or provider request construction. Returns `config`. */
   def validate(config: Config): Config =
@@ -97,10 +114,13 @@ object ConfigValidation:
           throw IllegalArgumentException(s"$path must be a whole number in range (was ${ujson.write(json)})")
         wholeNumber(n, l.toDouble)
       // A context window may be text such as "256k", which `Tokens` reads.
-      case (ujson.Str(_), _: Int) if path.endsWith("contextWindow") => ()
-      case (other, _: Int | _: Long | _: Double) if !other.isInstanceOf[ujson.Num] => mustBe("a number")
-      case (other, _: Boolean) if !other.isInstanceOf[ujson.Bool] => mustBe("true or false")
-      case (other, _: String) if !other.isInstanceOf[ujson.Str] => mustBe("a string")
+      case (ujson.Str(_), _: Int) if Tokens.TokenFieldNames.contains(leafField(path)) => ()
+      case (ujson.Num(_), _: Double) => ()
+      case (_: ujson.Bool, _: Boolean) => ()
+      case (_: ujson.Str, _: String) => ()
+      case (_, _: Int | _: Long | _: Double) => mustBe("a number")
+      case (_, _: Boolean) => mustBe("true or false")
+      case (_, _: String) => mustBe("a string")
       case (ujson.Obj(members), map: Map[?, ?]) =>
         for (k, v) <- map; item <- members.get(k.toString) do requireExact(item, v, at(k.toString))
       case (ujson.Arr(items), seq: Seq[?]) =>
@@ -141,14 +161,17 @@ object ConfigValidation:
       try Access.parse(a)
       catch case e: IllegalArgumentException => throw invalid(Debug.message(e))
 
-  private def validateProvider(name: String, provider: ProviderConfig): Unit =
-    requireValid(name.trim.nonEmpty, "provider names must not be blank")
-    requireValid(name == name.trim, s"provider name '$name' must not start or end with whitespace")
-    requireValid(!name.contains('/'), s"provider name '$name' must not contain '/'")
+  private def validateName(kind: String, value: String, blankMessage: String): Unit =
+    requireValid(value.trim.nonEmpty, blankMessage)
+    requireValid(value == value.trim, s"$kind '$value' must not start or end with whitespace")
+    requireValid(!value.contains('/'), s"$kind '$value' must not contain '/'")
     requireValid(
-      !name.exists(_.isControl),
-      s"provider name '${PermissionRequest.visible(name)}' must not contain control characters"
+      !value.exists(_.isControl),
+      s"$kind '${PermissionRequest.visible(value)}' must not contain control characters"
     )
+
+  private def validateProvider(name: String, provider: ProviderConfig): Unit =
+    validateName("provider name", name, "provider names must not be blank")
     // `api` may be absent from a layer that only extends an earlier provider, but
     // the fully merged provider must define it.
     requireValid(
@@ -156,6 +179,15 @@ object ConfigValidation:
       s"provider '$name' has no api (expected ${ProviderConfig.apiNames})"
     )
     provider.api.foreach(api => validateChoice(s"providers.$name.api", api, ProviderConfig.Apis.keys))
+    for (headerName, headerValue) <- provider.headers do
+      requireValid(
+        isValidHeaderName(headerName),
+        s"providers.$name.headers: invalid HTTP header name '${PermissionRequest.visible(headerName)}'"
+      )
+      requireValid(
+        !headerValue.exists(c => c == '\r' || c == '\n' || c == '\u0000'),
+        s"providers.$name.headers.$headerName must not contain line breaks or NUL"
+      )
     provider.reasoningStyle.foreach: style =>
       val where = s"providers.$name.reasoningStyle"
       requireValid(
@@ -173,13 +205,7 @@ object ConfigValidation:
 
   private def validateModel(provider: String, alias: String, model: ModelConfig): Unit =
     val where = s"providers.$provider.models.$alias"
-    requireValid(alias.trim.nonEmpty, s"model aliases of provider '$provider' must not be blank")
-    requireValid(alias == alias.trim, s"model alias '$alias' must not start or end with whitespace")
-    requireValid(!alias.contains('/'), s"model alias '$alias' must not contain '/'")
-    requireValid(
-      !alias.exists(_.isControl),
-      s"model alias '${PermissionRequest.visible(alias)}' must not contain control characters"
-    )
+    validateName("model alias", alias, s"model aliases of provider '$provider' must not be blank")
     requireValid(!model.name.exists(_.trim.isEmpty), s"$where.name must not be blank")
     requireValid(!model.displayName.exists(_.trim.isEmpty), s"$where.displayName must not be blank")
     requireValid(

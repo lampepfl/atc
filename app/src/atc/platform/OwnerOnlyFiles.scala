@@ -1,12 +1,21 @@
 package atc.platform
 
+import atc.platform.PlatformPath./
+
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
-import java.nio.file.{AtomicMoveNotSupportedException, FileSystems, Files, LinkOption, NoSuchFileException}
+import java.nio.file.{
+  AtomicMoveNotSupportedException,
+  FileAlreadyExistsException,
+  FileSystems,
+  Files,
+  LinkOption,
+  NoSuchFileException,
+}
 import java.nio.file.{OpenOption, Path, StandardCopyOption}
 import java.nio.file.StandardOpenOption.{CREATE_NEW, WRITE}
-import java.nio.file.attribute.{PosixFilePermissions, UserPrincipal}
+import java.nio.file.attribute.{PosixFileAttributeView, PosixFilePermissions, UserPrincipal}
 import java.util.UUID
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
@@ -75,7 +84,7 @@ private[atc] object OwnerOnlyFiles:
       throw IOException(s"Cannot replace a path without a file name: $target")
     )
     if keepPermissions then Files.createDirectories(dir) else createDirectories(dir)
-    val temp = dir.resolve(s".$fileName.${UUID.randomUUID()}.tmp").nn
+    val temp = dir / s".$fileName.${UUID.randomUUID()}.tmp"
     var moved = false
     try
       create(temp, content)
@@ -91,3 +100,29 @@ private[atc] object OwnerOnlyFiles:
       if !moved then
         try Files.deleteIfExists(temp)
         catch case _: IOException => ()
+
+  /** Prepare the prompt-history file without following a final symlink and
+    * make it owner-only on POSIX systems: user prompts can contain secrets.
+    * Returning a path under the resolved parent also prevents a parent symlink
+    * from being swapped after this check. */
+  def secureHistoryFile(path: Path): Path =
+    val absolute = path.toAbsolutePath.nn.normalize.nn
+    val parent = Option(absolute.getParent).getOrElse(
+      throw IllegalArgumentException(s"history path has no parent: $path")
+    )
+    Files.createDirectories(parent)
+    val resolved = parent.toRealPath().nn / absolute.getFileName.nn
+    if Files.isSymbolicLink(resolved) then
+      throw IllegalArgumentException(s"refusing a symbolic link as the history file: $path")
+    if !Files.exists(resolved, LinkOption.NOFOLLOW_LINKS) then
+      try create(resolved, Array.emptyByteArray)
+      catch case _: FileAlreadyExistsException => () // a concurrent ATC created it; validate below
+    if !Files.isRegularFile(resolved, LinkOption.NOFOLLOW_LINKS) then
+      throw IllegalArgumentException(s"history path is not a regular file: $path")
+    val posix = Files.getFileAttributeView(
+      resolved,
+      classOf[PosixFileAttributeView],
+      LinkOption.NOFOLLOW_LINKS,
+    )
+    if posix != null then posix.setPermissions(PosixFilePermissions.fromString("rw-------"))
+    resolved

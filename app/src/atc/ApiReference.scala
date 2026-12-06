@@ -11,44 +11,25 @@ import java.util.Locale
   * Visibility, hierarchy, descriptions, and displayed signatures are controlled
   * exclusively by special comments — never by scanning for Scala keywords:
   *   - `// @order <int>` sets file ordering (default 100, ties broken by path)
-  *   - `// @section <title>` begins a section (optional `@modes`, `@views`, `@short`, `@full`)
+  *   - `// @section <title>` begins a section (optional `@modes`, `@short`, `@full`)
   *   - `// @api <Name>` or `// @api <Owner.member>` begins a documented entry
   *   - `// @modes <m1>, <m2>, ...` restricts modes (`readonly`, `local`, `full`)
-  *   - `// @views <v1>, <v2>, ...` restricts views (`compact`, `full`, `help`)
   *   - `// @short ...` concise description for compact view (and full/help if `@full` is omitted)
   *   - `// @full ...` complete description for full view and `help`
   *   - `// @code <line>` custom displayed signature line (repeatable; overrides real source)
-  *   - `// @nocode` omit code lines entirely (description only)
   *   - `// @show` ... `// @end` capture verbatim lines between markers */
 object ApiReference:
   val Unavailable = "(API reference unavailable)"
 
-  enum View:
-    case Compact, Full, Help
-
-  object View:
-    val All: Set[View] = values.toSet
-    val PromptViews: Set[View] = Set(Compact, Full)
-    def parse(token: String): View = token.trim.toLowerCase(Locale.ROOT) match
-      case "compact" => Compact
-      case "full" => Full
-      case "help" => Help
-      case other => throw IllegalArgumentException(s"Unknown view '$other' (expected compact|full|help)")
-
   val AllModes: Set[Mode] = Mode.values.toSet
-
-  enum CodeSpec:
-    case None
-    case Lines(lines: Vector[String])
 
   final case class Entry(
     name: String,
     owner: String,
     modes: Set[Mode],
-    views: Set[View],
     shortDoc: Vector[String],
     fullDoc: Vector[String],
-    code: CodeSpec,
+    code: Vector[String],
     members: Vector[Entry] = Vector.empty,
   ):
     def qualifiedName: String = if owner.isEmpty then name else s"$owner.$name"
@@ -56,7 +37,6 @@ object ApiReference:
   final case class Section(
     title: String,
     modes: Set[Mode],
-    views: Set[View],
     shortDoc: Vector[String],
     fullDoc: Vector[String],
     entries: Vector[Entry],
@@ -70,9 +50,15 @@ object ApiReference:
 
     /** Render the API reference for `mode`, in either `compact` or full form. */
     def render(mode: Mode, compact: Boolean): String =
-      val view = if compact then View.Compact else View.Full
-      val blocks = sections.flatMap(renderSection(_, mode, view, compact))
+      val blocks = sections.flatMap(renderSection(_, mode, compact))
       if blocks.isEmpty then "" else blocks.mkString("\n\n").trim + "\n"
+
+    private lazy val allHelpEntries: Vector[Entry] =
+      for
+        sec <- sections
+        top <- sec.entries
+        candidate <- top +: top.members
+      yield candidate
 
     /** Full documentation for `query` (`"name"` or `"Owner.member"`) in `mode`.
       * If the symbol exists only outside `mode`, notes the required mode(s). */
@@ -81,13 +67,6 @@ object ApiReference:
       val (ownerFilter, target) = trimmed.lastIndexOf('.') match
         case -1 => (Option.empty[String], trimmed)
         case dot => (Some(trimmed.take(dot)), trimmed.drop(dot + 1))
-      val allHelpEntries =
-        for
-          sec <- sections
-          top <- sec.entries
-          candidate <- top +: top.members
-          if candidate.views.contains(View.Help)
-        yield candidate
 
       val matches =
         if target.isEmpty || ownerFilter.exists(_.isEmpty) then Vector.empty
@@ -164,7 +143,7 @@ object ApiReference:
   // ── Directive parser ──────────────────────────────────────────────
 
   private val KnownDirectives =
-    Set("order", "section", "api", "modes", "views", "short", "full", "code", "nocode", "show", "end")
+    Set("order", "section", "api", "modes", "short", "full", "code", "show", "end")
   private val DirectiveLine = """^\s?@([A-Za-z_][A-Za-z0-9_]*)(?:\s+(.*))?$""".r
 
   private def indentOf(line: String): Int = line.takeWhile(_ == ' ').length
@@ -194,20 +173,37 @@ object ApiReference:
       val margin = slice.filter(_.trim.nonEmpty).map(indentOf).minOption.getOrElse(0)
       slice.map(l => if l.trim.isEmpty then "" else l.drop(margin).stripTrailing)
 
-  private def parseModes(file: String, lineNo: Int, raw: String): Set[Mode] =
+  private def parseTokenSet[A](file: String, lineNo: Int, directive: String, kind: String, raw: String)(
+    parse: String => A
+  ): Set[A] =
     val tokens = raw.split(',').map(_.trim).filter(_.nonEmpty).toVector
-    if tokens.isEmpty then throw IllegalArgumentException(s"$file:$lineNo: @modes requires at least one mode")
-    try tokens.map(Mode.parse).toSet
+    if tokens.isEmpty then throw IllegalArgumentException(s"$file:$lineNo: @$directive requires at least one $kind")
+    try tokens.map(parse).toSet
     catch case e: IllegalArgumentException => throw IllegalArgumentException(s"$file:$lineNo: ${e.getMessage}")
 
-  private def parseViews(file: String, lineNo: Int, raw: String): Set[View] =
-    val tokens = raw.split(',').map(_.trim).filter(_.nonEmpty).toVector
-    if tokens.isEmpty then throw IllegalArgumentException(s"$file:$lineNo: @views requires at least one view")
-    try tokens.map(View.parse).toSet
-    catch case e: IllegalArgumentException => throw IllegalArgumentException(s"$file:$lineNo: ${e.getMessage}")
+  private def isEndDirective(line: String): Boolean =
+    val trimmed = line.trim
+    if !trimmed.startsWith("//") then false
+    else
+      trimmed.drop(2) match
+        case DirectiveLine("end", restOrNull) => restOrNull == null || restOrNull.trim.isEmpty
+        case _ => false
 
-  private enum TextTarget:
-    case None, Short, Full
+  /** Accumulates a `@short` or `@full` directive and its continuation comment lines. */
+  private final class ProseBuffer:
+    private var defined: Boolean = false
+    private var first: String = ""
+    private val continuations = Vector.newBuilder[String]
+
+    def start(file: String, lineNo: Int, directive: String, firstLine: String): Unit =
+      if defined then throw IllegalArgumentException(s"$file:$lineNo: duplicate @$directive")
+      defined = true
+      first = firstLine
+
+    def append(line: String): Unit = continuations += line
+
+    def build(): Vector[String] =
+      if defined then normalizeProse(first, continuations.result()) else Vector.empty
 
   /** Parse `(filePath, sourceText)` pairs into a unified [[Catalog]]. */
   def parse(sources: Seq[(String, String)]): Catalog =
@@ -222,94 +218,78 @@ object ApiReference:
     var fileOrder = 100
     var orderSeen = false
 
-    final class SectionBuilder(val title: String, val startLine: Int):
+    sealed trait DocTarget:
+      var modes: Set[Mode]
+      val shortDoc: ProseBuffer = ProseBuffer()
+      val fullDoc: ProseBuffer = ProseBuffer()
+      def label: String
+
+    final class SectionBuilder(val title: String, val startLine: Int) extends DocTarget:
       var modes: Set[Mode] = AllModes
-      var views: Set[View] = View.PromptViews
-      var shortFirst: String = ""
-      val shortCont = Vector.newBuilder[String]
-      var hasShort: Boolean = false
-      var fullFirst: String = ""
-      val fullCont = Vector.newBuilder[String]
-      var hasFull: Boolean = false
       val entries = Vector.newBuilder[Entry]
+      def label: String = s"@section $title"
       def build(): Section =
         Section(
           title = title,
           modes = modes,
-          views = views,
-          shortDoc = if hasShort then normalizeProse(shortFirst, shortCont.result()) else Vector.empty,
-          fullDoc = if hasFull then normalizeProse(fullFirst, fullCont.result()) else Vector.empty,
+          shortDoc = shortDoc.build(),
+          fullDoc = fullDoc.build(),
           entries = entries.result(),
         )
 
-    final class EntryBuilder(val symbol: String, val startLine: Int, defaultModes: Set[Mode]):
+    final class EntryBuilder(val symbol: String, val startLine: Int, defaultModes: Set[Mode]) extends DocTarget:
       val (owner, name) = symbol.lastIndexOf('.') match
         case -1 => ("", symbol)
         case dot => (symbol.take(dot), symbol.drop(dot + 1))
       if name.isEmpty || (symbol.contains('.') && owner.isEmpty) then
         throw IllegalArgumentException(s"$file:$startLine: invalid @api symbol '$symbol'")
       var modes: Set[Mode] = defaultModes
-      var views: Set[View] = View.All
-      var shortFirst: String = ""
-      val shortCont = Vector.newBuilder[String]
-      var hasShort: Boolean = false
-      var fullFirst: String = ""
-      val fullCont = Vector.newBuilder[String]
-      var hasFull: Boolean = false
       val codeLines = Vector.newBuilder[String]
-      var noCode: Boolean = false
       var shownLines: Option[Vector[String]] = None
+      def label: String = s"@api $symbol"
 
       def build(): Entry =
         val builtCode = codeLines.result()
-        val specCount =
-          (if builtCode.nonEmpty then 1 else 0) +
-            (if noCode then 1 else 0) +
-            (if shownLines.isDefined then 1 else 0)
-        if specCount != 1 then
-          throw IllegalArgumentException(
-            s"$file:$startLine: @api $symbol must specify exactly one of @code, @nocode, or @show..@end"
-          )
-        val codeSpec =
-          if noCode then CodeSpec.None
-          else if builtCode.nonEmpty then CodeSpec.Lines(builtCode)
-          else CodeSpec.Lines(shownLines.get)
+        val code = (builtCode.nonEmpty, shownLines) match
+          case (true, None) => builtCode
+          case (false, Some(shown)) => shown
+          case _ =>
+            throw IllegalArgumentException(
+              s"$file:$startLine: @api $symbol must specify exactly one of @code or @show..@end"
+            )
         Entry(
           name = name,
           owner = owner,
           modes = modes,
-          views = views,
-          shortDoc = if hasShort then normalizeProse(shortFirst, shortCont.result()) else Vector.empty,
-          fullDoc = if hasFull then normalizeProse(fullFirst, fullCont.result()) else Vector.empty,
-          code = codeSpec,
+          shortDoc = shortDoc.build(),
+          fullDoc = fullDoc.build(),
+          code = code,
         )
 
+    enum ParseState:
+      case Idle(section: Option[SectionBuilder])
+      case Block(section: SectionBuilder, target: DocTarget, prose: Option[ProseBuffer])
+
     val sections = Vector.newBuilder[Section]
-    var currentSection: Option[SectionBuilder] = None
-    var inSectionHeader = false
-    var currentEntry: Option[EntryBuilder] = None
-    var textTarget: TextTarget = TextTarget.None
+    var state: ParseState = ParseState.Idle(None)
 
-    def ensureSection(lineNo: Int): SectionBuilder =
-      currentSection match
-        case Some(sec) => sec
-        case None =>
-          val sec = SectionBuilder("", lineNo)
-          currentSection = Some(sec)
-          sec
+    def inActiveBlock: Boolean = state match
+      case _: ParseState.Idle => false
+      case _: ParseState.Block => true
 
-    def flushEntry(): Unit =
-      currentEntry.foreach: eb =>
-        ensureSection(eb.startLine).entries += eb.build()
-      currentEntry = None
-      textTarget = TextTarget.None
+    def flushBlock(): Option[SectionBuilder] = state match
+      case ParseState.Block(sec, eb: EntryBuilder, _) =>
+        sec.entries += eb.build()
+        state = ParseState.Idle(Some(sec))
+        Some(sec)
+      case ParseState.Block(sec, _: SectionBuilder, _) =>
+        state = ParseState.Idle(Some(sec))
+        Some(sec)
+      case ParseState.Idle(secOpt) => secOpt
 
     def flushSection(): Unit =
-      flushEntry()
-      currentSection.foreach(sec => sections += sec.build())
-      currentSection = None
-      inSectionHeader = false
-      textTarget = TextTarget.None
+      flushBlock().foreach(sec => sections += sec.build())
+      state = ParseState.Idle(None)
 
     def parseDirective(lineNo: Int, afterSlashes: String): Option[(String, String)] =
       afterSlashes match
@@ -318,7 +298,7 @@ object ApiReference:
           if KnownDirectives.contains(name) then
             val arg = if restOrNull == null then "" else restOrNull
             Some((name, arg))
-          else if currentEntry.isDefined || inSectionHeader then
+          else if inActiveBlock then
             throw IllegalArgumentException(s"$file:$lineNo: unknown API directive @$name")
           else None
         case _ => None
@@ -331,8 +311,7 @@ object ApiReference:
         val afterSlashes = trimmed.drop(2)
         parseDirective(lineNo, afterSlashes) match
           case Some(("order", arg)) =>
-            flushEntry()
-            inSectionHeader = false
+            flushBlock()
             if orderSeen then throw IllegalArgumentException(s"$file:$lineNo: duplicate @order directive")
             orderSeen = true
             fileOrder = arg.trim.toIntOption.getOrElse(
@@ -342,93 +321,49 @@ object ApiReference:
             flushSection()
             val title = arg.trim
             if title.isEmpty then throw IllegalArgumentException(s"$file:$lineNo: @section requires a title")
-            currentSection = Some(SectionBuilder(title, lineNo))
-            inSectionHeader = true
+            val sec = SectionBuilder(title, lineNo)
+            state = ParseState.Block(sec, sec, None)
           case Some(("api", arg)) =>
-            flushEntry()
-            inSectionHeader = false
+            val sec = flushBlock().getOrElse(SectionBuilder("", lineNo))
             val symbol = arg.trim
             if symbol.isEmpty then throw IllegalArgumentException(s"$file:$lineNo: @api requires a symbol name")
-            val sec = ensureSection(lineNo)
-            currentEntry = Some(EntryBuilder(symbol, lineNo, sec.modes))
+            state = ParseState.Block(sec, EntryBuilder(symbol, lineNo, sec.modes), None)
           case Some(("modes", arg)) =>
-            textTarget = TextTarget.None
-            val parsed = parseModes(file, lineNo, arg)
-            currentEntry match
-              case Some(eb) => eb.modes = parsed
-              case None if inSectionHeader =>
-                currentSection.get.modes = parsed
-              case None =>
+            val parsed = parseTokenSet(file, lineNo, "modes", "mode", arg)(Mode.parse)
+            state match
+              case ParseState.Block(sec, target, _) =>
+                target.modes = parsed
+                state = ParseState.Block(sec, target, None)
+              case ParseState.Idle(_) =>
                 throw IllegalArgumentException(s"$file:$lineNo: @modes must appear inside a @section or @api block")
-          case Some(("views", arg)) =>
-            textTarget = TextTarget.None
-            val parsed = parseViews(file, lineNo, arg)
-            currentEntry match
-              case Some(eb) => eb.views = parsed
-              case None if inSectionHeader => currentSection.get.views = parsed
-              case None =>
-                throw IllegalArgumentException(s"$file:$lineNo: @views must appear inside a @section or @api block")
-          case Some(("short", arg)) =>
-            currentEntry match
-              case Some(eb) =>
-                if eb.hasShort then throw IllegalArgumentException(s"$file:$lineNo: duplicate @short")
-                eb.hasShort = true
-                eb.shortFirst = arg
-                textTarget = TextTarget.Short
-              case None if inSectionHeader =>
-                val sec = currentSection.get
-                if sec.hasShort then throw IllegalArgumentException(s"$file:$lineNo: duplicate @short")
-                sec.hasShort = true
-                sec.shortFirst = arg
-                textTarget = TextTarget.Short
-              case None =>
-                throw IllegalArgumentException(s"$file:$lineNo: @short must appear inside a @section or @api block")
-          case Some(("full", arg)) =>
-            currentEntry match
-              case Some(eb) =>
-                if eb.hasFull then throw IllegalArgumentException(s"$file:$lineNo: duplicate @full")
-                eb.hasFull = true
-                eb.fullFirst = arg
-                textTarget = TextTarget.Full
-              case None if inSectionHeader =>
-                val sec = currentSection.get
-                if sec.hasFull then throw IllegalArgumentException(s"$file:$lineNo: duplicate @full")
-                sec.hasFull = true
-                sec.fullFirst = arg
-                textTarget = TextTarget.Full
-              case None =>
-                throw IllegalArgumentException(s"$file:$lineNo: @full must appear inside a @section or @api block")
+          case Some((tag @ ("short" | "full"), arg)) =>
+            state match
+              case ParseState.Block(sec, target, _) =>
+                val buf = if tag == "short" then target.shortDoc else target.fullDoc
+                buf.start(file, lineNo, tag, arg)
+                state = ParseState.Block(sec, target, Some(buf))
+              case ParseState.Idle(_) =>
+                throw IllegalArgumentException(s"$file:$lineNo: @$tag must appear inside a @section or @api block")
           case Some(("code", _)) =>
-            textTarget = TextTarget.None
-            currentEntry match
-              case Some(eb) =>
+            state match
+              case ParseState.Block(sec, eb: EntryBuilder, _) =>
                 val idx = afterSlashes.indexOf("@code")
                 val rawCode = afterSlashes.drop(idx + "@code".length)
                 val cleaned = if rawCode.startsWith(" ") then rawCode.drop(1) else rawCode
                 eb.codeLines += cleaned.stripTrailing
-              case None =>
+                state = ParseState.Block(sec, eb, None)
+              case _ =>
                 throw IllegalArgumentException(s"$file:$lineNo: @code must appear inside an @api block")
-          case Some(("nocode", arg)) =>
-            if arg.trim.nonEmpty then
-              throw IllegalArgumentException(s"$file:$lineNo: @nocode takes no arguments")
-            textTarget = TextTarget.None
-            currentEntry match
-              case Some(eb) => eb.noCode = true
-              case None =>
-                throw IllegalArgumentException(s"$file:$lineNo: @nocode must appear inside an @api block")
           case Some(("show", arg)) =>
             if arg.trim.nonEmpty then
               throw IllegalArgumentException(s"$file:$lineNo: @show takes no arguments")
-            textTarget = TextTarget.None
-            currentEntry match
-              case Some(eb) =>
+            state match
+              case ParseState.Block(_, eb: EntryBuilder, _) =>
                 val captured = Vector.newBuilder[String]
                 var closed = false
                 var k = i + 1
                 while k < lines.length && !closed do
-                  val nextTrim = lines(k).trim
-                  if nextTrim.startsWith("//") && parseDirective(k + 1, nextTrim.drop(2)).exists(_._1 == "end") then
-                    closed = true
+                  if isEndDirective(lines(k)) then closed = true
                   else
                     captured += lines(k)
                     k += 1
@@ -441,8 +376,8 @@ object ApiReference:
                   throw IllegalArgumentException(s"$file:$lineNo: empty @show..@end block for @api ${eb.symbol}")
                 eb.shownLines = Some(dedented)
                 i = k
-                flushEntry()
-              case None =>
+                flushBlock()
+              case _ =>
                 throw IllegalArgumentException(s"$file:$lineNo: @show must appear inside an @api block")
           case Some(("end", _)) =>
             throw IllegalArgumentException(s"$file:$lineNo: unexpected @end without matching @show")
@@ -450,33 +385,16 @@ object ApiReference:
             throw IllegalArgumentException(s"$file:$lineNo: unhandled directive @$other")
           case None =>
             // Continuation line inside an active @short or @full field, or an ordinary comment outside blocks.
-            currentEntry match
-              case Some(eb) =>
-                textTarget match
-                  case TextTarget.Short => eb.shortCont += afterSlashes
-                  case TextTarget.Full => eb.fullCont += afterSlashes
-                  case TextTarget.None =>
-                    if afterSlashes.trim.nonEmpty then
-                      throw IllegalArgumentException(
-                        s"$file:$lineNo: comment inside @api ${eb.symbol} is not attached to @short or @full"
-                      )
-              case None if inSectionHeader =>
-                val sec = currentSection.get
-                textTarget match
-                  case TextTarget.Short => sec.shortCont += afterSlashes
-                  case TextTarget.Full => sec.fullCont += afterSlashes
-                  case TextTarget.None =>
-                    if afterSlashes.trim.nonEmpty then
-                      throw IllegalArgumentException(
-                        s"$file:$lineNo: comment inside @section ${sec.title} is not attached to @short or @full"
-                      )
-              case None => ()
+            state match
+              case ParseState.Block(_, _, Some(buf)) => buf.append(afterSlashes)
+              case ParseState.Block(_, target, None) if afterSlashes.trim.nonEmpty =>
+                throw IllegalArgumentException(
+                  s"$file:$lineNo: comment inside ${target.label} is not attached to @short or @full"
+                )
+              case _ => ()
       else
         // Any non-comment line terminates an open @api or @section header block.
-        if currentEntry.isDefined then flushEntry()
-        if inSectionHeader then
-          inSectionHeader = false
-          textTarget = TextTarget.None
+        flushBlock()
       i += 1
 
     flushSection()
@@ -485,16 +403,18 @@ object ApiReference:
   /** Attach each `Owner.member` entry onto the most recent top-level `@api Owner` entry. */
   private def attachMembers(rawSections: Vector[Section]): Vector[Section] =
     // Locate each member's target (sectionIndex, entryIndex) in a linear pass.
-    var latestOwner = Map.empty[String, (Int, Int)]
-    val topSections = rawSections.map(_.copy(entries = Vector.empty)).toArray
-    val memberLists = scala.collection.mutable.Map.empty[(Int, Int), Vector[Entry]]
+    val latestOwner = scala.collection.mutable.Map.empty[String, (Int, Int)]
+    val topEntries = Array.fill(rawSections.size)(scala.collection.mutable.ArrayBuffer.empty[Entry])
+    val memberBuilders =
+      scala.collection.mutable.Map.empty[(Int, Int), scala.collection.mutable.Builder[Entry, Vector[Entry]]]
 
     for (sec, sIdx) <- rawSections.zipWithIndex do
+      val bucket = topEntries(sIdx)
       for entry <- sec.entries do
         if entry.owner.isEmpty then
-          val eIdx = topSections(sIdx).entries.size
-          topSections(sIdx) = topSections(sIdx).copy(entries = topSections(sIdx).entries :+ entry)
-          latestOwner = latestOwner.updated(entry.name, (sIdx, eIdx))
+          val eIdx = bucket.size
+          bucket += entry
+          latestOwner.update(entry.name, (sIdx, eIdx))
         else
           latestOwner.get(entry.owner) match
             case None =>
@@ -502,16 +422,21 @@ object ApiReference:
                 s"@api ${entry.qualifiedName} has no preceding top-level @api ${entry.owner}"
               )
             case Some(target @ (pSecIdx, pEntryIdx)) =>
-              val parent = topSections(pSecIdx).entries(pEntryIdx)
+              val parent = topEntries(pSecIdx)(pEntryIdx)
               val resolved = entry.copy(modes = entry.modes & parent.modes)
-              memberLists.update(target, memberLists.getOrElse(target, Vector.empty) :+ resolved)
+              memberBuilders.getOrElseUpdate(target, Vector.newBuilder[Entry]) += resolved
 
-    topSections.indices.toVector.map: sIdx =>
-      val sec = topSections(sIdx)
-      val populated = sec.entries.indices.toVector.map: eIdx =>
-        val e = sec.entries(eIdx)
-        e.copy(members = memberLists.getOrElse((sIdx, eIdx), Vector.empty))
-      sec.copy(entries = populated)
+    rawSections.indices.toVector.map: sIdx =>
+      val bucket = topEntries(sIdx)
+      val out = Vector.newBuilder[Entry]
+      out.sizeHint(bucket.size)
+      var eIdx = 0
+      while eIdx < bucket.size do
+        val e = bucket(eIdx)
+        val members = memberBuilders.get((sIdx, eIdx)).fold(Vector.empty[Entry])(_.result())
+        out += e.copy(members = members)
+        eIdx += 1
+      rawSections(sIdx).copy(entries = out.result())
 
   // ── Rendering ─────────────────────────────────────────────────────
 
@@ -548,61 +473,46 @@ object ApiReference:
           if line.isEmpty then s"$pad *" else s"$pad *  $line"
         (head +: middle) :+ s"$pad */"
 
-  private def renderEntry(entry: Entry, mode: Mode, view: View, compact: Boolean, indent: Int): Vector[String] =
-    if !entry.modes.contains(mode) || !entry.views.contains(view) then Vector.empty
-    else
-      val visibleMembers = entry.members.filter(m => m.modes.contains(mode) && m.views.contains(view))
-      val (docText, memberCut) = selectDoc(entry.shortDoc, entry.fullDoc, compact)
-      // Also mark `…` on a container in compact mode if any visible member omits full-only docs.
-      val hiddenMemberDetail = compact && visibleMembers.exists(m => m.shortDoc.isEmpty && m.fullDoc.nonEmpty)
-      val doc = formatDocComment(docText, indent, memberCut || hiddenMemberDetail)
-      val pad = " " * indent
-      val codeOut = entry.code match
-        case CodeSpec.None =>
-          visibleMembers.flatMap(renderEntry(_, mode, view, compact, indent))
-        case CodeSpec.Lines(raw) =>
-          if visibleMembers.isEmpty then
-            val adjusted =
-              if raw.size == 1 && raw.head.endsWith(":") then Vector(raw.head.dropRight(1))
-              else raw
-            adjusted.map(l => if l.isEmpty then "" else pad + l)
-          else
-            val header =
-              if raw.size == 1 && !raw.head.endsWith(":") then Vector(pad + raw.head + ":")
-              else raw.map(l => if l.isEmpty then "" else pad + l)
-            val children = visibleMembers.flatMap(renderEntry(_, mode, view, compact, indent + 2))
-            header ++ children
-      doc ++ codeOut
-
-  private def renderHelpEntry(entry: Entry, includeMember: Entry => Boolean): Vector[String] =
-    val visibleMembers = entry.members.filter(m => includeMember(m) && m.views.contains(View.Help))
-    val (docText, _) = selectDoc(entry.shortDoc, entry.fullDoc, compact = false)
-    val doc = formatDocComment(docText, indent = 0, cut = false)
-    val codeOut = entry.code match
-      case CodeSpec.None =>
-        visibleMembers.flatMap(m => indentLines(renderHelpEntry(m, includeMember), 2))
-      case CodeSpec.Lines(raw) =>
-        if visibleMembers.isEmpty then
+  private def renderEntryDoc(
+    entry: Entry,
+    includeMember: Entry => Boolean,
+    compact: Boolean,
+    indent: Int,
+  ): Vector[String] =
+    val visibleMembers = entry.members.filter(includeMember)
+    val (docText, memberCut) = selectDoc(entry.shortDoc, entry.fullDoc, compact)
+    // Also mark `…` on a container in compact mode if any visible member omits full-only docs.
+    val hiddenMemberDetail = compact && visibleMembers.exists(m => m.shortDoc.isEmpty && m.fullDoc.nonEmpty)
+    val doc = formatDocComment(docText, indent, memberCut || hiddenMemberDetail)
+    val pad = " " * indent
+    val raw = entry.code
+    val codeOut =
+      if visibleMembers.isEmpty then
+        val adjusted =
           if raw.size == 1 && raw.head.endsWith(":") then Vector(raw.head.dropRight(1))
           else raw
-        else
-          val header =
-            if raw.size == 1 && !raw.head.endsWith(":") then Vector(raw.head + ":")
-            else raw
-          val children = visibleMembers.flatMap(m => indentLines(renderHelpEntry(m, includeMember), 2))
-          header ++ children
+        adjusted.map(l => if l.isEmpty then "" else pad + l)
+      else
+        val header =
+          if raw.size == 1 && !raw.head.endsWith(":") then Vector(pad + raw.head + ":")
+          else raw.map(l => if l.isEmpty then "" else pad + l)
+        val children = visibleMembers.flatMap(renderEntryDoc(_, includeMember, compact, indent + 2))
+        header ++ children
     doc ++ codeOut
 
-  private def indentLines(lines: Vector[String], spaces: Int): Vector[String] =
-    val pad = " " * spaces
-    lines.map(l => if l.isEmpty then "" else pad + l)
+  private def renderEntry(entry: Entry, mode: Mode, compact: Boolean, indent: Int): Vector[String] =
+    if !entry.modes.contains(mode) then Vector.empty
+    else renderEntryDoc(entry, _.modes.contains(mode), compact, indent)
 
-  private def renderSection(section: Section, mode: Mode, view: View, compact: Boolean): Option[String] =
-    if !section.modes.contains(mode) || !section.views.contains(view) then None
+  private def renderHelpEntry(entry: Entry, includeMember: Entry => Boolean): Vector[String] =
+    renderEntryDoc(entry, includeMember, compact = false, indent = 0)
+
+  private def renderSection(section: Section, mode: Mode, compact: Boolean): Option[String] =
+    if !section.modes.contains(mode) then None
     else
       val (proseLines, _) = selectDoc(section.shortDoc, section.fullDoc, compact)
       val entryBlocks = section.entries
-        .map(renderEntry(_, mode, view, compact, indent = 0))
+        .map(renderEntry(_, mode, compact, indent = 0))
         .filter(_.nonEmpty)
       if proseLines.isEmpty && entryBlocks.isEmpty then None
       else

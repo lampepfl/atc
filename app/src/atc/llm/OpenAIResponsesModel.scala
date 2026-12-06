@@ -7,6 +7,7 @@ import com.openai.helpers.ResponseAccumulator
 import com.openai.models.{Reasoning, ReasoningEffort}
 import com.openai.models.responses.*
 
+import java.io.IOException
 import java.util.Locale
 import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
@@ -174,21 +175,29 @@ class OpenAIResponsesModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
     withWebSearchFallback(tools, sink): sink =>
       val acc = OpenAIResponsesModel.Accumulator()
       val streamed = StringBuilder()
+      var newBlock = true
       var summaryStreamed = false
+      def appendStreamed(chunk: String): Unit =
+        if newBlock then
+          Providers.appendBlock(streamed, chunk)
+          newBlock = false
+        else streamed.append(chunk)
       val stream = streamingClient.async().responses().createStreaming(params(system, history, tools))
-      ModelRequest.awaitStream(() => stream.close()) {
-        stream.subscribe { ev =>
+      ModelRequest.awaitStream(() => stream.close()):
+        val subscribed = stream.subscribe: ev =>
           if cancelled() then throw CancelledException()
           acc.accumulate(ev)
           ev.outputItemAdded().toScala.foreach: added =>
             val item = added.item()
             if item.isWebSearchCall then sink.note("web search")
-            else if item.isMessage then sink.note("")
+            else if item.isMessage then
+              newBlock = true
+              sink.note("")
           ev.outputTextDelta().toScala.map(_.delta()).filter(_.nonEmpty).foreach: chunk =>
-            streamed.append(chunk)
+            appendStreamed(chunk)
             sink.text(chunk)
           ev.refusalDelta().toScala.map(_.delta()).filter(_.nonEmpty).foreach: chunk =>
-            streamed.append(chunk)
+            appendStreamed(chunk)
             sink.text(chunk)
           ev.reasoningTextDelta().toScala.map(_.delta()).filter(_.nonEmpty).foreach(sink.thinking)
           ev.reasoningSummaryTextDelta().toScala.map(_.delta()).filter(_.nonEmpty).foreach: chunk =>
@@ -199,16 +208,14 @@ class OpenAIResponsesModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
               sink.thinking("\n\n")
               summaryStreamed = false
           OpenAIResponsesModel.failOn(ev)
-        }.onCompleteFuture()
-      }
+        subscribed.onCompleteFuture()
       val response =
         try Some(acc.response())
         catch case _: IllegalStateException => None
       response match
-        case None =>
-          Completion(streamed.toString, Nil, None, TokenUsage(), "stream_incomplete", CompletionStop.Incomplete)
+        case None => Completion.incomplete(streamed.toString)
         case Some(r) =>
-          Debug.log {
+          Debug.log:
             val kinds = r.output().asScala.map: i =>
               if i.isMessage then "message"
               else if i.isFunctionCall then "function_call"
@@ -217,7 +224,6 @@ class OpenAIResponsesModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
               else "other"
             val incomplete = r.incompleteDetails().toScala.map(_.toString)
             s"responses status=${r.status().toScala} incomplete=$incomplete items=${kinds.mkString(",")}"
-          }
           val extracted = extract(r)
           if extracted.text.isEmpty && streamed.nonEmpty &&
             (extracted.stop == CompletionStop.Incomplete || extracted.stop == CompletionStop.Truncated)
@@ -242,19 +248,19 @@ class OpenAIResponsesModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
     // A one-shot answer has no continuation: a failed, cancelled, or cut-short response is an error.
     val status = r.status().toScala
     if status.contains(ResponseStatus.FAILED) then
-      throw RuntimeException(s"OpenAI response failed: ${OpenAIResponsesModel.failure(r)}")
+      throw IOException(s"OpenAI response failed: ${OpenAIResponsesModel.failure(r)}")
     if status.contains(ResponseStatus.CANCELLED) then
-      throw RuntimeException("The OpenAI response was cancelled")
+      throw IOException("The OpenAI response was cancelled")
     if status.contains(ResponseStatus.INCOMPLETE) then
       val reason = incompleteReason(r).getOrElse("unknown")
-      throw RuntimeException(s"The OpenAI response is incomplete ($reason)")
+      throw IOException(s"The OpenAI response is incomplete ($reason)")
     Reply(messageText(r), usageOf(r))
 
 object OpenAIResponsesModel:
   /** Throw the failure a stream event reports: an `error` event, or a `response.failed`. */
   def failOn(ev: ResponseStreamEvent): Unit =
-    ev.error().toScala.foreach(e => throw RuntimeException(s"OpenAI stream error: ${e.message()}"))
-    ev.failed().toScala.foreach(f => throw RuntimeException(s"OpenAI response failed: ${failure(f.response())}"))
+    ev.error().toScala.foreach(e => throw IOException(s"OpenAI stream error: ${e.message()}"))
+    ev.failed().toScala.foreach(f => throw IOException(s"OpenAI response failed: ${failure(f.response())}"))
 
   private def failure(r: Response): String = r.error().toScala.map(_.message()).getOrElse("unknown")
 

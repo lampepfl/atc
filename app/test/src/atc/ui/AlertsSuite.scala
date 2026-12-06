@@ -1,5 +1,6 @@
 package atc.ui
 
+import atc.TestHelpers
 import atc.agent.TurnOutcome
 
 import org.jline.terminal.TerminalBuilder
@@ -10,65 +11,72 @@ import java.util.concurrent.ConcurrentLinkedQueue
 /** When an alert reaches the user: only after a wait in which they neither typed
   * nor had the terminal focused, longer for a finished turn than for a question. */
 class AlertsSuite extends munit.FunSuite:
-  private val QuestionDelay = 150L
-  private val TurnDelay = 600L
+  private val QuestionDelay = 50L
+  private val TurnDelay = 250L
 
-  /** Alerts on a terminal of `termType` (`xterm*` claims focus reports), ringing the bell into `sent`. */
-  private def alerts(termType: String = "xterm-256color"): (Alerts, ConcurrentLinkedQueue[String]) =
+  /** Run `body` with an [[Alerts]] on a terminal of `termType` (`xterm*` claims focus reports),
+    * ringing the bell into `sent`, and close both the alerts scheduler and terminal afterwards. */
+  private def withAlerts[A](termType: String = "xterm-256color")(
+    body: (Alerts, ConcurrentLinkedQueue[String]) => A
+  ): A =
     val terminal = TerminalBuilder.builder().nn.system(false).nn.`type`(termType).nn
       .streams(ByteArrayInputStream(Array.emptyByteArray), ByteArrayOutputStream()).nn.build().nn
     val sent = ConcurrentLinkedQueue[String]()
     val a = Alerts(terminal, plain = false, text => sent.add(text), QuestionDelay, TurnDelay)
     a.notifier = Notifier.Bell
-    (a, sent)
+    try body(a, sent)
+    finally
+      a.close()
+      terminal.close()
 
-  /** Whether anything was sent `millis` from now. */
-  private def sentWithin(sent: ConcurrentLinkedQueue[String], millis: Long): Boolean =
+  /** Assert nothing is sent within `millis` (for negative timing assertions). */
+  private def assertNothingSent(sent: ConcurrentLinkedQueue[String], millis: Long)(using munit.Location): Unit =
     Thread.sleep(millis)
-    !sent.isEmpty
+    assert(sent.isEmpty, s"unexpected alert sent: $sent")
 
-  private def afterQuestionWait(sent: ConcurrentLinkedQueue[String]) = sentWithin(sent, QuestionDelay * 4)
+  private def awaitAlert(sent: ConcurrentLinkedQueue[String], label: String = "alert")(using munit.Location): Unit =
+    TestHelpers.eventually(label, timeoutMs = TurnDelay * 6, pollMs = 10L)(!sent.isEmpty)
 
   test("nothing is sent while the terminal is known to be focused, even after it loses focus"):
-    val (a, sent) = alerts()
-    a.focusChanged(true)
-    a.alert("question")
-    a.focusChanged(false)
-    assert(sent.isEmpty, "leaving sends nothing early")
-    assert(!afterQuestionWait(sent))
+    withAlerts(): (a, sent) =>
+      a.focusChanged(true)
+      a.alert("question")
+      a.focusChanged(false)
+      assert(sent.isEmpty, "leaving sends nothing early")
+      assertNothingSent(sent, QuestionDelay * 3)
 
   test("an alert raised while unfocused waits, then is sent"):
-    val (a, sent) = alerts()
-    a.focusChanged(false)
-    a.alert("question")
-    assert(sent.isEmpty, "not at once")
-    assert(afterQuestionWait(sent))
+    withAlerts(): (a, sent) =>
+      a.focusChanged(false)
+      a.alert("question")
+      assert(sent.isEmpty, "not at once")
+      awaitAlert(sent, "question alert")
 
   test("coming back to the terminal or typing during the wait drops the alert"):
-    val (back, backSent) = alerts()
-    back.focusChanged(false)
-    back.alert("question")
-    back.focusChanged(true)
-    assert(!afterQuestionWait(backSent))
-    val (typed, typedSent) = alerts()
-    typed.focusChanged(false)
-    typed.alert("question")
-    typed.touch()
-    assert(!afterQuestionWait(typedSent))
+    withAlerts(): (back, backSent) =>
+      back.focusChanged(false)
+      back.alert("question")
+      back.focusChanged(true)
+      assertNothingSent(backSent, QuestionDelay * 3)
+    withAlerts(): (typed, typedSent) =>
+      typed.focusChanged(false)
+      typed.alert("question")
+      typed.touch()
+      assertNothingSent(typedSent, QuestionDelay * 3)
 
   test("until the terminal reports focus only typing counts, whatever its type claims"):
     for termType <- List("xterm-256color", "vt100") do
-      val (a, sent) = alerts(termType)
-      a.alert("question")
-      assert(afterQuestionWait(sent), termType)
-      sent.clear()
-      a.alert("again")
-      a.touch()
-      assert(!afterQuestionWait(sent), termType)
+      withAlerts(termType): (a, sent) =>
+        a.alert("question")
+        awaitAlert(sent, s"question alert ($termType)")
+        sent.clear()
+        a.alert("again")
+        a.touch()
+        assertNothingSent(sent, QuestionDelay * 3)
 
   test("a finished turn waits longer than a question"):
-    val (a, sent) = alerts()
-    a.focusChanged(false)
-    a.turnEnded(Tui.TurnStats(1.0, 0, 0, 0, None, TurnOutcome.Finished))
-    assert(!sentWithin(sent, QuestionDelay * 2), "not after the question delay")
-    assert(sentWithin(sent, TurnDelay * 2))
+    withAlerts(): (a, sent) =>
+      a.focusChanged(false)
+      a.turnEnded(Tui.TurnStats(1.0, 0, 0, 0, None, TurnOutcome.Finished))
+      assertNothingSent(sent, QuestionDelay * 2)
+      awaitAlert(sent, "turn-ended alert")

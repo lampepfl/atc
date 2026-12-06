@@ -1,7 +1,7 @@
 package atc.ui
 
 import atc.host.FileChange
-import atc.sandbox.ExecutionResult
+import atc.sandbox.{ExecutionResult, ReplOutput}
 
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
@@ -85,7 +85,10 @@ class ToolBlockSuite extends munit.FunSuite:
     val (screen, tool, out) = block(expanded = true)
     screen.frame(tool.start("println(1)", "run_scala", Nil))
     screen.frame(tool.print("1\n", "1\n"))
-    screen.frame(tool.end(ExecutionResult(success = true, output = "1\nval r: Int = 1"), 3))
+    screen.frame(tool.end(
+      ExecutionResult(success = true, output = "1\nval r: Int = 1", replOutput = Some("val r: Int = 1")),
+      3
+    ))
     assertEquals(
       rows(out),
       List(
@@ -100,8 +103,12 @@ class ToolBlockSuite extends munit.FunSuite:
     )
 
   test("the reason a call failed: its error, a coded compiler heading, or the message under a bare one"):
-    def problem(output: String, error: Option[String] = None) =
-      ToolBlock.firstProblem(ExecutionResult(success = false, output = output, error = error), "")
+    def problem(replOutput: String, error: Option[String] = None) =
+      ReplOutput.firstProblem(ExecutionResult(
+        success = false,
+        output = replOutput,
+        error = error,
+      ))
     assertEquals(
       problem("", Some("java.lang.RuntimeException: boom\n  at x")),
       Some("RuntimeException: boom") // java.lang is noise in a one-line summary
@@ -114,11 +121,11 @@ class ToolBlockSuite extends munit.FunSuite:
     )
     assertEquals(problem(""), None)
 
-  test("printed lines that look like stack frames are subtracted as printed"):
+  test("printed lines that look like stack frames stay out of replOutput and do not hide the real problem"):
     val printed = "running tests\n  at scala.Option.map(Option.scala:1)\n"
-    val output = printed + "java.lang.IllegalStateException: boom\n  at rs$line$3$.f(rs$line$3:1)"
-    val r = ExecutionResult(success = false, output = output)
-    assertEquals(ToolBlock.firstProblem(r, printed), Some("IllegalStateException: boom"))
+    val trace = "java.lang.IllegalStateException: boom\n  at rs$line$3$.f(rs$line$3:1)"
+    val r = ExecutionResult(success = false, output = printed + trace, replOutput = Some(trace))
+    assertEquals(ReplOutput.firstProblem(r), Some("IllegalStateException: boom"))
 
   test("every line of a classified print is marked"):
     val (screen, tool, out) = block(expanded = true)
@@ -171,23 +178,6 @@ class ToolBlockSuite extends munit.FunSuite:
     assertEquals(out.size, shown, "nothing is written over the pop-up")
     screen.frame(tool.release())
     assert(rows(out).last.endsWith("during"), rows(out))
-
-  test("withoutPrinted removes the live-shown prints and keeps diagnostics and echoes"):
-    val printed = "  leading spaces\nstaged:\nA  file\n"
-    val body = "-- Warning: something\n  leading spaces\nstaged:\nA  file\nval r: Int = 1"
-    assertEquals(ToolBlock.withoutPrinted(body, printed), "-- Warning: something\nval r: Int = 1")
-
-  test("withoutPrinted handles prints at the start, at the end, and nothing else"):
-    assertEquals(ToolBlock.withoutPrinted("hello\nval x: Int = 1", "hello\n"), "val x: Int = 1")
-    assertEquals(ToolBlock.withoutPrinted("1 warning found\nhello", "hello\n"), "1 warning found")
-    assertEquals(ToolBlock.withoutPrinted("1 warning found\n1", "1\n"), "1 warning found")
-    assertEquals(ToolBlock.withoutPrinted("header\n    col1\n    col2", "header\n"), "    col1\n    col2")
-    assertEquals(ToolBlock.withoutPrinted("hello", "hello\n"), "")
-    assertEquals(ToolBlock.withoutPrinted("only echo", ""), "only echo")
-
-  test("withoutPrinted leaves the body alone when the prints are not found verbatim"):
-    val body = "hel...[truncated]"
-    assertEquals(ToolBlock.withoutPrinted(body, "hello world\n"), body)
 
   test("/output writes a retained call as the expanded view writes a block"):
     val (screen, tool, out) = block(expanded = false)
@@ -290,7 +280,8 @@ class ToolBlockSuite extends munit.FunSuite:
     tool.fileChanged(FileChange(
       "dir",
       "directory created",
-      "[text preview unavailable: binary, directory or large file]"
+      "[text preview unavailable: binary, directory or large file]",
+      hasDiffPreview = false,
     ))
     screen.frame(tool.end(ExecutionResult(success = true, output = ""), 9))
     val shown = rows(out)
@@ -328,7 +319,12 @@ class ToolBlockSuite extends munit.FunSuite:
     val (screen, tool, out) = block(expanded = false)
     screen.frame(tool.start("println(\"hi\"); 1 + 1", "/run", Nil, inlineOutput = true))
     screen.frame(tool.print("hi\n", "hi\n"))
-    screen.frame(tool.end(ExecutionResult(success = true, output = "hi\nval res0: Int = 2"), 4))
+    screen.frame(
+      tool.end(
+        ExecutionResult(success = true, output = "hi\nval res0: Int = 2", replOutput = Some("val res0: Int = 2")),
+        4
+      )
+    )
     assertEquals(
       rows(out),
       List(
@@ -343,10 +339,49 @@ class ToolBlockSuite extends munit.FunSuite:
     screen.frame(tool.start("(1 to 20).foreach(println)", "/run", Nil, inlineOutput = true))
     val twenty = (1 to 20).map(i => s"row $i").mkString("", "\n", "\n")
     screen.frame(tool.print(twenty, twenty))
-    screen.frame(tool.end(ExecutionResult(success = true, output = twenty), 8))
+    screen.frame(tool.end(ExecutionResult(success = true, output = twenty, replOutput = Some("")), 8))
     val capped = rows(out)
     assert(capped.exists(_.contains("row 1")), capped)
     assert(capped.exists(_.contains("row 12")), capped)
     assert(!capped.exists(_.contains("row 13")), capped)
     assert(capped.exists(_.contains("… 8 more lines · /output 2")), capped)
     assertEquals(tool.history.ids, List(2, 1))
+
+  test("outputRows cuts wide compiler headings without wrapping and falls back when heading itself is too wide"):
+    val screen = TestTerminal.screen(width = 40)
+    val tool = ToolBlock(screen, () => true)
+    val room = 40 - screen.GutterWidth - 1
+    // Normal line (no `-- ` prefix) wraps normally.
+    assertEquals(tool.outputRows("plain text"), List("plain text"))
+    // Compiler heading wider than room has its trailing dashes trimmed to exact room width.
+    val cut = tool.outputRows("-- [E007] Type Mismatch: " + "-" * 40)
+    assertEquals(cut.size, 1)
+    assertEquals(Screen.displayWidth(cut.head), room)
+    assert(cut.head.endsWith("---"), cut.head)
+    // Heading whose prefix itself leaves fewer than 3 dashes falls back to wrapping.
+    val veryLong = "-- [E007] " + "ExtremelyLongDiagnosticMessage " * 2 + "----"
+    assert(tool.outputRows(veryLong).size > 1, tool.outputRows(veryLong))
+
+  test("compact live-region redraws throttle rapid bursts and flush on flushPending and endOutput"):
+    val out = ByteArrayOutputStream()
+    val screen = TestTerminal.screen(output = out)
+    // Large throttle interval so rapid emits are guaranteed to coalesce.
+    val tool = ToolBlock(screen, () => false, redrawIntervalNanos = 10_000_000_000L)
+    screen.frame(tool.start("1 to 5", "run_scala", Nil))
+    val afterStart = out.size
+    screen.frame(tool.emit("first\n"))
+    screen.frame(tool.emit("second\n"))
+    assertEquals(out.size, afterStart, "rapid emits within interval are throttled")
+    screen.frame(tool.flushPending())
+    assert(out.size > afterStart, "flushPending draws coalesced output")
+    assert(rows(out).last.endsWith("second"), rows(out))
+    val afterFlush = out.size
+    screen.frame(tool.emit("third\n"))
+    assertEquals(out.size, afterFlush, "subsequent emit within interval is throttled")
+    screen.frame(tool.endOutput())
+    assert(rows(out).last.endsWith("third"), "endOutput flushes pending lines before freezing")
+
+  test("ReplOutput.firstProblem reads replOutput directly from atc.sandbox"):
+    val diag = "-- [E008] Not Found: -----\n1 |x\n  |^"
+    val r = ExecutionResult(success = false, output = diag)
+    assertEquals(atc.sandbox.ReplOutput.firstProblem(r), Some("[E008] Not Found"))

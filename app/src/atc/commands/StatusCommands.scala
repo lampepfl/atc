@@ -1,9 +1,9 @@
 package atc.commands
 
 import atc.App
+import atc.agent.{Agent, InputPredictor}
 import atc.lib.TaskNotes
-import atc.llm.TokenUsage
-import atc.perms.SessionGrant
+import atc.perms.{Policy, SessionGrant}
 import atc.ui.Format
 
 /** `/perms`, `/cost`, `/task` and `/output`: what the session has been granted, has
@@ -20,10 +20,7 @@ final class StatusCommands(app: App):
         tui.println("Session grants (use /perms revoke <number|all>):")
         grants.zipWithIndex.foreach((grant, index) => tui.println(s"  ${index + 1}. ${grant.describe}"))
     def revoke(grant: SessionGrant): Unit =
-      app.predictor.invalidate()
-      policy.revoke(grant)
-      agent.notePermissionRevoked(grant.describe)
-      tui.success(s"Revoked ${grant.describe} for future operations.")
+      tui.success(StatusCommands.revokeGrant(policy, agent, app.predictor, grant))
     SlashCommand.words(arg) match
       case Nil =>
         tui.showPermissions(policy.mode, policy.snapshot, grants, app.approveAll)
@@ -35,9 +32,7 @@ final class StatusCommands(app: App):
           case None => tui.error("Unknown grant number. Run /perms to list current grants.")
       case sub :: Nil if sub.equalsIgnoreCase("revoke") =>
         if !tui.menusAvailable || grants.isEmpty then list()
-        else
-          val rows = grants.zipWithIndex.map((grant, index) => s"${index + 1}. ${grant.describe}")
-          tui.choose("Revoke a session grant", rows).flatMap(row => grants.lift(rows.indexOf(row))).foreach(revoke)
+        else tui.chooseIndex("Revoke a session grant", grants.map(_.describe)).flatMap(grants.lift).foreach(revoke)
       case _ => tui.error("Usage: /perms [revoke [number|all]]")
 
   /** `/cost`: context usage gauge, session token summary, and per-purpose breakdown. */
@@ -66,28 +61,28 @@ final class StatusCommands(app: App):
 
   /** `/task`: the agent's task notes. */
   def showTask(): Unit =
-    val notes = app.host.currentTaskNotes
-    if notes == TaskNotes() then
-      val todoCount = app.host.currentTodos.size
-      if todoCount > 0 then
-        tui.info(s"No task notes yet (${Format.plural(todoCount, "TODO item")} tracked — run /todos to view).")
-      else tui.info("No task notes yet.")
-    else
-      if notes.goal.nonEmpty then tui.println(s"Goal: ${notes.goal}")
-      val lists =
-        List("Constraints" -> notes.constraints, "Completed" -> notes.completed, "Remaining" -> notes.remaining)
-      lists.filter(_._2.nonEmpty).foreach: (label, values) =>
-        tui.println(s"$label:")
-        values.foreach(value => tui.println(s"  - $value"))
+    StatusCommands.formatTask(app.host.currentTaskNotes, app.host.currentTodos.size, includeTodosHint = true) match
+      case Left(info) => tui.info(info)
+      case Right(text) => tui.println(text)
 
 object StatusCommands:
-  /** Format token usage including cache hit rate when cached prompt tokens were read. */
-  private[commands] def formatUsage(u: TokenUsage): String =
-    val cache =
-      if u.cacheRead <= 0 then ""
-      else
-        val pct =
-          if u.input > 0 then s", ${math.min(100L, math.round(u.cacheRead.toDouble * 100.0 / u.input))}%"
-          else ""
-        s" (cached ${Format.grouped(u.cacheRead)}$pct)"
-    s"input ${Format.grouped(u.input)}$cache, output ${Format.grouped(u.output)}"
+  /** Revoke `grant`, invalidate predictions, notify the agent, and return the confirmation text. */
+  def revokeGrant(policy: Policy, agent: Agent, predictor: InputPredictor, grant: SessionGrant): String =
+    predictor.invalidate()
+    policy.revoke(grant)
+    agent.notePermissionRevoked(grant.describe)
+    s"Revoked ${grant.describe} for future operations."
+
+  /** Format `/task` notes, returning `Left(emptyInfo)` when empty or `Right(formattedText)`. */
+  def formatTask(notes: TaskNotes, todoCount: Int, includeTodosHint: Boolean): Either[String, String] =
+    if notes == TaskNotes() then
+      if todoCount > 0 then
+        val hint = if includeTodosHint then " — run /todos to view" else ""
+        Left(s"No task notes yet (${Format.plural(todoCount, "TODO item")} tracked$hint).")
+      else Left("No task notes yet.")
+    else
+      val sections = Option.when(notes.goal.nonEmpty)(s"Goal: ${notes.goal}").toList ++
+        List("Constraints" -> notes.constraints, "Completed" -> notes.completed, "Remaining" -> notes.remaining)
+          .filter(_._2.nonEmpty)
+          .flatMap((label, values) => s"$label:" :: values.map(v => s"  - $v"))
+      Right(sections.mkString("\n"))

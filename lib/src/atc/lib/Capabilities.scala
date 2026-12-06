@@ -187,7 +187,7 @@ abstract class FileEntry private[atc] () extends Cap:
   def childrenClassified: Classified[List[String]]
   // @end
 
-// @api FileEntry.walkClassified
+  // @api FileEntry.walkClassified
   // @short All descendant paths, including inside classified directories (`/` separators on Windows).
   // @show
   def walkClassified(): Classified[List[String]]

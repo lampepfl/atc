@@ -69,9 +69,15 @@ object app extends AtcScalaModule:
   def resources = Task {
     val apiDir = Task.dest / "atc" / "api"
     os.makeDir.all(apiDir)
-    val srcRoot = lib.moduleDir / "src"
-    val relPaths = lib.allSourceFiles().map(_.path).sortBy(_.toString).map { p =>
-      val rel = p.subRelativeTo(srcRoot)
+    val internalSources = Set("Runtime.scala", "JsonCodec.scala")
+    val relPaths = lib.sources().flatMap { rootRef =>
+      val root = rootRef.path
+      if os.exists(root) then
+        os.walk(root)
+          .filter(p => os.isFile(p) && p.ext == "scala" && !internalSources.contains(p.last))
+          .map(p => (p, p.subRelativeTo(root)))
+      else Nil
+    }.sortBy(_._2.toString).map { (p, rel) =>
       os.copy(p, apiDir / rel, createFolders = true)
       rel.segments.mkString("/")
     }
@@ -81,7 +87,7 @@ object app extends AtcScalaModule:
   }
   def forkArgs = Task { Seq(libClasspathArg(), "-Dfile.encoding=UTF-8") }
   object test extends AtcTests:
-    def forkArgs = Task { Seq(app.libClasspathArg(), "-Dfile.encoding=UTF-8") }
+    def forkArgs = Task { app.forkArgs() ++ Seq("-Djava.awt.headless=true") }
     // Mill's dynamic test queue can let several Windows workers claim the same
     // suite. Besides duplicating work, that starts several compiler-heavy REPLs.
     def testParallelism = !scala.util.Properties.isWin

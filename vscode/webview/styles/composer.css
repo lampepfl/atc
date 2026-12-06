@@ -1,0 +1,449 @@
+/* ── Autocomplete Popup & + Quick Actions Menu ───────────────────── */
+
+.popup-menu,
+.plus-menu {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: calc(100% + 2px);
+  z-index: 35;
+  max-height: 230px;
+  overflow-y: auto;
+  background: var(--vscode-menu-background, var(--atc-surface));
+  border: 1px solid var(--vscode-menu-border, var(--atc-border-strong));
+  border-radius: 8px;
+  box-shadow: 0 -4px 18px rgba(0, 0, 0, 0.28);
+  padding: 4px;
+  scrollbar-width: thin;
+}
+
+.plus-menu {
+  right: auto;
+  min-width: 235px;
+  max-width: calc(100% - 20px);
+}
+
+.popup-item,
+.plus-menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--atc-fg);
+  font-family: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.popup-item:hover,
+.popup-item.active,
+.plus-menu-item:hover {
+  background: var(--vscode-list-activeSelectionBackground, var(--atc-hover));
+  color: var(--vscode-list-activeSelectionForeground, var(--atc-fg));
+}
+
+.popup-item-name {
+  font-family: var(--atc-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.popup-item-desc,
+.plus-menu-key {
+  font-size: 10.5px;
+  color: var(--atc-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plus-menu-key {
+  font-family: var(--atc-mono);
+  flex-shrink: 0;
+}
+
+.popup-item.active .popup-item-desc,
+.plus-menu-item:hover .plus-menu-key {
+  color: inherit;
+  opacity: 0.85;
+}
+
+/* ── Floating Composer Box ───────────────────────────────────────── */
+
+.composer {
+  display: flex;
+  flex-direction: column;
+  background: var(--atc-surface-raised);
+  border: 1px solid var(--atc-border-strong);
+  border-radius: 10px;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.16);
+  overflow: hidden;
+  transition: border-color 120ms ease;
+}
+
+.composer:focus-within {
+  border-color: var(--vscode-focusBorder, var(--atc-accent));
+}
+
+.composer-input-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 9px 10px 4px;
+}
+
+.prompt-input {
+  flex: 1;
+  min-width: 0;
+  resize: none;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--vscode-input-foreground, var(--atc-fg));
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.46;
+  padding: 0;
+  max-height: 144px;
+  overflow-y: auto;
+}
+
+.prompt-input::placeholder {
+  color: var(--atc-faint);
+}
+
+.prompt-input.has-prediction::placeholder {
+  font-style: italic;
+  color: var(--atc-muted);
+}
+
+.tab-hint-btn {
+  flex-shrink: 0;
+  background: var(--atc-inset);
+  border: 1px solid var(--atc-border);
+  border-radius: 4px;
+  color: var(--atc-muted);
+  font-family: var(--atc-mono);
+  font-size: 10px;
+  padding: 1px 5px;
+  cursor: pointer;
+  margin-top: 1px;
+}
+
+.tab-hint-btn:hover {
+  color: var(--atc-fg);
+  border-color: var(--atc-accent);
+}
+
+.composer-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 7px 7px;
+  min-width: 0;
+}
+
+.composer-left {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.composer-right {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.icon-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--atc-muted);
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 100ms ease, background 100ms ease, border-color 100ms ease;
+}
+
+.icon-btn:hover {
+  color: var(--atc-fg);
+  background: var(--atc-hover);
+}
+
+.icon-btn.active {
+  color: var(--atc-accent);
+  background: color-mix(in srgb, var(--atc-accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--atc-accent) 36%, transparent);
+}
+
+/* Combined Model + Effort Pill (like `Opus 5.5 High`) */
+.model-effort-pill {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  border-radius: 999px;
+  background: var(--atc-inset);
+  border: 1px solid var(--atc-border-subtle);
+  padding: 1px;
+  overflow: hidden;
+}
+
+.pill-seg-model,
+.pill-seg-effort {
+  background: transparent;
+  border: none;
+  border-radius: 999px;
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1.35;
+  padding: 2px 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 90ms ease, color 90ms ease;
+}
+
+.pill-seg-model {
+  color: var(--atc-fg);
+  font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pill-seg-effort {
+  color: var(--atc-muted);
+  flex-shrink: 0;
+  padding-left: 3px;
+}
+
+.pill-seg-model:hover,
+.pill-seg-effort:hover {
+  background: var(--atc-hover);
+  color: var(--atc-fg);
+}
+
+/* Context Micro-Ring Button */
+.ctx-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--atc-muted);
+  font-family: var(--atc-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  height: 24px;
+  padding: 0 5px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 100ms ease, background 100ms ease, border-color 100ms ease;
+}
+
+.ctx-btn:hover {
+  color: var(--atc-fg);
+  background: var(--atc-hover);
+}
+
+.ctx-btn.active {
+  color: var(--atc-accent);
+  background: color-mix(in srgb, var(--atc-accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--atc-accent) 36%, transparent);
+}
+
+.ctx-ring {
+  flex-shrink: 0;
+}
+
+.ctx-ring-track {
+  stroke: var(--atc-border-strong);
+}
+
+.ctx-ring-fill {
+  stroke: var(--atc-accent);
+  transition: stroke-dashoffset 200ms ease, stroke 200ms ease;
+}
+
+.ctx-btn.is-unbounded .ctx-ring-track {
+  stroke: var(--atc-muted);
+  stroke-dasharray: 3.1 2.2;
+}
+
+.ctx-btn.is-unbounded .ctx-ring-fill {
+  opacity: 0;
+}
+
+.ctx-btn.is-warn .ctx-ring-fill { stroke: var(--atc-yellow); }
+.ctx-btn.is-warn { color: var(--atc-yellow); }
+.ctx-btn.is-high .ctx-ring-fill { stroke: var(--atc-red); }
+.ctx-btn.is-high { color: var(--atc-red); }
+
+/* Clean Minimal Mode Button (like `⚡ Auto`) */
+.mode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--atc-muted);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 100ms ease, color 100ms ease, border-color 100ms ease;
+}
+
+.mode-btn:hover {
+  background: var(--atc-hover);
+  color: var(--atc-fg);
+}
+
+.mode-btn.active {
+  color: var(--atc-fg);
+  background: color-mix(in srgb, var(--atc-accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--atc-accent) 36%, transparent);
+}
+
+.mode-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.mode-btn.mode-read-only .mode-dot,
+.mode-dot-wrap.mode-read-only .mode-dot { color: var(--atc-green); }
+.mode-btn.mode-local .mode-dot,
+.mode-dot-wrap.mode-local .mode-dot { color: var(--atc-cyan); }
+.mode-btn.mode-full .mode-dot,
+.mode-dot-wrap.mode-full .mode-dot { color: var(--atc-yellow); }
+
+/* Square Icon Send / Stop Button */
+.send-icon-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  border: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+  transition: background 100ms ease, opacity 100ms ease;
+}
+
+.send-icon-btn:hover {
+  background: var(--vscode-button-hoverBackground);
+}
+
+.send-icon-btn.is-idle {
+  opacity: 0.48;
+}
+
+.send-icon-btn.is-idle:hover {
+  opacity: 0.85;
+}
+
+.send-icon-btn.is-stop {
+  background: color-mix(in srgb, var(--atc-red) 20%, transparent);
+  color: var(--atc-red);
+  border: 1px solid color-mix(in srgb, var(--atc-red) 45%, transparent);
+}
+
+.send-icon-btn.is-stop:hover {
+  background: color-mix(in srgb, var(--atc-red) 30%, transparent);
+}
+
+/* Narrow sidebar refinement */
+@media (max-width: 255px) {
+  #context-pct {
+    display: none;
+  }
+}
+
+/* ── Image Attachments (Composer & Timeline) ─────────────────────── */
+
+.composer.is-drag-over {
+  border-color: var(--atc-accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--atc-accent) 45%, transparent);
+}
+
+.composer-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 10px 2px;
+}
+
+.composer-img-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 190px;
+  padding: 3px 6px 3px 4px;
+  border-radius: 6px;
+  border: 1px solid var(--atc-border);
+  background: var(--atc-surface-raised);
+}
+
+.composer-img-thumb {
+  width: 24px;
+  height: 24px;
+  object-fit: cover;
+  border-radius: 4px;
+  flex-shrink: 0;
+  background: var(--atc-canvas);
+}
+
+.composer-img-name {
+  font-size: 11px;
+  color: var(--atc-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.composer-img-remove {
+  background: transparent;
+  border: none;
+  color: var(--atc-muted);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.composer-img-remove:hover {
+  color: var(--atc-red);
+  background: color-mix(in srgb, var(--atc-red) 12%, transparent);
+}

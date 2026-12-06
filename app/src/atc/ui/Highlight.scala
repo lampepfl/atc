@@ -13,7 +13,7 @@ object Highlight:
   import Ansi.{Esc, Reset}
 
   private lazy val ctx: Context =
-    val base = new ContextBase
+    val base = ContextBase()
     base.initialCtx.fresh.setSetting(base.initialCtx.settings.color, "always")
 
   /** ANSI-highlighted lines of `code`, falling back to plain lines if highlighting fails. */
@@ -56,16 +56,5 @@ object Highlight:
   /** Split ANSI text into lines, reopening any active SGR style on each line and
     * resetting it at line end. */
   def splitCarrying(ansi: String): List[String] =
-    var active = ""
-    val lines = ansi.split("\n", -1).toList.map: line =>
-      val prefix = active
-      var i = 0
-      while i < line.length do
-        val styleEnd = Screen.sgrEnd(line, i)
-        if styleEnd > 0 then
-          active = Screen.nextSgr(line, i, styleEnd)
-          i = styleEnd
-        else i += 1
-      val suffix = if active.nonEmpty then Reset else ""
-      prefix + line + suffix
+    val lines = Screen.splitLinesCarrying(ansi, closeUnclosed = true)
     if ansi.endsWith("\n") then lines.dropRight(1) else lines // no phantom line for the trailing newline

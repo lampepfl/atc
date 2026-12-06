@@ -108,12 +108,14 @@ object ToolOutput:
       else i += 1
     found
 
+  private val DecisionWhitespace = "[\\r\\n\\t]+".r
+
   /** What the user decided at the prompts of one call, for the model:
     * `[permissions: the user allowed commands npm * once (this call only; a
     * later call must ask again); the user allowed read on '/x' for the rest of
     * this session (no request needed from now on)]`. */
   private def decisionNote(decisions: List[(Decision, String)]): String =
-    def singleLine(s: String): String = s.replaceAll("[\\r\\n\\t]+", " ").trim
+    def singleLine(s: String): String = DecisionWhitespace.replaceAllIn(s, " ").trim
     val parts = decisions.map:
       case (Decision.AllowOnce, what) =>
         s"the user allowed ${singleLine(what)} once (this call only; a later call must ask again)"

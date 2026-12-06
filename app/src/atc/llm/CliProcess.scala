@@ -2,7 +2,7 @@ package atc.llm
 
 import atc.{LauncherEnvironment, Threads}
 import atc.config.KeyBindings
-import atc.platform.WindowsExecutable
+import atc.platform.{ProcessTree, WindowsExecutable}
 
 import java.io.{BufferedReader, IOException, InputStream, InputStreamReader, OutputStream}
 import java.nio.charset.StandardCharsets.UTF_8
@@ -16,26 +16,20 @@ import scala.util.control.NonFatal
 /** Shared isolated subprocess lifecycle for CLI-backed model adapters (`claude`, `agy`):
   * empty temp directory with shutdown-hook cleanup, secret/override env scrubbing,
   * Windows executable resolution, bounded stderr ring buffer, and process-tree teardown. */
-private[llm] object CliProcess:
+private[atc] object CliProcess:
   private val MaxStderrChars = 8000
   private val liveDirs = ConcurrentHashMap.newKeySet[Path]().nn
-  private val liveProcesses = ConcurrentHashMap.newKeySet[java.lang.Process]().nn
 
-  private lazy val shutdownHookInstalled: Boolean =
-    try
-      Runtime.getRuntime.nn.addShutdownHook(Thread(() =>
-        liveProcesses.asScala.toList.foreach(forceKillTree)
-        liveDirs.asScala.toList.foreach(cleanupDir)
-      ))
-    catch case _: IllegalStateException => ()
+  private lazy val dirCleanupRegistered: Boolean =
+    ProcessTree.onShutdown(() => liveDirs.asScala.toList.foreach(cleanupDir))
     true
 
   final class Handle(
     val input: OutputStream,
     val output: InputStream,
-    val directory: Path,
     val stop: () => Unit,
     val diagnostics: () => String,
+    val directory: Path = Path.of(".").nn,
   )
 
   /** Start `command` in an isolated temporary directory whose name starts with `dirPrefix`.
@@ -50,7 +44,7 @@ private[llm] object CliProcess:
     graceMs: Long = 200L,
     prepareDir: Path => Unit = _ => (),
   ): Handle =
-    val _ = shutdownHookInstalled
+    val _ = dirCleanupRegistered
     val dir = Files.createTempDirectory(dirPrefix).nn
     liveDirs.add(dir)
     val process =
@@ -68,11 +62,10 @@ private[llm] object CliProcess:
         case NonFatal(e) =>
           cleanupDir(dir)
           throw e
-    liveProcesses.add(process)
-    process.onExit().nn.thenRun { () =>
-      liveProcesses.remove(process)
+    ProcessTree.track(process)
+    process.onExit().nn.thenRun: () =>
+      ProcessTree.untrack(process)
       cleanupDir(dir)
-    }
 
     val errors = StringBuilder()
     val drain = Threads.daemon(stderrThreadName): () =>
@@ -88,20 +81,8 @@ private[llm] object CliProcess:
     def stopProcess(): Unit =
       try process.getOutputStream.nn.close()
       catch case NonFatal(_) => ()
-      val children = snapshotDescendants(process)
-      children.reverse.foreach(destroyQuietly)
-      process.destroy()
-      val exited =
-        try process.waitFor(graceMs, TimeUnit.MILLISECONDS)
-        catch
-          case _: InterruptedException =>
-            Thread.currentThread().interrupt()
-            false
-      val remaining = (children ++ snapshotDescendants(process)).distinct
-      remaining.reverse.filter(_.isAlive).foreach(destroyForciblyQuietly)
-      if !exited || process.isAlive then process.destroyForcibly()
-      liveProcesses.remove(process)
-      ()
+      ProcessTree.terminate(process, graceMs)
+      ProcessTree.untrack(process)
 
     def readDiagnostics(): String =
       if process.isAlive then
@@ -115,28 +96,10 @@ private[llm] object CliProcess:
     Handle(
       process.getOutputStream.nn,
       process.getInputStream.nn,
-      dir,
       stopProcess,
       readDiagnostics,
+      dir,
     )
-
-  private def snapshotDescendants(process: java.lang.Process): List[ProcessHandle] =
-    try Using.resource(process.descendants().nn)(_.iterator().nn.asScala.toList)
-    catch case NonFatal(_) => Nil
-
-  private def destroyQuietly(h: ProcessHandle): Unit =
-    try { h.destroy(); () }
-    catch case NonFatal(_) => ()
-
-  private def destroyForciblyQuietly(h: ProcessHandle): Unit =
-    try { h.destroyForcibly(); () }
-    catch case NonFatal(_) => ()
-
-  private def forceKillTree(process: java.lang.Process): Unit =
-    liveProcesses.remove(process)
-    snapshotDescendants(process).reverse.filter(_.isAlive).foreach(destroyForciblyQuietly)
-    if process.isAlive then process.destroyForcibly()
-    ()
 
   private def cleanupDir(dir: Path): Unit =
     liveDirs.remove(dir)

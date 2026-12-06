@@ -3,7 +3,6 @@ package atc.commands
 import atc.{App, Debug}
 import atc.config.Config
 import atc.skills.{Skill, SkillManager, Skills}
-import atc.ui.Menus
 
 import java.nio.file.Path
 import java.util.Locale
@@ -15,29 +14,33 @@ final class SkillCommands(app: App):
   import app.tui
 
   def run(arg: String): Unit =
-    val all = app.loadAllSkills()
     SlashCommand.words(arg) match
       case Nil =>
+        val all = app.loadAllSkills()
         if all.isEmpty then tui.info(SkillCommands.EmptyMessage)
         else if tui.menusAvailable then menu()
         else list(all)
       case sub :: Nil if sub.equalsIgnoreCase("list") =>
+        val all = app.loadAllSkills()
         if all.isEmpty then tui.info(SkillCommands.EmptyMessage) else list(all)
       case sub :: Nil if sub.equalsIgnoreCase("enable") =>
-        pickTarget(all.filterNot(_.enabled), "Enable a skill", "All discovered skills are already enabled.")
+        val all = app.loadAllSkills()
+        pickTarget(all.filterNot(_.enabled), all, "Enable a skill", "All discovered skills are already enabled.")
           .foreach(setEnabled(_, enabled = true))
       case sub :: target :: Nil if sub.equalsIgnoreCase("enable") =>
-        resolveAndRun(all, target)(setEnabled(_, enabled = true))
+        resolveAndRun(app.loadAllSkills(), target)(setEnabled(_, enabled = true))
       case sub :: Nil if sub.equalsIgnoreCase("disable") =>
-        pickTarget(all.filter(_.enabled), "Disable a skill", "All discovered skills are already disabled.")
+        val all = app.loadAllSkills()
+        pickTarget(all.filter(_.enabled), all, "Disable a skill", "All discovered skills are already disabled.")
           .foreach(setEnabled(_, enabled = false))
       case sub :: target :: Nil if sub.equalsIgnoreCase("disable") =>
-        resolveAndRun(all, target)(setEnabled(_, enabled = false))
+        resolveAndRun(app.loadAllSkills(), target)(setEnabled(_, enabled = false))
       case sub :: Nil if sub.equalsIgnoreCase("delete") =>
-        pickTarget(all, "Delete a skill", SkillCommands.EmptyMessage)
+        val all = app.loadAllSkills()
+        pickTarget(all, all, "Delete a skill", SkillCommands.EmptyMessage)
           .foreach(confirmAndDelete)
       case sub :: target :: Nil if sub.equalsIgnoreCase("delete") =>
-        resolveAndRun(all, target)(confirmAndDelete)
+        resolveAndRun(app.loadAllSkills(), target)(confirmAndDelete)
       case _ =>
         tui.error("Usage: /skills [list | enable <name> | disable <name> | delete <name>]")
 
@@ -55,30 +58,10 @@ final class SkillCommands(app: App):
     tui.println(SkillCommands.formatList(all, app.cwd))
 
   private def menu(): Unit =
-    var open = true
-    var last = 0
-    while open do
-      val rows = entries()
-      if rows.isEmpty then open = false
-      else
-        val initial = math.min(last, rows.size - 1)
-        tui.chooseIndex("Skills", rows.map(_._1) :+ Menus.DoneLabel, initial)
-          .flatMap(i => rows.lift(i).map(i -> _)) match
-          case Some((i, (_, act))) =>
-            last = i
-            act()
-          case None => open = false
-
-  private def entries(): List[(String, () => Unit)] =
-    val all = app.loadAllSkills()
-    val nameWidth = all.map(_.name.length).maxOption.getOrElse(0)
-    all.map: skill =>
-      val status = if skill.enabled then "on " else "off"
-      val scope = skill.source.label.padTo(7, ' ')
-      val tags = SkillCommands.statusTags(skill, all)
-      val desc = Skills.truncateDescription(skill.description, 54)
-      val row = s"${skill.name.padTo(nameWidth, ' ')}  $status  $scope  $desc$tags"
-      row -> (() => actions(skill.name, skill.source))
+    tui.menuLoop("Skills", exitWhenEmpty = true): () =>
+      val all = app.loadAllSkills()
+      SkillCommands.formatMenuRows(all, all, maxDesc = 54, includeTags = true).zip(all).map: (row, skill) =>
+        row -> (() => actions(skill.name, skill.source))
 
   private def actions(name: String, source: Skill.Source): Unit =
     val all = app.loadAllSkills()
@@ -87,12 +70,17 @@ final class SkillCommands(app: App):
       val toggleLabel = if skill.enabled then "Disable" else "Enable"
       val offered: List[(String, () => Unit)] = List(
         toggleLabel -> (() => setEnabled(skill, !skill.enabled)),
-        "Delete" -> (() => confirmAndDeleteFromMenu(skill, location)),
+        "Delete" -> (() => confirmAndDeleteFromMenu(skill)),
       )
       val title = s"/${skill.name} (${skill.source.label}) — $location"
       tui.chooseOrBack(title, offered.map(_._1)).foreach(i => offered(i)._2())
 
-  private def pickTarget(candidates: List[Skill], title: String, emptyMessage: String): Option[Skill] =
+  private def pickTarget(
+    candidates: List[Skill],
+    all: List[Skill],
+    title: String,
+    emptyMessage: String,
+  ): Option[Skill] =
     if candidates.isEmpty then
       tui.info(emptyMessage)
       None
@@ -100,11 +88,7 @@ final class SkillCommands(app: App):
       list(candidates)
       None
     else
-      val nameWidth = candidates.map(_.name.length).maxOption.getOrElse(0)
-      val rows = candidates.map: s =>
-        val status = if s.enabled then "on " else "off"
-        val scope = s.source.label.padTo(7, ' ')
-        s"${s.name.padTo(nameWidth, ' ')}  $status  $scope  ${Skills.truncateDescription(s.description, 50)}"
+      val rows = SkillCommands.formatMenuRows(candidates, all, maxDesc = 50, includeTags = false)
       tui.chooseOrBack(title, rows).flatMap(candidates.lift)
 
   private def resolveAndRun(all: List[Skill], rawRef: String)(op: Skill => Unit): Unit =
@@ -113,37 +97,22 @@ final class SkillCommands(app: App):
       case Right(skill) => op(skill)
 
   private def setEnabled(skill: Skill, enabled: Boolean): Unit =
-    if skill.enabled == enabled then
-      val state = if enabled then "enabled" else "disabled"
-      tui.info(s"Skill /${skill.name} (${skill.source.label}) is already $state.")
-    else
-      try
-        SkillManager.setEnabled(skill, enabled, Config.globalDir, Some(app.projectSkillsRoot))
-        val verb = if enabled then "Enabled" else "Disabled"
-        tui.success(s"$verb ${skill.source.label} skill /${skill.name}.")
-      catch
-        case NonFatal(e) =>
-          tui.error(s"Could not update skill /${skill.name}: ${Debug.message(e)}")
-          Debug.trace(e)
+    SkillCommands.setEnabled(skill, enabled, Config.globalDir, app.projectSkillsRoot) match
+      case Right((true, msg)) => tui.success(msg)
+      case Right((false, msg)) => tui.info(msg)
+      case Left(err) => tui.error(err)
 
   private def confirmAndDelete(skill: Skill): Unit =
-    val location = Skills.displayLocation(skill, app.cwd)
-    val question = s"Delete ${skill.source.label} skill '/${skill.name}' ($location)?"
-    if tui.confirm(question) then deleteSkill(skill)
+    if tui.confirm(SkillCommands.deleteQuestion(skill, app.cwd)) then deleteSkill(skill)
     else tui.info("Cancelled.")
 
-  private def confirmAndDeleteFromMenu(skill: Skill, location: String): Unit =
-    val question = s"Delete ${skill.source.label} skill '/${skill.name}' ($location)?"
-    if tui.chooseOrBack(question, List("Delete")).isDefined then deleteSkill(skill)
+  private def confirmAndDeleteFromMenu(skill: Skill): Unit =
+    if tui.chooseOrBack(SkillCommands.deleteQuestion(skill, app.cwd), List("Delete")).isDefined then deleteSkill(skill)
 
   private def deleteSkill(skill: Skill): Unit =
-    try
-      val removed = SkillManager.delete(skill, Config.globalDir, Some(app.projectSkillsRoot), app.cwd)
-      tui.success(s"Deleted ${skill.source.label} skill /${skill.name} ($removed).")
-    catch
-      case NonFatal(e) =>
-        tui.error(s"Could not delete skill /${skill.name}: ${Debug.message(e)}")
-        Debug.trace(e)
+    SkillCommands.delete(skill, Config.globalDir, app.projectSkillsRoot, app.cwd) match
+      case Right(msg) => tui.success(msg)
+      case Left(err) => tui.error(err)
 
 object SkillCommands:
   val Subcommands: List[String] = List("list", "enable", "disable", "delete")
@@ -151,12 +120,60 @@ object SkillCommands:
   val EmptyMessage: String =
     "No skills found in ~/.atc/skills or .atc/skills."
 
+  def deleteQuestion(skill: Skill, cwd: Path): String =
+    s"Delete ${skill.source.label} skill '/${skill.name}' (${Skills.displayLocation(skill, cwd)})?"
+
+  /** Enable or disable `skill`, returning `Right((changed, message))` or `Left(error)`. */
+  def setEnabled(
+    skill: Skill,
+    enabled: Boolean,
+    globalDir: Path,
+    projectSkillsRoot: Path,
+  ): Either[String, (Boolean, String)] =
+    if skill.enabled == enabled then
+      val state = if enabled then "enabled" else "disabled"
+      Right((false, s"Skill /${skill.name} (${skill.source.label}) is already $state."))
+    else
+      try
+        SkillManager.setEnabled(skill, enabled, globalDir, Some(projectSkillsRoot))
+        val verb = if enabled then "Enabled" else "Disabled"
+        Right((true, s"$verb ${skill.source.label} skill /${skill.name}."))
+      catch
+        case NonFatal(e) =>
+          Debug.trace(e)
+          Left(s"Could not update skill /${skill.name}: ${Debug.message(e)}")
+
+  /** Delete `skill` from disk, returning the confirmation message or an error. */
+  def delete(skill: Skill, globalDir: Path, projectSkillsRoot: Path, cwd: Path): Either[String, String] =
+    try
+      val removed = SkillManager.delete(skill, globalDir, Some(projectSkillsRoot), cwd)
+      Right(s"Deleted ${skill.source.label} skill /${skill.name} ($removed).")
+    catch
+      case NonFatal(e) =>
+        Debug.trace(e)
+        Left(s"Could not delete skill /${skill.name}: ${Debug.message(e)}")
+
   /** Tags appended to a skill row when manual-only or shadowed by a user skill. */
   def statusTags(skill: Skill, all: List[Skill]): String =
     val parts =
       Option.when(skill.disableModelInvocation)("manual only").toList ++
         Option.when(Skills.isShadowed(skill, all))("shadowed by user skill").toList
     if parts.isEmpty then "" else s" [${parts.mkString(", ")}]"
+
+  /** Aligned menu rows for interactive `/skills` menus and target pickers. */
+  private[commands] def formatMenuRows(
+    candidates: List[Skill],
+    all: List[Skill],
+    maxDesc: Int,
+    includeTags: Boolean,
+  ): List[String] =
+    val nameWidth = candidates.map(_.name.length).maxOption.getOrElse(0)
+    candidates.map: skill =>
+      val status = if skill.enabled then "on " else "off"
+      val scope = skill.source.label.padTo(7, ' ')
+      val tags = if includeTags then statusTags(skill, all) else ""
+      val desc = Skills.truncateDescription(skill.description, maxDesc)
+      s"${skill.name.padTo(nameWidth, ' ')}  $status  $scope  $desc$tags"
 
   /** Human-readable skill table shared by TUI `/skills list` and IDE `/skills list`. */
   def formatList(all: List[Skill], cwd: Path): String =

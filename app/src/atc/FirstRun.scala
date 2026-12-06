@@ -1,13 +1,11 @@
 package atc
 
-import atc.config.{KeyBindings, ModelCatalog, ModelSpec, ProviderConfig, ProviderPreset}
+import atc.config.{KeyBindings, ModelCatalog, ModelSpec, ProviderConfig, ProviderEdits, ProviderPreset}
 import atc.llm.ChatGPTAuth
 import atc.ui.Menus
 
-import java.net.{URI, URISyntaxException}
 import java.nio.file.Path
 import java.time.Duration
-import java.util.Locale
 import java.util.concurrent.CompletableFuture
 import scala.annotation.tailrec
 import scala.util.Using
@@ -83,7 +81,7 @@ object FirstRun:
       case Some(label) =>
         val ready = CustomServers.find(_.label == label) match
           case Some(server) => custom(ui, server, presets.map(_.name).toSet, keys, list)
-          case None => presets.find(_.label == label).flatMap(provider(ui, _, keys, list, signIn))
+          case None => presets.find(_.label == label).flatMap(provider(ui, _, keys, list, Some(signIn)))
         ready match
           case Some(ready) => ready
           case None => run(ui, presets, keys, list, signIn)
@@ -102,50 +100,33 @@ object FirstRun:
   ): Option[Outcome.Ready] =
     askName(ui, taken).flatMap: name =>
       askAddress(ui, server).flatMap: url =>
-        val variable = keyVariable(name, keys)
+        val variable = KeyBindings.allocateKeyVariable(name, keys)
         val preset = ProviderPreset(name, name, server.api, Some(url), Some(s"$${$variable}"))
         val question =
           s"The API key for $name, saved as $variable in ~/.atc/keys.properties (leave it empty if the server takes none)"
         ui.askSecret(question) match
-          case Some(key) => provider(ui, preset, keys, list, (_, _) => false, Some(key))
-          case None => provider(ui, preset.copy(key = None), keys, list, (_, _) => false)
-
-  private val ProviderName = "[A-Za-z][A-Za-z0-9._-]*".r
+          case Some(key) => provider(ui, preset, keys, list, typed = Some(key))
+          case None => provider(ui, preset.copy(key = None), keys, list)
 
   @tailrec private def askName(ui: Ui, taken: Set[String]): Option[String] =
     ui.askText("A name for it, used in model references such as name/model") match
       case None => None
       case Some(typed) =>
-        val name = typed.trim
-        if !ProviderName.matches(name) then
-          ui.error(s"'$name' cannot be a provider name: start with a letter, then letters, digits, '.', '_' or '-'.")
-          askName(ui, taken)
-        else if taken.exists(_.equalsIgnoreCase(name)) then
-          ui.error(s"The name $name is taken; choose another.")
-          askName(ui, taken)
-        else Some(name)
+        ProviderEdits.validateProviderName(typed, taken) match
+          case Right(name) => Some(name)
+          case Left(err) =>
+            ui.error(err)
+            askName(ui, taken)
 
   @tailrec private def askAddress(ui: Ui, server: CustomServer): Option[String] =
     ui.askText(s"Its base URL: ${server.address}") match
       case None => None
       case Some(typed) =>
-        val url = typed.trim.stripSuffix("/")
-        val web =
-          try
-            val uri = URI(url)
-            Option(uri.getScheme).exists(s => s.equalsIgnoreCase("http") || s.equalsIgnoreCase("https")) &&
-            Option(uri.getHost).exists(_.nonEmpty)
-          catch case _: URISyntaxException => false
-        if web then Some(url)
-        else
-          ui.error(s"'$url' is not an http or https address.")
-          askAddress(ui, server)
-
-  /** `NAME_API_KEY` for a provider name, numbered while that variable is bound already. */
-  private def keyVariable(name: String, keys: KeyBindings): String =
-    val base = name.toUpperCase(Locale.ROOT).map(c => if c.isLetterOrDigit then c else '_') + "_API_KEY"
-    (Iterator(base) ++ Iterator.from(2).map(n => s"${base}_$n"))
-      .find(v => keys.get(v).isEmpty && !keys.names.contains(v)).get
+        ProviderEdits.validateHttpUrl(typed) match
+          case Right(url) => Some(url)
+          case Left(err) =>
+            ui.error(err)
+            askAddress(ui, server)
 
   /** One provider: a key or a sign-in, its model list, a model. `typed` is a key the user
     * already gave. `None` when the user gave up on it. */
@@ -154,7 +135,7 @@ object FirstRun:
     preset: ProviderPreset,
     keys: KeyBindings,
     list: ModelSpec => List[ModelSpec],
-    signIn: (Ui, Boolean) => Boolean,
+    signIn: Option[(Ui, Boolean) => Boolean] = None,
     typed: Option[String] = None,
   ): Option[Outcome.Ready] =
     val chatgpt = ProviderConfig.canonicalApi(preset.api).contains("chatgpt")
@@ -187,7 +168,7 @@ object FirstRun:
               // A saved ChatGPT sign-in the backend no longer accepts is replaced by signing in again.
               if chatgpt then
                 ui.choose("Sign in to ChatGPT again?", List(SignInAgainLabel, CancelLabel)) match
-                  case Some(SignInAgainLabel) if signIn(ui, true) => attempt(typed)
+                  case Some(SignInAgainLabel) if signIn.exists(_(ui, true)) => attempt(typed)
                   case _ => None
               // Without a key there is nothing to correct (a local server that is not running).
               else if preset.keyVariable.isEmpty then None
@@ -196,7 +177,7 @@ object FirstRun:
                   case None => None
                   case Some(key) => attempt(Some(key))
 
-    if chatgpt && !signIn(ui, false) then None else attempt(typed)
+    if chatgpt && !signIn.exists(_(ui, false)) then None else attempt(typed)
 
   /** Sign in with a ChatGPT plan in the browser, unless already signed in and not `again`. */
   def signIn(ui: Ui, auth: ChatGPTAuth, openBrowser: String => Boolean, again: Boolean): Boolean =

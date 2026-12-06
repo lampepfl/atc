@@ -139,12 +139,13 @@ private[host] trait HostProcesses:
         else if missing.lengthIs == 1 then s"command $listed"
         else s"commands $listed"
       val verb = if missing.lengthIs == 1 then "matches" else "match"
+      val missingSet = missing.toSet
       val missingAssignments = missing.flatMap(GlobMatcher.leadingAssignment).toSet
       val missingEnv =
         needsApproval.filter((name, value) => missingAssignments.contains(CommandLine.assignment(name, value)))
       val missingStages = stages.filter: stage =>
-        missing.contains(stage) ||
-          missingEnv.exists((name, value) => missing.contains(s"${CommandLine.assignment(name, value)} $stage"))
+        missingSet.contains(stage) ||
+          missingEnv.exists((name, value) => missingSet.contains(s"${CommandLine.assignment(name, value)} $stage"))
       val variables =
         if missingEnv.isEmpty then ""
         else " Each environment override not pre-approved by config needs `NAME=value command` permission."
@@ -325,8 +326,8 @@ private[host] trait HostProcesses:
   private def reapProcesses(): Unit = spawned.filterInPlace((_, process) => process.managed.isAlive)
 
   private def killQuietly(processes: List[ProcessImpl]): Unit =
-    processes.foreach: process =>
-      try process.managed.kill()
+    if processes.nonEmpty then
+      try Processes.ManagedProcess.killAll(processes.map(_.managed))
       catch case NonFatal(_) => ()
 
   /** Kill the processes owned by a closing `request*` scope. */

@@ -6,7 +6,7 @@ test/**
 node_modules/**
 dist/test-lib/**
 dist/**/*.map
-tsconfig.json
+tsconfig*.json
 esbuild.mjs
 *.vsix
 .DS_Store

@@ -157,23 +157,19 @@ final class OpenAIChatModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
       def show(parts: List[(Boolean, String)]) =
         parts.foreach((thinking, t) => if thinking then sink.thinking(t) else sink.text(t))
       val stream = streamingClient.async().chat().completions().createStreaming(params(system, history, tools))
-      ModelRequest.awaitStream(() => stream.close()) {
-        stream.subscribe { chunk =>
+      ModelRequest.awaitStream(() => stream.close()):
+        val subscribed = stream.subscribe: chunk =>
           if cancelled() then throw CancelledException()
           if feed.accumulate(chunk) then
             chunk.choices().asScala.headOption.foreach: choice =>
               val delta = choice.delta()
               // Reasoning is not part of the official schema: DeepSeek sends `reasoning_content`,
               // OpenRouter `reasoning`. A mixed chunk ends reasoning before starting the answer.
-              OpenAIChatModel.ReasoningFields.iterator
-                .flatMap(key => Option(delta._allProperties().get(key)).flatMap(_.asString().toScala))
-                .filter(_.nonEmpty)
-                .nextOption().foreach(sink.thinking)
+              OpenAIChatModel.reasoningDelta(delta).foreach(sink.thinking)
               delta.content().toScala.filter(_.nonEmpty).foreach: text =>
                 split.fold(sink.text(text))(s => show(s.push(text)))
               delta.refusal().toScala.filter(_.nonEmpty).foreach(sink.text)
-        }.onCompleteFuture()
-      }
+        subscribed.onCompleteFuture()
       split.foreach(s => show(s.finish()))
       feed.partialCompletion.map(c => c.copy(text = answer(c.text)))
         .getOrElse(extract(feed.completion(), feed.toolExtras))
@@ -195,6 +191,16 @@ final class OpenAIChatModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
 
 object OpenAIChatModel:
   private val ReasoningFields = List("reasoning_content", "reasoning")
+
+  private def reasoningDelta(delta: ChatCompletionChunk.Choice.Delta): Option[String] =
+    val props = delta._allProperties()
+    var found: Option[String] = None
+    var remaining = ReasoningFields
+    while found.isEmpty && remaining.nonEmpty do
+      val raw = props.get(remaining.head)
+      if raw != null then found = raw.asString().toScala.filter(_.nonEmpty)
+      remaining = remaining.tail
+    found
   /** An assistant turn as it is sent again: its answer `text`, without reasoning written
     * between tags. A turn of only tool calls has no text, and the SDK writes absent fields
     * as `null`, which Gemini refuses where it expects a string: they are left out. Each call
@@ -239,19 +245,24 @@ object OpenAIChatModel:
     /** The parts of the text so far that are decided, each `true` when it is reasoning. */
     def push(text: String): List[(Boolean, String)] =
       val parts = List.newBuilder[(Boolean, String)]
-      var rest = held + text
+      val combined = if held.isEmpty then text else held + text
+      var pos = 0
       var more = true
       while more do
         val tag = if inside then close else open
-        val at = rest.indexOf(tag)
+        val at = combined.indexOf(tag, pos)
         if at >= 0 then
-          if at > 0 then parts += inside -> rest.take(at)
-          rest = rest.drop(at + tag.length)
+          if at > pos then parts += inside -> combined.substring(pos, at)
+          pos = at + tag.length
           inside = !inside
         else
-          val keep = (tag.length - 1 to 1 by -1).find(n => rest.endsWith(tag.take(n))).getOrElse(0)
-          if rest.length > keep then parts += inside -> rest.dropRight(keep)
-          held = rest.takeRight(keep)
+          val remaining = combined.length - pos
+          var keep = (tag.length - 1).min(remaining)
+          while keep > 0 && !combined.regionMatches(combined.length - keep, tag, 0, keep) do
+            keep -= 1
+          val emitEnd = combined.length - keep
+          if emitEnd > pos then parts += inside -> combined.substring(pos, emitEnd)
+          held = if keep == 0 then "" else combined.substring(emitEnd)
           more = false
       parts.result()
 
@@ -307,23 +318,33 @@ object OpenAIChatModel:
       * next call when it has an id, and continues the last one otherwise. Each call's
       * `extra_content` is kept on the way ([[toolExtras]]). */
     private def numbered(chunk: ChatCompletionChunk): ChatCompletionChunk =
-      // `asKnown`: Gemini's fragments may lack the field or carry it as null.
-      def index(f: ChatCompletionChunk.Choice.Delta.ToolCall) = f._index().asKnown().toScala
-      val choices = chunk.choices().asScala.toList
-      val renumbered = choices.map: choice =>
-        val fragments = choice.delta().toolCalls().toScala.map(_.asScala.toList).getOrElse(Nil)
-        val fixed = fragments.map: f =>
-          val (i, numberedFragment) = index(f) match
-            case Some(i) => (i.longValue, f)
-            case None =>
-              if f.id().isPresent || calls == 0 then calls += 1
-              (calls - 1, f.toBuilder().index(calls - 1).build())
-          calls = calls.max(i + 1)
-          Option(f._allProperties().get("extra_content")).filterNot(_.isNull).foreach(extra => extras(i) = extra)
-          numberedFragment
-        if fragments.lazyZip(fixed).forall(_ eq _) then choice
-        else choice.toBuilder().delta(choice.delta().toBuilder().toolCalls(fixed.asJava).build()).build()
-      if choices.lazyZip(renumbered).forall(_ eq _) then chunk else chunk.toBuilder().choices(renumbered.asJava).build()
+      val rawChoices = chunk.choices()
+      var hasToolCalls = false
+      var idx = 0
+      while idx < rawChoices.size() && !hasToolCalls do
+        val tc = rawChoices.get(idx).delta().toolCalls()
+        if tc.isPresent && !tc.get().isEmpty then hasToolCalls = true
+        idx += 1
+      if !hasToolCalls then chunk
+      else
+        // `asKnown`: Gemini's fragments may lack the field or carry it as null.
+        def index(f: ChatCompletionChunk.Choice.Delta.ToolCall) = f._index().asKnown().toScala
+        val choices = rawChoices.asScala.toList
+        val renumbered = choices.map: choice =>
+          val fragments = choice.delta().toolCalls().toScala.map(_.asScala.toList).getOrElse(Nil)
+          val fixed = fragments.map: f =>
+            val (i, numberedFragment) = index(f) match
+              case Some(i) => (i.longValue, f)
+              case None =>
+                if f.id().isPresent || calls == 0 then calls += 1
+                (calls - 1, f.toBuilder().index(calls - 1).build())
+            calls = calls.max(i + 1)
+            Option(f._allProperties().get("extra_content")).filterNot(_.isNull).foreach(extra => extras(i) = extra)
+            numberedFragment
+          if fragments.lazyZip(fixed).forall(_ eq _) then choice
+          else choice.toBuilder().delta(choice.delta().toBuilder().toolCalls(fixed.asJava).build()).build()
+        if choices.lazyZip(renumbered).forall(_ eq _) then chunk
+        else chunk.toBuilder().choices(renumbered.asJava).build()
 
     /** Each call's `extra_content`, by number: Gemini's thought signature, which the
       * accumulator drops and Gemini requires back with the call. */
@@ -331,9 +352,7 @@ object OpenAIChatModel:
 
     /** A clean EOF or [DONE] without finish_reason does not confirm that any tool call is complete. */
     def partialCompletion: Option[Completion] =
-      Option.when(!finished)(
-        Completion(text.toString, Nil, None, usageOf(usage), "stream_incomplete", CompletionStop.Incomplete)
-      )
+      Option.when(!finished)(Completion.incomplete(text.toString, usageOf(usage)))
 
     /** The accumulated completion, with the usage if any was reported; throws when the
       * stream ended before its finish chunk. */

@@ -1,11 +1,13 @@
 package atc.config
 
 import atc.{Debug, Resources}
+import atc.platform.PlatformPath./
 
 import upickle.default.*
 
 import java.nio.file.{Files, Path}
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.regex.Pattern
 import scala.util.control.NonFatal
 
@@ -76,15 +78,28 @@ final case class PresetEntry(
   * whatever either one's specificity, so that an unscoped correction still
   * takes effect over a shipped entry written for one provider. */
 final class ModelPresets private[config] (private val presets: List[ModelPresets.Preset]):
+  private val sorted: List[ModelPresets.Preset] = presets.sortBy(_.rank)
+  private val cache = ConcurrentHashMap[(String, String, String), Option[ModelConfig]]()
 
   /** `spec` with every missing field the catalog can supply filled in. */
   def apply(spec: ModelSpec): ModelSpec =
-    matching(spec) match
-      case Nil => spec
-      case found => spec.copy(settings = ModelPresets.fill(spec.settings, merged(found)))
+    resolved(spec.provider, spec.api, spec.modelId) match
+      case None => spec
+      case Some(meta) => spec.copy(settings = ModelPresets.fill(spec.settings, meta))
 
-  private def matching(spec: ModelSpec): List[ModelPresets.Preset] =
-    presets.filter(_.matches(spec.provider, spec.api, spec.modelId)).sortBy(_.rank)
+  private def resolved(provider: String, api: String, modelId: String): Option[ModelConfig] =
+    if sorted.isEmpty then None
+    else
+      val key = (provider, api, modelId)
+      Option(cache.get(key)).getOrElse:
+        val computed = matching(provider, api, modelId) match
+          case Nil => None
+          case found => Some(merged(found))
+        if cache.size() < ModelPresets.MaxCacheEntries then cache.putIfAbsent(key, computed)
+        computed
+
+  private def matching(provider: String, api: String, modelId: String): List[ModelPresets.Preset] =
+    sorted.filter(_.matches(provider, api, modelId))
 
   /** The matching entries folded into one metadata record, the most specific
     * winning each field, and everything below an `only` entry dropped. */
@@ -94,7 +109,7 @@ final class ModelPresets private[config] (private val presets: List[ModelPresets
       case cut => found.drop(cut)
     applicable.foldLeft(ModelConfig())((under, preset) => ModelPresets.over(under, preset.entry.metadata))
 
-  private[config] def size: Int = presets.size
+  private[config] def size: Int = sorted.size
 
 object ModelPresets:
   /** Where the catalog shipped with the release lives on the classpath. */
@@ -112,35 +127,37 @@ object ModelPresets:
     * reserved from the context window, which is a change in behavior rather
     * than a description of the model. */
   val Settable: List[String] = List("contextWindow", "efforts", "thinking", "displayName")
+  private val SettableSet: Set[String] = Settable.toSet
+  private val MaxCacheEntries = 4096
 
   /** One entry of a catalog, with its `name` compiled and its source ranked
     * (`0` shipped with the release, `1` the user's own). */
   private[config] final case class Preset(entry: PresetEntry, source: Int, pattern: Pattern):
-    /** Ascending priority: the last of a sorted run wins each field it sets. A
-      * provider names one entry of the user's own config and so outranks a
-      * protocol, which names every provider that speaks it. */
-    def rank: (Int, Int, Int, Int) =
-      (
-        source,
-        if entry.when.scopesProvider then 1 else 0,
-        if entry.when.scopesApi then 1 else 0,
-        literals,
-      )
+    private val scopedProvider: Option[String] =
+      entry.when.provider.map(_.trim).filter(v => v.nonEmpty && v != "*")
+    private val canonicalApi: Option[String] =
+      entry.when.api.map(_.trim).filter(v => v.nonEmpty && v != "*").map(Preset.canonicalApi)
 
     /** How much of a model id the pattern spells out literally, as the count of
       * its plainly literal characters: `glm-4\.7-flash` outranks `glm-4\.7`. */
-    private def literals: Int =
+    val literals: Int =
       entry.when.name.count(c => c.isLetterOrDigit || c == '-' || c == '_')
 
-    def matches(provider: String, api: String, modelId: String): Boolean =
-      PresetMatch.names(entry.when.provider, provider) && namesApi(api) && matchesId(modelId)
+    /** Ascending priority: the last of a sorted run wins each field it sets. A
+      * provider names one entry of the user's own config and so outranks a
+      * protocol, which names every provider that speaks it. */
+    val rank: (Int, Int, Int, Int) =
+      (
+        source,
+        if scopedProvider.isDefined then 1 else 0,
+        if canonicalApi.isDefined then 1 else 0,
+        literals,
+      )
 
-    private def namesApi(api: String): Boolean =
-      if !entry.when.scopesApi then true
-      else
-        def canonical(name: String) =
-          ProviderConfig.canonicalApi(name).getOrElse(name.trim.toLowerCase(Locale.ROOT))
-        entry.when.api.exists(wanted => canonical(wanted) == canonical(api))
+    def matches(provider: String, api: String, modelId: String): Boolean =
+      scopedProvider.forall(_.equalsIgnoreCase(provider.trim)) &&
+        canonicalApi.forall(_ == Preset.canonicalApi(api)) &&
+        matchesId(modelId)
 
     /** The whole id, or the id without a vendor prefix such as OpenRouter's `z-ai/`. */
     private def matchesId(modelId: String): Boolean =
@@ -150,40 +167,36 @@ object ModelPresets:
         slash >= 0 && pattern.matcher(id.substring(slash + 1)).matches()
       }
 
+  private object Preset:
+    def canonicalApi(name: String): String =
+      ProviderConfig.canonicalApi(name).getOrElse(name.trim.toLowerCase(Locale.ROOT))
+
+  private def mergeSettable(base: ModelConfig, preferred: ModelConfig, fallback: ModelConfig): ModelConfig =
+    base.copy(
+      contextWindow = preferred.contextWindow.orElse(fallback.contextWindow),
+      efforts = preferred.efforts.orElse(fallback.efforts),
+      thinking = preferred.thinking.orElse(fallback.thinking),
+      displayName = preferred.displayName.orElse(fallback.displayName),
+    )
+
   /** `base` with the fields it leaves unset taken from `preset`. Only
     * [[Settable]] fields are ever taken, so a catalog cannot change behavior
     * the user did not ask for even if an entry sets something else. */
   private[config] def fill(base: ModelConfig, preset: ModelConfig): ModelConfig =
-    base.copy(
-      contextWindow = base.contextWindow.orElse(preset.contextWindow),
-      efforts = base.efforts.orElse(preset.efforts),
-      thinking = base.thinking.orElse(preset.thinking),
-      displayName = base.displayName.orElse(preset.displayName),
-    )
+    mergeSettable(base, base, preset)
 
   /** `under` with every [[Settable]] field `over` sets replaced by it. */
   private[config] def over(under: ModelConfig, overriding: ModelConfig): ModelConfig =
-    under.copy(
-      contextWindow = overriding.contextWindow.orElse(under.contextWindow),
-      efforts = overriding.efforts.orElse(under.efforts),
-      thinking = overriding.thinking.orElse(under.thinking),
-      displayName = overriding.displayName.orElse(under.displayName),
-    )
+    mergeSettable(under, overriding, under)
 
   /** The fields of `metadata` a catalog must not set, by name: reported so that
     * a mistake in a hand-written catalog is visible instead of silently
     * ignored by [[fill]]. `enabled` is left out because its default cannot be
     * told from an explicit `true`. */
   private[config] def unsettable(metadata: ModelConfig): List[String] =
-    List(
-      "name" -> metadata.name.isDefined,
-      "webSearch" -> metadata.webSearch.isDefined,
-      "reasoning" -> metadata.reasoning.isDefined,
-      "reasoningSummary" -> metadata.reasoningSummary.isDefined,
-      "maxTokens" -> metadata.maxTokens.isDefined,
-      "temperature" -> metadata.temperature.isDefined,
-      "webSearchVersion" -> metadata.webSearchVersion.isDefined,
-    ).collect { case (field, true) => field }
+    metadata.productElementNames.zip(metadata.productIterator).collect {
+      case (field, Some(_)) if !SettableSet.contains(field) => field
+    }.toList
 
   /** Whether `entry` fills nothing in: every [[Settable]] field unset. A
     * hand-written entry like this is a mistake — most often a misspelled field
@@ -223,7 +236,7 @@ object ModelPresets:
   /** The shipped catalog, with a user's own `models.json` in `atcDir` layered
     * over it. A user entry wins over every shipped entry, however specific. */
   def load(atcDir: Path): ModelPresets =
-    val file = atcDir.resolve(FileName).nn
+    val file = atcDir / FileName
     val own =
       if !Files.isRegularFile(file) then Nil
       else

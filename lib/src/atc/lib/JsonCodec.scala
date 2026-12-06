@@ -15,41 +15,68 @@ private[atc] object JsonCodec:
     case _: Json.Obj => "an object"
 
   def render(j: Json, pretty: Boolean): String =
-    val sb = StringBuilder()
+    renderLimited(j, pretty, Int.MaxValue)
+
+  /** Render at most the first `maxChars` characters of compact JSON, stopping early
+    * so error diagnostics never serialize multi-megabyte values only to slice a prefix. */
+  def renderPrefix(j: Json, maxChars: Int): String =
+    if maxChars <= 0 then ""
+    else
+      val s = renderLimited(j, pretty = false, limit = maxChars)
+      if s.length > maxChars then s.substring(0, maxChars) else s
+
+  private def renderLimited(j: Json, pretty: Boolean, limit: Int): String =
+    val sb = StringBuilder(if limit < 256 then limit + 16 else 64)
     def newline(depth: Int): Unit =
-      if pretty then sb.append('\n').append("  " * depth)
-    def go(j: Json, depth: Int): Unit = j match
-      case _ if depth > MaxDepth => throw IllegalArgumentException(s"JSON nested deeper than $MaxDepth levels")
-      case Json.Null => sb.append("null")
-      case Json.Bool(b) => sb.append(b)
-      case Json.Num(d) => sb.append(number(d))
-      case Json.Str(s) => quote(sb, s)
-      case Json.Arr(items) =>
-        if items.isEmpty then sb.append("[]")
-        else
-          sb.append('[')
-          var first = true
-          for it <- items do
-            if !first then sb.append(',')
-            first = false
-            newline(depth + 1)
-            go(it, depth + 1)
-          newline(depth)
-          sb.append(']')
-      case Json.Obj(fields) =>
-        if fields.isEmpty then sb.append("{}")
-        else
-          sb.append('{')
-          var first = true
-          for (k, v) <- fields do
-            if !first then sb.append(',')
-            first = false
-            newline(depth + 1)
-            quote(sb, k)
-            sb.append(if pretty then ": " else ":")
-            go(v, depth + 1)
-          newline(depth)
-          sb.append('}')
+      if pretty then
+        sb.append('\n')
+        var d = 0
+        while d < depth do
+          sb.append("  ")
+          d += 1
+    def go(j: Json, depth: Int): Unit =
+      if sb.length >= limit then ()
+      else if depth > MaxDepth then throw IllegalArgumentException(s"JSON nested deeper than $MaxDepth levels")
+      else
+        j match
+          case Json.Null => sb.append("null")
+          case Json.Bool(b) => sb.append(b)
+          case Json.Num(d) => sb.append(number(d))
+          case Json.Str(s) => quote(sb, s, limit)
+          case Json.Arr(items) =>
+            if items.isEmpty then sb.append("[]")
+            else
+              sb.append('[')
+              var first = true
+              var rest = items
+              while rest.nonEmpty && sb.length < limit do
+                if !first then sb.append(',')
+                first = false
+                newline(depth + 1)
+                go(rest.head, depth + 1)
+                rest = rest.tail
+              if sb.length < limit then
+                newline(depth)
+                sb.append(']')
+          case Json.Obj(fields) =>
+            if fields.isEmpty then sb.append("{}")
+            else
+              sb.append('{')
+              var first = true
+              var rest = fields
+              while rest.nonEmpty && sb.length < limit do
+                val (k, v) = rest.head
+                if !first then sb.append(',')
+                first = false
+                newline(depth + 1)
+                quote(sb, k, limit)
+                if sb.length < limit then
+                  sb.append(if pretty then ": " else ":")
+                  go(v, depth + 1)
+                rest = rest.tail
+              if sb.length < limit then
+                newline(depth)
+                sb.append('}')
     go(j, 0)
     sb.toString
 
@@ -59,10 +86,11 @@ private[atc] object JsonCodec:
     else if d.isWhole && d.abs < 1e15 then d.toLong.toString
     else d.toString
 
-  private def quote(sb: StringBuilder, s: String): Unit =
+  private def quote(sb: StringBuilder, s: String, limit: Int): Unit =
     sb.append('"')
     var i = 0
-    while i < s.length do
+    val n = s.length
+    while i < n && sb.length < limit do
       val c = s.charAt(i)
       c match
         case '"' => sb.append("\\\"")
@@ -75,7 +103,7 @@ private[atc] object JsonCodec:
         case c if c < ' ' => sb.append(f"\\u${c.toInt}%04x")
         case c => sb.append(c)
       i += 1
-    sb.append('"')
+    if sb.length < limit then sb.append('"')
 
   def parse(text: String): Json =
     val p = Parser(text)
@@ -158,16 +186,31 @@ private[atc] object JsonCodec:
 
     private def str(): String =
       i += 1 // opening quote
-      val sb = StringBuilder()
-      var done = false
-      while !done do
-        if i >= s.length then fail("unterminated string")
+      val start = i
+      val n = s.length
+      while i < n do
         val c = s.charAt(i)
         if c == '"' then
-          done = true
+          val result = s.substring(start, i)
           i += 1
+          return result
         else if c == '\\' then
-          if i + 1 >= s.length then fail("unterminated escape")
+          val sb = StringBuilder(math.max(16, i - start + 16))
+          sb.underlying.append(s, start, i)
+          return strEscaped(sb)
+        else if c < ' ' then fail("unescaped control character in string")
+        else i += 1
+      fail("unterminated string")
+
+    private def strEscaped(sb: StringBuilder): String =
+      val n = s.length
+      while i < n do
+        val c = s.charAt(i)
+        if c == '"' then
+          i += 1
+          return sb.toString
+        else if c == '\\' then
+          if i + 1 >= n then fail("unterminated escape")
           val e = s.charAt(i + 1)
           i += 2
           e match
@@ -180,8 +223,8 @@ private[atc] object JsonCodec:
             case 'r' => sb.append('\r')
             case 't' => sb.append('\t')
             case 'u' =>
-              if i + 4 > s.length then fail("bad \\u escape")
-              val hex = s.slice(i, i + 4)
+              if i + 4 > n then fail("bad \\u escape")
+              val hex = s.substring(i, i + 4)
               if !hex.forall(isHexDigit) then fail(s"bad \\u escape '$hex'")
               sb.append(Integer.parseInt(hex, 16).toChar)
               i += 4
@@ -190,65 +233,44 @@ private[atc] object JsonCodec:
         else
           sb.append(c)
           i += 1
-      sb.toString
+      fail("unterminated string")
 
-    private def arr(): Json =
-      i += 1 // [
+    private inline def parseList[A](close: Char, kind: String)(inline elem: => A): List[A] =
+      i += 1 // opening '[' or '{'
       skipWs()
-      if i < s.length && s.charAt(i) == ']' then
+      if i < s.length && s.charAt(i) == close then
         i += 1
-        Json.Arr(Nil)
+        Nil
       else
-        val items = List.newBuilder[Json]
+        val out = List.newBuilder[A]
         var more = true
         while more do
           skipWs()
-          items += value()
+          out += elem
           skipWs()
-          if i >= s.length then fail("unterminated array")
+          if i >= s.length then fail(s"unterminated $kind")
           s.charAt(i) match
             case ',' =>
               i += 1
               skipWs()
-              if i < s.length && s.charAt(i) == ']' then // tolerated trailing comma
+              if i < s.length && s.charAt(i) == close then // tolerated trailing comma
                 i += 1
                 more = false
-            case ']' =>
+            case c if c == close =>
               i += 1
               more = false
-            case c => fail(s"expected ',' or ']' but found '$c'")
-        Json.Arr(items.result())
+            case c => fail(s"expected ',' or '$close' but found '$c'")
+        out.result()
+
+    private def arr(): Json = Json.Arr(parseList(']', "array")(value()))
 
     private def obj(): Json =
-      i += 1 // {
-      skipWs()
-      if i < s.length && s.charAt(i) == '}' then
+      val fields = parseList('}', "object"):
+        if i >= s.length || s.charAt(i) != '"' then fail("expected a quoted field name")
+        val k = str()
+        skipWs()
+        if i >= s.length || s.charAt(i) != ':' then fail("expected ':' after the field name")
         i += 1
-        Json.Obj(Nil)
-      else
-        val fields = List.newBuilder[(String, Json)]
-        var more = true
-        while more do
-          skipWs()
-          if i >= s.length || s.charAt(i) != '"' then fail("expected a quoted field name")
-          val k = str()
-          skipWs()
-          if i >= s.length || s.charAt(i) != ':' then fail("expected ':' after the field name")
-          i += 1
-          skipWs()
-          val v = value()
-          fields += (k -> v)
-          skipWs()
-          if i >= s.length then fail("unterminated object")
-          s.charAt(i) match
-            case ',' =>
-              i += 1
-              skipWs()
-              if i < s.length && s.charAt(i) == '}' then // tolerated trailing comma
-                i += 1
-                more = false
-            case '}' =>
-              i += 1
-              more = false
-            case c => fail(s"expected ',' or '}' but found '$c'")
-        Json.Obj(fields.result())
+        skipWs()
+        k -> value()
+      Json.Obj(fields)

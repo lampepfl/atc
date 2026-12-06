@@ -1,10 +1,11 @@
 package atc.host
 
+import atc.Debug
 import atc.lib.{FileSystem, Skill as LibSkill, UserIO}
 import atc.perms.{Decision, ScopeId}
 import atc.skills.{SkillFileAction, SkillWriter, Skills}
 
-import java.util.Locale
+import scala.util.control.NonFatal
 
 /** Host-mediated access to discovered skills (`readSkill`, `searchSkill`) and
   * user-approved project skill creation/updates (`createSkill`), keeping `~/.atc`
@@ -13,7 +14,7 @@ private[host] trait HostSkills:
   self: Host =>
 
   def readSkill(name: String): Option[LibSkill] =
-    val normalized = name.trim.toLowerCase(Locale.ROOT).stripPrefix("/")
+    val normalized = Skills.normalizeName(name)
     skills().filter(_.modelInvocable).find(_.name == normalized).map(_.toLibSkill)
 
   def searchSkill(): List[LibSkill] =
@@ -54,16 +55,23 @@ private[host] trait HostSkills:
 
     decision match
       case Decision.AllowOnce =>
-        val beforeSnaps = prepared.writes.map(f => f.relativePath -> FileChange.snapshot(f.target)).toMap
+        val beforeSnaps = prepared.writes
+          .filterNot(_.action == SkillFileAction.Unchanged)
+          .map(f => f.relativePath -> FileChange.snapshot(f.target))
+          .toMap
         val changed = SkillWriter.applyWrite(prepared)
-        changed.foreach: file =>
-          val before = beforeSnaps.getOrElse(file.relativePath, FileChange.Snapshot(false, Some("")))
-          val after = FileChange.snapshot(file.target)
-          val op = file.action match
-            case SkillFileAction.Delete => "deleted"
-            case SkillFileAction.Update => "updated"
-            case _ => "created"
-          FileChange.between(file.displayPath, op, before, after).foreach(output.fileChanged)
+        try output.skillsChanged()
+        catch case NonFatal(e) => Debug.trace(e)
+        try
+          changed.foreach: file =>
+            val before = beforeSnaps.getOrElse(file.relativePath, FileChange.Snapshot(false, Some("")))
+            val after = FileChange.snapshot(file.target)
+            val op = file.action match
+              case SkillFileAction.Delete => "deleted"
+              case SkillFileAction.Update => "updated"
+              case _ => "created"
+            FileChange.between(file.displayPath, op, before, after).foreach(output.fileChanged)
+        catch case NonFatal(e) => Debug.trace(e)
         val past = if preview.isUpdate then "Updated" else "Created"
         val writtenCompanions = changed.count(f => f.relativePath != "SKILL.md" && f.action != SkillFileAction.Delete)
         val deletedCompanions = changed.count(_.action == SkillFileAction.Delete)

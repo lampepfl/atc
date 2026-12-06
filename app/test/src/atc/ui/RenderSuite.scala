@@ -239,3 +239,9 @@ class RenderSuite extends munit.FunSuite:
     val m = MarkdownStream(glyphs, MarkdownStream.verbatim, () => 8)
     val h1 = m.push("# Alpha Beta\n") + m.finish()
     assertEquals(h1, s"${H1}Alpha$R\n$R${H1}Beta$R\n")
+
+  test("couldStillBeMarker inspects CharSequence directly"):
+    assert(MarkdownStream.couldStillBeMarker(java.lang.StringBuilder("##")))
+    assert(MarkdownStream.couldStillBeMarker(java.lang.StringBuilder("  - ")))
+    assert(MarkdownStream.couldStillBeMarker(java.lang.StringBuilder("| col")))
+    assert(!MarkdownStream.couldStillBeMarker(java.lang.StringBuilder("Hello world")))

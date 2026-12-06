@@ -180,7 +180,7 @@
         },
         "access": {
           "type": ["string", "null"],
-          "enum": ["none", "read", "write", null],
+          "enum": ["none", "read", "ro", "write", "rw", null],
           "description": "Maximum access level for this path and its subtree."
         },
         "classified": {
@@ -206,7 +206,7 @@
         },
         "access": {
           "type": ["string", "null"],
-          "enum": ["none", "read", "write", null],
+          "enum": ["none", "read", "ro", "write", "rw", null],
           "description": "Maximum access level for matching memory namespaces."
         },
         "classified": {

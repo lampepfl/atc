@@ -80,17 +80,15 @@ class MemoryCommandsSuite extends munit.FunSuite:
     assert(SlashCommand.reservedNames.contains("/mem"))
 
     assertEquals(
-      Commands.complete(List("/memory", ""), Nil, Nil),
+      Commands.complete(List("/memory", "")),
       MemoryCommands.Subcommands,
     )
     assertEquals(
       Commands.complete(
         List("/memory", "show", ""),
-        Nil,
-        Nil,
-        Nil,
-        Nil,
-        memoryTargets = sub => if sub == "show" then List("project/a", "global/b") else Nil,
+        Commands.CompletionSource(
+          memoryTargets = sub => if sub == "show" then List("project/a", "global/b") else Nil
+        ),
       ),
       List("project/a", "global/b"),
     )

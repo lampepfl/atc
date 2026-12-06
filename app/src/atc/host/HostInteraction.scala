@@ -81,7 +81,10 @@ private[host] trait HostInteraction:
   def print(value: Any)(using UserIO): Unit = emit(value)
   def printf(format: String, args: Any*)(using UserIO): Unit =
     // Preserve the types of plain arguments for numeric and date conversions.
-    if args.exists(_.isInstanceOf[Classified[?]]) then
+    val hasClassified = args.exists:
+      case _: Classified[?] => true
+      case _ => false
+    if hasClassified then
       output.print(format.format(args.map(agentView)*), format.format(args.map(userView)*))
     else
       val rendered = format.format(args*)

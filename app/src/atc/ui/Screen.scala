@@ -26,6 +26,8 @@ private[ui] final class Screen(
   val colors: Int =
     if plain then 0
     else Option(terminal.getNumericCapability(InfoCmp.Capability.max_colors)).map(_.intValue).getOrElse(0)
+  def styled(s: String, code: Int): String = if colors <= 0 then s else Ansi.styled(s, code)
+  def styled(s: String, a: Int, b: Int): String = if colors <= 0 then s else Ansi.styled(s, a, b)
   def styled(s: String, codes: Int*): String = if colors <= 0 then s else Ansi.styled(s, codes*)
 
   val Indent = "  "
@@ -56,7 +58,11 @@ private[ui] final class Screen(
   // ── writing ───────────────────────────────────────────────────────
 
   /** The last two characters written: tells whether we are at a line start / after a blank line. */
-  @volatile var tail = "\n\n"
+  @volatile private var _tail = "\n\n"
+  def tail: String = _tail
+  /** Record that external terminal activity (such as a line reader) left the cursor at a fresh line. */
+  def markNewline(): Unit = synchronized:
+    _tail = "\n"
   private var outputDirty = false
   private var frameDepth = 0
 
@@ -78,7 +84,7 @@ private[ui] final class Screen(
       outputDirty = true
       written(s)
 
-  private def written(s: String): Unit = tail = if s.length >= 2 then s.takeRight(2) else (tail + s).takeRight(2)
+  private def written(s: String): Unit = _tail = if s.length >= 2 then s.takeRight(2) else (_tail + s).takeRight(2)
 
   /** Write text of the model's own answer. A scripted run sends it to its standard output,
     * which then carries the answer alone, while everything else goes to the terminal on
@@ -107,12 +113,14 @@ private[ui] final class Screen(
   /** Clear the window and its scrollback; what follows starts at the top. */
   def clear(): Unit =
     writeStyle(s"$beforeClear${Ansi.Esc}[H${Ansi.Esc}[2J${Ansi.Esc}[3J")
-    tail = "\n\n"
+    _tail = "\n\n"
 
-  def atLineStart: Boolean = tail.endsWith("\n")
+  def atLineStart: Boolean = _tail.endsWith("\n")
   def ensureNewline(): Unit = if !atLineStart then write("\n")
   /** Make sure the previous content is followed by an empty line. */
-  def blankLine(): Unit = { ensureNewline(); if tail != "\n\n" then write("\n") }
+  def blankLine(): Unit =
+    ensureNewline()
+    if _tail != "\n\n" then write("\n")
 
   /** Write text that may arrive in chunks and span lines, putting `gutter` at
     * every line start. Empty lines get the gutter too unless it is blank
@@ -146,7 +154,17 @@ private[ui] final class Screen(
         i += 1
       write(rendered.toString)
 
-  def gutter(code: Int): String = Indent + styled(g.bar, code) + " "
+  private val dimGutter = Indent + styled(g.bar, Dim) + " "
+  private val magentaGutter = Indent + styled(g.bar, Ansi.Magenta) + " "
+  private val redGutter = Indent + styled(g.bar, Ansi.Red) + " "
+  private val blueGutter = Indent + styled(g.bar, Ansi.Blue) + " "
+
+  def gutter(code: Int): String = code match
+    case Dim => dimGutter
+    case Ansi.Magenta => magentaGutter
+    case Ansi.Red => redGutter
+    case Ansi.Blue => blueGutter
+    case _ => Indent + styled(g.bar, code) + " "
   /** Visible width of `gutter`: the indent plus the bar and its space. */
   val GutterWidth: Int = Indent.length + 2
 
@@ -186,15 +204,17 @@ private[ui] final class Screen(
     * Each line is cut to one row here, measured from column 0 with its gutter: the next
     * redraw moves the cursor up one row per line, so a line that wrapped would shift it. */
   final class LiveRegion:
-    private var tailBefore = tail
+    private var tailBefore = _tail
     /** The rows this region owns, and what is on them. */
     private var previousLines = List.empty[String]
-    def redraw(lines: List[String], force: Boolean = false): Unit =
-      val rows = lines.map(fit(_, 0))
+    def redraw(lines: List[String], force: Boolean = false, preFitted: Boolean = false): Unit =
+      val rows = if preFitted then lines else lines.map(fit(_, 0))
       if force || rows != previousLines then
-        if previousLines.isEmpty then { ensureNewline(); tailBefore = tail }
+        if previousLines.isEmpty then
+          ensureNewline()
+          tailBefore = _tail
         write(Screen.replaceRows(previousLines, rows, force))
-        tail = rows.lastOption match
+        _tail = rows.lastOption match
           case Some("") => "\n\n"
           case Some(last) => last.takeRight(1) + "\n"
           case None => tailBefore
@@ -228,8 +248,8 @@ private[ui] final class Screen(
     def stopAndClear(): Unit =
       running = false
       interrupt()
-      out.print(ClearLine) // back to the line start we began on; `tail` still ends with "\n"
-      out.flush()
+      out.print(ClearLine) // back to the line start we began on; `_tail` still ends with "\n"
+      if frameDepth == 0 then out.flush() else outputDirty = true
 
   def spin(prefix: String, text: String): Unit = synchronized:
     stopSpinner()
@@ -321,9 +341,10 @@ object Screen:
     else -1
 
   /** Split `text` on `\n`, closing any active SGR style before each break and reopening it
-    * on the next line so multi-line styled strings never leak or lose color across lines. */
-  private[ui] def splitLinesCarrying(text: String): List[String] =
-    if !text.contains('\u001b') || !text.contains('\n') then text.split("\n", -1).toList
+    * on the next line so multi-line styled strings never leak or lose color across lines.
+    * When `closeUnclosed` is true, also resets an active style at the end of the final line. */
+  private[ui] def splitLinesCarrying(text: String, closeUnclosed: Boolean = false): List[String] =
+    if !text.contains('\u001b') || (!closeUnclosed && !text.contains('\n')) then text.split("\n", -1).toList
     else
       val lines = List.newBuilder[String]
       val current = java.lang.StringBuilder()
@@ -344,6 +365,7 @@ object Screen:
         else
           current.append(text.charAt(i))
           i += 1
+      if closeUnclosed && active.nonEmpty then current.append(Reset)
       lines += current.toString
       lines.result()
 
@@ -352,3 +374,30 @@ object Screen:
     val isReset = (end == start + 3 && s.charAt(start + 2) == 'm') ||
       (end == start + Reset.length && s.startsWith(Reset, start))
     if isReset then "" else s.substring(start, end)
+
+/** Coalesces rapid live-region redraws to at most one per `intervalNanos` (~30 fps). */
+private[ui] final class RedrawThrottle(intervalNanos: Long = RedrawThrottle.DefaultIntervalNanos):
+  private var lastNanos = 0L
+  private var pending = false
+
+  /** Run `draw` immediately when `immediate` is true or the throttle window has elapsed;
+    * otherwise record a pending redraw for the next [[flush]]. */
+  def run(immediate: Boolean = false)(draw: => Unit): Unit =
+    val now = System.nanoTime()
+    if immediate || lastNanos == 0L || now - lastNanos >= intervalNanos then
+      draw
+      lastNanos = now
+      pending = false
+    else pending = true
+
+  /** Run `draw` if a previous redraw was deferred. */
+  def flush(draw: => Unit): Unit =
+    if pending then run(immediate = true)(draw)
+
+  def reset(): Unit =
+    lastNanos = 0L
+    pending = false
+
+private[ui] object RedrawThrottle:
+  /** Minimum interval between compact live-region redraws (~30 fps). */
+  val DefaultIntervalNanos: Long = 33_000_000L

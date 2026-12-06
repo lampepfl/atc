@@ -1,6 +1,7 @@
 package atc.ui
 
 import atc.TestEnv
+import atc.platform.OwnerOnlyFiles
 
 import org.jline.terminal.impl.ExternalTerminal
 
@@ -89,7 +90,7 @@ class PromptReaderSuite extends munit.FunSuite:
     * per prompt: JLine 4.7.0 repeats the end of a second paste it reads in one piece with the
     * first (`BindingReader.readStringUntil` keeps the characters it read ahead). */
   private def paste(text: String): String = s"\u001b[200~${text.replace('\n', '\r')}\u001b[201~"
-  private val pastedLines = (1 to 12).map(n => s"pasted line $n").mkString("\n")
+  private def pastedLines: String = (1 to 12).map(n => s"pasted line $n").mkString("\n")
 
   test("a long paste shows as a placeholder; the read returns its text, and so does the history"):
     val (prompt, terminal, out) = promptOn(s"see ${paste(pastedLines)} and this\r")
@@ -163,13 +164,13 @@ class PromptReaderSuite extends munit.FunSuite:
   test("history is an owner-only regular file where POSIX permissions exist"):
     val dir = TestEnv.tempDir("atc-history")
     val history = dir.resolve("nested/history").nn
-    assertEquals(PromptReader.secureHistoryFile(history), history.toRealPath())
+    assertEquals(OwnerOnlyFiles.secureHistoryFile(history), history.toRealPath())
     assert(Files.isRegularFile(history))
     val view = Files.getFileAttributeView(history, classOf[java.nio.file.attribute.PosixFileAttributeView])
     if view != null then
       val permissive = java.nio.file.attribute.PosixFilePermissions.fromString("rw-r--r--")
       Files.setPosixFilePermissions(history, permissive)
-      PromptReader.secureHistoryFile(history)
+      OwnerOnlyFiles.secureHistoryFile(history)
       val perms = Files.getPosixFilePermissions(history).nn
       assertEquals(perms, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))
 
@@ -179,7 +180,7 @@ class PromptReaderSuite extends munit.FunSuite:
     Files.writeString(target, "do not append here")
     val link = dir.resolve("history-link").nn
     assume(TestEnv.trySymbolicLink(link, target), "symbolic links are unavailable for this account")
-    val e = intercept[IllegalArgumentException](PromptReader.secureHistoryFile(link))
+    val e = intercept[IllegalArgumentException](OwnerOnlyFiles.secureHistoryFile(link))
     assert(e.getMessage.nn.contains("symbolic link"), e.getMessage)
     assertEquals(Files.readString(target), "do not append here")
 
@@ -221,7 +222,7 @@ class PromptReaderSuite extends munit.FunSuite:
       Tui.CommandEntry("/quit", "save the session and exit", List("/exit", "/q")),
     )
     // `/ex` matches only `/exit` (not `/q`), shows `/quit (/exit)`, and completes to `/exit`.
-    assertEquals(PromptReader.matchingCommands("/ex", rows).map(_.usage), List("/quit (/exit)"))
+    assertEquals(CommandPopup.matchingCommands("/ex", rows).map(_.usage), List("/quit (/exit)"))
     val (prompt, terminal, out) = promptOn("/ex\t\r")
     prompt.commandList = rows
     try
@@ -236,7 +237,7 @@ class PromptReaderSuite extends munit.FunSuite:
     assertEquals(typed("/e\t\r", rows), "/effort")
     assertEquals(typed("/e\t\t\r", rows), "/exit")
     // Typing `/qu` matches the primary name `/quit`, keeping plain `/quit` without alias suffix.
-    assertEquals(PromptReader.matchingCommands("/qu", rows).map(_.usage), List("/quit"))
+    assertEquals(CommandPopup.matchingCommands("/qu", rows).map(_.usage), List("/quit"))
     assertEquals(typed("/qu\t\r", rows), "/quit")
 
   test("an edit ends Tab's round: the list is the one for the new text"):
@@ -251,22 +252,22 @@ class PromptReaderSuite extends munit.FunSuite:
     assertEquals(typed("/mo\u001b[B \r"), "/mo ")
 
   test("matchingCommands: a single word starting with / lists the names it starts, case-insensitively"):
-    assertEquals(PromptReader.matchingCommands("/", commandRows).map(_.usage), commandRows.map(_.usage))
+    assertEquals(CommandPopup.matchingCommands("/", commandRows).map(_.usage), commandRows.map(_.usage))
     assertEquals(
-      PromptReader.matchingCommands("/MODE", commandRows).map(_.usage),
+      CommandPopup.matchingCommands("/MODE", commandRows).map(_.usage),
       List("/model [ref]", "/models", "/mode [name]")
     )
-    assertEquals(PromptReader.matchingCommands("/models", commandRows).map(_.usage), List("/models"))
-    assertEquals(PromptReader.matchingCommands("/x", commandRows), Nil)
-    assertEquals(PromptReader.matchingCommands("/model ", commandRows), Nil) // arguments: Tab completion instead
-    assertEquals(PromptReader.matchingCommands("/mo\nx", commandRows), Nil)
-    assertEquals(PromptReader.matchingCommands("model", commandRows), Nil)
-    assertEquals(PromptReader.matchingCommands("", commandRows), Nil)
+    assertEquals(CommandPopup.matchingCommands("/models", commandRows).map(_.usage), List("/models"))
+    assertEquals(CommandPopup.matchingCommands("/x", commandRows), Nil)
+    assertEquals(CommandPopup.matchingCommands("/model ", commandRows), Nil) // arguments: Tab completion instead
+    assertEquals(CommandPopup.matchingCommands("/mo\nx", commandRows), Nil)
+    assertEquals(CommandPopup.matchingCommands("model", commandRows), Nil)
+    assertEquals(CommandPopup.matchingCommands("", commandRows), Nil)
 
   test("renderCommands: aligned rows cut to the width, scrolled to keep the selection in view"):
     val pairs = commandRows.map(r => r.usage -> r.help)
     def plain(selected: Int, width: Int, height: Int) =
-      PromptReader.renderCommands(pairs, selected, ">", width, height).toString.split("\n").toList
+      CommandPopup.renderCommands(pairs, selected, ">", width, height).toString.split("\n").toList
     assertEquals(
       plain(0, 80, 5),
       List("> /model [ref]  choose a model", "  /models       list models", "  /mode [name]  change mode"),
@@ -275,7 +276,7 @@ class PromptReaderSuite extends munit.FunSuite:
     assertEquals(plain(0, 80, 2).head, "> /model [ref]  choose a model")
     assert(plain(1, 12, 5).forall(_.length <= 11))
     val untrusted = List("/evil" -> "desc \u001b]52;c;aGk=\u0007\u202ehidden\nnext")
-    val sanitized = PromptReader.renderCommands(untrusted, 0, ">", 80, 5).toString
+    val sanitized = CommandPopup.renderCommands(untrusted, 0, ">", 80, 5).toString
     assert(!sanitized.contains("\u001b]52") && !sanitized.contains("\u202e") && !sanitized.contains("\n"), sanitized)
 
   test("Ctrl-V pastes an inline image chip, Backspace deletes it whole, and dragged image paths auto-attach"):
@@ -330,3 +331,28 @@ class PromptReaderSuite extends munit.FunSuite:
       assertEquals(text, "/image /tmp/drop.png")
       assertEquals(images, Nil)
     finally t5.close()
+
+    // 5. Shared remainingImageSlots prevents Ctrl-V when staged images fill the limit.
+    val (p6, t6, _) = promptOn("hi \u0016there\r")
+    var clipboardReads = 0
+    p6.remainingImageSlots = () => 0
+    p6.onPasteImage = () => { clipboardReads += 1; Right(img1) }
+    try
+      val line = p6.read("> ", "")
+      val (text, images) = p6.extractPastedImages(line)
+      assertEquals(text, "hi there")
+      assertEquals(images, Nil)
+      assertEquals(clipboardReads, 0, "should not even read clipboard when remainingImageSlots is 0")
+    finally t6.close()
+
+  test("CommandPopup matches rows consistently across repeated lookups and updates on edits"):
+    val popup = CommandPopup()
+    popup.commandList = commandRows
+    val (firstRows, firstIdx) = popup.listState("/mo", mainPrompt = true)
+    val (secondRows, secondIdx) = popup.listState("/mo", mainPrompt = true)
+    assertEquals(firstRows, secondRows)
+    assertEquals(firstIdx, secondIdx)
+    val (editedRows, editedIdx) = popup.listState("/models", mainPrompt = true)
+    assertEquals(editedRows.map(_.completion), List("/models"))
+    assertEquals(editedIdx, 0)
+    assertEquals(popup.listState("/mo", mainPrompt = false)._1, Nil)

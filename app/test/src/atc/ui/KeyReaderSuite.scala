@@ -1,8 +1,11 @@
 package atc.ui
 
+import atc.TestHelpers
+
 import java.io.ByteArrayInputStream
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.concurrent.{ConcurrentLinkedQueue, LinkedBlockingQueue}
+import java.util.concurrent.atomic.AtomicInteger
 import scala.jdk.CollectionConverters.*
 
 /** The key reader of a turn: corrections typed or pasted while the agent works,
@@ -17,9 +20,11 @@ class KeyReaderSuite extends munit.FunSuite:
     val keys =
       KeyReader(terminal, plain = false, alerts, () => (), s => { submitted.add(s); () }, s => { drafts.add(s); () })
     keys.start()
-    val deadline = System.nanoTime() + 5_000_000_000L
-    while !drafts.contains("first line\nsecond\tcolumn") && System.nanoTime() < deadline do Thread.sleep(10)
-    keys.stop()
+    try TestHelpers.eventually("pasted draft")(drafts.contains("first line\nsecond\tcolumn"))
+    finally
+      keys.stop()
+      alerts.close()
+      terminal.close()
     assert(submitted.isEmpty, "a pasted newline submits nothing")
     // A tab is kept, as in a pasted Makefile line.
     assertEquals(drafts.asScala.toList.filter(_.nonEmpty).distinct, List("first line\nsecond\tcolumn"))
@@ -32,9 +37,11 @@ class KeyReaderSuite extends munit.FunSuite:
     val alerts = Alerts(terminal, plain = false, _ => ())
     val keys = KeyReader(terminal, plain = false, alerts, () => (), s => { submitted.add(s); () }, _ => ())
     keys.start()
-    val deadline = System.nanoTime() + 5_000_000_000L
-    while submitted.isEmpty && System.nanoTime() < deadline do Thread.sleep(10)
-    keys.stop()
+    try TestHelpers.eventually("submitted correction")(!submitted.isEmpty)
+    finally
+      keys.stop()
+      alerts.close()
+      terminal.close()
     assertEquals(submitted.asScala.toList, List("also update\nthe tests"))
 
   test("a pop-up that reads the end of a paste leaves the key reader out of paste mode"):
@@ -47,22 +54,21 @@ class KeyReaderSuite extends munit.FunSuite:
     val alerts = Alerts(terminal, plain = false, _ => ())
     val keys =
       KeyReader(terminal, plain = false, alerts, () => (), s => { submitted.add(s); () }, s => { drafts.add(s); () })
-    def await(done: => Boolean): Unit =
-      val deadline = System.nanoTime() + 5_000_000_000L
-      while !done && System.nanoTime() < deadline do Thread.sleep(10)
     keys.start()
     try
       send("\u001b[200~first")
-      await(drafts.contains("first"))
+      TestHelpers.eventually("initial pasted draft")(drafts.contains("first"))
       keys.withPaused:
         send("\u001b[201~")
         val reader = terminal.reader()
         for _ <- 1 to 6 do reader.read(1000L)
       send(" more\r")
-      await(!submitted.isEmpty)
+      TestHelpers.eventually("submission after paste")(!submitted.isEmpty)
     finally
       keys.stop()
       queue.put(-1)
+      alerts.close()
+      terminal.close()
     assertEquals(submitted.asScala.toList, List("first more"))
 
   test("escape sequences stop at their final byte, timeout or EOF"):
@@ -97,23 +103,55 @@ class KeyReaderSuite extends munit.FunSuite:
     val alerts = Alerts(terminal, plain = false, _ => ())
     val keys =
       KeyReader(terminal, plain = false, alerts, () => (), s => { submitted.add(s); () }, s => { drafts.add(s); () })
-    def await(done: => Boolean): Unit =
-      val deadline = System.nanoTime() + 5_000_000_000L
-      while !done && System.nanoTime() < deadline do Thread.sleep(10)
     keys.start()
     try
       send("skip slow tests   \u0017unit\r")
-      await(submitted.contains("skip slow unit"))
+      TestHelpers.eventually("Ctrl-W submission")(submitted.contains("skip slow unit"))
       send("discard me\u0015fresh\r")
-      await(submitted.contains("fresh"))
+      TestHelpers.eventually("Ctrl-U submission")(submitted.contains("fresh"))
       send("cancel via esc")
-      await(drafts.contains("cancel via esc"))
+      TestHelpers.eventually("draft before Esc")(drafts.contains("cancel via esc"))
       drafts.clear()
       send("\u001b")
-      await(drafts.contains(""))
+      TestHelpers.eventually("cleared draft after Esc")(drafts.contains(""))
       send("after esc\r")
-      await(submitted.contains("after esc"))
+      TestHelpers.eventually("submission after Esc")(submitted.contains("after esc"))
     finally
       keys.stop()
       queue.put(-1)
+      alerts.close()
+      terminal.close()
     assertEquals(submitted.asScala.toList, List("skip slow unit", "fresh", "after esc"))
+
+  test(
+    "idle polls call onTick without emitting duplicate unchanged drafts, and backspace/Ctrl-W handle surrogate pairs"
+  ):
+    val queue = LinkedBlockingQueue[Int]()
+    val terminal = TestTerminal(input = TestTerminal.oneByteAtATime(() => queue.take()))
+    def send(text: String): Unit = text.getBytes(UTF_8).foreach(b => queue.put(b & 0xff))
+    val drafts = ConcurrentLinkedQueue[String]()
+    val submitted = ConcurrentLinkedQueue[String]()
+    val ticks = AtomicInteger(0)
+    val alerts = Alerts(terminal, plain = false, _ => ())
+    val keys = KeyReader(
+      terminal,
+      plain = false,
+      alerts,
+      () => (),
+      s => { submitted.add(s); () },
+      s => { drafts.add(s); () },
+      onTick = () => { ticks.incrementAndGet(); () },
+    )
+    keys.start()
+    try
+      TestHelpers.eventually("two idle ticks")(ticks.get() >= 2)
+      assert(drafts.isEmpty, s"idle ticks should not fire onDraft when text is unchanged: $drafts")
+      // Surrogate pair backspace + Ctrl-W over non-BMP word.
+      send("ok 😀🚀\u007f \uD83D\uDE80\u0017!\r")
+      TestHelpers.eventually("surrogate submission")(!submitted.isEmpty)
+    finally
+      keys.stop()
+      queue.put(-1)
+      alerts.close()
+      terminal.close()
+    assertEquals(submitted.asScala.toList, List("ok 😀 !"))

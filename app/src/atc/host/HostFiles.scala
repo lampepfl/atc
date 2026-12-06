@@ -2,16 +2,12 @@ package atc.host
 
 import atc.{ScalaSource, TextFiles}
 import atc.lib.*
-import atc.llm.Images
+import atc.llm.{ImageInput, Images}
 import atc.platform.{Interruptible, PathGlob, Platform, PlatformPath}
 
 import java.io.IOException
-import java.nio.ByteBuffer
-import java.nio.charset.{CharacterCodingException, CodingErrorAction, StandardCharsets}
-import java.nio.file.Paths
 import java.util.regex.{Matcher, Pattern}
 import scala.util.Using
-import scala.util.matching.Regex
 
 /** The agent-facing file operations supplied by [[Host]]. They work through
   * [[FileEntryImpl]] handles, so every path passes the checks in [[HostPaths]]. */
@@ -54,9 +50,9 @@ private[host] trait HostFiles:
   def readLines(path: String)(using fs: FileSystem): List[String] = fs.access(path).readLines()
 
   def readRange(path: String, from: Int, to: Int)(using fs: FileSystem): String =
-    if from < 1 || to < from || to.toLong - from >= 1000 then
+    if from < 1 || to < from || to.toLong - from >= HostFiles.ReadRangeMaxLines then
       throw IllegalArgumentException(
-        "readRange: use an inclusive range of 1 to 1000 lines, starting at line 1 or later"
+        s"readRange: use an inclusive range of 1 to ${HostFiles.ReadRangeMaxLines} lines, starting at line 1 or later"
       )
     val (kept, _, limited) = window(impl(fs.access(path)), "readRange", from, to, to)
     (kept.map(_.shown) ++ Option.when(limited)(ReadLimitNote)).mkString("\n")
@@ -137,28 +133,19 @@ private[host] trait HostFiles:
 
   def readBytes(path: String)(using fs: FileSystem): Array[Byte] = fs.access(path).readBytes()
 
-  def viewImage(path: String)(using fs: FileSystem, user: UserIO): Unit =
-    if Host.inMonitor then
-      throw UnsupportedOperationException("viewImage cannot be called from a background monitor")
-    if ClassifiedImpl.running then
-      throw SecurityException("viewImage cannot be called inside a classified computation")
-    val p = canonical(path)
-    requireReadable(scopeOf(fs), p, "viewImage", "readClassified")
-    val label = fromCwd(PlatformPath.portable(p))
-    val image = Images.fromFile(p, label)
-    attachImage(image)
-    val note = s"[attached image: ${image.placeholder}]\n"
+  private def attachAndReportImage(image: => ImageInput): Unit =
+    val attached = attachImage(image)
+    val note = s"[attached image: ${attached.placeholder}]\n"
     output.print(note, note)
 
+  def viewImage(path: String)(using fs: FileSystem, user: UserIO): Unit =
+    attachAndReportImage:
+      val p = canonical(path)
+      requireReadable(scopeOf(fs), p, "viewImage", "readClassified")
+      Images.fromFile(p, fromCwd(p))
+
   def viewImage(bytes: Array[Byte], label: String)(using user: UserIO): Unit =
-    if Host.inMonitor then
-      throw UnsupportedOperationException("viewImage cannot be called from a background monitor")
-    if ClassifiedImpl.running then
-      throw SecurityException("viewImage cannot be called inside a classified computation")
-    val image = Images.prepare(bytes, label)
-    attachImage(image)
-    val note = s"[attached image: ${image.placeholder}]\n"
-    output.print(note, note)
+    attachAndReportImage(Images.prepare(bytes, label))
 
   def write(path: String, content: String)(using fs: FileSystem): Unit = fs.access(path).write(content)
 
@@ -208,15 +195,10 @@ private[host] trait HostFiles:
     * replace them on lines the edit never touched. */
   private def editable(entry: FileEntry, operation: String): (String, String) =
     impl(entry).requireWritable(operation)
-    val decoder = StandardCharsets.UTF_8.newDecoder().nn
-      .onMalformedInput(CodingErrorAction.REPORT).nn.onUnmappableCharacter(CodingErrorAction.REPORT).nn
-    val text =
-      try decoder.decode(ByteBuffer.wrap(entry.readBytes())).toString
-      catch
-        case _: CharacterCodingException =>
-          throw IllegalArgumentException(
-            s"$operation: '${entry.path}' is not valid UTF-8, and rewriting it as text would change its other bytes; use readBytes and writeBytes"
-          )
+    val text = TextFiles.decodeStrictUtf8(entry.readBytes()).getOrElse:
+      throw IllegalArgumentException(
+        s"$operation: '${entry.path}' is not valid UTF-8, and rewriting it as text would change its other bytes; use readBytes and writeBytes"
+      )
     text.splitAt(TextFiles.bomLength(text))
 
   /** Rewrite every regex match in place and reject an accidental no-op. One
@@ -259,7 +241,6 @@ private[host] trait HostFiles:
         index += 1
     result.toString
 
-  // TODO(safe-mode): remove with the Interface declarations once safe mode admits these methods.
   def quote(text: String): String = Pattern.quote(text).nn
 
   def quoteReplacement(text: String): String = Matcher.quoteReplacement(text).nn
@@ -284,8 +265,9 @@ private[host] trait HostFiles:
       throw IllegalArgumentException(
         s"replaceLines: the range must satisfy 1 <= from <= to <= $lineCount (the file has $lineCount lines), got $from..$to; cat the file again, line numbers shift after an edit"
       )
-    val old = lines.slice(from - 1, to)
-    val updated = lines.take(from - 1) ++ TextFiles.splitLines(text).lines ++ lines.drop(to)
+    val (prefix, rest) = lines.splitAt(from - 1)
+    val (old, suffix) = rest.splitAt(to - from + 1)
+    val updated = prefix ++ TextFiles.splitLines(text).lines ++ suffix
     entry.write(bom + document.copy(lines = updated).join)
     old.mkString(document.lineEnding)
 
@@ -299,7 +281,8 @@ private[host] trait HostFiles:
       throw IllegalArgumentException(
         s"insertLines: `before` must be between 1 and ${lineCount + 1} (the file has $lineCount lines), got $before"
       )
-    val updated = lines.take(before - 1) ++ TextFiles.splitLines(text).lines ++ lines.drop(before - 1)
+    val (prefix, suffix) = lines.splitAt(before - 1)
+    val updated = prefix ++ TextFiles.splitLines(text).lines ++ suffix
     entry.write(bom + document.copy(lines = updated).join)
 
   def append(path: String, content: String)(using fs: FileSystem): Unit = fs.access(path).append(content)
@@ -316,45 +299,46 @@ private[host] trait HostFiles:
 
   def walk(dir: String)(using fs: FileSystem): List[String] = fs.access(dir).walk().map(entry => fromCwd(entry.path))
 
-  private def grepEntry(entry: FileEntryImpl, operation: String, regex: Regex): List[GrepMatch] =
+  private def grepEntry(entry: FileEntryImpl, operation: String, regex: Pattern): List[GrepMatch] =
     val matches = List.newBuilder[GrepMatch]
-    val shown = fromCwd(entry.path)
+    val shown = fromCwd(entry.rawPath)
     entry.forEachLine(
       operation,
       (line, number) =>
-        if regex.findFirstIn(Interruptible(line)).isDefined then matches += GrepMatch(shown, number, line)
+        if regex.matcher(Interruptible(line)).find() then matches += GrepMatch(shown, number, line)
     )
     matches.result()
 
   def grep(path: String, pattern: String)(using fs: FileSystem): List[GrepMatch] =
-    grepEntry(impl(fs.access(path)), "grep", pattern.r)
+    grepEntry(impl(fs.access(path)), "grep", Pattern.compile(pattern).nn)
 
   def grepRecursive(dir: String, pattern: String)(using fs: FileSystem): List[GrepMatch] =
     grepRecursive(dir, pattern, "*")
 
   def grepRecursive(dir: String, pattern: String, glob: String)(using fs: FileSystem): List[GrepMatch] =
-    val regex = pattern.r
-    filesNamed(dir, glob, classified = false).toList.flatMap: entry =>
+    val regex = Pattern.compile(pattern).nn
+    filesNamed(dir, glob, classified = false, operation = "grepRecursive").flatMap: entry =>
       try grepEntry(entry, "grepRecursive", regex)
       catch case _: IOException => Nil
+    .toList
 
   def find(dir: String, glob: String)(using fs: FileSystem): List[String] =
-    filesNamed(dir, glob, classified = true).map(entry => fromCwd(entry.path)).toList
+    filesNamed(dir, glob, classified = true, operation = "find").map(entry => fromCwd(entry.rawPath)).toList
 
   def search(dir: String, pattern: String, glob: String, options: SearchOptions)(using fs: FileSystem): SearchResult =
     val limits = List(
-      options.maxMatches -> 10000,
-      options.maxFiles -> 100000,
-      options.maxLinesPerFile -> 1000000,
-      options.maxLineChars -> 10000,
-      options.maxCharsPerFile -> 10000000,
+      options.maxMatches -> HostFiles.SearchMaxMatches,
+      options.maxFiles -> HostFiles.SearchMaxFiles,
+      options.maxLinesPerFile -> HostFiles.SearchMaxLinesPerFile,
+      options.maxLineChars -> HostFiles.SearchMaxLineChars,
+      options.maxCharsPerFile -> HostFiles.SearchMaxCharsPerFile,
     )
     if limits.exists((value, max) => value < 1 || value > max) then
       throw IllegalArgumentException(
-        "search: limits must be positive (maxMatches <= 10000, maxFiles <= 100000, maxLinesPerFile <= 1000000, maxLineChars <= 10000, maxCharsPerFile <= 10000000)"
+        s"search: limits must be positive (maxMatches <= ${HostFiles.SearchMaxMatches}, maxFiles <= ${HostFiles.SearchMaxFiles}, maxLinesPerFile <= ${HostFiles.SearchMaxLinesPerFile}, maxLineChars <= ${HostFiles.SearchMaxLineChars}, maxCharsPerFile <= ${HostFiles.SearchMaxCharsPerFile})"
       )
-    val regex = pattern.r
-    val entries = filesNamed(dir, glob, classified = false)
+    val regex = Pattern.compile(pattern).nn
+    val entries = filesNamed(dir, glob, classified = false, operation = "search")
     val matches = List.newBuilder[GrepMatch]
     var matchCount = 0
     var scanned = 0
@@ -364,7 +348,7 @@ private[host] trait HostFiles:
     var limited = false
     while matchCount < options.maxMatches && scanned < options.maxFiles && entries.hasNext do
       val entry = entries.next()
-      val shown = fromCwd(entry.path)
+      val shown = fromCwd(entry.rawPath)
       try
         val readLimit =
           entry.scanLines("search", options.maxLineChars, options.maxCharsPerFile): (line, chars, number) =>
@@ -373,7 +357,7 @@ private[host] trait HostFiles:
               false
             else
               if chars > line.length then limited = true
-              val hit = regex.findFirstIn(Interruptible(line)).isDefined
+              val hit = regex.matcher(Interruptible(line)).find()
               if hit && matchCount >= options.maxMatches then
                 limited = true
                 false
@@ -388,15 +372,15 @@ private[host] trait HostFiles:
     SearchResult(matches.result(), scanned, limited || entries.hasNext)
 
   /** Select the files of [[FileEntryImpl.files]] by filename or relative-path glob. */
-  private def filesNamed(dir: String, glob: String, classified: Boolean)(using
+  private def filesNamed(dir: String, glob: String, classified: Boolean, operation: String)(using
     fs: FileSystem
   ): Iterator[FileEntryImpl] =
-    val files = impl(fs.access(dir)).files(classified)
+    val files = impl(fs.access(dir)).files(classified, operation)
     val pattern = PathGlob.pattern(glob)
     if glob.contains('/') || glob.contains("**") then
       val base = canonical(dir)
       files.filter: entry =>
-        val relative = PlatformPath.portable(base.relativize(Paths.get(entry.path)).nn)
+        val relative = PlatformPath.portable(base.relativize(entry.rawPath).nn)
         pattern.matcher(Interruptible(relative)).matches()
     else files.filter(entry => pattern.matcher(Interruptible(entry.name)).matches())
 
@@ -404,3 +388,11 @@ private[host] trait HostFiles:
 
   def writeClassified(path: String, content: Classified[String])(using fs: FileSystem): Unit =
     fs.access(path).writeClassified(content)
+
+private[host] object HostFiles:
+  val ReadRangeMaxLines: Int = 1000
+  val SearchMaxMatches: Int = 10000
+  val SearchMaxFiles: Int = 100000
+  val SearchMaxLinesPerFile: Int = 1000000
+  val SearchMaxLineChars: Int = 10000
+  val SearchMaxCharsPerFile: Int = 10000000

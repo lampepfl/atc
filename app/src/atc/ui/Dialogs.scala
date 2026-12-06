@@ -14,10 +14,16 @@ import Ansi.{Bold, Cyan, Dim, Green, Red, Yellow}
   * in the footer; no screen lock is held while they read. A menu gives indices, so duplicate
   * labels stay apart, and `None` when left with Esc, Ctrl-C or Ctrl-D; `escape` names where
   * Esc goes in the footer: `back` in a slash command's menus, `cancel` in the agent's pop-ups. */
-private[ui] final class Dialogs(screen: Screen, alerts: Alerts, status: StatusLine, prompt: PromptReader):
+private[ui] final class Dialogs(
+  screen: Screen,
+  alerts: Alerts,
+  status: StatusLine,
+  prompt: PromptReader,
+  enterDelayNanos: Long = ListMenu.EnterDelayNanos,
+):
   import screen.{Indent, g, plain, styled, width, write}
 
-  private val menus = ListMenu(screen, status, alerts)
+  private val menus = ListMenu(screen, status, alerts, enterDelayNanos)
 
   /** A single-choice menu, its cursor on `initial` at first: the index of the chosen label. */
   def menuIndex(message: String, labels: List[String], escape: String, initial: Int): Option[Int] =
@@ -42,6 +48,53 @@ private[ui] final class Dialogs(screen: Screen, alerts: Alerts, status: StatusLi
     TextLayout.wrap(Ansi.sanitize(question), width - 5, Under.length).zipWithIndex.foreach: (line, index) =>
       write(Indent + styled((if index == 0 then "? " else "  ") + line, Cyan, Bold) + "\n")
 
+  /** Shared interactive/plain approval loop for permission requests and skill-write previews:
+    * prints the body inside one frame, warns and defaults to Deny when the body exceeds the
+    * terminal height, handles Revise with a return-to-menu loop on empty instructions, and
+    * echoes confirmation for plain or cancelled decisions. */
+  private[ui] def runApproval(
+    choices: List[String],
+    reviseNote: String,
+    plainPrompt: String,
+    parsePlain: Option[String] => Decision,
+    mapChoice: String => Decision,
+    echoLabel: Decision => String,
+  )(writeBody: => Int): Decision =
+    val scrolled = screen.frame:
+      val totalRows = writeBody
+      // A request with more rows than the window has scrolls its first ones out of sight, the
+      // title among them, and its patterns are sorted, so filler can choose which. The menu
+      // then says so and opens on the denial: Enter alone must not allow what was not read.
+      val tooTall = !plain && 1 + totalRows + choices.size + 2 > screen.height
+      if tooTall then
+        val warning = s"${g.warn} $totalRows rows: the first are above this window. Scroll up and read them all."
+        write(Under + styled(warning, Yellow, Bold) + "\n")
+      tooTall
+
+    /** The decision, `None` when the menu is cancelled. After empty instructions the menu
+      * opens again on that row, never on Allow once. */
+    @tailrec def choose(initial: Int): Option[Decision] =
+      menu(choices, escape = "deny", initial) match
+        case Some(Menus.ReviseLabel) =>
+          note(reviseNote)
+          freeText(Under + styled("instructions> ", Cyan)) match
+            case Some(text) => Some(Decision.Revise(text))
+            case None => choose(choices.indexOf(Menus.ReviseLabel))
+        case Some(label) => Some(mapChoice(label))
+        case None => None
+
+    val chosen =
+      if !plain then choose(if scrolled then choices.indexOf(Menus.DenyLabel) else 0)
+      else Some(parsePlain(freeText(plainPrompt)))
+    val decision = chosen.getOrElse(Decision.Deny)
+    // The menu echoes the choice and the instructions stay where they were typed; confirm
+    // only what the user did not see.
+    decision match
+      case Decision.Revise(_) => screen.frame(write(Under + styled(s"${g.arrow} sent to the agent", Cyan) + "\n"))
+      case _ if plain || chosen.isEmpty => screen.frame(write(Under + echoLabel(decision) + "\n"))
+      case _ => ()
+    decision
+
   /** A permission request: allow once, allow for the session, always allow in the project
     * (when `saveTarget`, the project config it would be saved to, is given), deny, or
     * instructions for the agent. A cancelled menu denies, so Esc is shown as deny; empty or
@@ -51,53 +104,30 @@ private[ui] final class Dialogs(screen: Screen, alerts: Alerts, status: StatusLi
     val visibleTarget = saveTarget.map(PermissionRequest.visible)
     val always = visibleTarget.map(Menus.allowAlways)
     val choices = List(Menus.AllowOnce, Menus.AllowSession) ++ always ++ List(Menus.DenyLabel, Menus.ReviseLabel)
-    val scrolled = screen.frame:
+    val alwaysHint = visibleTarget.fold("")(target => s" / [a]lways (save to $target)")
+    runApproval(
+      choices = choices,
+      reviseNote = "Describe what to change. The current request will not be approved.",
+      plainPrompt = styled(s"Allow? [y]es once / [s]ession$alwaysHint / [n]o / type instructions: ", Yellow),
+      parsePlain = Menus.permissionReply(_, canSave = saveTarget.isDefined),
+      mapChoice = {
+        case Menus.AllowOnce => Decision.AllowOnce
+        case Menus.AllowSession => Decision.AllowSession
+        case label if always.contains(label) => Decision.AllowAlways
+        case _ => Decision.Deny
+      },
+      echoLabel = {
+        case Decision.AllowOnce => styled(s"${g.arrow} allowed once", Green)
+        case Decision.AllowSession => styled(s"${g.arrow} allowed for this session", Green)
+        case Decision.AllowAlways => styled(s"${g.arrow} allowed, and saved to the project config", Green)
+        case _ => styled(s"${g.arrow} denied", Red)
+      },
+    ):
       // The request embeds model-chosen paths and command lines: sanitize.
       write(Indent + styled(s"${g.warn} Permission request: ${Ansi.sanitize(req.title)}", Yellow, Bold) + "\n")
       val rows = req.details.flatMap(detail => stylePermissionDetail(Ansi.sanitize(detail)))
       rows.foreach(line => write(Under + line + "\n"))
-      // A request with more rows than the window has scrolls its first ones out of sight, the
-      // title among them, and its patterns are sorted, so filler can choose which. The menu
-      // then says so and opens on the denial: Enter alone must not allow what was not read.
-      val tooTall = !plain && 1 + rows.size + choices.size + 2 > screen.height
-      if tooTall then
-        val warning = s"${g.warn} ${rows.size} rows: the first are above this window. Scroll up and read them all."
-        write(Under + styled(warning, Yellow, Bold) + "\n")
-      tooTall
-    /** The decision, `None` when the menu is cancelled. After empty instructions the menu
-      * opens again on that row, never on Allow once. */
-    @tailrec def choose(initial: Int): Option[Decision] =
-      menu(choices, escape = "deny", initial) match
-        case Some(Menus.AllowOnce) => Some(Decision.AllowOnce)
-        case Some(Menus.AllowSession) => Some(Decision.AllowSession)
-        case Some(label) if always.contains(label) => Some(Decision.AllowAlways)
-        case Some(Menus.ReviseLabel) =>
-          note("Describe what to change. The current request will not be approved.")
-          freeText(Under + styled("instructions> ", Cyan)) match
-            case Some(text) => Some(Decision.Revise(text))
-            case None => choose(choices.indexOf(Menus.ReviseLabel))
-        case Some(_) => Some(Decision.Deny)
-        case None => None
-    val chosen =
-      if !plain then choose(if scrolled then choices.indexOf(Menus.DenyLabel) else 0)
-      else
-        val alwaysHint = visibleTarget.fold("")(target => s" / [a]lways (save to $target)")
-        val reply = freeText(styled(s"Allow? [y]es once / [s]ession$alwaysHint / [n]o / type instructions: ", Yellow))
-        Some(Menus.permissionReply(reply, canSave = saveTarget.isDefined))
-    val decision = chosen.getOrElse(Decision.Deny)
-    // The menu echoes the choice and the instructions stay where they were typed; confirm
-    // only what the user did not see.
-    decision match
-      case Decision.Revise(_) => screen.frame(write(Under + styled(s"${g.arrow} sent to the agent", Cyan) + "\n"))
-      case _ if plain || chosen.isEmpty =>
-        val label = decision match
-          case Decision.AllowOnce => styled(s"${g.arrow} allowed once", Green)
-          case Decision.AllowSession => styled(s"${g.arrow} allowed for this session", Green)
-          case Decision.AllowAlways => styled(s"${g.arrow} allowed, and saved to the project config", Green)
-          case _ => styled(s"${g.arrow} denied", Red)
-        screen.frame(write(Under + label + "\n"))
-      case _ => ()
-    decision
+      rows.size
 
   /** Approval prompt for creating or updating a project skill, displaying its metadata and
     * full content or colored unified diff preview. Never offers session-wide approval; when
@@ -107,7 +137,20 @@ private[ui] final class Dialogs(screen: Screen, alerts: Alerts, status: StatusLi
     val heading =
       if preview.isUpdate then s"Update project skill: /${preview.name}"
       else s"Create project skill: /${preview.name}"
-    val scrolled = screen.frame:
+    runApproval(
+      choices = choices,
+      reviseNote = "Describe what to change. Nothing will be written yet.",
+      plainPrompt = styled("Approve? [y]es / [n]o / type instructions: ", Yellow),
+      parsePlain = Menus.skillReply,
+      mapChoice = {
+        case Menus.ApproveSkill => Decision.AllowOnce
+        case _ => Decision.Deny
+      },
+      echoLabel = {
+        case Decision.AllowOnce => styled(s"${g.arrow} approved", Green)
+        case _ => styled(s"${g.arrow} denied", Red)
+      },
+    ):
       write(Indent + styled(s"${g.warn} ${PermissionRequest.visible(heading)}", Yellow, Bold) + "\n")
       val changedFiles = preview.files.filterNot(_.action == SkillFileAction.Unchanged)
       val fileSummary = changedFiles
@@ -150,39 +193,7 @@ private[ui] final class Dialogs(screen: Screen, alerts: Alerts, status: StatusLi
           val wrapped = styleSkillDiffLine(diffLine.kind, visibleText)
           wrapped.foreach(row => write(Under + row + "\n"))
           totalRows += wrapped.size
-
-      val tooTall = !plain && 1 + totalRows + choices.size + 2 > screen.height
-      if tooTall then
-        val warning = s"${g.warn} $totalRows rows: the first are above this window. Scroll up and read them all."
-        write(Under + styled(warning, Yellow, Bold) + "\n")
-      tooTall
-
-    @tailrec def choose(initial: Int): Option[Decision] =
-      menu(choices, escape = "deny", initial) match
-        case Some(Menus.ApproveSkill) => Some(Decision.AllowOnce)
-        case Some(Menus.ReviseLabel) =>
-          note("Describe what to change. Nothing will be written yet.")
-          freeText(Under + styled("instructions> ", Cyan)) match
-            case Some(text) => Some(Decision.Revise(text))
-            case None => choose(choices.indexOf(Menus.ReviseLabel))
-        case Some(_) => Some(Decision.Deny)
-        case None => None
-
-    val chosen =
-      if !plain then choose(if scrolled then choices.indexOf(Menus.DenyLabel) else 0)
-      else
-        val reply = freeText(styled("Approve? [y]es / [n]o / type instructions: ", Yellow))
-        Some(Menus.skillReply(reply))
-    val decision = chosen.getOrElse(Decision.Deny)
-    decision match
-      case Decision.Revise(_) => screen.frame(write(Under + styled(s"${g.arrow} sent to the agent", Cyan) + "\n"))
-      case _ if plain || chosen.isEmpty =>
-        val label = decision match
-          case Decision.AllowOnce => styled(s"${g.arrow} approved", Green)
-          case _ => styled(s"${g.arrow} denied", Red)
-        screen.frame(write(Under + label + "\n"))
-      case _ => ()
-    decision
+      totalRows
 
   /** Style and wrap one line of a skill content/diff preview: green `+ ` for additions,
     * red `- ` for removals, dim cyan for hunk headers, and dim for context lines. */
@@ -203,7 +214,10 @@ private[ui] final class Dialogs(screen: Screen, alerts: Alerts, status: StatusLi
   def confirm(question: String): Boolean =
     ask(question)
     val yes =
-      if plain then freeText(Under + styled("[y/N]: ", Cyan)).exists(a => Set("y", "yes")(a.toLowerCase(Locale.ROOT)))
+      if plain then
+        freeText(Under + styled("[y/N]: ", Cyan)).exists: a =>
+          val lower = a.toLowerCase(Locale.ROOT)
+          lower == "y" || lower == "yes"
       else menu(List(Menus.YesLabel, Menus.NoLabel), escape = "cancel").contains(Menus.YesLabel)
     if plain then
       screen.frame(write(Under + styled(s"${g.arrow} ${if yes then "yes" else "no"}", if yes then Green else Red) +
@@ -282,4 +296,4 @@ private[ui] final class Dialogs(screen: Screen, alerts: Alerts, status: StatusLi
     status.withHint(s"Enter send ${g.dot} Ctrl-C cancel"):
       screen.synchronized(screen.flush())
       try read
-      finally screen.tail = "\n"
+      finally screen.markNewline()

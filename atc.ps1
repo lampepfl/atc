@@ -37,7 +37,7 @@ atc: install, update and run ATC
 Usage:
   atc [atc-args...]        Run ATC with the downloaded release (same as 'atc run'). The first
                            run downloads the latest release when none is installed.
-  atc run [atc-args...]    Run ATC; every argument is passed to it ('atc run --help').
+  atc run [atc-args...]    Run ATC; every argument except -Xmx/-Xms is passed to it ('atc run --help').
   atc setup                Install this wrapper and atc.cmd into $InstallDir,
                            put that directory on the user PATH and download the latest release.
   atc update               Download the latest release when it is missing or out of date.
@@ -50,8 +50,14 @@ Locations:
   Wrapper:  $InstallDir  (override with ATC_INSTALL_DIR)
   Release:  $CacheDir  (override with ATC_CACHE_DIR)
 
+JVM options (taken by the wrapper, passed to java, not to ATC):
+  -Xmx<size>           maximum heap, e.g. -Xmx4g (default: -Xmx2g)
+  -Xms<size>           initial heap, e.g. -Xms512m (default: -Xms256m)
+                       Both go after defaults and ATC_JAVA_OPTS, so they win over values given there.
+
 Environment:
-  ATC_JAVA_OPTS        extra JVM flags; -Xmx<size> and -Xms<size> arguments win over them
+  ATC_JAVA_OPTS        extra JVM flags for 'atc run' (placed after defaults, so -Xmx/-Xms here
+                       override the defaults; command-line -Xmx/-Xms arguments win over both)
   ATC_CHECK_UPDATES=0  skip the release check on interactive startup
   ATC_NO_ANIMATION=1   print plain progress lines in setup and update instead of the tower
   GITHUB_TOKEN         raises the GitHub API rate limit for release checks
@@ -169,15 +175,17 @@ function Get-TowerColumns {
   if ($cols -gt 0) { $cols } else { 80 }
 }
 
+function Test-TowerTerminal {
+  if ([Console]::IsOutputRedirected -or [Console]::IsErrorRedirected) { return $false }
+  try { [bool]$Host.UI.SupportsVirtualTerminal } catch { $false }
+}
+
 # full (the tower), narrow (status lines) or plain (the lines of a log). Windows' legacy
 # console, which does not move the cursor for VT sequences, gets the plain lines.
 function Get-TowerMode {
-  if ([Console]::IsOutputRedirected -or [Console]::IsErrorRedirected) { return 'plain' }
+  if (-not (Test-TowerTerminal)) { return 'plain' }
   if ($env:TERM -eq 'dumb' -or $env:CI) { return 'plain' }
   if ($env:ATC_NO_ANIMATION -and $env:ATC_NO_ANIMATION -ne '0') { return 'plain' }
-  $vt = $false
-  try { $vt = [bool]$Host.UI.SupportsVirtualTerminal } catch { }
-  if (-not $vt) { return 'plain' }
   $cols = Get-TowerColumns
   if ($cols -ge 54) { 'full' } elseif ($cols -ge 24) { 'narrow' } else { 'plain' }
 }
@@ -203,7 +211,7 @@ function Start-Tower([string]$Kind) {
   $state.wrapper_label = Get-TowerHomePath $InstallDir
   if ($Kind -eq 'update') {
     $marker = Read-Marker
-    $state.base_label = if ($marker -match '^[0-9]+\|(.+)$') { "installed $($Matches[1])" } elseif ($marker) { 'a local build is installed' } else { 'nothing installed yet' }
+    $state.base_label = if ($marker -match '^[0-9]+\|(.+)$') { "installed $($Matches[1])" } elseif ($marker -and $marker -cne 'incomplete') { 'a local build is installed' } else { 'nothing installed yet' }
   }
   $rows = if ($mode -eq 'full') { 8 } elseif ($Kind -eq 'update') { 1 } else { 4 }
   # The renderer's functions (*-Tw*) are defined again in its runspace.
@@ -299,11 +307,27 @@ function Invoke-TwRender {
   $clock = [Diagnostics.Stopwatch]::StartNew()
   $console = [Console]::Error
   while ($true) {
-    $R.Sec = [long][Math]::Floor($clock.Elapsed.TotalSeconds)
+    $R.Ms = $clock.ElapsedMilliseconds
+    $R.Sec = [long][Math]::Floor($R.Ms / 1000)
     Update-TwFrame $R
     $out = Get-TwChanges $R
     if ($out) { $console.Write($out) }
-    if ($R.Frozen -or (Test-TwFinished $R)) { break }
+    if ($R.Frozen) { break }
+    if (Test-TwFinished $R) {
+      # If the wall-clock cap ended the finale early, draw the resting final frame before exiting.
+      $finalFrame = if ($null -ne $R.ReadyF) {
+        if ($R.Mode -eq 'full') { $R.ReadyF + 20 } else { $R.ReadyF }
+      } elseif ($null -ne $R.TF.fail) {
+        if ($R.Mode -eq 'full') { $R.TF.fail + 18 } else { $R.TF.fail }
+      } else { $R.Frame }
+      if ($R.Frame -lt $finalFrame) {
+        $R.Frame = $finalFrame
+        Update-TwFrame $R
+        $out = Get-TwChanges $R
+        if ($out) { $console.Write($out) }
+      }
+      break
+    }
     [Threading.Thread]::Sleep(50)
     $R.Frame++
   }
@@ -362,7 +386,7 @@ function New-TwRenderer {
   $G.CAB_U = @($G.BACK, ' ', ' ', $G.VLIGHT, ' ', ' ', ' ', $G.VLIGHT, ' ', ' ', $G.FWD)
   @{
     Mode = $Mode; State = $State; TS = @{}; TF = @{}; G = $G; S = $S; Esc = [string][char]27
-    Frame = 0; Sec = 0L; Tick = 0L; TickBytes = 0L; Ticks = 0; Rate = $null
+    Frame = 0; Sec = 0L; Ms = 0L; EndMs = $null; Tick = 0L; TickBytes = 0L; Ticks = 0; Rate = $null
     Prev = @(); Rows = $null; Frozen = $false; FailStage = ''; FailE = 0
   }
 }
@@ -388,6 +412,11 @@ function Update-TwEvents {
     } else {
       $R.TF[$key] = $null
     }
+  }
+  if ($R.TS.ready -or $R.TS.fail) {
+    if ($null -eq $R.EndMs) { $R.EndMs = $R.Ms }
+  } else {
+    $R.EndMs = $null
   }
 }
 
@@ -454,12 +483,17 @@ function Update-TwStages {
   }
 }
 
+# Wall-clock cap keeps fast cached runs snappy (at most ~0.45s cached / ~0.65s otherwise)
+# instead of stalling for 1.0-1.65s after work has already finished.
 function Test-TwFinished {
   param($R)
+  $finaleCapMs = if ($R.TS.have) { 450L } else { 650L }
+  $timedOut = $null -ne $R.EndMs -and ($R.Ms - $R.EndMs) -ge $finaleCapMs
   if ($R.Mode -eq 'full') {
-    ($null -ne $R.ReadyF -and $R.Frame -ge $R.ReadyF + 20) -or ($null -ne $R.TF.fail -and $R.Frame -ge $R.TF.fail + 18)
+    ($null -ne $R.ReadyF -and ($R.Frame -ge $R.ReadyF + 20 -or $timedOut)) -or
+      ($null -ne $R.TF.fail -and ($R.Frame -ge $R.TF.fail + 18 -or $timedOut))
   } else {
-    $R.Ready -or $null -ne $R.TF.fail
+    $R.Ready -or $null -ne $R.TF.fail -or ($null -ne $R.ReadyF -and $timedOut)
   }
 }
 
@@ -912,9 +946,22 @@ function Read-Marker {
   if (Test-Path -LiteralPath $ReleaseMarker -PathType Leaf) { [IO.File]::ReadAllText($ReleaseMarker).Trim() } else { '' }
 }
 
+# Replaces release.txt via a sibling temp file so it is never deleted or truncated in place
+# and a pre-existing symlink cannot redirect the write.
+function Set-ReleaseMarker([string]$Value, [string]$StagingDir = $CacheDir) {
+  $staged = Join-Path $StagingDir ('release.txt.' + [guid]::NewGuid().ToString('N') + '.tmp')
+  try {
+    [IO.File]::WriteAllText($staged, $Value)
+    Move-Item -LiteralPath $staged -Destination $ReleaseMarker -Force
+  } finally {
+    Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+  }
+}
+
 # Whether a release is installed completely: its marker is written only after all its files.
 function Test-Ready {
-  if (-not (Read-Marker)) { return $false }
+  $marker = Read-Marker
+  if (-not $marker -or $marker -ceq 'incomplete') { return $false }
   foreach ($name in $ReleaseFiles) {
     if (-not (Test-Path -LiteralPath (Join-Path $CacheDir $name) -PathType Leaf)) { return $false }
   }
@@ -958,28 +1005,82 @@ function Wait-Task($Task) {
   $Task.Result
 }
 
-# Downloads $Url to $Path; while a tower is up, its bytes count toward the download it shows.
-function Save-Url([string]$Url, [string]$Path) {
-  $request = [Net.WebRequest]::Create($Url)
-  $response = Wait-Task $request.GetResponseAsync()
+function New-DownloadRequest([Uri]$Uri) {
+  [Net.WebRequest]::Create($Uri)
+}
+
+# Waits for an HTTP response in short slices (keeping Ctrl+C responsive) and returns redirect
+# responses (including 308, which .NET Framework surfaces via WebException when auto-redirect
+# is disabled) instead of losing the response headers.
+function Wait-HttpResponse($Request) {
+  $task = $Request.GetResponseAsync()
   try {
-    if ($response.ResponseUri.Scheme -ne 'https') { throw "Refusing a redirect to a non-https URL: $($response.ResponseUri)" }
-    $in = $response.GetResponseStream()
-    $out = [IO.File]::Create($Path)
+    while (-not $task.Wait(100)) { }
+    return $task.Result
+  } catch {
+    $ex = $_.Exception
+    while ($ex) {
+      if ($ex -is [Net.WebException] -and $ex.Response -is [Net.HttpWebResponse]) {
+        $code = [int]$ex.Response.StatusCode
+        if ($code -in 301, 302, 303, 307, 308) { return $ex.Response }
+        $ex.Response.Dispose()
+      }
+      $ex = $ex.InnerException
+    }
+    $inner = $_.Exception
+    while ($inner.InnerException) { $inner = $inner.InnerException }
+    throw $inner.Message
+  }
+}
+
+# Downloads $Url to $Path; while a tower is up, its bytes count toward the download it shows.
+# Redirects are followed manually so every hop is verified to use https before connecting.
+function Save-Url([string]$Url, [string]$Path) {
+  $currentUri = [Uri]$Url
+  if ($currentUri.Scheme -ne 'https') { throw "Refusing a non-https URL: $currentUri" }
+  $maxRedirects = 10
+  for ($hop = 0; $hop -le $maxRedirects; $hop++) {
+    $request = New-DownloadRequest $currentUri
+    $request.AllowAutoRedirect = $false
+    $response = Wait-HttpResponse $request
+    $nextUri = $null
     try {
-      $buffer = New-Object byte[] 65536
-      $count = 0L
-      while (($read = Wait-Task $in.ReadAsync($buffer, 0, $buffer.Length)) -gt 0) {
-        $out.Write($buffer, 0, $read)
-        $count += $read
-        if ($script:Tower) { $script:Tower.State.bytes = $script:Tower.Base + $count }
+      $status = [int]$response.StatusCode
+      if ($status -in 301, 302, 303, 307, 308) {
+        if ($hop -ge $maxRedirects) { throw "Too many redirects while downloading $Url" }
+        $location = $response.Headers['Location']
+        if (-not $location -or -not $location.Trim()) {
+          throw "Redirect response ($status) from $currentUri had no Location header."
+        }
+        $nextUri = [Uri]::new($currentUri, $location.Trim())
+        if ($nextUri.Scheme -ne 'https') { throw "Refusing a redirect to a non-https URL: $nextUri" }
+      } else {
+        if ($status -lt 200 -or $status -ge 300) {
+          throw "Unexpected HTTP status $status while downloading $currentUri"
+        }
+        if ($response.ResponseUri -and $response.ResponseUri.Scheme -ne 'https') {
+          throw "Refusing a redirect to a non-https URL: $($response.ResponseUri)"
+        }
+        $in = $response.GetResponseStream()
+        $out = [IO.File]::Create($Path)
+        try {
+          $buffer = New-Object byte[] 65536
+          $count = 0L
+          while (($read = Wait-Task $in.ReadAsync($buffer, 0, $buffer.Length)) -gt 0) {
+            $out.Write($buffer, 0, $read)
+            $count += $read
+            if ($script:Tower) { $script:Tower.State.bytes = $script:Tower.Base + $count }
+          }
+        } finally {
+          $out.Dispose()
+          $in.Dispose()
+        }
+        return
       }
     } finally {
-      $out.Dispose()
-      $in.Dispose()
+      $response.Dispose()
     }
-  } finally {
-    $response.Dispose()
+    $currentUri = $nextUri
   }
 }
 
@@ -1038,11 +1139,11 @@ function Install-ReleaseFiles($release) {
     }
     Set-TowerState @{ verify_done = 1; fail_label = "could not install atc $tag" }
     Write-Info 'Verified the SHA-256 digests.'
-    if (Test-Path -LiteralPath $ReleaseMarker) { Remove-Item -LiteralPath $ReleaseMarker -Force }
+    Set-ReleaseMarker "incomplete`n" $tmp
     foreach ($name in $ReleaseFiles) {
       Move-Item -LiteralPath (Join-Path $tmp $name) -Destination (Join-Path $CacheDir $name) -Force
     }
-    [IO.File]::WriteAllText($ReleaseMarker, "$key`n")
+    Set-ReleaseMarker "$key`n" $tmp
   } finally {
     Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
   }
@@ -1268,8 +1369,12 @@ function Get-JavaMajor([string]$Java) {
   $probe.StartInfo.RedirectStandardError = $true
   try {
     if (-not $probe.Start()) { throw "Could not start '$Java' to check its version." }
-    $text = $probe.StandardOutput.ReadToEnd() + $probe.StandardError.ReadToEnd()
+    # Read both streams asynchronously so a large stderr burst cannot fill the OS pipe buffer
+    # and deadlock while waiting for stdout to close.
+    $stdoutTask = $probe.StandardOutput.ReadToEndAsync()
+    $stderrTask = $probe.StandardError.ReadToEndAsync()
     $probe.WaitForExit()
+    $text = $stdoutTask.GetAwaiter().GetResult() + "`n" + $stderrTask.GetAwaiter().GetResult()
   } finally {
     $probe.Dispose()
   }
@@ -1282,8 +1387,8 @@ function Get-JavaMajor([string]$Java) {
 }
 
 # The JVM options for Java $Major. Later flags win: the defaults, then ATC_JAVA_OPTS, then $Heap.
-# The defaults are DEFAULT_JVM_OPTS and VERSIONED_JVM_OPTS of the Unix `atc` wrapper: change
-# both lists together.
+# The same defaults are kept in `atc` (DEFAULT_JVM_OPTS / VERSIONED_JVM_OPTS), `atc.ps1`
+# (Get-JvmOptions), and `vscode/src/launcher.ts`: update all three together.
 function Get-JvmOptions([int]$Major, [string[]]$Heap) {
   $options = @('-Xms256m', '-Xmx2g', '-Xss4m', '-XX:-UsePerfData')
   # Scala's LazyVals still use sun.misc.Unsafe; Java 23+ warns about it on every run (JEP 471).

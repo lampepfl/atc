@@ -2,6 +2,7 @@ package atc.config
 
 import atc.{Debug, TextFiles, Threads}
 import atc.platform.OwnerOnlyFiles
+import atc.platform.PlatformPath./
 
 import upickle.default.*
 
@@ -142,17 +143,22 @@ final class ModelCatalog(
       case _: InterruptedException => Thread.currentThread().interrupt()
     available
 
-  /** Every model known without waiting: the configured ones, then each provider's newest list. */
+  /** Every model known without waiting: the configured ones, then each provider's newest list,
+    * before preset metadata enrichment. */
+  private def rawAvailable: List[ModelSpec] =
+    configured ++ discoverable.flatMap(known(_).getOrElse(Nil))
+
+  /** Every model known without waiting, enriched with preset metadata. */
   private def available: List[ModelSpec] =
-    val all = configured ++ discoverable.flatMap(known(_).getOrElse(Nil))
-    all.map(presets.apply)
+    rawAvailable.map(presets.apply)
 
   /** The shortest name that identifies `m` on its own. */
   def label(m: ModelSpec): String =
     if !configuredRefs.contains(m.ref) || aliasCount.getOrElse(lower(m.alias), 0) > 1 then m.ref else m.alias
 
-  /** The labels of every model known without waiting for a list, for Tab completion. */
-  def labels: List[String] = available.map(label)
+  /** The labels of every model known without waiting for a list, for Tab completion.
+    * Labels depend only on provider/alias identity, so preset enrichment is skipped. */
+  def labels: List[String] = rawAvailable.map(label)
 
   /** The model a reference names, without waiting for a list. Throws `IllegalArgumentException`
     * naming the configured models when it matches none, or both candidates when a name is
@@ -211,7 +217,7 @@ final class ModelCatalog(
 
   /** The model used when the config and the command line name none. */
   def default: ModelSpec =
-    available.headOption.orElse(models.headOption).getOrElse(
+    rawAvailable.headOption.map(presets.apply).orElse(models.headOption).getOrElse(
       throw IllegalArgumentException(
         "No model is available. Set up a provider: start atc in a terminal while there is no " +
           "~/.atc/config.json, or add one under \"providers\" in that file."
@@ -251,11 +257,10 @@ object ModelCatalog:
           modelId = m.name.getOrElse(alias),
           settings = m.copy(webSearch = m.webSearch.orElse(config.webSearch))
         )
-    val discoverable = providers.collect {
+    val discoverable = providers.collect:
       case (p, endpoint)
           if p.models.isEmpty && !ProviderConfig.canonicalApi(endpoint.api).contains("echo") &&
             (endpoint.apiKey.isDefined || (p.key.isEmpty && p.keyEnv.isEmpty)) => endpoint
-    }
     ModelCatalog(
       configured,
       discoverable,
@@ -268,10 +273,14 @@ object ModelCatalog:
   /** The provider `name` as an endpoint whose models can be listed, whatever models it
     * configures and whether it is on; `None` when its key is not bound. */
   def endpoint(name: String, provider: ProviderConfig, keys: KeyBindings): Option[ModelSpec] =
-    from(
-      Config(providers = Map(name -> provider.copy(models = Map.empty, enabled = true))),
-      keys
-    ).discoverable.headOption
+    val api = provider.api.getOrElse("")
+    val apiKey = keys.apiKey(provider)
+    Option.when(
+      !ProviderConfig.canonicalApi(api).contains("echo") &&
+        (apiKey.isDefined || (provider.key.isEmpty && provider.keyEnv.isEmpty))
+    )(
+      ModelSpec(name, "", api, "", provider.url, apiKey, ModelConfig(), keys.headers(provider), provider.reasoningStyle)
+    )
 
 /** The model lists providers returned, kept in one JSON file (`~/.atc/model-lists.json`)
   * so that a session can name and describe listed models before fetching them
@@ -315,7 +324,7 @@ object ModelListStore:
   private final case class Saved(api: String, url: Option[String], models: List[Model]) derives ReadWriter
 
   /** `model-lists.json` in `atcDir`. */
-  def in(atcDir: Path): ModelListStore = ModelListStore(atcDir.resolve("model-lists.json").nn)
+  def in(atcDir: Path): ModelListStore = ModelListStore(atcDir / "model-lists.json")
 
   /** `~/.atc/model-lists.json`. */
   def global: ModelListStore = in(Config.globalDir)

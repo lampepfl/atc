@@ -42,15 +42,17 @@ private[atc] object Cli:
   /** Parse first, then resolve paths once. In particular, `-c extra.json -C
     * project` and `-C project -c extra.json` have identical meaning. */
   def parse(arguments: List[String], initial: Args = Args()): Args =
-    val expanded = arguments.flatMap: arg =>
-      val eq = arg.indexOf('=')
-      if eq > 1 && arg.startsWith("--") && FlagsWithValues(arg.substring(0, eq)) then
-        List(arg.substring(0, eq), arg.substring(eq + 1))
-      else List(arg)
-    val raw = parseRaw(expanded, initial)
+    val raw = parseRaw(arguments, initial)
     val base = initial.cwd.toAbsolutePath.nn.normalize.nn
     val cwd = resolve(base, raw.cwd)
     raw.copy(cwd = cwd, config = raw.config.map(resolve(cwd, _)), images = raw.images.map(resolve(cwd, _)))
+
+  private def splitLongOption(arg: String): Option[(String, String)] =
+    val eq = arg.indexOf('=')
+    if eq > 2 && arg.startsWith("--") then
+      val flag = arg.substring(0, eq)
+      if FlagsWithValues(flag) then Some((flag, arg.substring(eq + 1))) else None
+    else None
 
   @tailrec private def parseRaw(arguments: List[String], current: Args): Args = arguments match
     case Nil => current
@@ -72,7 +74,10 @@ private[atc] object Cli:
     case ("-v" | "--version") :: rest => parseRaw(rest, current.copy(version = true))
     case flag :: Nil if FlagsWithValues(flag) =>
       throw IllegalArgumentException(s"$flag requires a value (try --help)")
-    case other :: _ => throw IllegalArgumentException(s"Unknown argument: $other (try --help)")
+    case arg :: rest =>
+      splitLongOption(arg) match
+        case Some((flag, value)) => parseRaw(flag :: value :: rest, current)
+        case None => throw IllegalArgumentException(s"Unknown argument: $arg (try --help)")
 
   private def resolve(base: Path, value: Path): Path =
     (if value.isAbsolute then value else base.resolve(value).nn).normalize.nn

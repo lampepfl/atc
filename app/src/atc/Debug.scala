@@ -2,15 +2,20 @@ package atc
 
 import atc.ui.Ansi
 
+import java.nio.charset.StandardCharsets
 import java.nio.file.{AccessDeniedException, DirectoryNotEmptyException, FileAlreadyExistsException}
 import java.nio.file.{FileSystemException, NoSuchFileException, NotDirectoryException}
 import scala.util.Using
 
 /** `ATC_DEBUG=1`: stack traces and terminal/stream diagnostics on stderr. */
 object Debug:
+  private def className(error: Throwable): String =
+    val c = error.getClass
+    Option(c.getSimpleName).filter(_.nonEmpty).getOrElse(Option(c.getName).getOrElse("Throwable"))
+
   /** Include nested transport failures without requiring a full stack trace. */
   def describe(error: Throwable): String =
-    causes(error).map(c => c.getClass.getSimpleName.nn + Option(c.getMessage).filter(_.nonEmpty).fold("")(": " + _))
+    causes(error).map(c => className(c) + Option(c.getMessage).filter(_.nonEmpty).fold("")(": " + _))
       .mkString("\nCaused by: ")
 
   /** `error` and its causes, at most eight and each once, so a cyclic chain terminates. */
@@ -29,17 +34,17 @@ object Debug:
           case _: AccessDeniedException => "access denied"
           case _: NotDirectoryException => "not a directory"
           case _: DirectoryNotEmptyException => "directory not empty"
-          case other => other.getClass.getSimpleName.nn
+          case other => className(other)
         text.fold(problem)(path => s"$path: $problem")
-      case _ => text.getOrElse(Option(error.getClass.getSimpleName).getOrElse("Throwable"))
+      case _ => text.getOrElse(className(error))
 
   private val DisabledValues = Set("", "0", "false", "no", "off")
   val enabled: Boolean =
     ProcessEnvironment.get("ATC_DEBUG").exists(v => !DisabledValues.contains(v.trim.toLowerCase(java.util.Locale.ROOT)))
   /** The process's own stderr: the REPL redirects `System.err` while it evaluates, and
-    * a line logged then from another thread would land in its output, where a setup
-    * round interprets "error" as a compilation failure. */
-  private val stderr = java.io.PrintStream(java.io.FileOutputStream(java.io.FileDescriptor.err), true)
+    * a line logged then from another thread would land in its output. */
+  private val stderr =
+    java.io.PrintStream(java.io.FileOutputStream(java.io.FileDescriptor.err), true, StandardCharsets.UTF_8)
   inline def log(inline message: String): Unit = if enabled then stderr.println(line(message))
   def trace(e: Throwable): Unit = if enabled then
     val text = java.io.StringWriter()

@@ -22,8 +22,9 @@ private[atc] final class JsonReporter(out: PrintStream) extends AgentUI:
 
   override def assistantDelta(text: String): Unit =
     if text.nonEmpty then
-      synchronized(answer.append(text))
-      emit(ujson.Obj("type" -> "delta", "text" -> text))
+      synchronized:
+        answer.append(text)
+        emit(ujson.Obj("type" -> "delta", "text" -> text))
 
   override def assistantNote(text: String): Unit =
     if text.nonEmpty then emit(ujson.Obj("type" -> "note", "text" -> text))
@@ -65,19 +66,26 @@ private[atc] final class JsonReporter(out: PrintStream) extends AgentUI:
   def error(message: String): Unit =
     emit(ujson.Obj("type" -> "error", "message" -> message))
 
+  private def outcomeWireName(outcome: TurnOutcome): String = outcome match
+    case TurnOutcome.Finished => "finished"
+    case TurnOutcome.Interrupted => "interrupted"
+    case TurnOutcome.Blocked => "blocked"
+    case TurnOutcome.LimitReached => "limitreached"
+    case TurnOutcome.Failed => "failed"
+
   def result(
     outcome: TurnOutcome,
     durationSeconds: Double,
     toolCalls: Int,
     usage: TokenUsage,
     context: ContextManager.ContextUsage,
-  ): Unit =
-    val text = synchronized(answer.toString)
+  ): Unit = synchronized:
+    val text = answer.toString
     val ctx = ujson.Obj("tokens" -> ujson.Num(context.tokens.toDouble))
     context.window.foreach(w => ctx("window") = w)
     emit(ujson.Obj(
       "type" -> "result",
-      "outcome" -> outcome.toString.toLowerCase(java.util.Locale.ROOT),
+      "outcome" -> outcomeWireName(outcome),
       "exitCode" -> outcome.exitCode,
       "text" -> text,
       "durationSeconds" -> durationSeconds,

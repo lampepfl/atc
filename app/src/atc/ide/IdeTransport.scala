@@ -1,0 +1,513 @@
+package atc.ide
+
+import atc.{Debug, Threads}
+import atc.llm.ImageInput
+import atc.platform.PlatformPath
+import atc.platform.PlatformPath./
+
+import java.io.{InputStream, InputStreamReader, PrintStream, Reader}
+import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.Path
+import java.security.SecureRandom
+import java.util.{HexFormat, Locale}
+import java.util.concurrent.{
+  CancellationException,
+  CompletableFuture,
+  ConcurrentHashMap,
+  ExecutionException,
+  Executors,
+  ExecutorService,
+  LinkedBlockingQueue,
+}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
+import java.util.concurrent.locks.ReentrantLock
+import scala.util.control.NonFatal
+
+/** Sequential actions enqueued by [[IdeTransport]] for the setup or session loop thread. */
+private[ide] enum IdeAction:
+  case Prompt(text: String, rawImages: Option[ujson.Value], generation: Long)
+  case PromptDecoded(text: String, images: List[ImageInput], generation: Long)
+  case RunScala(code: String, generation: Long)
+  case Command(line: String, generation: Long)
+  case SetMode(mode: String)
+  case SetModel(ref: String, scope: String)
+  case SetEffort(effort: String, scope: String)
+  case SetClassifiedModel(ref: String)
+  case ProbeProvider(
+    requestId: String,
+    name: String,
+    preset: String,
+    api: String,
+    url: String,
+    apiKey: String,
+    isNew: Boolean,
+  )
+  case SaveProvider(
+    name: String,
+    preset: String,
+    api: String,
+    url: String,
+    apiKey: String,
+    selectModel: String,
+    selectEffort: String,
+    initProject: Boolean,
+  )
+  case ToggleProvider(name: String, enabled: Boolean)
+  case ShortlistProviderModels(name: String, mode: String, selectedIds: List[String])
+  case ConfigureModel(
+    provider: String,
+    alias: String,
+    modelId: Option[String],
+    displayName: Option[String],
+    reasoning: Option[String],
+    efforts: Option[List[String]],
+    contextWindow: Option[String],
+    webSearch: Option[Option[Boolean]],
+    enabled: Option[Boolean],
+  )
+  case ChatGptLoginStart(again: Boolean)
+  case ChatGptLoginPaste(url: String)
+  case ChatGptLoginCancel
+  case ChatGptLoginCompleted(ok: Boolean, email: Option[String], error: Option[String])
+  case WriteStarterConfig
+  case SkipSetup
+  case NewSession
+  case ResetRepl
+  case Compact(instructions: String, generation: Long)
+  case SaveSession(path: String)
+  case ResumeSession(path: String)
+  case ListSessions(requestId: Option[String])
+  case ToggleSkill(name: String, source: String, enabled: Boolean)
+  case DeleteSkill(name: String, source: String)
+  case InitProject
+  case GetState
+  case WakeMonitor
+  case Quit
+
+/** Reusable buffered line reader that scans 8 KiB chunks for `\n`, strips `\r`, enforces
+  * `maxChars` without retaining oversized lines in memory, and counts overflow as `Long`. */
+private[ide] final class BoundedLineReader(reader: Reader, maxChars: Int):
+  private val buf = new Array[Char](8192)
+  private var pos = 0
+  private var len = 0
+
+  /** Read the next `\n`-terminated line (or EOF tail). Returns `Right(None)` at EOF,
+    * `Right(Some(line))` when within `maxChars`, or `Left(totalChars)` when oversized. */
+  def nextLine(): Either[Long, Option[String]] =
+    val sb = java.lang.StringBuilder()
+    var overflow: Long = 0L
+    var sawAny = false
+    var done = false
+    while !done do
+      if pos >= len then
+        len = reader.read(buf, 0, buf.length)
+        pos = 0
+        if len == -1 then
+          len = 0
+          done = true
+      if !done then
+        sawAny = true
+        val start = pos
+        var nl = -1
+        var i = start
+        while i < len && nl < 0 do
+          if buf(i) == '\n' then nl = i
+          i += 1
+        val chunkEnd = if nl >= 0 then nl else len
+        pos = if nl >= 0 then nl + 1 else len
+        if nl >= 0 then done = true
+        if overflow > 0L then overflow += (chunkEnd - start).toLong
+        else
+          var segStart = start
+          var j = start
+          while j < chunkEnd && overflow == 0L do
+            if buf(j) == '\r' then
+              val segLen = j - segStart
+              if segLen > 0 then
+                if sb.length.toLong + segLen.toLong <= maxChars.toLong then sb.append(buf, segStart, segLen)
+                else
+                  overflow = sb.length.toLong + (chunkEnd - segStart).toLong
+                  sb.setLength(0)
+              segStart = j + 1
+            j += 1
+          if overflow == 0L then
+            val segLen = chunkEnd - segStart
+            if segLen > 0 then
+              if sb.length.toLong + segLen.toLong <= maxChars.toLong then sb.append(buf, segStart, segLen)
+              else
+                overflow = sb.length.toLong + segLen.toLong
+                sb.setLength(0)
+    if !sawAny then Right(None)
+    else if overflow > 0L then Left(overflow)
+    else Right(Some(sb.toString))
+
+/** Non-blocking JSONL stdio transport for [[IdeServer]].
+  *
+  * A dedicated daemon reader thread parses incoming lines and completes pending
+  * `*_response` futures and `cancel` immediately without blocking on active turns,
+  * process kills, or image decoding/resizing. */
+private[ide] final class IdeTransport(
+  cwd: Path,
+  in: InputStream,
+  out: PrintStream,
+  maxLineChars: Int = IdeTransport.MaxIncomingLineChars,
+):
+  private final case class PendingRequest(expectedResponseType: String, future: CompletableFuture[ujson.Obj])
+
+  private val sessionToken: String =
+    val bytes = new Array[Byte](4)
+    SecureRandom().nextBytes(bytes)
+    HexFormat.of().nn.formatHex(bytes).nn
+
+  private val actions = LinkedBlockingQueue[IdeAction]()
+  private val pendingRequests = ConcurrentHashMap[String, PendingRequest]()
+  private val nextRequestId = AtomicInteger(0)
+  private val cancelGeneration = AtomicLong(0L)
+  private val closing = AtomicBoolean(false)
+
+  // Dedicated daemon executors keep process termination waits and base64/ImageIO decoding off `atc-ide-reader`.
+  private val controlExecutor: ExecutorService =
+    Executors.newFixedThreadPool(2, Threads.daemon("atc-ide-control")(_))
+  private val steerDecodeExecutor: ExecutorService =
+    Executors.newSingleThreadExecutor(Threads.daemon("atc-ide-img-decode")(_))
+
+  private val popupLock = ReentrantLock()
+  private val turnStateLock = Object()
+
+  @volatile private var busyFlag: Boolean = false
+  @volatile private var activeGenerationFlag: Long = 0L
+  @volatile private var sessionControl: Option[IdeTransport.SessionControl] = None
+  @volatile private var readerThread: Option[Thread] = None
+
+  @volatile var onCancel: () => Unit = () => ()
+  @volatile var onShutdown: () => Unit = () => ()
+
+  def isBusy: Boolean = busyFlag
+  def activeGeneration: Long = activeGenerationFlag
+  def isClosing: Boolean = closing.get()
+  def currentGeneration: Long = cancelGeneration.get()
+  def isCancelled(generation: Long): Boolean = closing.get() || cancelGeneration.get() != generation
+  def isActiveCancelled: Boolean = isCancelled(activeGenerationFlag)
+
+  /** Enter a busy turn or operation under `generation`, synchronized against mid-turn steering. */
+  def beginTurn(generation: Long): Unit = turnStateLock.synchronized:
+    activeGenerationFlag = generation
+    busyFlag = true
+
+  /** Leave the busy state atomically against mid-turn steering. */
+  def endTurn(): Unit = turnStateLock.synchronized:
+    busyFlag = false
+
+  def attachSession(control: IdeTransport.SessionControl): Unit = sessionControl = Some(control)
+  def detachSession(): Unit = sessionControl = None
+
+  def offerAction(action: IdeAction): Unit =
+    actions.offer(action)
+    ()
+
+  def takeAction(): IdeAction = actions.take().nn
+
+  def emit(obj: ujson.Obj): Unit = IdeProtocol.writeLine(out, obj)
+
+  def start(): Unit =
+    val reader = Threads.daemon("atc-ide-reader")(() => readLoop())
+    readerThread = Some(reader)
+    reader.start()
+
+  def close(): Unit =
+    closing.set(true)
+    cancelGeneration.incrementAndGet()
+    cancelAllPending("closed")
+    onShutdown()
+    controlExecutor.shutdownNow()
+    steerDecodeExecutor.shutdownNow()
+    readerThread.foreach(_.interrupt())
+
+  /** Serialize interactive prompts (for example from concurrent `parallel` tool calls) and
+    * wait for the matching `expectedResponseType`, or `None` if cancelled or closed. */
+  def requestPopup(
+    expectedResponseType: String,
+    generation: Option[Long] = None,
+  )(payload: String => ujson.Obj): Option[ujson.Obj] =
+    popupLock.lockInterruptibly()
+    try requestBlocking(expectedResponseType, generation)(payload)
+    finally popupLock.unlock()
+
+  /** Send a blocking client prompt and wait until the matching `expectedResponseType` arrives,
+    * or return `None` if cancelled or closed. */
+  def requestBlocking(
+    expectedResponseType: String,
+    generation: Option[Long] = None,
+  )(payload: String => ujson.Obj): Option[ujson.Obj] =
+    val targetGen = generation.getOrElse(cancelGeneration.get())
+    if isCancelled(targetGen) then None
+    else
+      val id = s"req-$sessionToken-${nextRequestId.incrementAndGet()}"
+      val future = CompletableFuture[ujson.Obj]()
+      pendingRequests.put(id, PendingRequest(expectedResponseType, future))
+      // Re-check after registering so a concurrent cancel/EOF cannot miss this future.
+      if isCancelled(targetGen) then
+        pendingRequests.remove(id)
+        None
+      else
+        emit(payload(id))
+        try Some(future.get().nn)
+        catch
+          case _: CancellationException => None
+          case _: InterruptedException =>
+            Thread.interrupted()
+            None
+          case _: ExecutionException => None
+        finally
+          pendingRequests.remove(id)
+          ()
+
+  def cancelAllPending(reason: String): Unit =
+    val cancelled = List.newBuilder[(String, CompletableFuture[ujson.Obj])]
+    val iter = pendingRequests.entrySet().nn.iterator().nn
+    while iter.hasNext do
+      val entry = iter.next().nn
+      val id = entry.getKey.nn
+      val pending = entry.getValue.nn
+      if pendingRequests.remove(id, pending) then cancelled += (id -> pending.future)
+    val items = cancelled.result()
+    if items.nonEmpty then
+      // Emit prompt_cancelled before waking blocked callers so it always precedes tool_end/turn_end.
+      emit(IdeProtocol.promptCancelled(items.map(_._1), reason))
+      items.foreach(_._2.cancel(true))
+
+  private def initiateShutdown(): Unit =
+    closing.set(true)
+    cancelGeneration.incrementAndGet()
+    cancelAllPending("closed")
+    onShutdown()
+    sessionControl.foreach(_.interruptActive())
+    actions.clear()
+    actions.offer(IdeAction.Quit)
+    ()
+
+  private def submitAsync(executor: ExecutorService)(task: () => Unit): Unit =
+    if !closing.get() then
+      try
+        executor.execute: () =>
+          try task()
+          catch
+            case _: InterruptedException => ()
+            case NonFatal(e) if !closing.get() =>
+              emit(IdeProtocol.error(Debug.message(e)))
+              Debug.trace(e)
+      catch case NonFatal(_) => ()
+
+  private def readLoop(): Unit =
+    val reader = BoundedLineReader(InputStreamReader(in, UTF_8), maxLineChars)
+    try
+      var done = false
+      while !done && !closing.get() do
+        reader.nextLine() match
+          case Right(None) => done = true
+          case Right(Some(line)) =>
+            val trimmed = line.trim
+            if trimmed.nonEmpty then handleIncomingLine(trimmed)
+          case Left(dropped) =>
+            emit(IdeProtocol.error(s"Incoming IDE message exceeded maximum size ($dropped chars) and was ignored."))
+    catch
+      case NonFatal(e) if !closing.get() =>
+        Debug.trace(e)
+    finally
+      initiateShutdown()
+
+  private def handleIncomingLine(line: String): Unit =
+    val objOpt =
+      try
+        ujson.read(line) match
+          case o: ujson.Obj => Some(o)
+          case _ =>
+            emit(IdeProtocol.error("IDE protocol expects JSON object messages"))
+            None
+      catch
+        case NonFatal(e) =>
+          emit(IdeProtocol.error(s"Malformed JSON message: ${Debug.message(e)}"))
+          None
+    objOpt.foreach(dispatchIncoming)
+
+  private def dispatchIncoming(obj: ujson.Obj): Unit =
+    def str(key: String): String = obj.value.get(key).flatMap(_.strOpt).getOrElse("")
+    def strOpt(key: String): Option[String] = obj.value.get(key).flatMap(_.strOpt)
+    def intOpt(key: String): Option[Int] = obj.value.get(key).flatMap(_.numOpt).map(_.toInt)
+    def bool(key: String): Boolean = obj.value.get(key).flatMap(_.boolOpt).getOrElse(false)
+    def boolOpt(key: String): Option[Boolean] = obj.value.get(key).flatMap(_.boolOpt)
+    def strList(key: String): List[String] =
+      obj.value.get(key).flatMap(_.arrOpt).map(_.toList.flatMap(_.strOpt)).getOrElse(Nil)
+    def strListOpt(key: String): Option[List[String]] =
+      obj.value.get(key).flatMap(_.arrOpt).map(_.toList.flatMap(_.strOpt))
+
+    def requireSession(action: IdeTransport.SessionControl => Unit): Unit =
+      sessionControl match
+        case Some(session) => action(session)
+        case None => emit(IdeProtocol.info("Finish setting up a model provider first to start a session."))
+
+    val msgType = str("type").trim.toLowerCase(Locale.ROOT)
+    msgType match
+      case "permission_response" | "ask_response" | "skill_response" | "continue_response" | "trust_response" =>
+        val id = str("id")
+        val pending = pendingRequests.get(id)
+        if pending != null then
+          if pending.expectedResponseType == msgType then
+            if pendingRequests.remove(id, pending) then pending.future.complete(obj)
+          else
+            emit(IdeProtocol.warn(s"Ignoring mismatched response '$msgType' for request '$id'"))
+      case "cancel" =>
+        cancelGeneration.incrementAndGet()
+        cancelAllPending("cancelled")
+        onCancel()
+        sessionControl.foreach(_.interruptActive())
+      case "steer" | "prompt" =>
+        dispatchPromptOrSteer(str("text"), obj.value.get("images").filterNot(_ == ujson.Null))
+      case "run_scala" => offerAction(IdeAction.RunScala(str("code"), cancelGeneration.get()))
+      case "command" => offerAction(IdeAction.Command(str("line"), cancelGeneration.get()))
+      case "set_mode" => offerAction(IdeAction.SetMode(str("mode")))
+      case "set_model" => offerAction(IdeAction.SetModel(str("model"), str("scope")))
+      case "set_effort" => offerAction(IdeAction.SetEffort(str("effort"), str("scope")))
+      case "set_classified_model" => offerAction(IdeAction.SetClassifiedModel(str("model")))
+      case "probe_provider" =>
+        offerAction(
+          IdeAction.ProbeProvider(
+            requestId = str("requestId"),
+            name = str("name"),
+            preset = str("preset"),
+            api = str("api"),
+            url = str("url"),
+            apiKey = str("apiKey"),
+            isNew = bool("isNew"),
+          )
+        )
+      case "save_provider" =>
+        offerAction(
+          IdeAction.SaveProvider(
+            name = str("name"),
+            preset = str("preset"),
+            api = str("api"),
+            url = str("url"),
+            apiKey = str("apiKey"),
+            selectModel = str("selectModel"),
+            selectEffort = str("selectEffort"),
+            initProject = bool("initProject"),
+          )
+        )
+      case "toggle_provider" =>
+        offerAction(IdeAction.ToggleProvider(str("name"), bool("enabled")))
+      case "shortlist_provider_models" =>
+        offerAction(IdeAction.ShortlistProviderModels(str("name"), str("mode"), strList("selectedIds")))
+      case "configure_model" =>
+        val webSearchOpt: Option[Option[Boolean]] = obj.value.get("webSearch").map:
+          case ujson.Null => None
+          case ujson.Bool(b) => Some(b)
+          case _ => None
+        offerAction(
+          IdeAction.ConfigureModel(
+            provider = str("provider"),
+            alias = str("alias"),
+            modelId = strOpt("modelId"),
+            displayName = strOpt("displayName"),
+            reasoning = strOpt("reasoning"),
+            efforts = strListOpt("efforts"),
+            contextWindow = strOpt("contextWindow"),
+            webSearch = webSearchOpt,
+            enabled = boolOpt("enabled"),
+          )
+        )
+      case "chatgpt_login_start" => offerAction(IdeAction.ChatGptLoginStart(bool("again")))
+      case "chatgpt_login_paste" => offerAction(IdeAction.ChatGptLoginPaste(str("url")))
+      case "chatgpt_login_cancel" => offerAction(IdeAction.ChatGptLoginCancel)
+      case "write_starter_config" => offerAction(IdeAction.WriteStarterConfig)
+      case "skip_setup" => offerAction(IdeAction.SkipSetup)
+      case "new_session" => offerAction(IdeAction.NewSession)
+      case "reset_repl" => offerAction(IdeAction.ResetRepl)
+      case "compact" => offerAction(IdeAction.Compact(str("instructions"), cancelGeneration.get()))
+      case "save_session" => offerAction(IdeAction.SaveSession(str("path")))
+      case "resume_session" => offerAction(IdeAction.ResumeSession(str("path")))
+      case "list_sessions" => offerAction(IdeAction.ListSessions(strOpt("requestId").filter(_.nonEmpty)))
+      case "revoke_grant" =>
+        val (kind, target, access, idx, all) =
+          (strOpt("kind"), strOpt("target"), strOpt("access"), intOpt("index"), bool("all"))
+        requireSession(_.revokeGrant(kind, target, access, idx, all))
+      case "kill_process" =>
+        val target = str("target")
+        // Offload process termination wait off `atc-ide-reader` so `cancel` and responses never stall.
+        requireSession(session => submitAsync(controlExecutor)(() => session.killProcess(target)))
+      case "stop_monitor" =>
+        val target = str("target")
+        requireSession(session => submitAsync(controlExecutor)(() => session.stopMonitor(target)))
+      case "check_path_policy" =>
+        val reqId = str("requestId")
+        val path = str("path")
+        sessionControl match
+          case Some(session) => session.checkPathPolicy(reqId, path)
+          case None =>
+            val within =
+              try
+                val p = PlatformPath.parse(path.trim)
+                val resolved = (if p.isAbsolute then p else cwd / p).normalize.nn
+                PlatformPath.within(PlatformPath.canonical(resolved), PlatformPath.canonical(cwd))
+              catch case NonFatal(_) => false
+            emit(IdeProtocol.pathPolicyResult(reqId, path, classified = false, access = "none", locked = false, within))
+      case "toggle_skill" =>
+        offerAction(IdeAction.ToggleSkill(str("name"), str("source"), bool("enabled")))
+      case "delete_skill" =>
+        offerAction(IdeAction.DeleteSkill(str("name"), str("source")))
+      case "init_project" => offerAction(IdeAction.InitProject)
+      case "get_state" => offerAction(IdeAction.GetState)
+      case "quit" => initiateShutdown()
+      case other =>
+        emit(IdeProtocol.warn(s"Unknown IDE protocol message type '$other'"))
+
+  private def dispatchPromptOrSteer(text: String, rawImages: Option[ujson.Value]): Unit =
+    val hasImages = rawImages.exists:
+      case arr: ujson.Arr => arr.value.nonEmpty
+      case _ => true
+    val gen = cancelGeneration.get()
+    if !hasImages then
+      turnStateLock.synchronized:
+        sessionControl match
+          case Some(session) if busyFlag =>
+            session.steer(text, Nil)
+            offerAction(IdeAction.WakeMonitor)
+          case _ =>
+            offerAction(IdeAction.Prompt(text, None, gen))
+    else
+      // Never decode/resize base64 images on `atc-ide-reader`.
+      turnStateLock.synchronized:
+        if sessionControl.isDefined && busyFlag then
+          submitAsync(steerDecodeExecutor): () =>
+            if !isCancelled(gen) then
+              IdeProtocol.parseImagesValue(rawImages, () => isCancelled(gen)) match
+                case Left(err) => if !isCancelled(gen) then emit(IdeProtocol.error(err))
+                case Right(images) =>
+                  if !isCancelled(gen) then
+                    turnStateLock.synchronized:
+                      sessionControl match
+                        case Some(session) if busyFlag =>
+                          session.steer(text, images)
+                          offerAction(IdeAction.WakeMonitor)
+                        case _ =>
+                          offerAction(IdeAction.PromptDecoded(text, images, gen))
+        else offerAction(IdeAction.Prompt(text, rawImages, gen))
+
+private[ide] object IdeTransport:
+  val MaxIncomingLineChars: Int = 64 * 1024 * 1024
+
+  /** Live session controls invoked directly by the transport reader and control threads
+    * without blocking on the session's main turn loop. */
+  trait SessionControl:
+    def interruptActive(): Unit
+    def steer(line: String, images: List[ImageInput]): Unit
+    def revokeGrant(
+      kind: Option[String],
+      target: Option[String],
+      access: Option[String],
+      index: Option[Int],
+      all: Boolean,
+    ): Unit
+    def killProcess(target: String): Unit
+    def stopMonitor(target: String): Unit
+    def checkPathPolicy(requestId: String, path: String): Unit

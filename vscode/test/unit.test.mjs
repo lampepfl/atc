@@ -1,27 +1,38 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { JsonlLineSplitter } from '../dist/test-lib/src/atcClient.js';
+import {
+  AtcClient,
+  DEFAULT_MAX_LINE_CHARS,
+  JsonlLineSplitter,
+} from '../dist/test-lib/src/atcClient.js';
+import { formatCompactTokens } from '../dist/test-lib/src/format.js';
 import {
   isAllowedChatGptLoginUrl,
   isAllowedWebviewCommand,
   isLikelySensitiveFile,
   isPathAllowedForOpen,
+  isWithinDirectory,
   sanitizeUiText,
 } from '../dist/test-lib/src/hostSecurity.js';
 import { buildLaunchSpec, hasApproveAllArg, resolveAtcExecutable } from '../dist/test-lib/src/launcher.js';
+import { checkEditorContentAccess } from '../dist/test-lib/src/pathPolicyCore.js';
 import { createBackendLifecycle } from '../dist/test-lib/src/starter.js';
 import { highlightScala, parseDiffStartLine, renderDiffHtml } from '../dist/test-lib/webview/highlight.js';
-import { parseMonitorMessage, renderMarkdown } from '../dist/test-lib/webview/markdown.js';
+import { parseMonitorMessage, renderMarkdown, splitMarkdownTail } from '../dist/test-lib/webview/markdown.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const extensionPkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8'));
+const configSchema = JSON.parse(
+  fs.readFileSync(path.resolve(__dirname, '..', 'schemas', 'atc-config.schema.json'), 'utf8')
+);
 
-describe('package.json manifest security', () => {
+describe('package.json manifest and schema invariants', () => {
   it('declares untrustedWorkspaces unsupported and machine-scopes launch settings', () => {
     assert.equal(extensionPkg.capabilities?.untrustedWorkspaces?.supported, false);
     const props = extensionPkg.contributes?.configuration?.properties ?? {};
@@ -29,6 +40,19 @@ describe('package.json manifest security', () => {
       assert.equal(props[key]?.scope, 'machine', `Expected ${key} to have scope: "machine"`);
     }
     assert.equal(props['atc.useCheckoutLauncher']?.default, false);
+  });
+
+  it('has unique view/title menu group slots and allows ro/rw access aliases in config schema', () => {
+    const viewTitle = extensionPkg.contributes?.menus?.['view/title'] ?? [];
+    const groups = viewTitle.map((item) => item.group).filter(Boolean);
+    assert.equal(new Set(groups).size, groups.length, `Duplicate view/title menu groups: ${groups.join(', ')}`);
+
+    const fileAccessEnum = configSchema.definitions?.fileRule?.properties?.access?.enum ?? [];
+    const memAccessEnum = configSchema.definitions?.memoryRule?.properties?.access?.enum ?? [];
+    for (const alias of ['none', 'read', 'ro', 'write', 'rw', null]) {
+      assert.ok(fileAccessEnum.includes(alias), `fileRule.access should allow ${String(alias)}`);
+      assert.ok(memAccessEnum.includes(alias), `memoryRule.access should allow ${String(alias)}`);
+    }
   });
 
   it('meets Visual Studio Marketplace publishing metadata and workflow invariants', () => {
@@ -61,7 +85,23 @@ describe('package.json manifest security', () => {
   });
 });
 
-describe('JsonlLineSplitter', () => {
+describe('format helpers', () => {
+  it('formats token counts compactly across thresholds', () => {
+    assert.equal(formatCompactTokens(0), '0');
+    assert.equal(formatCompactTokens(999), '999');
+    assert.equal(formatCompactTokens(1_000), '1k');
+    assert.equal(formatCompactTokens(1_500), '1.5k');
+    assert.equal(formatCompactTokens(200_000), '200k');
+    assert.equal(formatCompactTokens(999_950), '1M');
+    assert.equal(formatCompactTokens(1_250_000), '1.3M');
+  });
+});
+
+describe('JsonlLineSplitter and AtcClient protocol handling', () => {
+  it('defaults to 64 MiB max line length matching IdeServer', () => {
+    assert.equal(DEFAULT_MAX_LINE_CHARS, 64 * 1024 * 1024);
+  });
+
   it('handles chunked UTF-8 lines, CRLF endings, and trailing buffer flush', () => {
     const splitter = new JsonlLineSplitter();
     assert.deepEqual(splitter.push('{"type":"sta'), []);
@@ -79,10 +119,128 @@ describe('JsonlLineSplitter', () => {
     assert.deepEqual(splitter.push('y'.repeat(25) + '\n{"type":"ok"}\n'), ['{"type":"ok"}']);
     assert.deepEqual(overflows, [50]);
   });
+
+  it('stops child process on protocol version mismatch and preserves error status', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'atc-proto-mismatch-'));
+    const fakeScript = path.join(tmp, 'fake-atc.js');
+    fs.writeFileSync(
+      fakeScript,
+      `console.log(JSON.stringify({ type: 'ready', protocolVersion: 99, version: '9.9.9', cwd: '.', state: { model: {} } }));
+setInterval(() => {}, 1000);
+`,
+      'utf8'
+    );
+    const wrapper =
+      process.platform === 'win32'
+        ? path.join(tmp, 'fake-atc.cmd')
+        : path.join(tmp, 'fake-atc');
+    if (process.platform === 'win32') {
+      fs.writeFileSync(wrapper, `@echo off\r\n"${process.execPath}" "${fakeScript}"\r\n`);
+    } else {
+      fs.writeFileSync(wrapper, `#!/bin/sh\nexec "${process.execPath}" "${fakeScript}"\n`, { mode: 0o755 });
+    }
+
+    const client = new AtcClient();
+    const statuses = [];
+    client.on('status', (status, msg) => statuses.push({ status, msg }));
+    try {
+      const exitPromise = new Promise((resolve) => client.once('exit', () => resolve()));
+      client.start({ executablePath: wrapper, workspaceRoot: tmp });
+      await exitPromise;
+      assert.equal(client.isRunning, false);
+      assert.equal(client.status, 'error');
+      assert.ok(statuses.some((s) => s.status === 'error' && /protocol v99/i.test(s.msg ?? '')));
+    } finally {
+      await client.stop();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('accepts memory permission/grant events and ignores out-of-order state revisions', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'atc-proto-mem-'));
+    const fakeScript = path.join(tmp, 'fake-mem.js');
+    const makeState = (revision, busy) => ({
+      type: 'state',
+      revision,
+      mode: 'full',
+      modeDescription: 'full',
+      model: { ref: 'echo', label: 'echo', description: 'echo', modelId: 'echo', webSearch: false, effort: 'default', efforts: [] },
+      classifiedModel: null,
+      models: [],
+      classifiedModels: [],
+      context: { tokens: 0 },
+      usage: { input: 0, output: 0, cacheRead: 0, toolCalls: 0 },
+      todos: [],
+      task: { goal: '', constraints: [], completed: [], remaining: [] },
+      sessionGrants: [{ index: 1, description: 'memory project/notes (read)', kind: 'memory', target: 'project/notes', access: 'read' }],
+      processes: { count: 0, ids: [], summary: '' },
+      monitors: { count: 0, ids: [], summary: '' },
+      skills: [],
+      commands: [],
+      conventions: [],
+      cwdReadable: true,
+      projectConfigExists: true,
+      hasAutoSave: false,
+      busy,
+      title: '',
+      approveAll: false,
+      policySummary: '',
+      policy: {
+        fileRules: [],
+        classifiedPatterns: [],
+        memoryRules: [{ pattern: 'project/notes', access: 'read', classified: false, locked: false, projectScoped: true }],
+        classifiedMemoryPatterns: ['global/secrets/**'],
+        commands: [],
+        denyCommands: [],
+        hosts: [],
+        denyHosts: [],
+        denyEnvironment: [],
+        openScopes: 0,
+      },
+    });
+    fs.writeFileSync(
+      fakeScript,
+      `console.log(JSON.stringify({ type: 'ready', protocolVersion: 1, version: '0.3.0', cwd: '.', state: ${JSON.stringify(makeState(5, false))} }));
+console.log(JSON.stringify(${JSON.stringify(makeState(3, true))}));
+console.log(JSON.stringify({ type: 'permission_request', id: 'p1', kind: 'memory', title: 'Memory access', reason: 'read notes', details: [], saveTarget: null, memory: { namespace: 'project/notes', access: 'read', current: 'none', alsoChanges: [] } }));
+process.exit(0);
+`,
+      'utf8'
+    );
+    const wrapper = process.platform === 'win32' ? path.join(tmp, 'fake-mem.cmd') : path.join(tmp, 'fake-mem');
+    if (process.platform === 'win32') {
+      fs.writeFileSync(wrapper, `@echo off\r\n"${process.execPath}" "${fakeScript}"\r\n`);
+    } else {
+      fs.writeFileSync(wrapper, `#!/bin/sh\nexec "${process.execPath}" "${fakeScript}"\n`, { mode: 0o755 });
+    }
+
+    const client = new AtcClient();
+    const events = [];
+    const stateRevisions = [];
+    client.on('event', (ev) => events.push(ev));
+    client.on('state', (s) => stateRevisions.push({ revision: s.revision, busy: s.busy }));
+    try {
+      const exitPromise = new Promise((resolve) => client.once('exit', () => resolve()));
+      client.start({ executablePath: wrapper, workspaceRoot: tmp });
+      await exitPromise;
+      // Revision 3 (busy=true) must be ignored because revision 5 already arrived.
+      assert.deepEqual(stateRevisions, [{ revision: 5, busy: false }]);
+      const ready = events.find((e) => e.type === 'ready');
+      assert.equal(ready?.state.sessionGrants[0]?.kind, 'memory');
+      assert.equal(ready?.state.policy?.memoryRules?.[0]?.pattern, 'project/notes');
+      assert.deepEqual(ready?.state.policy?.classifiedMemoryPatterns, ['global/secrets/**']);
+      const perm = events.find((e) => e.type === 'permission_request');
+      assert.equal(perm?.kind, 'memory');
+      assert.equal(perm?.memory?.namespace, 'project/notes');
+    } finally {
+      await client.stop();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('launcher', () => {
-  it('builds java -jar spec when executablePath points to atc.jar', () => {
+  it('builds java -jar spec filtering default -Xmx, respecting ATC_JAVA_OPTS and Java versioned flags', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'atc-vscode-launcher-'));
     try {
       const jar = path.join(tmp, 'atc.jar');
@@ -90,23 +248,76 @@ describe('launcher', () => {
       fs.writeFileSync(jar, '');
       fs.writeFileSync(libJar, '');
 
-      const spec = buildLaunchSpec({
+      const spec24 = buildLaunchSpec({
         executablePath: jar,
         workspaceRoot: tmp,
         model: 'echo',
         mode: 'local',
         jvmMaxHeap: '4g',
+        javaMajorVersion: 24,
+        env: { ATC_JAVA_OPTS: '-Dfoo=bar -XX:+UseZGC' },
       });
 
-      assert.equal(spec.command, 'java');
-      assert.ok(spec.args.includes('-Xmx4g'));
-      assert.ok(spec.args.includes(`-Datc.lib.classpath=${libJar}`));
-      assert.ok(spec.args.includes('--ide'));
-      assert.ok(spec.args.includes('-m'));
-      assert.ok(spec.args.includes('echo'));
-      assert.ok(spec.args.includes('--mode'));
-      assert.ok(spec.args.includes('local'));
-      assert.equal(spec.env.ATC_CHECK_UPDATES, '0');
+      assert.equal(spec24.command, 'java');
+      assert.ok(spec24.args.includes('-Xmx4g'));
+      assert.ok(!spec24.args.includes('-Xmx2g'), 'Default -Xmx2g must be filtered out when jvmMaxHeap is set');
+      assert.ok(spec24.args.includes('--sun-misc-unsafe-memory-access=allow'));
+      assert.ok(spec24.args.includes('--enable-native-access=ALL-UNNAMED'));
+      assert.ok(spec24.args.includes('-Dfoo=bar'));
+      assert.ok(spec24.args.indexOf('-XX:+UseZGC') < spec24.args.indexOf('-Xmx4g'), 'jvmMaxHeap should override ATC_JAVA_OPTS');
+      assert.ok(spec24.args.includes(`-Datc.lib.classpath=${libJar}`));
+      assert.ok(spec24.args.includes('--ide'));
+      assert.ok(spec24.args.includes('-m'));
+      assert.ok(spec24.args.includes('echo'));
+      assert.ok(spec24.args.includes('--mode'));
+      assert.ok(spec24.args.includes('local'));
+      assert.equal(spec24.env.ATC_CHECK_UPDATES, '0');
+
+      const spec21 = buildLaunchSpec({
+        executablePath: jar,
+        workspaceRoot: tmp,
+        javaMajorVersion: 21,
+      });
+      assert.ok(spec21.args.includes('-Xmx2g'));
+      assert.ok(!spec21.args.includes('--sun-misc-unsafe-memory-access=allow'));
+      assert.ok(!spec21.args.includes('--enable-native-access=ALL-UNNAMED'));
+
+      const spec23 = buildLaunchSpec({
+        executablePath: jar,
+        workspaceRoot: tmp,
+        javaMajorVersion: 23,
+      });
+      assert.ok(spec23.args.includes('--sun-misc-unsafe-memory-access=allow'));
+      assert.ok(!spec23.args.includes('--enable-native-access=ALL-UNNAMED'));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects invalid jvmMaxHeap values and shell metacharacters in model/mode', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'atc-vscode-validate-'));
+    try {
+      const jar = path.join(tmp, 'atc.jar');
+      fs.writeFileSync(jar, '');
+
+      for (const badHeap of ['4g; calc', 'abc', '-Xmx', '2tb']) {
+        assert.throws(
+          () => buildLaunchSpec({ executablePath: jar, workspaceRoot: tmp, jvmMaxHeap: badHeap, javaMajorVersion: 21 }),
+          /Invalid atc\.jvmMaxHeap/
+        );
+      }
+
+      for (const badModel of ['echo&calc', 'echo|whoami', 'echo%PATH%', 'echo\n--approve-all']) {
+        assert.throws(
+          () => buildLaunchSpec({ executablePath: jar, workspaceRoot: tmp, model: badModel, javaMajorVersion: 21 }),
+          /Invalid atc\.model/
+        );
+      }
+
+      assert.throws(
+        () => buildLaunchSpec({ executablePath: jar, workspaceRoot: tmp, mode: 'local&dir', javaMajorVersion: 21 }),
+        /Invalid atc\.mode/
+      );
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -125,7 +336,6 @@ describe('launcher', () => {
       const installedAtc = path.join(binDir, 'atc');
       fs.writeFileSync(installedAtc, '#!/bin/sh\n', { mode: 0o755 });
 
-      // Default (opt-out): prefers installed binary on PATH over workspace checkout files.
       const defaultFound = resolveAtcExecutable({
         workspaceRoot: tmp,
         platform: 'darwin',
@@ -133,7 +343,6 @@ describe('launcher', () => {
       });
       assert.equal(defaultFound, installedAtc);
 
-      // Explicit opt-in: uses checkout start.sh and sets ATC_SKIP_BUILD=1.
       const optInFound = resolveAtcExecutable({
         workspaceRoot: tmp,
         useCheckoutLauncher: true,
@@ -156,9 +365,9 @@ describe('launcher', () => {
     }
   });
 
-  it('on win32 ignores extensionless shims, prefers .ps1 over .cmd, and wraps .cmd via cmd.exe', () => {
+  it('on win32 prefers .ps1 over .cmd, quotes standalone .cmd safely via cmd.exe, and blocks cmd metacharacters', () => {
     const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atc-vscode-win-bin-'));
-    const cmdOnlyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atc-vscode-win-cmd-'));
+    const cmdOnlyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atc-vscode-win cmd-'));
     try {
       fs.writeFileSync(path.join(binDir, 'atc'), '#!/bin/sh\n');
       fs.writeFileSync(path.join(binDir, 'atc.cmd'), '@echo off\r\n');
@@ -171,16 +380,17 @@ describe('launcher', () => {
       });
       assert.equal(found, path.join(binDir, 'atc.ps1'));
 
-      const psSpec = buildLaunchSpec({
+      // Even if executablePath points directly at atc.cmd, prefer sibling atc.ps1 when present.
+      const siblingSpec = buildLaunchSpec({
+        executablePath: path.join(binDir, 'atc.cmd'),
         workspaceRoot: binDir,
         platform: 'win32',
-        env: { PATH: binDir },
+        env: { PATH: '' },
       });
-      assert.equal(psSpec.command, 'powershell.exe');
-      assert.ok(psSpec.args.includes('-File'));
-      assert.ok(psSpec.args.includes(path.join(binDir, 'atc.ps1')));
+      assert.equal(siblingSpec.command, 'powershell.exe');
+      assert.ok(siblingSpec.args.includes(path.join(binDir, 'atc.ps1')));
 
-      // When only .cmd exists, wrap with cmd.exe /d /s /c so Node spawn never throws EINVAL.
+      // When only .cmd exists, wrap with cmd.exe /d /s /c + quoted command line + windowsVerbatimArguments.
       const cmdFile = path.join(cmdOnlyDir, 'atc.cmd');
       fs.writeFileSync(cmdFile, '@echo off\r\n');
       const cmdSpec = buildLaunchSpec({
@@ -190,7 +400,24 @@ describe('launcher', () => {
         env: { PATH: '' },
       });
       assert.equal(cmdSpec.command, 'cmd.exe');
-      assert.deepEqual(cmdSpec.args.slice(0, 4), ['/d', '/s', '/c', cmdFile]);
+      assert.equal(cmdSpec.windowsVerbatimArguments, true);
+      assert.deepEqual(cmdSpec.args.slice(0, 3), ['/d', '/s', '/c']);
+      assert.ok(cmdSpec.args[3].startsWith('"') && cmdSpec.args[3].endsWith('"'));
+      assert.ok(cmdSpec.args[3].includes(`"${cmdFile}"`), cmdSpec.args[3]);
+      assert.ok(cmdSpec.args[3].includes(`"${cmdOnlyDir}"`), cmdSpec.args[3]);
+
+      // Reject shell metacharacters in workspace paths or extraArgs when falling back to .cmd.
+      assert.throws(
+        () =>
+          buildLaunchSpec({
+            executablePath: cmdFile,
+            workspaceRoot: cmdOnlyDir,
+            extraArgs: ['--foo', 'bar&calc'],
+            platform: 'win32',
+            env: { PATH: '' },
+          }),
+        /metacharacters/
+      );
     } finally {
       fs.rmSync(binDir, { recursive: true, force: true });
       fs.rmSync(cmdOnlyDir, { recursive: true, force: true });
@@ -237,18 +464,15 @@ describe('createBackendLifecycle', () => {
       onLaunchError: (msg) => errors.push(msg),
     });
 
-    // 1. First launch fails, clearing in-flight slot for subsequent retry.
     await assert.rejects(() => lifecycle.ensureStarted(), /binary not found/);
     assert.equal(startCount, 1);
     assert.equal(errors.length, 1);
 
-    // 2. Retry succeeds.
     shouldFail = false;
     await lifecycle.ensureStarted();
     assert.equal(startCount, 2);
     assert.equal(running, true);
 
-    // 3. Restart stops and launches a fresh backend (regression test for stale startPromise).
     await lifecycle.restart();
     assert.equal(stopCount, 1);
     assert.equal(startCount, 3);
@@ -292,21 +516,44 @@ describe('hostSecurity', () => {
     assert.equal(isAllowedChatGptLoginUrl('https://evil.example/oauth'), false);
   });
 
-  it('rejects parent traversal and symlink escapes in isPathAllowedForOpen', () => {
+  it('allows valid ..notes files while rejecting parent traversal and symlink escapes', () => {
     const ws = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'atc-sec-ws-')));
     const ext = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'atc-sec-ext-')));
     try {
       const inside = path.join(ws, 'src.scala');
+      const dotDotNotes = path.join(ws, '..notes');
+      const dotDotDirFile = path.join(ws, '..cache', 'item.txt');
       const outside = path.join(ext, 'secret.txt');
       fs.writeFileSync(inside, '');
+      fs.writeFileSync(dotDotNotes, '');
+      fs.mkdirSync(path.dirname(dotDotDirFile), { recursive: true });
+      fs.writeFileSync(dotDotDirFile, '');
       fs.writeFileSync(outside, '');
-      const escapeLink = path.join(ws, 'escape.txt');
-      fs.symlinkSync(outside, escapeLink);
+
+      assert.equal(isWithinDirectory(inside, ws), true);
+      assert.equal(isWithinDirectory(dotDotNotes, ws), true);
+      assert.equal(isWithinDirectory(dotDotDirFile, ws), true);
+      assert.equal(isWithinDirectory(path.dirname(ws), ws), false);
+      assert.equal(isWithinDirectory(outside, ws), false);
 
       assert.equal(isPathAllowedForOpen(inside, [ws]), true);
+      assert.equal(isPathAllowedForOpen(dotDotNotes, [ws]), true);
       assert.equal(isPathAllowedForOpen(outside, [ws]), false);
-      assert.equal(isPathAllowedForOpen(escapeLink, [ws]), false);
       assert.equal(isPathAllowedForOpen(outside, [ws], new Set([outside])), true);
+
+      const escapeLink = path.join(ws, 'escape.txt');
+      let symlinkCreated = false;
+      try {
+        fs.symlinkSync(outside, escapeLink);
+        symlinkCreated = true;
+      } catch (err) {
+        if (!(process.platform === 'win32' && (err?.code === 'EPERM' || err?.code === 'EACCES'))) {
+          throw err;
+        }
+      }
+      if (symlinkCreated) {
+        assert.equal(isPathAllowedForOpen(escapeLink, [ws]), false);
+      }
     } finally {
       fs.rmSync(ws, { recursive: true, force: true });
       fs.rmSync(ext, { recursive: true, force: true });
@@ -322,6 +569,147 @@ describe('hostSecurity', () => {
   });
 });
 
+describe('pathPolicyCore', () => {
+  it('evaluates backend path policy and offline fallbacks with injected confirm callback', async () => {
+    const ws = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'atc-pp-ws-')));
+    const ext = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'atc-pp-ext-')));
+    try {
+      const safeFile = path.join(ws, '..notes');
+      const envFile = path.join(ws, '.env');
+      const outsideFile = path.join(ext, 'other.scala');
+      fs.writeFileSync(safeFile, '');
+      fs.writeFileSync(envFile, '');
+      fs.writeFileSync(outsideFile, '');
+
+      const prompts = [];
+      let confirmAnswer = false;
+      const confirm = async (title, detail) => {
+        prompts.push({ title, detail });
+        return confirmAnswer;
+      };
+
+      const offlineClient = {
+        isRunning: false,
+        on() {},
+        off() {},
+        send() {
+          return false;
+        },
+      };
+
+      // Non-file scheme always allowed without prompting
+      assert.equal(
+        await checkEditorContentAccess({
+          client: offlineClient,
+          workspaceRoot: ws,
+          documentUri: { scheme: 'untitled', fsPath: '/untitled-1' },
+          actionLabel: 'Run Selection',
+          confirm,
+        }),
+        true
+      );
+      assert.equal(prompts.length, 0);
+
+      // Offline: safe workspace file (including ..notes) allowed without prompting
+      assert.equal(
+        await checkEditorContentAccess({
+          client: offlineClient,
+          workspaceRoot: ws,
+          documentUri: { scheme: 'file', fsPath: safeFile },
+          actionLabel: 'Fix Diagnostics',
+          confirm,
+        }),
+        true
+      );
+      assert.equal(prompts.length, 0);
+
+      // Offline: sensitive .env prompts and respects denial
+      confirmAnswer = false;
+      assert.equal(
+        await checkEditorContentAccess({
+          client: offlineClient,
+          workspaceRoot: ws,
+          documentUri: { scheme: 'file', fsPath: envFile },
+          actionLabel: 'Run Selection',
+          confirm,
+        }),
+        false
+      );
+      assert.equal(prompts.length, 1);
+      assert.match(prompts[0].detail, /sensitive or secret/);
+
+      // Offline: out-of-workspace file prompts and respects approval
+      confirmAnswer = true;
+      assert.equal(
+        await checkEditorContentAccess({
+          client: offlineClient,
+          workspaceRoot: ws,
+          documentUri: { scheme: 'file', fsPath: outsideFile },
+          actionLabel: 'Fix Diagnostics',
+          confirm,
+        }),
+        true
+      );
+      assert.equal(prompts.length, 2);
+      assert.match(prompts[1].detail, /outside the active ATC workspace/);
+
+      // Live backend returning classified=true triggers modal prompt even for a plain filename
+      const liveEmitter = new EventEmitter();
+      let nextPolicy = { classified: true, access: 'read', withinWorkspace: true };
+      const liveClient = {
+        isRunning: true,
+        on: (ev, fn) => liveEmitter.on(ev, fn),
+        off: (ev, fn) => liveEmitter.off(ev, fn),
+        send(msg) {
+          if (msg.type === 'check_path_policy') {
+            queueMicrotask(() => {
+              liveEmitter.emit('event', {
+                type: 'path_policy',
+                requestId: msg.requestId,
+                path: msg.path,
+                ...nextPolicy,
+              });
+            });
+            return true;
+          }
+          return false;
+        },
+      };
+
+      confirmAnswer = false;
+      assert.equal(
+        await checkEditorContentAccess({
+          client: liveClient,
+          workspaceRoot: ws,
+          documentUri: { scheme: 'file', fsPath: safeFile },
+          actionLabel: 'Run Selection',
+          confirm,
+        }),
+        false
+      );
+      assert.equal(prompts.length, 3);
+      assert.match(prompts[2].detail, /marked classified by ATC policy/);
+
+      // Live backend returning safe policy skips confirmation
+      nextPolicy = { classified: false, access: 'write', withinWorkspace: true };
+      assert.equal(
+        await checkEditorContentAccess({
+          client: liveClient,
+          workspaceRoot: ws,
+          documentUri: { scheme: 'file', fsPath: safeFile },
+          actionLabel: 'Run Selection',
+          confirm,
+        }),
+        true
+      );
+      assert.equal(prompts.length, 3);
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+      fs.rmSync(ext, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('markdown and highlight', () => {
   it('escapes raw HTML and rejects javascript: links to prevent XSS', () => {
     const html = renderMarkdown('<script>alert(1)</script> [click](javascript:alert(2)) [safe](https://example.com)');
@@ -331,19 +719,85 @@ describe('markdown and highlight', () => {
     assert.ok(html.includes('href="https://example.com"'), html);
   });
 
-  it('renders clickable workspace file links, Insert action on assistant Scala, and no run action on untrusted Markdown', () => {
-    const md = 'See `app/src/atc/Main.scala:42`:\n```scala\nval x: FileSystem = fs\n```';
+  it('renders clickable workspace file links, Insert action without encodeURIComponent bloat, and no action on untrusted Markdown', () => {
+    const snippet = 'val x: FileSystem = fs';
+    const md = `See \`app/src/atc/Main.scala:42\`:\n\`\`\`scala\n${snippet}\n\`\`\``;
     const html = renderMarkdown(md);
     assert.ok(html.includes('data-open-file="app/src/atc/Main.scala"'), html);
     assert.ok(html.includes('data-line="42"'), html);
     assert.ok(html.includes('tok-kw'), html);
     assert.ok(html.includes('tok-type'), html);
-    assert.ok(html.includes('data-insert-code='), html);
-    assert.ok(!html.includes('data-rerun-code='), html);
+    assert.ok(html.includes('data-insert-code'), html);
+    assert.ok(html.includes('data-copy-code'), html);
+    assert.ok(!html.includes(encodeURIComponent(snippet)), 'Should not duplicate encodeURIComponent(code) in attributes');
+    assert.ok(!html.includes('data-rerun-code'), html);
 
     const untrusted = renderMarkdown(md, { scalaCodeAction: 'none' });
-    assert.ok(!untrusted.includes('data-insert-code='), untrusted);
-    assert.ok(!untrusted.includes('data-rerun-code='), untrusted);
+    assert.ok(!untrusted.includes('data-insert-code'), untrusted);
+    assert.ok(!untrusted.includes('data-rerun-code'), untrusted);
+  });
+
+  it('terminates paragraphs before ___ horizontal rules and caps deeply nested blockquotes', () => {
+    const hrHtml = renderMarkdown('First paragraph\n___\nSecond paragraph');
+    assert.ok(hrHtml.includes('<p class="md-p">First paragraph</p>'), hrHtml);
+    assert.ok(hrHtml.includes('<hr class="md-hr" />'), hrHtml);
+    assert.ok(hrHtml.includes('<p class="md-p">Second paragraph</p>'), hrHtml);
+
+    const deepQuote = '> '.repeat(40) + 'deep leaf';
+    const deepHtml = renderMarkdown(deepQuote);
+    const quoteCount = (deepHtml.match(/<blockquote class="md-quote">/g) ?? []).length;
+    assert.equal(quoteCount, 16, `Expected blockquote depth capped at 16, got ${quoteCount}`);
+    assert.ok(deepHtml.includes('deep leaf'), deepHtml);
+  });
+
+  it('streams Markdown blocks incrementally via splitMarkdownTail identically to one-shot renderMarkdown', () => {
+    const doc = [
+      '# Overview',
+      '',
+      'Line one',
+      'Line two with **bold** and `src/Main.scala:7`.',
+      '',
+      '```scala',
+      'val n = 1.abs',
+      '```',
+      '',
+      '- item one',
+      '- item two',
+      '',
+      '> quoted line',
+      '> second quote',
+      '',
+      '| Col A | Col B |',
+      '| ----- | ----- |',
+      '| 1     | 2     |',
+      '',
+      '___',
+      '',
+      'Closing paragraph.',
+    ].join('\n');
+
+    const expected = renderMarkdown(doc);
+    for (const chunkSize of [1, 5, 19]) {
+      let acc = '';
+      let committedOffset = 0;
+      const committedHtml = [];
+      for (let pos = 0; pos < doc.length; pos += chunkSize) {
+        acc += doc.slice(pos, pos + chunkSize);
+        const { committedBlocks, tailStartOffset } = splitMarkdownTail(acc.slice(committedOffset));
+        for (const blk of committedBlocks) {
+          const rendered = renderMarkdown(blk);
+          if (rendered) {
+            committedHtml.push(rendered);
+          }
+        }
+        committedOffset += tailStartOffset;
+      }
+      const tailRendered = renderMarkdown(acc.slice(committedOffset));
+      if (tailRendered) {
+        committedHtml.push(tailRendered);
+      }
+      assert.equal(committedHtml.join('\n'), expected, `Mismatch for chunkSize=${chunkSize}`);
+    }
   });
 
   it('parses diff line headers and highlights +/- lines', () => {
@@ -360,6 +814,20 @@ describe('markdown and highlight', () => {
     assert.ok(!res.includes('<tag>'));
     assert.ok(res.includes('tok-comment'));
     assert.ok(res.includes('tok-string'));
+  });
+
+  it('does not mis-highlight method calls on numbers like 1.abs or 1.flatMap', () => {
+    const absHtml = highlightScala('val a = 1.abs');
+    assert.ok(absHtml.includes('<span class="tok-num">1</span>.abs'), absHtml);
+
+    const flatMapHtml = highlightScala('val b = 1.flatMap(x => x)');
+    assert.ok(flatMapHtml.includes('<span class="tok-num">1</span>.<span class="tok-fn">flatMap</span>'), flatMapHtml);
+
+    const numsHtml = highlightScala('val c = 3.14f + 0xFF_00L + 1e-5d + 0b1010');
+    assert.ok(numsHtml.includes('<span class="tok-num">3.14f</span>'), numsHtml);
+    assert.ok(numsHtml.includes('<span class="tok-num">0xFF_00L</span>'), numsHtml);
+    assert.ok(numsHtml.includes('<span class="tok-num">1e-5d</span>'), numsHtml);
+    assert.ok(numsHtml.includes('<span class="tok-num">0b1010</span>'), numsHtml);
   });
 
   it('renders indented fenced code blocks and preserves glob asterisks without false italics', () => {

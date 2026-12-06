@@ -207,3 +207,26 @@ class ContextManagerSuite extends munit.FunSuite:
         assert(text.contains("dropped"), text)
         assertEquals(images, List(img))
       case other => fail(s"expected Msg.User, got $other")
+
+  test("compactionBudget, transcriptFits, and shouldAutoCompact enforce output reserve and retry threshold"):
+    val manager = ContextManager()
+    val model = ModelContext("m", "p", "p/m", contextWindow = Some(10000), maxOutputTokens = Some(2000))
+    // Input allowance = 10000 - 2000 = 8000; usable history = 8000 - 1000 = 7000; 20% = 1400.
+    assertEquals(manager.compactionBudget(fixedTokens = 1000, model = model, keepRatio = 0.2), 1400L)
+    assertEquals(
+      manager.compactionBudget(fixedTokens = 1000, model = model.copy(contextWindow = None), keepRatio = 0.2),
+      0L,
+    )
+
+    assert(manager.transcriptFits(promptTokens = 500, transcriptTokens = 7500, model = model).isRight)
+    val overflow = manager.transcriptFits(promptTokens = 500, transcriptTokens = 7501, model = model)
+    assert(overflow.isLeft)
+    assert(overflow.left.exists(_.contains("input allowance")))
+
+    // Threshold 0.9 exceeds allowance (8000/10000 = 0.8), so min(9000, 8000) = 8000 triggers.
+    val full = ContextManager.ContextUsage(8000, Some(10000))
+    val under = ContextManager.ContextUsage(7999, Some(10000))
+    assert(manager.shouldAutoCompact(full, model, threshold = 0.9, retryAt = 0))
+    assert(!manager.shouldAutoCompact(under, model, threshold = 0.9, retryAt = 0))
+    assert(!manager.shouldAutoCompact(full, model, threshold = 0.9, retryAt = 8001))
+    assert(!manager.shouldAutoCompact(full, model, threshold = 0.0, retryAt = 0))

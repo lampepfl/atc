@@ -3,8 +3,7 @@ package atc.perms
 import atc.platform.PlatformPath
 
 import java.nio.file.{Files, LinkOption, Path}
-import java.util.LinkedHashMap
-import java.util.Map as JMap
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import scala.collection.concurrent.TrieMap
 import scala.collection.mutable
@@ -19,6 +18,34 @@ object ScopeId:
   val Base: ScopeId = 0L
   private[perms] def apply(id: Long): ScopeId = id
 
+/** How a pattern can match targets strictly beneath a requested path or memory namespace. */
+private[perms] enum Descendant[+K]:
+  case Exact(target: K, label: String)
+  case Anchored(checkRoot: K, raw: String)
+  case LiteralComponent(sample: K, literal: String)
+  case GlobComponent(raw: String)
+
+/** Shared contract for hierarchical permission rules ([[FileRule]] and [[MemoryRule]]). */
+private[perms] trait RuleLike[-K]:
+  def access: Option[Access]
+  def classified: Option[Boolean]
+  def locked: Boolean
+  private[perms] def rawPattern: String
+  def grants(key: K): Boolean
+  protected def grantNote: Option[String]
+
+  /** A rule that only marks targets classified; summaries fold these. */
+  def classifiedOnly: Boolean = classified.contains(true) && access.isEmpty && !locked
+
+  def describe: String =
+    val parts = List(
+      access.map(a => s"access=${a.label}"),
+      classified.filter(identity).map(_ => "classified"),
+      Option.when(locked)("locked"),
+    ).flatten
+    val constraint = if parts.isEmpty then "(no constraint)" else parts.mkString(", ")
+    s"$rawPattern: $constraint${grantNote.fold("")(n => s" ($n)")}"
+
 /** One configured file rule. Missing fields mean "no constraint from this rule".
   *
   * `grantsWithin` marks a rule from a project config and names the folder its
@@ -31,22 +58,16 @@ final case class FileRule(
   classified: Option[Boolean],
   locked: Boolean = false,
   grantsWithin: Option[Path] = None,
-):
+) extends RuleLike[Path]:
+  private[perms] def rawPattern: String = pattern.raw
+
   /** Whether this rule may grant `p` access, or only restrict it. */
   def grants(p: Path): Boolean = grantsWithin.forall(PlatformPath.within(p, _))
 
-  /** A rule that only marks paths classified; the summary folds these. */
-  def classifiedOnly: Boolean = classified.contains(true) && access.isEmpty && !locked
-
-  def describe: String =
-    val parts = List(
-      access.map(a => s"access=${a.label}"),
-      classified.filter(identity).map(_ => "classified"),
-      Option.when(locked)("locked"),
-    ).flatten
-    val note = grantsWithin.filter(_ => access.exists(_ != Access.None))
+  protected def grantNote: Option[String] =
+    grantsWithin
+      .filter(_ => access.exists(_ != Access.None))
       .map(root => s"from the project config, granting only inside ${PlatformPath.portable(root)}")
-    s"$pattern: ${if parts.isEmpty then "(no constraint)" else parts.mkString(", ")}${note.fold("")(n => s" ($n)")}"
 
 /** A grant the user made for the session, as `/perms` lists it and `/perms revoke` removes it. */
 enum SessionGrant:
@@ -68,7 +89,7 @@ private[perms] final class Scope(val id: ScopeId, val parent: Option[Scope]):
   @volatile var memoryGrants: List[(String, Access)] = Nil
   @volatile var commands: List[String] = Nil
   @volatile var hosts: List[String] = Nil
-  def chain: List[Scope] = this :: parent.toList.flatMap(_.chain)
+  lazy val chain: List[Scope] = this :: parent.fold(Nil)(_.chain)
 
 /** The permission policy: configured rules + session grants + open scopes.
   *
@@ -131,14 +152,105 @@ final class Policy(
         c.chain.exists(_.id == owned) || o.chain.exists(_.id == caller)
       case _ => false
 
+  private val compiledBaseCommands: List[GlobMatcher.CompiledCommandPattern] =
+    baseCommands.map(GlobMatcher.compileCommandPattern)
+  private val compiledDenyCommands: List[GlobMatcher.CompiledCommandPattern] =
+    denyCommands.map(GlobMatcher.compileCommandPattern)
+  private val compiledBaseHosts: List[(String, String)] =
+    baseHosts.map(p => p -> GlobMatcher.normalizeHost(p))
+  private val compiledDenyHosts: List[(String, String)] =
+    denyHosts.map(p => p -> GlobMatcher.normalizeHost(p))
+
+  // ── shared hierarchical evaluation (files & memory) ───────────────
+
+  private final class HierarchicalDomain[K, R <: RuleLike[K]](
+    domainRules: List[R],
+    matchingFor: K => List[R],
+    within: (K, K) => Boolean,
+    scopeGrants: Scope => List[(K, Access)],
+  ):
+    def ceiling(key: K): Access =
+      var ceil = Access.Write
+      var rest = matchingFor(key)
+      while rest.nonEmpty do
+        rest.head.access.foreach(acc => if acc < ceil then ceil = acc)
+        rest = rest.tail
+      ceil
+
+    def configPerm(key: K): Perm =
+      var granted = Access.None
+      var ceil = Access.Write
+      var classified = false
+      var locked = false
+      var rest = matchingFor(key)
+      while rest.nonEmpty do
+        val r = rest.head
+        r.access.foreach: acc =>
+          if acc < ceil then ceil = acc
+          if r.grants(key) && granted < acc then granted = acc
+        if r.classified.contains(true) then classified = true
+        if r.locked then locked = true
+        rest = rest.tail
+      Perm(granted.min(ceil), classified = classified, locked = locked)
+
+    def grantedAccess(s: Scope, key: K): Access =
+      var best = Access.None
+      var chain = s.chain
+      while chain.nonEmpty do
+        var gs = scopeGrants(chain.head)
+        while gs.nonEmpty do
+          val (grantedKey, acc) = gs.head
+          if best < acc && within(key, grantedKey) then best = acc
+          gs = gs.tail
+        chain = chain.tail
+      best
+
+    def effective(scopeId: ScopeId, key: K): Perm =
+      val currentScope = scope(scopeId)
+      val configured = configPerm(key)
+      val perm =
+        if configured.locked then configured
+        else configured.copy(access = configured.access.max(grantedAccess(currentScope, key)))
+      if mode.allowsWrite then perm else perm.copy(access = perm.access.min(Access.Read))
+
+    def widenedSubpaths(parentId: ScopeId, access: Access)(descendant: R => Option[Descendant[K]]): List[String] =
+      val exactTargets = mutable.LinkedHashSet[K]()
+      val patternEntries = mutable.LinkedHashSet[String]()
+      val entries = mutable.LinkedHashSet[String]()
+      def strictestAccess(raw: String, fallback: Access): Access =
+        domainRules.filter(_.rawPattern == raw).flatMap(_.access).minOption.getOrElse(fallback)
+      def hasLockedSameRaw(raw: String): Boolean =
+        domainRules.exists(r => r.locked && r.rawPattern == raw)
+      domainRules.foreach: rule =>
+        rule.access.filter(_ < access).foreach: ruleAccessVal =>
+          if !rule.locked then
+            descendant(rule).foreach:
+              case Descendant.Exact(target, label) =>
+                if exactTargets.add(target) then
+                  val sub = effective(parentId, target)
+                  if !sub.locked && sub.access < access then
+                    entries += s"$label (${sub.access.label} -> ${access.label})"
+              case Descendant.Anchored(checkRoot, raw) =>
+                if patternEntries.add(raw) && !effective(parentId, checkRoot).locked && !hasLockedSameRaw(raw) then
+                  val from = strictestAccess(raw, ruleAccessVal)
+                  entries += s"$raw (${from.label} -> ${access.label})"
+              case Descendant.LiteralComponent(sample, literal) =>
+                val sub = effective(parentId, sample)
+                if !sub.locked && sub.access < access then
+                  entries += s"$literal (${sub.access.label} -> ${access.label})"
+              case Descendant.GlobComponent(raw) =>
+                if patternEntries.add(raw) && !hasLockedSameRaw(raw) then
+                  val from = strictestAccess(raw, ruleAccessVal)
+                  entries += s"$raw (${from.label} -> ${access.label})"
+      entries.toList
+
   // ── files ─────────────────────────────────────────────────────────
 
   private val matchingRulesCache =
-    new LinkedHashMap[Path, List[FileRule]](256, 0.75f, true):
-      override def removeEldestEntry(eldest: JMap.Entry[Path, List[FileRule]]): Boolean =
-        size > Policy.MatchingRulesCacheSize
+    ConcurrentHashMap[Path, (List[FileRule], List[FileRule])](256)
 
-  /** The configured rules matching a canonical path (itself or an ancestor).
+  /** The configured rules matching a canonical path (itself or an ancestor), along with the
+    * remaining rules that did not yet match so children only test unmatched rules.
     *
     * A rule that matches a directory matches every path below it too: a
     * component glob matches a component still present in descendants, an
@@ -148,50 +260,39 @@ final class Policy(
     * the scan per directory instead of per entry. [[configPerm]]'s aggregation
     * is order-independent, so the parent-first ordering changes nothing.
     */
-  private def matchingRules(p: Path): List[FileRule] = matchingRulesCache.synchronized:
-    matchingRulesCache.get(p) match
-      case null =>
-        val computed = Option(p.getParent) match
-          case Some(parent) =>
-            val inherited = matchingRules(parent)
-            if inherited.isEmpty then rules.filter(_.pattern.matchesChild(p))
-            else
-              val inheritedSet = inherited.toSet
-              inherited ::: rules.filter(r => !inheritedSet.contains(r) && r.pattern.matchesChild(p))
-          case None => rules.filter(_.pattern.matches(p))
-        matchingRulesCache.put(p, computed)
-        computed
-      case found => found
+  private def matchingRulesPartition(p: Path): (List[FileRule], List[FileRule]) =
+    val cached = matchingRulesCache.get(p)
+    if cached != null then cached
+    else
+      val computed = Option(p.getParent) match
+        case Some(parent) =>
+          val (inherited, parentRemaining) = matchingRulesPartition(parent)
+          if parentRemaining.isEmpty then (inherited, Nil)
+          else
+            val (newlyMatched, stillRemaining) = parentRemaining.partition(_.pattern.matchesChild(p))
+            if newlyMatched.isEmpty then (inherited, parentRemaining)
+            else (inherited ::: newlyMatched, stillRemaining)
+        case None => rules.partition(_.pattern.matches(p))
+      if matchingRulesCache.size >= Policy.MatchingRulesCacheSize then matchingRulesCache.clear()
+      matchingRulesCache.put(p, computed)
+      computed
+
+  private val fileDomain: HierarchicalDomain[Path, FileRule] = HierarchicalDomain(
+    domainRules = rules,
+    matchingFor = p => matchingRulesPartition(p)._1,
+    within = PlatformPath.within,
+    scopeGrants = _.fileGrants,
+  )
 
   /** The lowest access any configured rule matching `p` allows: no rule saved for `p` can
     * grant more. `p` must be canonical. */
-  def ceiling(p: Path): Access = matchingRules(p).flatMap(_.access).minOption.getOrElse(Access.Write)
+  def ceiling(p: Path): Access = fileDomain.ceiling(p)
 
   /** Permission from the configuration only. `p` must be canonical. */
-  def configPerm(p: Path): Perm =
-    val matching = matchingRules(p)
-    // Nothing grants by default; every matching rule is a ceiling, so the most
-    // restrictive one wins however many layers wrote it.
-    val granted = matching.filter(_.grants(p)).flatMap(_.access).maxOption.getOrElse(Access.None)
-    val ceiling = matching.flatMap(_.access).minOption.getOrElse(Access.Write)
-    Perm(
-      granted.min(ceiling),
-      classified = matching.exists(_.classified.contains(true)),
-      locked = matching.exists(_.locked)
-    )
-
-  private def grantedAccess(s: Scope, p: Path): Access =
-    s.chain.flatMap(_.fileGrants).collect { case (granted, access) if PlatformPath.within(p, granted) => access }
-      .maxOption.getOrElse(Access.None)
+  def configPerm(p: Path): Perm = fileDomain.configPerm(p)
 
   /** Effective permission in `scopeId`. `p` must be canonical. */
-  def effective(scopeId: ScopeId, p: Path): Perm =
-    val currentScope = scope(scopeId)
-    val configured = configPerm(p)
-    val perm =
-      if configured.locked then configured
-      else configured.copy(access = configured.access.max(grantedAccess(currentScope, p)))
-    if mode.allowsWrite then perm else perm.copy(access = perm.access.min(Access.Read))
+  def effective(scopeId: ScopeId, p: Path): Perm = fileDomain.effective(scopeId, p)
 
   def requestFile(parentId: ScopeId, p: Path, access: Access, reason: String): ScopeId =
     val parent = scope(parentId)
@@ -207,80 +308,33 @@ final class Policy(
     else
       if current.locked then
         throw SecurityException(s"Access denied: '$shown' is locked to ${current.access.label} by the configuration")
-      val alsoChanges = widenedSubpaths(parentId, p, access)
-      decide(FileRequest(p, access, current, reason, alsoChanges, ceiling(p)), s"${access.label} on '$shown'") {
+      val alsoChanges =
+        if Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS) then Nil
+        else
+          val isDir = Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)
+          fileDomain.widenedSubpaths(parentId, access)(_.pattern.descendantUnder(p, isDir))
+      decide(FileRequest(p, access, current, reason, alsoChanges, ceiling(p)), s"${access.label} on '$shown'"):
         base.synchronized:
           if !base.fileGrants.contains(p -> access) then base.fileGrants ::= (p -> access)
-      }
       openScope(parent, fileGrants = List(p -> access))
-
-  /** Configured unlocked rules strictly beneath `p` whose effective access would be raised to
-    * `access` if a grant on `p` is approved, formatted as `label (from -> to)`. */
-  private def widenedSubpaths(parentId: ScopeId, p: Path, access: Access): List[String] =
-    if Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS) then Nil
-    else
-      val isDir = Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)
-      val exactTargets = mutable.LinkedHashSet[Path]()
-      val patternEntries = mutable.LinkedHashSet[String]()
-      val entries = mutable.LinkedHashSet[String]()
-      def strictestAccess(raw: String, fallback: Access): Access =
-        rules.filter(_.pattern.raw == raw).flatMap(_.access).minOption.getOrElse(fallback)
-      rules.foreach: rule =>
-        rule.access.filter(_ < access).foreach: ruleAccess =>
-          if !rule.locked then
-            rule.pattern.descendantUnder(p, isDir).foreach:
-              case PathPattern.Descendant.Exact(target) =>
-                if exactTargets.add(target) then
-                  val sub = effective(parentId, target)
-                  if !sub.locked && sub.access < access then
-                    val label = PlatformPath.portable(p.relativize(target).nn)
-                    entries += s"$label (${sub.access.label} -> ${access.label})"
-              case PathPattern.Descendant.Anchored(root, raw) =>
-                if patternEntries.add(raw) && !effective(parentId, root).locked &&
-                  !rules.exists(r => r.locked && r.pattern.raw == raw)
-                then
-                  val from = strictestAccess(raw, ruleAccess)
-                  entries += s"$raw (${from.label} -> ${access.label})"
-              case PathPattern.Descendant.Component(_, Some(literal)) =>
-                val sample = p.resolve(literal).nn
-                val sub = effective(parentId, sample)
-                if !sub.locked && sub.access < access then
-                  entries += s"$literal (${sub.access.label} -> ${access.label})"
-              case PathPattern.Descendant.Component(raw, None) =>
-                if patternEntries.add(raw) && !rules.exists(r => r.locked && r.pattern.raw == raw) then
-                  val from = strictestAccess(raw, ruleAccess)
-                  entries += s"$raw (${from.label} -> ${access.label})"
-      entries.toList
 
   // ── memory ────────────────────────────────────────────────────────
 
+  private val memoryDomain: HierarchicalDomain[String, MemoryRule] = HierarchicalDomain(
+    domainRules = memoryRules,
+    matchingFor = key => memoryRules.filter(_.pattern.matches(key)),
+    within = MemoryKey.within,
+    scopeGrants = _.memoryGrants,
+  )
+
   /** The lowest access any configured memory rule matching `key` allows: no saved rule can grant more. */
-  def memoryCeiling(key: String): Access =
-    memoryRules.filter(_.pattern.matches(key)).flatMap(_.access).minOption.getOrElse(Access.Write)
+  def memoryCeiling(key: String): Access = memoryDomain.ceiling(key)
 
   /** Configured memory permission for canonical `key` (or namespace). */
-  def configMemoryPerm(key: String): Perm =
-    val matching = memoryRules.filter(_.pattern.matches(key))
-    val granted = matching.filter(_.grants(key)).flatMap(_.access).maxOption.getOrElse(Access.None)
-    val ceiling = matching.flatMap(_.access).minOption.getOrElse(Access.Write)
-    Perm(
-      granted.min(ceiling),
-      classified = matching.exists(_.classified.contains(true)),
-      locked = matching.exists(_.locked),
-    )
-
-  private def grantedMemoryAccess(s: Scope, key: String): Access =
-    s.chain.flatMap(_.memoryGrants).collect { case (ns, access) if MemoryKey.within(key, ns) => access }
-      .maxOption.getOrElse(Access.None)
+  def configMemoryPerm(key: String): Perm = memoryDomain.configPerm(key)
 
   /** Effective memory permission in `scopeId` for canonical `key` (or namespace). */
-  def effectiveMemory(scopeId: ScopeId, key: String): Perm =
-    val currentScope = scope(scopeId)
-    val configured = configMemoryPerm(key)
-    val perm =
-      if configured.locked then configured
-      else configured.copy(access = configured.access.max(grantedMemoryAccess(currentScope, key)))
-    if mode.allowsWrite then perm else perm.copy(access = perm.access.min(Access.Read))
+  def effectiveMemory(scopeId: ScopeId, key: String): Perm = memoryDomain.effective(scopeId, key)
 
   /** Whether `scopeId` holds read access to any memory namespace (root or sub-namespace). */
   def hasAnyMemoryRead(scopeId: ScopeId): Boolean =
@@ -292,6 +346,7 @@ final class Policy(
     )) ||
     memoryRules.exists(r =>
       r.access.exists(_ >= Access.Read) &&
+        (!r.projectOnly || r.pattern.canMatchUnder(MemoryScope.Project)) &&
         !r.pattern.matches(MemoryScope.Project.label) &&
         !r.pattern.matches(MemoryScope.Global.label)
     )
@@ -310,70 +365,39 @@ final class Policy(
         throw SecurityException(
           s"Access denied: memory '$namespace' is locked to ${current.access.label} by the configuration"
         )
-      val alsoChanges = widenedMemorySubpaths(parentId, namespace, access)
+      val alsoChanges = memoryDomain.widenedSubpaths(parentId, access)(_.pattern.descendantUnder(namespace))
       decide(
         MemoryRequest(namespace, access, current, reason, alsoChanges, memoryCeiling(namespace)),
         s"memory ${access.label} on '$namespace'",
-      ) {
+      ):
         base.synchronized:
           if !base.memoryGrants.contains(namespace -> access) then base.memoryGrants ::= (namespace -> access)
-      }
       openScope(parent, memoryGrants = List(namespace -> access))
-
-  /** Configured unlocked memory rules strictly beneath `namespace` whose effective access
-    * would be raised to `access` if a grant on `namespace` is approved. */
-  private def widenedMemorySubpaths(parentId: ScopeId, namespace: String, access: Access): List[String] =
-    val exactTargets = mutable.LinkedHashSet[String]()
-    val patternEntries = mutable.LinkedHashSet[String]()
-    val entries = mutable.LinkedHashSet[String]()
-    def strictestAccess(raw: String, fallback: Access): Access =
-      memoryRules.filter(_.pattern.raw == raw).flatMap(_.access).minOption.getOrElse(fallback)
-    memoryRules.foreach: rule =>
-      rule.access.filter(_ < access).foreach: ruleAccess =>
-        if !rule.locked then
-          rule.pattern.descendantUnder(namespace).foreach:
-            case MemoryPattern.Descendant.Exact(target) =>
-              if exactTargets.add(target) then
-                val sub = effectiveMemory(parentId, target)
-                if !sub.locked && sub.access < access then
-                  entries += s"$target (${sub.access.label} -> ${access.label})"
-            case MemoryPattern.Descendant.Anchored(raw) =>
-              if patternEntries.add(raw) && !memoryRules.exists(r => r.locked && r.pattern.raw == raw) then
-                val from = strictestAccess(raw, ruleAccess)
-                entries += s"$raw (${from.label} -> ${access.label})"
-            case MemoryPattern.Descendant.Component(raw, Some(literal)) =>
-              val sample = s"$namespace/$literal"
-              val sub = effectiveMemory(parentId, sample)
-              if !sub.locked && sub.access < access then
-                entries += s"$literal (${sub.access.label} -> ${access.label})"
-            case MemoryPattern.Descendant.Component(raw, None) =>
-              if patternEntries.add(raw) && !memoryRules.exists(r => r.locked && r.pattern.raw == raw) then
-                val from = strictestAccess(raw, ruleAccess)
-                entries += s"$raw (${from.label} -> ${access.label})"
-    entries.toList
 
   // ── commands ──────────────────────────────────────────────────────
 
-  /** What may run without asking in `s`: the configured patterns plus what the
-    * user granted in this scope or one enclosing it. */
-  private def commandPatterns(s: Scope): List[String] = baseCommands ++ s.chain.flatMap(_.commands)
-
   /** The `denyCommands` pattern refusing `commandLine`, if any. */
   def commandDenied(commandLine: String): Option[String] =
-    denyCommands.find(GlobMatcher.matchesCommand(commandLine, _))
+    commandDenied(GlobMatcher.normalizeCommandLine(commandLine))
+
+  private def commandDenied(cmd: GlobMatcher.NormalizedCommand): Option[String] =
+    compiledDenyCommands.find(GlobMatcher.matchesCompiledCommand(cmd, _)).map(_.raw)
 
   def commandAllowed(scopeId: ScopeId, commandLine: String): Boolean =
-    mode.allowsExec && commandDenied(commandLine).isEmpty && permits(commandPatterns(scope(scopeId)), commandLine)
+    if !mode.allowsExec then false
+    else
+      val cmd = GlobMatcher.normalizeCommandLine(commandLine)
+      commandDenied(cmd).isEmpty && permits(scope(scopeId), cmd)
 
   /** A line that sets a variable (`NAME=value command`) is permitted only by a pattern that
     * names one too (and an assignment pattern never authorizes a bare command): `*` or `*.sh`
     * permits commands, and `*LOG=*` permits matching assignments on already-permitted commands.
     * Deny patterns match without this restriction. */
-  private def permits(patterns: List[String], commandLine: String): Boolean =
-    val assigning = GlobMatcher.startsWithAssignment(commandLine)
-    patterns.exists(p =>
-      (assigning == GlobMatcher.startsWithAssignment(p)) && GlobMatcher.permitsCommand(commandLine, p)
-    )
+  private def permits(s: Scope, cmd: GlobMatcher.NormalizedCommand): Boolean =
+    compiledBaseCommands.exists(GlobMatcher.permitsCompiledCommand(cmd, _)) ||
+      s.chain.exists(_.commands.exists(p =>
+        GlobMatcher.permitsCompiledCommand(cmd, GlobMatcher.compileCommandPattern(p))
+      ))
 
   /** The `denyEnv` pattern refusing overrides of `variable`, if any. */
   def envDenied(variable: String): Option[String] =
@@ -406,7 +430,7 @@ final class Policy(
     // A pattern counts as held when its own spelling is permitted, which does not make
     // it a subset: `./run.sh` is held under `*.sh` yet would also permit `./run.sh -x`.
     // The scope therefore holds only the patterns the user approved.
-    val missing = commands.filterNot(permits(commandPatterns(parent), _))
+    val missing = commands.filterNot(c => permits(parent, GlobMatcher.normalizeCommandLine(c)))
     if missing.nonEmpty then
       val shownEnv =
         if environment.isEmpty then Nil
@@ -419,10 +443,9 @@ final class Policy(
           val missingSet = missing.toSet
           stages.filter: stage =>
             missingSet.contains(stage) || shownEnv.exists(assignment => missingSet.contains(s"$assignment $stage"))
-      decide(ExecRequest(missing, reason, shownEnv, shownStages), s"commands ${missing.mkString(", ")}") {
+      decide(ExecRequest(missing, reason, shownEnv, shownStages), s"commands ${missing.mkString(", ")}"):
         base.synchronized:
           base.commands = (base.commands ++ missing).distinct
-      }
     openScope(parent, commands = missing)
 
   /** Refuse a `requestExec` whose leading `NAME=` pattern collides with `denyEnv`. */
@@ -443,14 +466,24 @@ final class Policy(
 
   // ── network ───────────────────────────────────────────────────────
 
-  private def hostPatterns(s: Scope): List[String] = baseHosts ++ s.chain.flatMap(_.hosts)
-
   /** The `denyHosts` pattern refusing `host`, if any. */
-  def hostDenied(host: String): Option[String] = denyHosts.find(GlobMatcher.matchesHost(host, _))
+  def hostDenied(host: String): Option[String] =
+    hostDenied(host, GlobMatcher.normalizeHost(host))
+
+  private def hostDenied(rawHost: String, normHost: String): Option[String] =
+    compiledDenyHosts.find((_, normPat) => GlobMatcher.matchesNormalizedHost(rawHost, normHost, normPat)).map(_._1)
 
   def hostAllowed(scopeId: ScopeId, host: String): Boolean =
-    mode.allowsNetwork && hostDenied(host).isEmpty &&
-      hostPatterns(scope(scopeId)).exists(GlobMatcher.matchesHost(host, _))
+    if !mode.allowsNetwork then false
+    else
+      val normHost = GlobMatcher.normalizeHost(host)
+      hostDenied(host, normHost).isEmpty && hostPermitted(scope(scopeId), host, normHost)
+
+  private def hostPermitted(s: Scope, rawHost: String, normHost: String): Boolean =
+    compiledBaseHosts.exists((_, normPat) => GlobMatcher.matchesNormalizedHost(rawHost, normHost, normPat)) ||
+      s.chain.exists(_.hosts.exists(p =>
+        GlobMatcher.matchesNormalizedHost(rawHost, normHost, GlobMatcher.normalizeHost(p))
+      ))
 
   def requestNet(parentId: ScopeId, requested: List[String], reason: String): ScopeId =
     val hosts = normalized(requested)
@@ -461,12 +494,11 @@ final class Policy(
     // Coverage is by glob/canonical-host matching, not textual equality. In
     // particular, a standing `*` grant needs no prompt for a concrete host and
     // an exact `::1` grant covers the equivalent expanded IPv6 spelling.
-    val missing = hosts.filterNot(host => hostPatterns(parent).exists(GlobMatcher.matchesHost(host, _)))
+    val missing = hosts.filterNot(host => hostPermitted(parent, host, GlobMatcher.normalizeHost(host)))
     if missing.nonEmpty then
-      decide(NetRequest(missing, reason), s"hosts ${missing.mkString(", ")}") {
+      decide(NetRequest(missing, reason), s"hosts ${missing.mkString(", ")}"):
         base.synchronized:
           base.hosts = (base.hosts ++ missing).distinct
-      }
     openScope(parent, hosts = missing)
 
   /** Requested patterns trimmed, without blanks or duplicates, and sorted, so that the
@@ -564,8 +596,7 @@ final class Policy(
       base.hosts = Nil
     decisionLog.synchronized:
       decisionLog.clear()
-    matchingRulesCache.synchronized:
-      matchingRulesCache.clear()
+    matchingRulesCache.clear()
 
   def openScopeCount: Int = scopes.size - 1
 
@@ -609,19 +640,19 @@ final class Policy(
       case SessionGrant.Host(pattern) => base.hosts = base.hosts.filterNot(_ == pattern)
 
   /** Number of canonical paths currently memoized (tests and diagnostics). */
-  private[atc] def matchingRulesCacheSize: Int = matchingRulesCache.synchronized(matchingRulesCache.size)
+  private[atc] def matchingRulesCacheSize: Int = matchingRulesCache.size
 
   /** Human-readable summary for the UI (`/perms`): the configuration, the mode
     * and what the user granted for the session. */
-  def summary: String = render(withSession = true)
+  def summary: String = renderSummary(withSession = true)
 
   /** The same without the session grants: what the system prompt states.
     * Grants reach the model through the tool results instead, so the prompt
     * prefix does not change after a grant (a mode switch rebuilds it; see
     * `decisionsSince`). */
-  def configSummary: String = render(withSession = false)
+  def configSummary: String = renderSummary(withSession = false)
 
-  private def render(withSession: Boolean): String =
+  private def renderSummary(withSession: Boolean): String =
     // Rules that only mark paths classified are folded into one line; there are
     // a dozen of them in a normal config and each says the same thing.
     val (classifiedOnly, explicit) = rules.partition(_.classifiedOnly)
@@ -648,15 +679,18 @@ final class Policy(
         lines += "Session memory grants:"
         lines ++= base.memoryGrants.reverse.distinct.map((ns, a) => s"  $ns: ${a.label}")
     lines += s"Commands: ${listOf(baseCommands)}${session(base.commands)}"
-    if denyCommands.nonEmpty then lines += s"  always refused: ${denyCommands.mkString(", ")}"
+    if denyCommands.nonEmpty then
+      lines += s"  always refused: ${denyCommands.mkString(", ")}"
     lines += s"Hosts:    ${listOf(baseHosts)}${session(base.hosts)}"
-    if denyHosts.nonEmpty then lines += s"  always refused: ${denyHosts.mkString(", ")}"
+    if denyHosts.nonEmpty then
+      lines += s"  always refused: ${denyHosts.mkString(", ")}"
     if environmentRules.nonEmpty || denyEnv.nonEmpty then
       val envText =
         if environmentRules.isEmpty then "(none)"
         else PermissionRequest.visible(EnvironmentRule.describe(environmentRules))
       lines += s"Env:      $envText"
-      if denyEnv.nonEmpty then lines += s"  always refused: ${denyEnv.map(PermissionRequest.visible).mkString(", ")}"
+      if denyEnv.nonEmpty then
+        lines += s"  always refused: ${denyEnv.map(PermissionRequest.visible).mkString(", ")}"
     lines.result().mkString("\n")
 
 object Policy:

@@ -2,11 +2,13 @@ package atc.llm
 
 import atc.config.{ModelConfig, ModelSpec, Tokens}
 
-import com.openai.client.OpenAIClient
-import com.openai.core.{JsonValue, RequestOptions, Timeout}
+import com.openai.client.{OpenAIClient, OpenAIClientImpl}
+import com.openai.core.{ClientOptions, JsonValue, RequestOptions, Timeout}
+import com.openai.core.http.HttpClient
 import com.openai.errors.{BadRequestException, OpenAIServiceException, UnprocessableEntityException}
 
 import java.io.IOException
+import java.util.Locale
 import scala.jdk.CollectionConverters.*
 import scala.jdk.OptionConverters.*
 
@@ -30,7 +32,7 @@ private[llm] abstract class OpenAIShapedModel(spec: ModelSpec) extends SpecModel
         catch case _: IllegalArgumentException => throw IOException(s"The provider header $name is not valid HTTP")
       chain.proceed(request.build())
     val http = (headers :: authorization.toList).foldLeft(plain.newBuilder())(_.addInterceptor(_)).build()
-    Connection(Providers.openAiClient(spec, com.openai.client.okhttp.OkHttpClient(http)), http)
+    Connection(OpenAIShapedModel.openAiClient(spec, com.openai.client.okhttp.OkHttpClient(http)), http)
 
   protected def client: OpenAIClient = connections.get().client
   /** The model's HTTP client, for requests the SDK does not make. */
@@ -40,7 +42,7 @@ private[llm] abstract class OpenAIShapedModel(spec: ModelSpec) extends SpecModel
 
   /** A tool's parameter schema as the members of the SDK's parameters object. */
   protected def schema(t: ToolSpec): java.util.Map[String, JsonValue] =
-    ujson.read(t.parametersJson).obj.map((k, v) => k -> JsonValue.from(SdkJson.toJava(v))).asJava
+    t.parameters.value.map((k, v) => k -> JsonValue.from(SdkJson.toJava(v))).asJava
 
   protected def streamingClient: OpenAIClient =
     val current = connections.get()
@@ -62,14 +64,14 @@ private[llm] abstract class OpenAIShapedModel(spec: ModelSpec) extends SpecModel
     else
       settings.efforts match
         case Some(supported) => ModelConfig.ReasoningEfforts.find(supported.contains)
-        case None => Providers.lowestEffort(modelId, effort.isDefined)
+        case None => OpenAIShapedModel.lowestEffort(modelId, effort.isDefined)
 
   /** `thinking: {"type": "enabled"|"disabled"}`, the switch of the
     * OpenAI-compatible vendors that have one (DeepSeek, GLM, Kimi, MiniMax).
     * Sent only when the config sets `thinking` for the model: OpenAI itself
     * rejects the parameter. A non-thinking call always says `disabled`. */
   protected def thinkingSwitch(thinking: Boolean): Option[JsonValue] =
-    settings.thinking.map(on => Providers.thinkingSwitch(thinking && on))
+    settings.thinking.map(on => OpenAIShapedModel.thinkingSwitch(thinking && on))
 
   /** `GET /models`. Besides the id, reads the context window that OpenRouter
     * (`context_length`), vLLM (`max_model_len`) and DeepSeek (`context_window`) report,
@@ -110,12 +112,52 @@ private[llm] abstract class OpenAIShapedModel(spec: ModelSpec) extends SpecModel
     catch
       case e: OpenAIServiceException
           if !thinking && effort.isDefined && (e.statusCode() == 400 || e.statusCode() == 422) &&
-            Providers.isReasoningEffortRejection(OpenAIShapedModel.errorParam(e), Option(e.getMessage).getOrElse("")) =>
+            OpenAIShapedModel.isReasoningEffortRejection(
+              OpenAIShapedModel.errorParam(e),
+              Option(e.getMessage).getOrElse(""),
+            ) =>
         effortRejected = true
         request(None)
 
 private[llm] object OpenAIShapedModel:
   val AllowedEfforts: Set[String] = ModelConfig.ReasoningEfforts.toSet
+
+  private val OSeriesPattern = "^(o[1-9]|.*/o[1-9]).*".r
+  private val Gpt5PlusPattern = "^(.*/)?gpt-5\\.[1-9].*".r
+  private val Gpt5BasePattern = "^(.*/)?gpt-5(-.*)?$".r
+
+  /** A client for the two OpenAI-shaped providers, with the [[Providers.key]] of `spec`. */
+  def openAiClient(spec: ModelSpec, transport: HttpClient): OpenAIClient =
+    val b = ClientOptions.builder().httpClient(transport).timeout(Providers.RequestTimeout)
+    Providers.key(spec).fold(b.fromEnv())(b.apiKey)
+    spec.baseUrl.foreach(b.baseUrl)
+    OpenAIClientImpl(b.build())
+
+  /** The body of a `thinking` switch: `{"type": "enabled"}` / `{"type": "disabled"}`. */
+  def thinkingSwitch(on: Boolean): JsonValue =
+    JsonValue.from(java.util.Map.of("type", if on then "enabled" else "disabled"))
+
+  /** The lowest `reasoning_effort` an OpenAI model accepts, for a call that
+    * should not think: `none` from GPT-5.1 on, `minimal` for the GPT-5 family
+    * before it, `low` for the o-series and for anything else the config says
+    * takes an effort at all. `None` when the model is not known to reason
+    * (sending the parameter to such a model is an error). */
+  def lowestEffort(modelId: String, configuredEffort: Boolean): Option[String] =
+    val id = modelId.toLowerCase(Locale.ROOT)
+    if OSeriesPattern.matches(id) then Some("low")
+    else if Gpt5PlusPattern.matches(id) then Some("none")
+    else if Gpt5BasePattern.matches(id) then Some("minimal")
+    else if configuredEffort then Some("low")
+    else None
+
+  /** Whether a 400 or 422 specifically rejects the guessed reasoning-effort setting.
+    * Arbitrary bad requests are not retried: that duplicates traffic and can
+    * permanently misclassify a model as not supporting effort. */
+  def isReasoningEffortRejection(param: Option[String], message: String): Boolean =
+    def mentions(value: String): Boolean =
+      val s = value.trim.toLowerCase(Locale.ROOT)
+      s.contains("reasoning_effort") || s.contains("reasoning.effort") || s.contains("reasoning effort")
+    param.exists(p => p.trim.equalsIgnoreCase("reasoning") || mentions(p)) || mentions(message)
 
   private def errorParam(e: OpenAIServiceException): Option[String] = e match
     case b: BadRequestException => b.param().toScala

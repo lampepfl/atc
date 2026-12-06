@@ -1,29 +1,54 @@
 package atc.agent
 
-import atc.{ProcessFixture, TestEnv}
+import atc.{ProcessFixture, ScalaSource, TestEnv}
 import atc.config.Config
 import atc.llm.*
 import atc.perms.{Decision, ExecRequest}
-import atc.sandbox.ReplSession
+import atc.sandbox.{ExecutionResult, ReplSession}
 
 import java.nio.file.Files
+import scala.util.Using
 
 /** The agent loop with the Scala tool runner, driven by a scripted model (resume,
   * tool budget, multi-tool, cancellation, refusal, compaction, usage accounting).
-  * The REPL starts only in the tests that run Scala. */
+  * Pure loop tests run on an in-memory [[ToolRunner]]; the REPL starts only in tests
+  * that exercise real Scala execution, `texts`, live state, or policy prompts. */
 class AgentLoopSuite extends munit.FunSuite:
   override val munitTimeout = scala.concurrent.duration.Duration(5, "min")
 
-  /** An agent on a fresh [[TestEnv]], with a REPL session that starts on first use. */
-  private final class Loop(model: ChatModel, cfg: Config = Config(), commands: List[String] = List("echo")):
+  /** Lightweight in-memory runner for pure loop tests that do not need Scala compilation. */
+  private def stubRunner(
+    result: ToolCall => ToolResult = call => ToolResult(call.id, "ok", isError = false)
+  ): ToolRunner = new ToolRunner:
+    val tools: List[ToolSpec] = ScalaToolRunner.tools
+    def run(call: ToolCall): ToolResult = result(call)
+
+  /** An agent on a fresh [[TestEnv]], with a REPL session that starts on first use and closes cleanly. */
+  private final class Loop(model: ChatModel, cfg: Config = Config(), commands: List[String] = List("echo"))
+      extends AutoCloseable:
     val env: TestEnv = TestEnv(commands = commands, prefix = "atc-loop")
-    lazy val session: ReplSession = env.newSession()
+    @volatile private var openedSession: Option[ReplSession] = None
+    lazy val session: ReplSession =
+      val s = env.newSession()
+      openedSession = Some(s)
+      s
     val ui: RecordingUI = RecordingUI()
     val agent: Agent = Agent(cfg, AgentEnvironment.current(env.root), env.policy, ui, model, None, None)
     def turn(input: String, cancelled: () => Boolean = () => false): TurnOutcome =
       agent.turn(session, input, cancelled)
+    def turnStub(
+      input: String,
+      runner: ToolRunner = stubRunner(),
+      cancelled: () => Boolean = () => false,
+    ): TurnOutcome =
+      agent.runTurn(runner, input, cancelled)
     def assistants: List[Msg.Assistant] = agent.history.collect { case m: Msg.Assistant => m }
     def toolResults: List[Msg.ToolResults] = agent.history.collect { case m: Msg.ToolResults => m }
+    def close(): Unit = openedSession.foreach(_.close())
+
+  private def withLoop[A](model: ChatModel, cfg: Config = Config(), commands: List[String] = List("echo"))(
+    body: Loop => A
+  ): A = Using.resource(Loop(model, cfg, commands))(body)
 
   /** A loop whose model `model` makes from the estimated size of the next request
     * after `history`, measured on the same agent before that model is chosen. */
@@ -53,19 +78,19 @@ class AgentLoopSuite extends munit.FunSuite:
   test("code the user ran (/run) is reported to the model on the next turn, after a restart notice, once"):
     // The REPL is shared: the user's definitions now exist in the session the
     // model continues in, so it must hear what was run and what came of it.
-    val loop = Loop(ScriptedModel("m", Seq(ScriptedModel.Reply("a"), ScriptedModel.Reply("b"))))
-    import loop.*
-    agent.noteSandboxRestarted("you asked for /reset")
-    agent.noteUserRan("val answer = 42", session.run("val answer = 42"), Nil)
-    turn("double it")
-    val first = agent.history.head.asInstanceOf[Msg.User].text
-    val (restart, ran) = (first.indexOf("[sandbox notice]"), first.indexOf("[user ran code]"))
-    assert(restart >= 0 && ran > restart, first)
-    assert(first.contains("```scala\nval answer = 42\n```"), first)
-    assert(first.contains("answer: Int = 42"), first)
-    assert(first.endsWith("double it"), first)
-    turn("and now?")
-    assertEquals(agent.history.collect { case u: Msg.User => u }.last.text, "and now?")
+    withLoop(ScriptedModel("m", Seq(ScriptedModel.Reply("a"), ScriptedModel.Reply("b")))): loop =>
+      import loop.*
+      agent.noteSandboxRestarted("you asked for /reset")
+      agent.noteUserRan("val answer = 42", ExecutionResult(true, "val answer: Int = 42"), Nil)
+      turnStub("double it")
+      val first = agent.history.head.asInstanceOf[Msg.User].text
+      val (restart, ran) = (first.indexOf("[sandbox notice]"), first.indexOf("[user ran code]"))
+      assert(restart >= 0 && ran > restart, first)
+      assert(first.contains("```scala\nval answer = 42\n```"), first)
+      assert(first.contains("answer: Int = 42"), first)
+      assert(first.endsWith("double it"), first)
+      turnStub("and now?")
+      assertEquals(agent.history.collect { case u: Msg.User => u }.last.text, "and now?")
 
   test("clear() drops a pending restart notice"):
     val loop = Loop(ScriptedModel("m", Seq(ScriptedModel.Reply("a"))))
@@ -108,51 +133,51 @@ class AgentLoopSuite extends munit.FunSuite:
         ScriptedModel.Reply("the answer is 42"),
       )
     )
-    val loop = Loop(model)
-    import loop.*
-    turn("compute")
-    val trs = toolResults
-    assertEquals(trs.size, 1)
-    assertEquals(trs.head.results.size, 1)
-    assert(!trs.head.results.head.isError, trs.toString)
-    assert(trs.head.results.head.output.contains("42"), trs.head.results.head.output)
-    assert(env.agentOut.toString.contains("side effect"))
-    assertEquals(ui.toolStarts.size, 1)
-    assertEquals(ui.toolEnds.toList, List(true))
-    assertEquals(agent.history.last, Msg.Assistant("the answer is 42", Nil, None))
-    // the model saw the tool result before its final reply: it was in the history
-    // passed to the second complete() call.
-    assert(model.seenHistories(1).exists(_.isInstanceOf[Msg.ToolResults]))
+    withLoop(model): loop =>
+      import loop.*
+      turn("compute")
+      val trs = toolResults
+      assertEquals(trs.size, 1)
+      assertEquals(trs.head.results.size, 1)
+      assert(!trs.head.results.head.isError, trs.toString)
+      assert(trs.head.results.head.output.contains("42"), trs.head.results.head.output)
+      assert(env.agentOut.toString.contains("side effect"))
+      assertEquals(ui.toolStarts.size, 1)
+      assertEquals(ui.toolEnds.toList, List(true))
+      assertEquals(agent.history.last, Msg.Assistant("the answer is 42", Nil, None))
+      // the model saw the tool result before its final reply: it was in the history
+      // passed to the second complete() call.
+      assert(model.seenHistories(1).exists(_.isInstanceOf[Msg.ToolResults]))
 
   test("a failing tool call is reported as an error result"):
-    val loop = Loop(ScriptedModel(
+    withLoop(ScriptedModel(
       "m",
       Seq(
         ScriptedModel.tool("""throw new RuntimeException("boom")"""),
         ScriptedModel.Reply("noted"),
       )
-    ))
-    import loop.*
-    turn("go")
-    val tr = toolResults.head.results.head
-    assert(tr.isError)
-    assert(tr.output.contains("boom"), tr.output)
-    assertEquals(ui.toolEnds.toList, List(false))
+    )): loop =>
+      import loop.*
+      turn("go")
+      val tr = toolResults.head.results.head
+      assert(tr.isError)
+      assert(tr.output.contains("boom"), tr.output)
+      assertEquals(ui.toolEnds.toList, List(false))
 
   test("several tool calls in one completion all run, in order"):
-    val loop = Loop(ScriptedModel(
+    withLoop(ScriptedModel(
       "m",
       Seq(
         ScriptedModel.tools("val a = 1", "val b = a + 1", "println(b)"),
         ScriptedModel.Reply("done"),
       )
-    ))
-    import loop.*
-    turn("go")
-    val results = toolResults.head.results
-    assertEquals(results.size, 3)
-    assert(results.forall(!_.isError), results.toString)
-    assert(results.last.output.contains("2"), results.last.output)
+    )): loop =>
+      import loop.*
+      turn("go")
+      val results = toolResults.head.results
+      assertEquals(results.size, 3)
+      assert(results.forall(!_.isError), results.toString)
+      assert(results.last.output.contains("2"), results.last.output)
 
   test("empty / missing code argument is rejected without touching the REPL"):
     val missing = completion("x", List(ToolCall("c1", Prompts.ToolName, "{}")), reason = "tool_use")
@@ -183,26 +208,26 @@ class AgentLoopSuite extends munit.FunSuite:
     )
     val second =
       ToolCall("c2", Prompts.ToolName, ujson.write(ujson.Obj("code" -> """println(texts.isEmpty); texts("old")""")))
-    val loop = Loop(ScriptedModel(
+    withLoop(ScriptedModel(
       "m",
       Seq(
         ScriptedModel.Comp(completion("x", List(first), reason = "tool_use")),
         ScriptedModel.Comp(completion("x", List(second), reason = "tool_use")),
         ScriptedModel.Reply("done"),
       ),
-    ))
-    import loop.*
-    env.file("edit.txt", s"keep\n$oldLine\nkeep\n")
-    turn("go")
-    val results = toolResults.map(_.results.head)
-    assert(!results.head.isError, results.head.output)
-    assertEquals(env.contents("hostile.py"), hostile)
-    assertEquals(env.contents("edit.txt"), s"keep\n$newLine\nkeep\n")
-    assertEquals(env.contents("big.txt"), big)
-    assertEquals(ui.toolTexts.head.map(_._1), List("hostile.py", "old", "new", "big"))
-    assert(results(1).isError, results(1).output)
-    assert(results(1).output.contains("true"), results(1).output)
-    assert(results(1).output.contains("""No text named "old" in this call's texts; this call sent no texts."""))
+    )): loop =>
+      import loop.*
+      env.file("edit.txt", s"keep\n$oldLine\nkeep\n")
+      turn("go")
+      val results = toolResults.map(_.results.head)
+      assert(!results.head.isError, results.head.output)
+      assertEquals(env.contents("hostile.py"), hostile)
+      assertEquals(env.contents("edit.txt"), s"keep\n$newLine\nkeep\n")
+      assertEquals(env.contents("big.txt"), big)
+      assertEquals(ui.toolTexts.head.map(_._1), List("hostile.py", "old", "new", "big"))
+      assert(results(1).isError, results(1).output)
+      assert(results(1).output.contains("true"), results(1).output)
+      assert(results(1).output.contains("""No text named "old" in this call's texts; this call sent no texts."""))
 
   test("texts of another shape than an object of strings are refused without touching the REPL"):
     val calls = List(
@@ -233,7 +258,7 @@ class AgentLoopSuite extends munit.FunSuite:
     assert(tr.output.contains(Prompts.ToolName), tr.output)
 
   test("the per-turn tool budget stops extra calls with an explanatory result"):
-    val loop = Loop(
+    withLoop(
       ScriptedModel(
         "m",
         Seq(
@@ -243,15 +268,15 @@ class AgentLoopSuite extends munit.FunSuite:
         )
       ),
       Config(maxToolCalls = 1)
-    )
-    import loop.*
-    turn("go")
-    val allResults = toolResults.flatMap(_.results)
-    assertEquals(allResults.size, 2)
-    assert(!allResults.head.isError)
-    assert(allResults(1).isError)
-    assert(allResults(1).output.contains("budget"), allResults(1).output)
-    assertEquals(agent.toolCalls, 1) // only the first actually ran
+    ): loop =>
+      import loop.*
+      turnStub("go")
+      val allResults = toolResults.flatMap(_.results)
+      assertEquals(allResults.size, 2)
+      assert(!allResults.head.isError)
+      assert(allResults(1).isError)
+      assert(allResults(1).output.contains("budget"), allResults(1).output)
+      assertEquals(agent.toolCalls, 1) // only the first actually ran
 
   test("the tool budget is a checkpoint: when the UI agrees, the turn continues for another budget"):
     val steps = Seq(
@@ -260,28 +285,28 @@ class AgentLoopSuite extends munit.FunSuite:
       ScriptedModel.tool("3 + 3"),
       ScriptedModel.Reply("done"),
     )
-    val extended = Loop(ScriptedModel("m", steps), Config(maxToolCalls = 1))
-    extended.ui.allowMoreToolCalls = true
-    extended.turn("go")
-    assertEquals(extended.agent.toolCalls, 3) // every call ran
-    assertEquals(extended.ui.budgetAsks, 2) // asked before the 2nd and the 3rd
-    assert(extended.toolResults.flatMap(_.results).forall(!_.isError))
+    withLoop(ScriptedModel("m", steps), Config(maxToolCalls = 1)): extended =>
+      extended.ui.allowMoreToolCalls = true
+      extended.turnStub("go")
+      assertEquals(extended.agent.toolCalls, 3) // every call ran
+      assertEquals(extended.ui.budgetAsks, 2) // asked before the 2nd and the 3rd
+      assert(extended.toolResults.flatMap(_.results).forall(!_.isError))
     // a budget of 0 means "no tools" and is never extended
-    val none =
-      Loop(ScriptedModel("m", Seq(ScriptedModel.tool("1"), ScriptedModel.Reply("x"))), Config(maxToolCalls = 0))
-    none.ui.allowMoreToolCalls = true
-    none.turn("go")
-    assertEquals(none.agent.toolCalls, 0)
-    assertEquals(none.ui.budgetAsks, 0)
+    withLoop(ScriptedModel("m", Seq(ScriptedModel.tool("1"), ScriptedModel.Reply("x"))), Config(maxToolCalls = 0)):
+      none =>
+        none.ui.allowMoreToolCalls = true
+        none.turnStub("go")
+        assertEquals(none.agent.toolCalls, 0)
+        assertEquals(none.ui.budgetAsks, 0)
 
   test("a model cannot loop forever after exhausting the tool budget"):
     val steps = Seq.fill(10)(ScriptedModel.tool("1 + 1"))
-    val loop = Loop(ScriptedModel("m", steps), Config(maxToolCalls = 0))
-    import loop.*
-    turn("go")
-    assertEquals(toolResults.size, Agent.MaxBudgetRejections)
-    assertEquals(agent.toolCalls, 0)
-    assert(ui.warnings.exists(_.contains("tool budget")))
+    withLoop(ScriptedModel("m", steps), Config(maxToolCalls = 0)): loop =>
+      import loop.*
+      turnStub("go")
+      assertEquals(toolResults.size, Agent.MaxBudgetRejections)
+      assertEquals(agent.toolCalls, 0)
+      assert(ui.warnings.exists(_.contains("tool budget")))
 
   test("declining the tool budget asks once per turn, not once per queued call"):
     // A batch of calls past the budget prompts once, not once per call, and the
@@ -292,15 +317,15 @@ class AgentLoopSuite extends munit.FunSuite:
       ScriptedModel.tool("5 + 5"), // and the model keeps asking
       ScriptedModel.Reply("done"),
     )
-    val loop = Loop(ScriptedModel("m", steps), Config(maxToolCalls = 1))
-    import loop.*
-    ui.allowMoreToolCalls = false
-    turn("go")
-    assertEquals(agent.toolCalls, 1) // only the first call ran
-    assertEquals(ui.budgetAsks, 1) // one decline covers the whole turn
-    val errs = toolResults.flatMap(_.results).filter(_.isError)
-    assertEquals(errs.size, 4) // the remaining four calls all got the budget result
-    assert(errs.forall(_.output.contains("budget")), errs.toString)
+    withLoop(ScriptedModel("m", steps), Config(maxToolCalls = 1)): loop =>
+      import loop.*
+      ui.allowMoreToolCalls = false
+      turnStub("go")
+      assertEquals(agent.toolCalls, 1) // only the first call ran
+      assertEquals(ui.budgetAsks, 1) // one decline covers the whole turn
+      val errs = toolResults.flatMap(_.results).filter(_.isError)
+      assertEquals(errs.size, 4) // the remaining four calls all got the budget result
+      assert(errs.forall(_.output.contains("budget")), errs.toString)
 
   test("a failed turn appends an assistant marker, keeping the history well-formed"):
     // Without the marker the next turn would stack two user messages in a row,
@@ -433,25 +458,25 @@ class AgentLoopSuite extends munit.FunSuite:
         ScriptedModel.Reply("continued"),
       )
     )
-    val loop = Loop(model)
-    import loop.*
-    session.run("val answer = 42")
-    turn("remember the answer")
-    agent.noteSandboxRestarted("test pending notice")
-    val before = agent.snapshot
-    agent.compact("keep the answer", () => false) match
-      case Agent.CompactOutcome.Compacted(compacted, _, tokensBefore, tokensAfter) =>
-        assert(compacted > 0)
-        assert(tokensAfter < tokensBefore)
-      case other => fail(s"expected Compacted, got $other")
-    assertEquals(agent.history.size, 2)
-    assertEquals(agent.snapshot.pendingNotes, before.pendingNotes)
-    assertEquals(agent.snapshot.userRequests, before.userRequests)
-    assertEquals(agent.usageByPurpose.map(_._1), List(Agent.Turns, Agent.Compaction))
-    assert(model.seenHistories.last.head.asInstanceOf[Msg.User].text.contains("keep the answer"))
-    assert(session.run("answer + 1").success)
-    turn("continue")
-    assert(agent.history.collect { case Msg.User(t, _) => t }.last.contains("test pending notice"))
+    withLoop(model): loop =>
+      import loop.*
+      session.run("val answer = 42")
+      turn("remember the answer")
+      agent.noteSandboxRestarted("test pending notice")
+      val before = agent.snapshot
+      agent.compact("keep the answer", () => false) match
+        case Agent.CompactOutcome.Compacted(compacted, _, tokensBefore, tokensAfter) =>
+          assert(compacted > 0)
+          assert(tokensAfter < tokensBefore)
+        case other => fail(s"expected Compacted, got $other")
+      assertEquals(agent.history.size, 2)
+      assertEquals(agent.snapshot.pendingNotes, before.pendingNotes)
+      assertEquals(agent.snapshot.userRequests, before.userRequests)
+      assertEquals(agent.usageByPurpose.map(_._1), List(Agent.Turns, Agent.Compaction))
+      assert(model.seenHistories.last.head.asInstanceOf[Msg.User].text.contains("keep the answer"))
+      assert(session.run("answer + 1").success)
+      turn("continue")
+      assert(agent.history.collect { case Msg.User(t, _) => t }.last.contains("test pending notice"))
 
   test("failed, incomplete, empty and larger summaries leave history unchanged"):
     val steps = List(
@@ -689,18 +714,20 @@ class AgentLoopSuite extends munit.FunSuite:
         ),
         contextWindow = Some((firstRequest * 2 + 2).toInt) // the tool exchange tips the second round over
       )
-    import loop.*
-    assertEquals(turn("task"), TurnOutcome.Finished)
-    assertEquals(model.i, 3)
-    assertEquals(model.seenHistories(0), List(Msg.User("task")))
-    val transcript = model.seenHistories(1).head.asInstanceOf[Msg.User].text
-    assert(transcript.contains("println") && transcript.contains("finding finding"), transcript.take(400))
-    val resumed = model.seenHistories(2)
-    assertEquals(resumed.size, 3)
-    assert(resumed.head.asInstanceOf[Msg.User].text.startsWith("[compacted conversation]"), resumed.head.toString)
-    assertEquals(resumed(1), Msg.Assistant("summary", Nil, None))
-    assertEquals(resumed(2), Msg.Continuation(AgentMessages.compactionContinuation))
-    assertEquals(agent.history.last, Msg.Assistant("done", Nil, None))
+    Using.resource(loop): _ =>
+      import loop.*
+      val runner = stubRunner(call => ToolResult(call.id, "finding " * 3000, isError = false))
+      assertEquals(turnStub("task", runner), TurnOutcome.Finished)
+      assertEquals(model.i, 3)
+      assertEquals(model.seenHistories(0), List(Msg.User("task")))
+      val transcript = model.seenHistories(1).head.asInstanceOf[Msg.User].text
+      assert(transcript.contains("println") && transcript.contains("finding finding"), transcript.take(400))
+      val resumed = model.seenHistories(2)
+      assertEquals(resumed.size, 3)
+      assert(resumed.head.asInstanceOf[Msg.User].text.startsWith("[compacted conversation]"), resumed.head.toString)
+      assertEquals(resumed(1), Msg.Assistant("summary", Nil, None))
+      assertEquals(resumed(2), Msg.Continuation(AgentMessages.compactionContinuation))
+      assertEquals(agent.history.last, Msg.Assistant("done", Nil, None))
 
   test("cancelling an automatic compaction interrupts the turn and leaves history unchanged"):
     val answer = "findings " * 2000
@@ -816,39 +843,41 @@ class AgentLoopSuite extends munit.FunSuite:
     val command = ProcessFixture.command("pwd")
     val pattern = ProcessFixture.pattern("pwd")
     val code =
-      s"""requestExec(Set(${ujson.write(pattern)}), "list the directory") { exec(${ujson.write(command)}).exitCode }"""
-    val loop = Loop(
+      s"""requestExec(Set(${ScalaSource.stringLiteral(
+          pattern
+        )}), "list the directory") { exec(${ScalaSource.stringLiteral(command)}).exitCode }"""
+    withLoop(
       ScriptedModel(
         "m",
         Seq(ScriptedModel.tool(code), ScriptedModel.tool(code), ScriptedModel.tool(code), ScriptedModel.Reply("done"))
       ),
       commands = Nil,
-    )
-    import loop.*
-    env.decisions = List(Decision.AllowOnce, Decision.AllowSession)
-    val promptBefore = agent.systemPrompt
-    assert(promptBefore.contains("Current permissions"), promptBefore)
-    turn("list it")
-    val results = toolResults.flatMap(_.results)
-    assertEquals(results.size, 3)
-    assert(
-      results(0).output.contains(s"[permissions: the user allowed commands $pattern once (this call only"),
-      results(0).output
-    )
-    assert(
-      results(1).output.contains(s"[permissions: the user allowed commands $pattern for the rest of this session"),
-      results(1).output
-    )
-    assert(!results(2).output.contains("[permissions:"), results(2).output) // covered by the session grant: no prompt
-    assertEquals(env.requests.size, 2) // once, then session, then nothing to ask
-    assertEquals(agent.systemPrompt, promptBefore)
-    assert(!agent.systemPrompt.contains(pattern))
+    ): loop =>
+      import loop.*
+      env.decisions = List(Decision.AllowOnce, Decision.AllowSession)
+      val promptBefore = agent.systemPrompt
+      assert(promptBefore.contains("Current permissions"), promptBefore)
+      turn("list it")
+      val results = toolResults.flatMap(_.results)
+      assertEquals(results.size, 3)
+      assert(
+        results(0).output.contains(s"[permissions: the user allowed commands $pattern once (this call only"),
+        results(0).output
+      )
+      assert(
+        results(1).output.contains(s"[permissions: the user allowed commands $pattern for the rest of this session"),
+        results(1).output
+      )
+      assert(!results(2).output.contains("[permissions:"), results(2).output) // covered by the session grant: no prompt
+      assertEquals(env.requests.size, 2) // once, then session, then nothing to ask
+      assertEquals(agent.systemPrompt, promptBefore)
+      assert(!agent.systemPrompt.contains(pattern))
 
   test("permission feedback stops the old batch and reaches the model before a narrower request"):
     val commands = List("one", "two", "three", "four", "five")
     def request(patterns: List[String], target: String): String =
-      s"""requestExec(Set(${patterns.map(ujson.write(_)).mkString(", ")}), "run tasks") {
-         |  write(${ujson.write(target)}, "executed")
+      s"""requestExec(Set(${patterns.map(ScalaSource.stringLiteral).mkString(", ")}), "run tasks") {
+         |  write(${ScalaSource.stringLiteral(target)}, "executed")
          |}""".stripMargin
     val original = s"try ${request(commands, "original.txt")} catch case _: SecurityException => ()"
     val stale = """write("stale.txt", "executed")"""
@@ -857,57 +886,57 @@ class AgentLoopSuite extends munit.FunSuite:
       "m",
       Seq(ScriptedModel.tools(original, stale), ScriptedModel.tool(revised), ScriptedModel.Reply("done"))
     )
-    val loop = Loop(model, Config(maxToolOutputChars = 20), commands = Nil)
-    import loop.*
-    val instructions = "Request only one, two, three and four; skip five."
-    env.decisions = List(Decision.Revise(instructions), Decision.AllowOnce)
+    withLoop(model, Config(maxToolOutputChars = 20), commands = Nil): loop =>
+      import loop.*
+      val instructions = "Request only one, two, three and four; skip five."
+      env.decisions = List(Decision.Revise(instructions), Decision.AllowOnce)
 
-    turn("run the tasks")
+      turn("run the tasks")
 
-    assert(!Files.exists(env.root.resolve("original.txt")))
-    assert(!Files.exists(env.root.resolve("stale.txt")))
-    assertEquals(env.contents("revised.txt"), "executed")
-    val first = toolResults.head.results
-    assert(!first.head.isError, first.head.output) // the snippet caught the permission exception
-    assert(first.head.needsReplan)
-    assert(first.head.output.contains(instructions), first.head.output)
-    assertEquals(first(1).output, AgentMessages.skippedAfterFeedback)
-    assertEquals(model.seenHistories(1).last, Msg.ToolResults(first))
-    assertEquals(env.requests.size, 2)
-    assertEquals(
-      env.requests.collect { case r: ExecRequest => r.commands.toSet }.toList,
-      List(commands.toSet, commands.init.toSet)
-    )
-    assertEquals(env.policy.openScopeCount, 0)
-    assertEquals(env.policy.sessionGrants, Nil)
-    assertEquals(agent.toolCalls, 2)
+      assert(!Files.exists(env.root.resolve("original.txt")))
+      assert(!Files.exists(env.root.resolve("stale.txt")))
+      assertEquals(env.contents("revised.txt"), "executed")
+      val first = toolResults.head.results
+      assert(!first.head.isError, first.head.output) // the snippet caught the permission exception
+      assert(first.head.needsReplan)
+      assert(first.head.output.contains(instructions), first.head.output)
+      assertEquals(first(1).output, AgentMessages.skippedAfterFeedback)
+      assertEquals(model.seenHistories(1).last, Msg.ToolResults(first))
+      assertEquals(env.requests.size, 2)
+      assertEquals(
+        env.requests.collect { case r: ExecRequest => r.commands.toSet }.toList,
+        List(commands.toSet, commands.init.toSet)
+      )
+      assertEquals(env.policy.openScopeCount, 0)
+      assertEquals(env.policy.sessionGrants, Nil)
+      assertEquals(agent.toolCalls, 2)
 
   test("usage is accumulated across the turn and reset by clear()"):
-    val loop = Loop(ScriptedModel(
+    withLoop(ScriptedModel(
       "m",
       Seq(
         ScriptedModel.tool("1 + 1"),
         ScriptedModel.Reply("done"),
       )
-    ))
-    import loop.*
-    turn("go")
-    assertEquals(agent.usage.input, 2L) // two completions, TokenUsage(1,1) each
-    assertEquals(agent.usage.output, 2L)
-    assert(agent.toolCalls >= 1)
-    // other model calls (chat(), predictions) are recorded under their own purpose and add to the total
-    agent.recordUsage(Agent.Prediction, TokenUsage(10, 5))
-    agent.recordUsage(Agent.Prediction, TokenUsage(10, 5))
-    assertEquals(agent.usage, TokenUsage(22, 12))
-    assertEquals(agent.usageByPurpose, List(Agent.Turns -> TokenUsage(2, 2), Agent.Prediction -> TokenUsage(20, 10)))
-    agent.clear()
-    assertEquals(agent.history, Nil)
-    assertEquals(agent.usage, TokenUsage())
-    assertEquals(agent.usageByPurpose, Nil)
-    assertEquals(agent.toolCalls, 0)
+    )): loop =>
+      import loop.*
+      turnStub("go")
+      assertEquals(agent.usage.input, 2L) // two completions, TokenUsage(1,1) each
+      assertEquals(agent.usage.output, 2L)
+      assert(agent.toolCalls >= 1)
+      // other model calls (chat(), predictions) are recorded under their own purpose and add to the total
+      agent.recordUsage(Agent.Prediction, TokenUsage(10, 5))
+      agent.recordUsage(Agent.Prediction, TokenUsage(10, 5))
+      assertEquals(agent.usage, TokenUsage(22, 12))
+      assertEquals(agent.usageByPurpose, List(Agent.Turns -> TokenUsage(2, 2), Agent.Prediction -> TokenUsage(20, 10)))
+      agent.clear()
+      assertEquals(agent.history, Nil)
+      assertEquals(agent.usage, TokenUsage())
+      assertEquals(agent.usageByPurpose, Nil)
+      assertEquals(agent.toolCalls, 0)
 
   test("history threads across turns and state persists in the session"):
-    val loop = Loop(ScriptedModel(
+    withLoop(ScriptedModel(
       "m",
       Seq(
         ScriptedModel.tool("val remembered = 7"),
@@ -915,12 +944,12 @@ class AgentLoopSuite extends munit.FunSuite:
         ScriptedModel.tool("remembered * 6"),
         ScriptedModel.Reply("42"),
       )
-    ))
-    import loop.*
-    turn("store")
-    turn("use it")
-    assertEquals(agent.history.count { case _: Msg.User => true; case _ => false }, 2)
-    assert(toolResults.last.results.head.output.contains("42"))
+    )): loop =>
+      import loop.*
+      turn("store")
+      turn("use it")
+      assertEquals(agent.history.count { case _: Msg.User => true; case _ => false }, 2)
+      assert(toolResults.last.results.head.output.contains("42"))
 
   test("the native replay payload is carried on the assistant message"):
     val native = NativeTurn("scripted", "scripted-model", "opaque-payload")
