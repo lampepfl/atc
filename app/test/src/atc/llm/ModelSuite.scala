@@ -286,8 +286,9 @@ class ModelSuite extends munit.FunSuite:
       ),
       warnings.head
     )
-    assertEquals(models.initial(_ => ()).ref, "p/a", "the only model stands in")
-    assert(!models.initialNamed, "the config's model named none, so this one was not chosen by the user")
+    val (fallback, wasNamed) = models.initialWithSource(_ => ())
+    assertEquals(fallback.ref, "p/a", "the only model stands in")
+    assert(!wasNamed, "the config's model named none, so this one was not chosen by the user")
     intercept[IllegalArgumentException](Models(
       Cli.Args(cwd = project, model = Some("typo")),
       configuration,
@@ -324,12 +325,14 @@ class ModelSuite extends munit.FunSuite:
       assertEquals(models.initial(_ => ()).ref, "p/a", "the first model while none is remembered")
       models.rememberLast("p/b")
       assertEquals(java.nio.file.Files.readString(dir.resolve("last-model")).nn.trim, "p/b")
-      assertEquals(models.initial(_ => ()).ref, "p/b")
-      assert(!models.initialNamed)
+      val (remembered, rememberedNamed) = models.initialWithSource(_ => ())
+      assertEquals(remembered.ref, "p/b")
+      assert(!rememberedNamed)
       val named = Models(Cli.Args(cwd = dir, model = Some("b")), Config.load(dir, None, global), dir)
       try
-        assertEquals(named.initial(_ => ()).ref, "p/b")
-        assert(named.initialNamed)
+        val (explicit, explicitNamed) = named.initialWithSource(_ => ())
+        assertEquals(explicit.ref, "p/b")
+        assert(explicitNamed)
       finally named.close()
     finally models.close()
 
@@ -490,4 +493,28 @@ class ModelSuite extends munit.FunSuite:
       assert(!primary.webSearch && !isolatedOn.webSearch && !isolatedOff.webSearch)
       models.useMode(Mode.Full)
       assert(primary.webSearch && isolatedOn.webSearch && !isolatedOff.webSearch)
+    finally models.close()
+
+  test("Models.reload evicts deleted model refs and keeps grantingCatalog cached"):
+    val dir = TestEnv.tempDir("atc-reload-evict")
+    val global = dir.resolve("config.json").nn
+    Files.writeString(
+      global,
+      """{ "providers": { "p": { "api": "echo", "models": { "a": {}, "b": {} } } } }""",
+    )
+    val models = Models(Cli.Args(cwd = dir), Config.load(dir, None, global), dir)
+    try
+      val firstA = models.client("p/a")
+      val firstB = models.client("p/b")
+      assertEquals(models.grantingCatalog.configured.map(_.ref), List("p/a", "p/b"))
+      // Remove p/a from config and reload: p/a must be evicted while p/b stays cached.
+      Files.writeString(global, """{ "providers": { "p": { "api": "echo", "models": { "b": {} } } } }""")
+      models.reload()
+      assert(models.client("p/b") eq firstB)
+      assertEquals(models.grantingCatalog.configured.map(_.ref), List("p/b"))
+      // Re-adding p/a creates a fresh client rather than returning the deleted one.
+      Files.writeString(global, """{ "providers": { "p": { "api": "echo", "models": { "a": {}, "b": {} } } } }""")
+      models.reload()
+      assert(models.client("p/a") ne firstA)
+      assert(models.client("p/b") eq firstB)
     finally models.close()

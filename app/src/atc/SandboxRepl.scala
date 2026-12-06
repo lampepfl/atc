@@ -5,9 +5,15 @@ import atc.host.Host
 import atc.llm.CancelledException
 import atc.perms.Policy
 import atc.sandbox.{ReplSession, SandboxConfig}
-import atc.ui.Tui
 
-import java.util.concurrent.{ExecutionException, FutureTask}
+import java.util.concurrent.{
+  CancellationException,
+  CompletableFuture,
+  ExecutionException,
+  LinkedBlockingQueue,
+  ThreadPoolExecutor,
+  TimeUnit,
+}
 import scala.util.control.NonFatal
 
 /** Manages the lifecycle of the sandboxed [[ReplSession]]. Pre-warms a session on a
@@ -23,13 +29,23 @@ final class SandboxRepl(
   interrupted: () => Boolean,
   onError: String => Unit,
 ):
-  def this(config: Config, policy: => Policy, host: => Host, tui: Tui) =
-    this(config, policy, host, tui.status, () => tui.isInterrupted, tui.error)
-  @volatile private var live: Option[ReplSession] = None
+  private val lock = Object()
+  private val warmupPool =
+    val exec = ThreadPoolExecutor(
+      1,
+      1,
+      30L,
+      TimeUnit.SECONDS,
+      LinkedBlockingQueue[Runnable](),
+      runnable => Threads.daemon("atc-sandbox-warmup")(() => runnable.run()),
+    )
+    exec.allowCoreThreadTimeOut(true)
+    exec
 
-  /** Background pre-warming task adopted by [[ensure]] or discarded by [[discardWarming]];
-    * accessed on the main thread only. */
-  private var warming: Option[FutureTask[ReplSession]] = None
+  @volatile private var live: Option[ReplSession] = None
+  @volatile private var generation: Long = 0L
+  private var warming: Option[(Long, CompletableFuture[ReplSession])] = None
+  private var activeFuture: Option[CompletableFuture[ReplSession]] = None
 
   /** Active REPL session, if initialized. */
   def session: Option[ReplSession] = live
@@ -44,52 +60,106 @@ final class SandboxRepl(
       try body
       finally current.foreach(_.clock.resume())
 
-  def interrupt(): Unit = live.foreach(_.interrupt())
+  def interrupt(): Unit =
+    val (active, currentLive) = lock.synchronized:
+      val currentActive = activeFuture
+      activeFuture = None
+      if currentActive.isDefined then generation += 1
+      (currentActive, live)
+    active.foreach(discardFuture)
+    currentLive.foreach(_.interrupt())
 
-  private def start(): ReplSession =
-    ReplSession(SandboxConfig(config.safeMode, policy.mode, config.executionTimeoutMs), host).init()
+  private def start(cancelled: () => Boolean): ReplSession =
+    ReplSession(SandboxConfig(config.safeMode, policy.mode, config.executionTimeoutMs), host).init(cancelled)
+
+  private def closeQuietly(session: ReplSession): Unit =
+    try session.close()
+    catch case NonFatal(_) => ()
+
+  private def discardFuture(future: CompletableFuture[ReplSession]): Unit =
+    future.completeExceptionally(CancelledException())
+    future.whenComplete: (session, _) =>
+      if session != null then closeQuietly(session)
+
+  private def submitWarmup(gen: Long): CompletableFuture[ReplSession] =
+    val future = CompletableFuture[ReplSession]()
+    warmupPool.execute: () =>
+      if generation != gen || future.isDone then future.completeExceptionally(CancelledException())
+      else
+        try
+          val created = start(() => generation != gen || future.isDone)
+          if generation != gen || !future.complete(created) then closeQuietly(created)
+        catch
+          case _: InterruptedException => future.completeExceptionally(CancelledException())
+          case NonFatal(e) => future.completeExceptionally(e)
+          case e: Error =>
+            future.completeExceptionally(e)
+            throw e
+    future
 
   /** Start a session in the background; nothing happens when one exists or is already starting. */
-  def warm(): Unit = if live.isEmpty && warming.isEmpty then
-    val task = FutureTask[ReplSession](() => start())
-    Threads.daemon("atc-sandbox-warmup")(task).start()
-    warming = Some(task)
+  def warm(): Unit = lock.synchronized:
+    if live.isEmpty && warming.isEmpty then
+      val gen = generation
+      warming = Some((gen, submitWarmup(gen)))
 
-  /** Drop a session still starting in the background: a daemon thread closes it once it
-    * is ready, so a mode switch does not wait for a compiler it no longer needs. */
-  private def discardTask(task: FutureTask[ReplSession]): Unit =
-    val discard = Threads.daemon("atc-sandbox-discard"): () =>
-      try task.get().close()
-      catch case _: InterruptedException | NonFatal(_) => ()
-    discard.start()
-
-  private def discardWarming(): Unit =
-    warming.foreach: task =>
-      warming = None
-      discardTask(task)
+  private def await(future: CompletableFuture[ReplSession]): ReplSession =
+    try future.get().nn
+    catch
+      case _: InterruptedException | _: CancellationException => throw CancelledException()
+      case e: ExecutionException =>
+        e.getCause match
+          case _: InterruptedException | _: CancelledException => throw CancelledException()
+          case cause if cause != null => throw cause
+          case _ => throw e
 
   /** The live session: the one warming in the background once it is ready (the status
-    * line says so only if the wait is real), else one started here and now. */
+    * line says so only if the wait is real), else one started now. */
   def ensure(): ReplSession = live.getOrElse:
-    val created = warming match
-      case Some(task) =>
-        warming = None
-        if !task.isDone then onStatus(s"starting sandbox (${policy.mode.label} mode)")
-        try task.get()
-        catch
-          case e: ExecutionException => throw Option(e.getCause).getOrElse(e)
-          case _: InterruptedException =>
-            discardTask(task)
+    if interrupted() then throw CancelledException()
+    val adopted = lock.synchronized:
+      live match
+        case Some(existing) => Right(existing)
+        case None =>
+          val (gen, future) = warming match
+            case Some((g, f)) if g == generation =>
+              warming = None
+              (g, f)
+            case _ =>
+              val g = generation
+              (g, submitWarmup(g))
+          activeFuture = Some(future)
+          Left((gen, future))
+    adopted match
+      case Right(existing) => existing
+      case Left((gen, future)) =>
+        if !future.isDone then onStatus(s"starting sandbox (${policy.mode.label} mode)")
+        val created =
+          try await(future)
+          catch
+            case e @ (_: Exception | _: Error) =>
+              lock.synchronized:
+                if activeFuture.contains(future) then
+                  activeFuture = None
+                  if generation == gen then generation += 1
+              discardFuture(future)
+              throw e
+        val result = lock.synchronized:
+          if activeFuture.contains(future) then activeFuture = None
+          live match
+            case Some(existing) => Right(Some(existing))
+            case None if generation == gen && !interrupted() =>
+              live = Some(created)
+              Left(created)
+            case None => Right(None)
+        result match
+          case Left(stored) => stored
+          case Right(Some(existing)) =>
+            closeQuietly(created)
+            existing
+          case Right(None) =>
+            closeQuietly(created)
             throw CancelledException()
-      case None =>
-        onStatus(s"starting sandbox (${policy.mode.label} mode)")
-        try start()
-        catch case _: InterruptedException => throw CancelledException()
-    if interrupted() then
-      created.close()
-      throw CancelledException()
-    live = Some(created)
-    created
 
   /** Discard the REPL (live or still warming) with its processes and monitors, and start
     * warming the next one, so a mode switch or `/new` costs the first tool call nothing
@@ -108,6 +178,15 @@ final class SandboxRepl(
         false
 
   def close(): Unit =
-    discardWarming()
-    live.foreach(_.close())
-    live = None
+    val (oldWarming, oldActive, oldLive) = lock.synchronized:
+      generation += 1
+      val w = warming
+      warming = None
+      val a = activeFuture
+      activeFuture = None
+      val l = live
+      live = None
+      (w, a, l)
+    oldWarming.foreach((_, f) => discardFuture(f))
+    oldActive.foreach(discardFuture)
+    oldLive.foreach(closeQuietly)

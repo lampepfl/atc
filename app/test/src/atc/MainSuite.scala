@@ -103,16 +103,16 @@ class MainSuite extends munit.FunSuite:
     val request = ExecRequest(List("git status"), "test")
     var asked = 0
     val interactive: PermissionRequest => Decision = _ => { asked += 1; Decision.AllowOnce }
-    val scripted = App.permissionPrompter(Cli.Args(prompt = Some("work")), interactive)
+    val scripted = SessionCore.permissionPrompter(Cli.Args(prompt = Some("work")), interactive)
     val denied = intercept[SecurityException](scripted.ask(request))
     assert(denied.getMessage.nn.contains("non-interactive run cannot ask"), denied.getMessage)
     // The refusal names what was asked for: a script's log holds nothing else of it.
     assert(denied.getMessage.nn.contains("Run commands; reason: test; command 1: git status"), denied.getMessage)
     assertEquals(asked, 0)
-    val approved = App.permissionPrompter(Cli.Args(prompt = Some("work"), approveAll = true), interactive)
+    val approved = SessionCore.permissionPrompter(Cli.Args(prompt = Some("work"), approveAll = true), interactive)
     assertEquals(approved.ask(request), Decision.AllowSession)
     assertEquals(asked, 0)
-    val normal = App.permissionPrompter(Cli.Args(), interactive)
+    val normal = SessionCore.permissionPrompter(Cli.Args(), interactive)
     assertEquals(normal.ask(request), Decision.AllowOnce)
     assertEquals(asked, 1)
 
@@ -121,7 +121,7 @@ class MainSuite extends munit.FunSuite:
     val infos = scala.collection.mutable.ListBuffer[String]()
     val errors = scala.collection.mutable.ListBuffer[String]()
 
-    val saved = App.askAndPersist(
+    val saved = SessionCore.askAndPersist(
       request,
       _ => Some(".atc/config.json"),
       (_, target) =>
@@ -137,7 +137,7 @@ class MainSuite extends munit.FunSuite:
     assertEquals(errors.toList, Nil)
 
     infos.clear()
-    val failed = App.askAndPersist(
+    val failed = SessionCore.askAndPersist(
       request,
       _ => Some(".atc/config.json"),
       (_, _) => Decision.AllowAlways,

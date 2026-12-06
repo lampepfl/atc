@@ -1,10 +1,15 @@
 package atc.ide
 
-import atc.{Cli, TestEnv}
+import atc.{Cli, ProcessFixture, ScalaSource, SessionCore, TestEnv, TestImages, TestPipe}
+import atc.agent.SessionSnapshot
+import atc.commands.ConfigCommands
+import atc.config.{ModelConfig, ModelSpec, ProviderEdits}
+import atc.lib.TaskNotes
+import atc.llm.{ImageInput, Images, Msg}
 import atc.perms.{Access, Decision, ExecRequest, FileRequest, MemoryRequest, NetRequest, Perm, PermissionRequest}
 import atc.skills.{DiffLineKind, SkillDiffLine, SkillFileAction, SkillFilePreview, SkillWritePreview}
 
-import java.io.{ByteArrayOutputStream, InputStream, OutputStream, PrintStream}
+import java.io.{ByteArrayOutputStream, OutputStream, PrintStream, StringReader}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
 import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
@@ -14,52 +19,9 @@ import scala.util.control.NonFatal
 class IdeServerSuite extends munit.FunSuite:
   override val munitTimeout = scala.concurrent.duration.Duration(5, "min")
 
-  /** Thread-safe in-memory InputStream without `PipedInputStream`'s single-writer thread affinity. */
-  private final class QueueInputStream extends InputStream:
-    private val chunks = LinkedBlockingQueue[Array[Byte]]()
-    private val eofSentinel = new Array[Byte](0)
-    private var current: Array[Byte] = eofSentinel
-    private var pos: Int = 0
-    private var eof: Boolean = false
-
-    def pushLine(line: String): Unit =
-      val bytes = (line + "\n").getBytes(UTF_8)
-      if bytes.nonEmpty then chunks.put(bytes)
-
-    def closeInput(): Unit = chunks.put(eofSentinel)
-
-    private def ensureChunk(): Boolean =
-      if eof then false
-      else if pos < current.length then true
-      else
-        val next = chunks.take()
-        if next eq eofSentinel then
-          eof = true
-          false
-        else
-          current = next
-          pos = 0
-          true
-
-    override def read(): Int =
-      if !ensureChunk() then -1
-      else
-        val b = current(pos) & 0xff
-        pos += 1
-        b
-
-    override def read(b: Array[Byte], off: Int, len: Int): Int =
-      if len == 0 then 0
-      else if !ensureChunk() then -1
-      else
-        val n = math.min(len, current.length - pos)
-        System.arraycopy(current, pos, b, off, n)
-        pos += n
-        n
-
   /** Drives an in-process [[IdeServer]] over thread-safe UTF-8 JSONL streams. */
   private final class IdeHarness(args: Cli.Args, globalDir: Path):
-    private val clientToServer = QueueInputStream()
+    private val clientToServer = TestPipe()
     private val events = LinkedBlockingQueue[ujson.Obj]()
 
     private val eventOut = new OutputStream:
@@ -78,7 +40,9 @@ class IdeServerSuite extends munit.FunSuite:
       private def flushLine(): Unit =
         val line = lineBuf.toString(UTF_8).trim
         lineBuf.reset()
-        if line.nonEmpty then events.put(ujson.read(line).obj)
+        if line.nonEmpty then
+          events.offer(ujson.read(line).obj)
+          ()
 
     @volatile var exitCode: Option[Int] = None
     @volatile var failure: Option[Throwable] = None
@@ -86,13 +50,13 @@ class IdeServerSuite extends munit.FunSuite:
     private val serverThread = Thread(() =>
       try
         val ps = PrintStream(eventOut, true, UTF_8)
-        exitCode = Some(IdeServer(args, clientToServer, ps, globalDir).run())
+        exitCode = Some(IdeServer(args, clientToServer.in, ps, globalDir).run())
       catch case NonFatal(e) => failure = Some(e)
     )
     serverThread.setDaemon(true)
     serverThread.start()
 
-    def send(obj: ujson.Obj): Unit = clientToServer.pushLine(ujson.write(obj))
+    def send(obj: ujson.Obj): Unit = clientToServer.writeLine(ujson.write(obj))
 
     def nextEvent(timeoutSec: Long = 20): ujson.Obj =
       val ev = events.poll(timeoutSec, TimeUnit.SECONDS)
@@ -115,14 +79,14 @@ class IdeServerSuite extends munit.FunSuite:
     def close(expectExitCode: Option[Int] = Some(0)): Unit =
       try send(ujson.Obj("type" -> "quit"))
       catch case NonFatal(_) => ()
-      clientToServer.closeInput()
+      clientToServer.close()
       serverThread.join(10000)
       assert(!serverThread.isAlive, "IdeServer thread did not exit within 10 seconds")
       failure.foreach(throw _)
       expectExitCode.foreach(expected => assertEquals(exitCode, Some(expected), "Unexpected IdeServer exit code"))
 
     def closeEofOnly(): Unit =
-      clientToServer.closeInput()
+      clientToServer.close()
       serverThread.join(10000)
       assert(!serverThread.isAlive, "IdeServer thread did not exit on stdin EOF")
       failure.foreach(throw _)
@@ -778,11 +742,7 @@ class IdeServerSuite extends munit.FunSuite:
   test(
     "IDE protocol accepts user image attachments, rejects invalid image data, and emits tool_end images from viewImage"
   ):
-    System.setProperty("java.awt.headless", "true")
-    val imgBuf = java.awt.image.BufferedImage(10, 12, java.awt.image.BufferedImage.TYPE_INT_RGB)
-    val baos = ByteArrayOutputStream()
-    javax.imageio.ImageIO.write(imgBuf, "png", baos)
-    val pngBytes = baos.toByteArray.nn
+    val pngBytes = TestImages.pngBytes(10, 12)
     val pngB64 = java.util.Base64.getEncoder.nn.encodeToString(pngBytes).nn
 
     val globalDir = TestEnv.tempDir("atc-ide-img-global")
@@ -853,4 +813,319 @@ class IdeServerSuite extends munit.FunSuite:
       assertEquals(toolImages(0)("height").num.toInt, 12)
       val deltaText4 = events4.filter(_("type").str == "delta").map(_("text").str).mkString
       assert(deltaText4.contains("[image: sample.png, image/png, 10x12]"), deltaText4)
+    finally harness.close()
+
+  test(
+    "ready emits settingSpecs/reasoningEfforts/imageLimits, state.revision is strictly monotonic, and list_sessions echoes requestId"
+  ):
+    val (project, globalDir) = setupEchoProject()
+    val harness = IdeHarness(Cli.Args(cwd = project, ide = true), globalDir)
+    try
+      val ready = harness.collectUntil(_("type").str == "ready").last
+
+      // 1. Dynamic capability metadata in `ready` stays in sync with Scala definitions.
+      val specs = ready("settingSpecs").arr.toList
+      assertEquals(specs.map(_("key").str), ConfigCommands.Setting.values.map(_.key).toList)
+      val predictSpec = specs.find(_("key").str == "predictInput").get
+      assertEquals(predictSpec("kind").str, "toggle")
+      val apiRefSpec = specs.find(_("key").str == "apiReference").get
+      assertEquals(apiRefSpec("kind").str, "select")
+      assertEquals(apiRefSpec("choices").arr.map(_.str).toList, List("compact", "full"))
+
+      assertEquals(ready("reasoningEfforts").arr.map(_.str).toList, ModelConfig.ReasoningEfforts)
+      val limits = ready("imageLimits").obj
+      assertEquals(limits("maxImagesPerMessage").num.toInt, Images.MaxImagesPerMessage)
+      assertEquals(limits("maxRawBytesPerImage").num.toInt, Images.MaxRawInputBytes)
+      assertEquals(limits("maxTotalRawBytes").num.toInt, IdeProtocol.MaxTotalRawImageBytes)
+
+      // 2. Monotonic state.revision across ready, turn_start, turn_end (single post-turn state), and get_state.
+      val revisions = scala.collection.mutable.ListBuffer[Long]()
+      revisions += ready("state")("revision").num.toLong
+      assert(revisions.head >= 1L)
+
+      harness.send(ujson.Obj("type" -> "prompt", "text" -> "hello revision"))
+      val turnEvents = harness.collectUntil(e => e("type").str == "state" && !e("busy").bool)
+      val turnEndIdx = turnEvents.indexWhere(_("type").str == "turn_end")
+      assert(turnEndIdx >= 0, s"Expected turn_end before idle state: ${turnEvents.map(_("type").str)}")
+      val statesAfterTurnEnd = turnEvents.drop(turnEndIdx + 1).filter(_("type").str == "state")
+      assertEquals(statesAfterTurnEnd.size, 1, "Expected single state snapshot after turn_end")
+      for ev <- turnEvents if ev("type").str == "state" do revisions += ev("revision").num.toLong
+
+      harness.send(ujson.Obj("type" -> "get_state"))
+      val stateAfterGet = harness.collectUntil(_("type").str == "state").last
+      revisions += stateAfterGet("revision").num.toLong
+
+      assert(revisions.size >= 3, s"Expected multiple revisions, got $revisions")
+      assert(
+        revisions.zip(revisions.drop(1)).forall((a, b) => a < b),
+        s"Expected strictly monotonic state revisions, got $revisions",
+      )
+
+      // 3. list_sessions echoes requestId onto sessions_list.
+      harness.send(ujson.Obj("type" -> "list_sessions", "requestId" -> "ls-req-42"))
+      val listed = harness.collectUntil(_("type").str == "sessions_list").last
+      assertEquals(listed("requestId").str, "ls-req-42")
+      assert(listed("sessions").arr.nonEmpty, "Expected auto-saved session in sessions_list")
+    finally harness.close()
+
+  test("write_starter_config emits config_written and custom provider rejects built-in preset name collisions"):
+    // Unit check on shared ProviderEdits.validateProviderName.
+    assert(ProviderEdits.validateProviderName("openai").isLeft)
+    assert(ProviderEdits.validateProviderName("Anthropic").isLeft)
+    assert(ProviderEdits.validateProviderName("my-custom", Set("my-custom")).isLeft)
+    assertEquals(ProviderEdits.validateProviderName("my-gateway"), Right("my-gateway"))
+
+    val home = TestEnv.tempDir("atc-ide-starter-home").toRealPath().nn
+    val globalDir = home.resolve(".atc").nn
+    val project = TestEnv.tempDir("atc-ide-starter-proj").toRealPath().nn
+
+    val harness = IdeHarness(Cli.Args(cwd = project, ide = true), globalDir)
+    try
+      harness.collectUntil(_("type").str == "setup_required")
+
+      // 1. Custom provider attempting to hijack a built-in preset name must be rejected.
+      harness.send(
+        ujson.Obj(
+          "type" -> "save_provider",
+          "name" -> "openai",
+          "api" -> "openai",
+          "url" -> "http://localhost:11434/v1",
+        )
+      )
+      val collisionErr = harness.collectUntil(_("type").str == "error").last
+      assert(collisionErr("message").str.contains("preset"), collisionErr("message").str)
+
+      // 2. write_starter_config writes ~/.atc/config.json and emits config_written.
+      harness.send(ujson.Obj("type" -> "write_starter_config"))
+      val events = harness.collectUntil(_("type").str == "setup_required")
+      val writtenEvt = events.find(_("type").str == "config_written")
+      assert(writtenEvt.isDefined, s"Expected config_written in ${events.map(_("type").str)}")
+      assertEquals(writtenEvt.get("scope").str, "global")
+      assert(writtenEvt.get("path").str.endsWith("config.json"), writtenEvt.get("path").str)
+      assert(Files.isRegularFile(globalDir.resolve("config.json")))
+    finally harness.close()
+
+  test("historyRestored preserves user image metadata placeholders for both live and saved sessions"):
+    val liveImg = ImageInput("image/png", "AAAA", label = "diagram.png", width = 640, height = 480, byteSize = 1234)
+    val liveSnap = SessionSnapshot(
+      history = List(
+        Msg.User("explain this", List(liveImg)),
+        Msg.User("", List(liveImg.copy(label = ""))),
+      ),
+      pendingNotes = Nil,
+      userRequests = List("explain this"),
+      task = TaskNotes(),
+      todos = Nil,
+      model = "echo/echo",
+    )
+    val liveRestored = IdeProtocol.historyRestored(liveSnap)("messages").arr
+    assertEquals(liveRestored(0)("text").str, "explain this")
+    assertEquals(liveRestored(0)("imageCount").num.toInt, 1)
+    assertEquals(liveRestored(0)("imageLabels").arr.map(_.str).toList, List("diagram.png, image/png, 640x480"))
+    assertEquals(liveRestored(1)("text").str, "")
+    assertEquals(liveRestored(1)("imageCount").num.toInt, 1)
+    assertEquals(liveRestored(1)("imageLabels").arr.map(_.str).toList, List("image/png, 640x480"))
+
+    // Round-trip through SessionStore on disk (where images are serialized as `[image: ...]` placeholders).
+    val pngB64 = java.util.Base64.getEncoder.nn.encodeToString(TestImages.pngBytes(8, 6))
+
+    val (project, globalDir) = setupEchoProject()
+    val harness = IdeHarness(Cli.Args(cwd = project, ide = true), globalDir)
+    try
+      harness.collectUntil(_("type").str == "ready")
+      harness.send(
+        ujson.Obj(
+          "type" -> "prompt",
+          "text" -> "review screenshot",
+          "images" -> ujson.Arr(ujson.Obj("mediaType" -> "image/png", "data" -> pngB64, "label" -> "shot.png")),
+        )
+      )
+      harness.collectUntil(e => e("type").str == "state" && !e("busy").bool)
+
+      val saveFile = project.resolve("img-session.json").toString
+      harness.send(ujson.Obj("type" -> "save_session", "path" -> saveFile))
+      harness.collectUntil(e => e("type").str == "success" && e("message").str.contains("Saved conversation"))
+
+      harness.send(ujson.Obj("type" -> "new_session"))
+      harness.collectUntil(_("type").str == "session_cleared")
+
+      harness.send(ujson.Obj("type" -> "resume_session", "path" -> saveFile))
+      val resumed = harness.collectUntil(_("type").str == "history_restored").last
+      val userMsg = resumed("messages").arr.find(_("role").str == "user").get
+      assertEquals(userMsg("text").str, "review screenshot")
+      assertEquals(userMsg("imageCount").num.toInt, 1)
+      assertEquals(userMsg("imageLabels").arr.map(_.str).toList, List("shot.png, image/png, 8x6"))
+    finally harness.close()
+
+  test("memory permissions, session grants, rules JSON contract, and /memory delete confirmation"):
+    val (project, globalDir) = setupEchoProject(
+      """  "memory": [
+        |    { "pattern": "project/notes/**", "access": "write" },
+        |    { "pattern": "project/vault/**", "classified": true }
+        |  ]""".stripMargin
+    )
+    val harness = IdeHarness(Cli.Args(cwd = project, ide = true), globalDir)
+    try
+      val ready = harness.collectUntil(_("type").str == "ready").last
+      val policyObj = ready("state")("policy").obj
+      val memRules = policyObj("memoryRules").arr.toList
+      assert(
+        memRules.exists(r =>
+          r("pattern").str == "project/notes/**" && r("access").str == "write" && r("projectScoped").bool
+        ),
+        memRules,
+      )
+      assert(policyObj("classifiedMemoryPatterns").arr.map(_.str).contains("project/vault/**"))
+
+      // 1. Live requestMemory emits permission_request with kind="memory" and records a memory session grant.
+      harness.send(
+        ujson.Obj(
+          "type" -> "run_scala",
+          "code" ->
+            """requestMemory("global/prefs", Access.Write, "store user preference") { remember("global/prefs/theme", "dark"); recall("global/prefs/theme").map(_.content) }""",
+        )
+      )
+      val memReq = harness.collectUntil(_("type").str == "permission_request").last
+      assertEquals(memReq("kind").str, "memory")
+      assertEquals(memReq("memory")("namespace").str, "global/prefs")
+      assertEquals(memReq("memory")("access").str, "write")
+      assert(memReq("memory").obj.contains("current"))
+      assert(memReq("memory").obj.contains("alsoChanges"))
+
+      harness.send(ujson.Obj("type" -> "permission_response", "id" -> memReq("id").str, "decision" -> "allow_session"))
+      val done = harness.collectUntil(e => e("type").str == "state" && !e("busy").bool)
+      val grantState = done.last
+      val memGrant = grantState("sessionGrants").arr.find(_("kind").str == "memory")
+      assert(memGrant.isDefined, s"Expected memory session grant in ${grantState("sessionGrants")}")
+      assertEquals(memGrant.get("target").str, "global/prefs")
+      assertEquals(memGrant.get("access").str, "write")
+
+      // 2. Revoking the memory grant by identity removes it from sessionGrants.
+      harness.send(
+        ujson.Obj("type" -> "revoke_grant", "kind" -> "memory", "target" -> "global/prefs", "access" -> "write")
+      )
+      val afterRevoke = harness.collectUntil(e => e("type").str == "state" && e("sessionGrants").arr.isEmpty).last
+      assertEquals(afterRevoke("sessionGrants").arr.size, 0)
+
+      // 3. /memory add on a policy-classified key notes policy classification; /memory delete confirms via ask_request.
+      harness.send(ujson.Obj("type" -> "command", "line" -> "/memory add project/vault/token super-secret"))
+      val addSuccess =
+        harness.collectUntil(e => e("type").str == "success" && e("message").str.contains("project/vault/token")).last
+      assert(addSuccess("message").str.contains("(marked classified by policy)"), addSuccess("message").str)
+
+      harness.send(ujson.Obj("type" -> "command", "line" -> "/memory delete global/prefs/theme"))
+      val delAsk = harness.collectUntil(_("type").str == "ask_request").last
+      assert(delAsk("question").str.contains("global/prefs/theme"), delAsk("question").str)
+      harness.send(ujson.Obj("type" -> "ask_response", "id" -> delAsk("id").str, "answer" -> "Delete"))
+      val delSuccess = harness.collectUntil(e => e("type").str == "success" && e("message").str.contains("Deleted"))
+      assert(delSuccess.nonEmpty)
+    finally harness.close()
+
+  test(
+    "cancel stays non-blocking during kill_process and image decoding, and BoundedLineReader handles chunks/overflow"
+  ):
+    // 1. Unit tests for BoundedLineReader (multi-line chunk, CRLF, EOF tail, exact max, and Long overflow).
+    val reader = BoundedLineReader(StringReader("ok\r\n12345\n1234567\ntail"), maxChars = 5)
+    assertEquals(reader.nextLine(), Right(Some("ok")))
+    assertEquals(reader.nextLine(), Right(Some("12345")))
+    assertEquals(reader.nextLine(), Left(7L))
+    assertEquals(reader.nextLine(), Right(Some("tail")))
+    assertEquals(reader.nextLine(), Right(None))
+
+    // 2. End-to-end non-blocking cancel during offloaded kill_process and mid-turn steer image decoding.
+    val sleepPatternJson = ujson.write(ujson.Str(ProcessFixture.pattern("sleep")))
+    val sleepCmdScala = ScalaSource.stringLiteral(ProcessFixture.command("sleep", "60000"))
+    val (project, globalDir) = setupEchoProject(s"""  "commands": [$sleepPatternJson]""")
+    val bigPngB64 = java.util.Base64.getEncoder.nn.encodeToString(TestImages.pngBytes(2400, 1600))
+
+    val harness = IdeHarness(Cli.Args(cwd = project, ide = true, approveAll = true), globalDir)
+    try
+      harness.collectUntil(_("type").str == "ready")
+
+      // Spawn a long-lived background child process.
+      harness.send(ujson.Obj("type" -> "run_scala", "code" -> s"spawn($sleepCmdScala).id"))
+      val spawnDone = harness.collectUntil(e => e("type").str == "state" && !e("busy").bool)
+      val spawnEnd = spawnDone.find(_("type").str == "tool_end").get
+      assert(spawnEnd("success").bool, s"Expected spawn to succeed: $spawnEnd")
+      assertEquals(spawnDone.last("processes")("count").num.toInt, 1)
+
+      // Block on an interactive ask_request, then fire kill_process + large-image steer + cancel back-to-back.
+      harness.send(ujson.Obj("type" -> "run_scala", "code" -> """ask("Wait?")"""))
+      val askReq = harness.collectUntil(_("type").str == "ask_request").last
+      val cancelStart = System.nanoTime()
+      harness.send(ujson.Obj("type" -> "kill_process", "target" -> "p1"))
+      harness.send(
+        ujson.Obj(
+          "type" -> "steer",
+          "text" -> "mid-turn image",
+          "images" -> ujson.Arr(ujson.Obj("mediaType" -> "image/png", "data" -> bigPngB64, "label" -> "big.png")),
+        )
+      )
+      harness.send(ujson.Obj("type" -> "cancel"))
+
+      val cancelledEvents = harness.collectUntil(_("type").str == "turn_end")
+      val cancelMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cancelStart)
+      assert(
+        cancelledEvents.exists(e =>
+          e("type").str == "prompt_cancelled" && e("ids").arr.map(_.str).contains(askReq("id").str)
+        ),
+        s"Expected prompt_cancelled for ${askReq("id").str} in ${cancelledEvents.map(_("type").str)}",
+      )
+      assertEquals(cancelledEvents.last("outcome").str, "interrupted")
+      assert(cancelMs < 5000L, s"cancel should not stall behind kill_process or image decoding (took ${cancelMs}ms)")
+
+      // Verify the offloaded kill_process still completes cleanly.
+      harness.collectUntil(e => e("type").str == "state" && e("processes")("count").num.toInt == 0)
+    finally harness.close()
+
+  test(
+    "createSkill under --approve-all refreshes skills immediately, withBoundKey cleans up new files, and Listed carries webSearch"
+  ):
+    // 1. Listed provider choice preserves webSearch setting.
+    val listedSpec = ModelSpec(
+      provider = "p",
+      alias = "m1",
+      api = "openai",
+      modelId = "m1",
+      baseUrl = None,
+      apiKey = None,
+      settings = ModelConfig(webSearch = Some(true)),
+    )
+    assertEquals(
+      IdeProtocol.providerChoiceJson(ProviderEdits.Choice.Listed(listedSpec), inUse = false)("webSearch").bool,
+      true,
+    )
+
+    // 2. Rolling back a newly created keys.properties deletes it instead of leaving an empty file behind.
+    val keyDir = TestEnv.tempDir("atc-key-rollback")
+    val freshKeys = keyDir.resolve("keys.properties").nn
+    assert(!Files.exists(freshKeys))
+    assertEquals(
+      SessionCore.withBoundKey(freshKeys, Some("NEW_API_KEY" -> "secret"))(Left("config failed")),
+      Left("config failed"),
+    )
+    assert(!Files.exists(freshKeys), "rollback must remove a newly created keys.properties")
+
+    // 3. createSkill under --approve-all fires HostOutput.skillsChanged and refreshes IDE skills immediately.
+    val (project, globalDir) = setupEchoProject()
+    val harness = IdeHarness(Cli.Args(cwd = project, ide = true, approveAll = true), globalDir)
+    try
+      harness.collectUntil(_("type").str == "ready")
+      harness.send(
+        ujson.Obj(
+          "type" -> "run_scala",
+          "code" -> """createSkill(Skill("auto-skill", "Created automatically", "Run $ARGUMENTS"))""",
+        )
+      )
+      val stateAfterCreate =
+        harness.collectUntil(e =>
+          e("type").str == "state" && !e("busy").bool && e("skills").arr.exists(_("name").str == "auto-skill")
+        ).last
+      assert(stateAfterCreate("commands").arr.exists(_("name").str == "/auto-skill"))
+
+      harness.send(ujson.Obj("type" -> "run_scala", "code" -> """readSkill("auto-skill").map(_.name)"""))
+      val readDone = harness.collectUntil(_("type").str == "turn_end")
+      val readEnd = readDone.find(_("type").str == "tool_end").get
+      assertEquals(readEnd("success").bool, true)
+      assert(readEnd("output").str.contains("Some(\"auto-skill\")"), readEnd("output").str)
     finally harness.close()

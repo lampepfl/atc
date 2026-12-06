@@ -1,6 +1,7 @@
 package atc.commands
 
 import atc.{App, Debug}
+import atc.config.ConfigEdits
 import atc.llm.{ImageInput, Images}
 import atc.perms.ScopeId
 import atc.platform.{Clipboard, PlatformPath}
@@ -19,6 +20,9 @@ final class ImageCommands(app: App):
 
   private val stagedImages = ListBuffer[ImageInput]()
 
+  /** Remaining image slots for the next message, counting both staged and inline prompt images. */
+  def remainingImageSlots(): Int = (Images.MaxImagesPerMessage - stagedCount - tui.pastedImageCount).max(0)
+
   /** Currently staged images waiting for the next prompt. */
   def staged: List[ImageInput] = stagedImages.synchronized(stagedImages.toList)
 
@@ -30,7 +34,11 @@ final class ImageCommands(app: App):
     stagedImages.clear()
     out
 
-  def clearStaged(): Unit = stagedImages.synchronized(stagedImages.clear())
+  /** Clear all staged images atomically and return the number removed. */
+  def clearStaged(): Int = stagedImages.synchronized:
+    val count = stagedImages.size
+    stagedImages.clear()
+    count
 
   /** Completion targets for `/image ...`. */
   def targetsFor(sub: String): List[String] =
@@ -47,14 +55,15 @@ final class ImageCommands(app: App):
       val head = parts.headOption.map(_.toLowerCase(Locale.ROOT)).getOrElse("")
       head match
         case "paste" | "clipboard" if parts.size == 1 => pasteCommand()
-        case "clear" if parts.size == 1 =>
-          val count = stagedCount
-          clearStaged()
-          if count == 0 then tui.info("No images staged.")
-          else tui.info(s"Cleared ${Format.plural(count, "staged image")}.")
+        case "clear" if parts.size == 1 => clearAll()
         case ("rm" | "remove") if parts.size == 2 => remove(parts(1))
         case "rm" | "remove" => tui.println("Usage: /image rm <number|all>")
         case _ => attachPath(trimmed)
+
+  private def clearAll(): Unit =
+    val count = clearStaged()
+    if count == 0 then tui.info("No images staged.")
+    else tui.info(s"Cleared ${Format.plural(count, "staged image")}.")
 
   private def list(): Unit =
     val current = staged
@@ -63,23 +72,20 @@ final class ImageCommands(app: App):
     else
       tui.println(s"Staged images (${current.size}/${Images.MaxImagesPerMessage}):")
       current.zipWithIndex.foreach: (img, idx) =>
-        tui.println(s"  ${idx + 1}. ${describe(img)}")
+        tui.println(s"  ${idx + 1}. ${ImageCommands.describe(img)}")
       tui.info("Send a message to include them, or use /image rm <n> or /image clear.")
 
   private def remove(target: String): Unit =
-    if target.equalsIgnoreCase("all") then
-      val count = stagedCount
-      clearStaged()
-      if count == 0 then tui.info("No images staged.")
-      else tui.info(s"Cleared ${Format.plural(count, "staged image")}.")
+    if target.equalsIgnoreCase("all") then clearAll()
     else
       target.toIntOption match
         case Some(n) if n >= 1 =>
-          val removed = stagedImages.synchronized:
-            if n <= stagedImages.size then Some(stagedImages.remove(n - 1)) else None
+          val (removed, remaining) = stagedImages.synchronized:
+            if n <= stagedImages.size then (Some(stagedImages.remove(n - 1)), stagedImages.size)
+            else (None, stagedImages.size)
           removed match
             case Some(img) => tui.info(s"Removed image #$n: ${img.label}")
-            case None => tui.error(s"No staged image #$n (staged: $stagedCount).")
+            case None => tui.error(s"No staged image #$n (staged: $remaining).")
         case _ => tui.error(s"Invalid image number '$target' (use 1..$stagedCount or all).")
 
   private def attachPath(raw: String): Unit =
@@ -103,7 +109,7 @@ final class ImageCommands(app: App):
     added match
       case Left(err) => tui.error(err)
       case Right(index) =>
-        tui.success(s"Attached #$index: ${describe(img)}")
+        tui.success(s"Attached #$index: ${ImageCommands.describe(img)}")
 
   /** Stage CLI `-i` / `--image` files at startup (refuses classified paths unless `--approve-all`
     * or interactive confirmation succeeds). */
@@ -127,7 +133,7 @@ final class ImageCommands(app: App):
     * or `Some(Left(warning))` when an image path was blocked (e.g. classified) or invalid. */
   def handlePastedPaths(text: String): Option[Either[String, List[ImageInput]]] =
     Images.parsePastedPaths(text, cwd).map: paths =>
-      val remainingRoom = (Images.MaxImagesPerMessage - stagedCount).max(0)
+      val remainingRoom = remainingImageSlots()
       if paths.size > remainingRoom then
         Left(s"Too many images (${paths.size} dropped, ${Images.MaxImagesPerMessage} max per message).")
       else
@@ -158,29 +164,29 @@ final class ImageCommands(app: App):
       val canonical = PlatformPath.canonical(path)
       val display = displayPath(canonical)
       val perm = policy.effective(ScopeId.Base, canonical)
-      if perm.classified && !approveAll then
-        if !interactiveConfirm then
-          return Left(
-            s"'$display' is marked classified by ATC policy; confirm explicitly with /image $display to send it to the main model."
-          )
-        else
-          val ok = tui.confirm(
-            s"'$display' is marked classified by ATC policy. Attach it to send to the main model anyway?"
-          )
-          if !ok then return Left(s"Cancelled attaching classified image '$display'.")
-      Right(Images.fromFile(canonical, display))
+      if !perm.classified || approveAll then Right(Images.fromFile(canonical, display))
+      else if !interactiveConfirm then
+        Left(
+          s"'$display' is marked classified by ATC policy; confirm explicitly with /image $display to send it to the main model."
+        )
+      else if tui.confirm(
+          s"'$display' is marked classified by ATC policy. Attach it to send to the main model anyway?"
+        )
+      then Right(Images.fromFile(canonical, display))
+      else Left(s"Cancelled attaching classified image '$display'.")
     catch case NonFatal(e) => Left(Debug.message(e))
 
   private def displayPath(canonical: Path): String =
     val cwdCanonical = PlatformPath.canonical(cwd)
     if PlatformPath.within(canonical, cwdCanonical) && canonical.getNameCount > cwdCanonical.getNameCount then
-      PlatformPath.portable(canonical.subpath(cwdCanonical.getNameCount, canonical.getNameCount).nn)
+      ConfigEdits.display(cwdCanonical, canonical)
     else PlatformPath.display(canonical)
-
-  private def describe(img: ImageInput): String =
-    val dims = if img.width > 0 && img.height > 0 then s", ${img.width}x${img.height}" else ""
-    val size = if img.byteSize > 0 then s", ${Images.formatBytes(img.byteSize.toLong)}" else ""
-    s"${img.label} (${img.mediaType}$dims$size)"
 
 object ImageCommands:
   val Subcommands: List[String] = List("paste", "clear", "rm")
+
+  /** Format a staged image's label, dimensions, media type, and byte size for display. */
+  private[commands] def describe(img: ImageInput): String =
+    val dims = if img.width > 0 && img.height > 0 then s", ${img.width}x${img.height}" else ""
+    val size = if img.byteSize > 0 then s", ${Images.formatBytes(img.byteSize.toLong)}" else ""
+    s"${img.label} (${img.mediaType}$dims$size)"

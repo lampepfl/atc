@@ -1,11 +1,13 @@
 package atc.commands
 
-import atc.{App, Debug, TextFiles}
-import atc.agent.{Agent, AgentMessages, ScalaToolRunner, SessionSnapshot, SessionStore}
+import atc.{App, Debug, Models, SandboxRepl, SessionCore, TextFiles}
+import atc.agent.{Agent, AgentMessages, InputPredictor, ScalaToolRunner, SessionSnapshot, SessionStore}
 import atc.config.Config
+import atc.host.Host
 import atc.llm.CancelledException
-import atc.perms.Mode
+import atc.perms.{Mode, Policy}
 import atc.platform.PlatformPath
+import atc.platform.PlatformPath./
 import atc.ui.Format
 
 import java.nio.file.{FileAlreadyExistsException, Files, Path}
@@ -23,28 +25,18 @@ final class SessionCommands(app: App):
 
   /** Clear the conversation, task state, output history and session grants; keep the models and mode. */
   private def startOver(): Boolean =
-    predictor.invalidate()
-    val replaced = sandbox.replace("could not clear the sandbox")
-    if replaced then
-      agent.clear()
-      host.clearTodos()
-      tui.resetTodos()
-      tui.clearOutputHistory()
-      policy.resetSession()
-      app.resetMonitorsHeld()
-      app.clearStagedImages()
-    replaced
-
-  /** Replace the REPL; the conversation is kept. `reason` tells the agent why
-    * its REPL definitions are gone. */
-  private def restartRepl(reason: String): Boolean =
-    val ok = sandbox.replace("could not restart the sandbox")
-    if ok then
-      agent.noteSandboxRestarted(reason)
-      // The restart notice is pending, not in history yet; any prediction now
-      // would still assume that old REPL definitions exist.
-      predictor.invalidate()
-    ok
+    SessionCore.startOver(
+      predictor,
+      sandbox,
+      agent,
+      host,
+      policy,
+      afterReset = () =>
+        tui.resetTodos()
+        tui.clearOutputHistory()
+        app.resetMonitorsHeld()
+        app.clearStagedImages(),
+    )
 
   /** `/new`: also clears the window, so the new session starts on an empty screen. */
   def newSession(): Unit =
@@ -58,7 +50,8 @@ final class SessionCommands(app: App):
 
   /** `/reset`. */
   def reset(): Unit =
-    if restartRepl("you asked for /reset") then tui.success("REPL cleared; starts with the next tool call")
+    if SessionCore.restartRepl(sandbox, agent, predictor, "you asked for /reset") then
+      tui.success("REPL cleared; starts with the next tool call")
 
   /** Return input queued during an interrupted command to the next prompt instead of auto-sending it. */
   private def restoreQueuedInput(): Unit =
@@ -71,13 +64,10 @@ final class SessionCommands(app: App):
     tui.beginTurn()
     var finished = false
     try
-      agent.compact(instructions, () => tui.isInterrupted) match
-        case Agent.CompactOutcome.Compacted(compacted, kept, before, after) =>
-          tui.success(AgentMessages.compactedInfo(compacted, kept, before, after))
-        case Agent.CompactOutcome.NothingToCompact =>
-          tui.info("Nothing to compact: the conversation fits the retention budget; history unchanged.")
-        case Agent.CompactOutcome.SummaryNotSmaller =>
-          tui.warn("The summary was no smaller than the history it would replace; history unchanged.")
+      SessionCommands.describeCompact(agent.compact(instructions, () => tui.isInterrupted)) match
+        case SessionCommands.CompactNotice.Success(msg) => tui.success(msg)
+        case SessionCommands.CompactNotice.Info(msg) => tui.info(msg)
+        case SessionCommands.CompactNotice.Warn(msg) => tui.warn(msg)
       finished = true
     catch
       case _: CancelledException =>
@@ -92,24 +82,13 @@ final class SessionCommands(app: App):
     * with only that mode's capabilities; its definitions are gone, the
     * conversation stays. */
   def switchMode(arg: String): Unit =
-    val target =
-      if arg.isEmpty then Some(policy.mode.next)
-      else
-        try Some(Mode.parse(arg))
-        catch
-          case e: IllegalArgumentException =>
-            tui.error(Debug.message(e))
-            None
-    target.foreach: m =>
-      if m == policy.mode then tui.info(s"mode: ${m.describe}")
-      else
-        val previous = policy.mode
-        policy.mode = m
-        if restartRepl(s"the sandbox mode changed to ${m.label}") then
-          app.models.useMode(m)
-          app.updateStatus()
-          tui.success(s"mode -> ${m.describe} (fresh REPL)")
-        else policy.mode = previous
+    SessionCommands.switchMode(policy, sandbox, agent, predictor, app.models, arg) match
+      case SessionCommands.ModeResult.Invalid(err) => tui.error(err)
+      case SessionCommands.ModeResult.Unchanged(msg) => tui.info(msg)
+      case SessionCommands.ModeResult.Changed(_, msg) =>
+        app.updateStatus()
+        tui.success(msg)
+      case SessionCommands.ModeResult.Failed => ()
 
   /** `/run`: the user runs Scala in the sandbox with the same API, givens and
     * permissions as the agent. It is shown as a code block like an agent tool
@@ -148,52 +127,29 @@ final class SessionCommands(app: App):
     tui.suggest(None) // no ghost text while typing code
     tui.readBlock(app.prompt).getOrElse("")
 
-  private def currentSnapshot: SessionSnapshot =
-    agent.snapshot.copy(cwd = Some(PlatformPath.display(cwd)))
-
-  private def nextAutoSaveSibling(): Path =
-    val dir = autoSaveFile.getParent.nn
-    val base = SessionStore.timestampedName()
-    val stem = base.stripSuffix(".json")
-    val first = dir.resolve(base).nn
-    if !Files.exists(first) then first
-    else
-      Iterator.from(2).map(n => dir.resolve(s"$stem-$n.json").nn).find(!Files.exists(_)).get
-
   /** `/save`. A bare `/save` writes beside the automatic saves, outside the project, where a
     * transcript cannot be committed with the repository or follow a symlink the repository planted. */
   def save(arg: String): Unit =
-    val cleaned = SessionStore.unquotePath(arg)
-    val path = if cleaned.isEmpty then nextAutoSaveSibling() else sessionPath(cleaned)
-    try
-      SessionStore.write(path, currentSnapshot)
-      tui.success(s"Saved conversation to ${PlatformPath.display(path)}")
-    catch
-      case _: FileAlreadyExistsException =>
-        tui.error(s"Save file already exists: ${PlatformPath.display(path)}. Choose another filename.")
+    SessionCommands.save(autoSaveFile, cwd, agent, arg) match
+      case Right(msg) => tui.success(msg)
+      case Left(err) => tui.error(err)
 
   /** `/resume`. With no argument in an interactive terminal, opens a picker over recent saved
     * sessions in `~/.atc/sessions/` (with this directory's auto-save listed first). */
   def resume(arg: String): Unit =
     val cleaned = SessionStore.unquotePath(arg)
-    if cleaned.nonEmpty then restore(SessionStore.read(sessionPath(cleaned)))
+    if cleaned.nonEmpty then restore(SessionStore.read(SessionCommands.sessionPath(cwd, cleaned)))
     else if !tui.menusAvailable then
       if !Files.exists(autoSaveFile) then tui.info("No saved session for this directory.")
       else restore(SessionStore.read(autoSaveFile))
     else
-      val sessions = SessionStore.listSaved(autoSaveFile.getParent.nn)
-      if sessions.isEmpty then tui.info("No saved sessions found.")
+      val ordered = SessionCommands.listOrdered(autoSaveFile)
+      if ordered.isEmpty then tui.info("No saved sessions found.")
       else
-        val (forHere, others) = sessions.partition(s => Config.samePath(s.path, autoSaveFile))
-        val ordered = forHere ++ others
         val now = Instant.now().nn
-        val labels = ordered.map(s => SessionCommands.formatEntry(s, Config.samePath(s.path, autoSaveFile), now))
-        tui.chooseIndex("Resume a saved session", labels).flatMap(ordered.lift).foreach: selected =>
+        val labels = ordered.map((summary, isHere) => SessionCommands.formatEntry(summary, isHere, now))
+        tui.chooseIndex("Resume a saved session", labels).flatMap(ordered.lift).foreach: (selected, _) =>
           restore(SessionStore.read(selected.path))
-
-  private def sessionPath(value: String): Path =
-    val path = PlatformPath.parse(value)
-    (if path.isAbsolute then path else cwd.resolve(path).nn).normalize.nn
 
   /** At the start: offer to continue the conversation saved in this directory. */
   def offerResume(): Unit =
@@ -221,17 +177,7 @@ final class SessionCommands(app: App):
   /** After a turn: keep the conversation for [[offerResume]]. An empty conversation
     * leaves the previous save in place. True when the conversation was written. */
   def checkpoint(): Boolean =
-    val saved = currentSnapshot
-    if !saved.nonEmpty then false
-    else
-      try
-        SessionStore.checkpoint(autoSaveFile, saved)
-        true
-      catch
-        case NonFatal(error) =>
-          tui.error(s"Could not save the session: ${Debug.describe(error)}")
-          Debug.trace(error)
-          false
+    SessionCommands.checkpoint(autoSaveFile, agent, cwd, tui.error)
 
   /** At the end: save once more and say where the conversation is kept. */
   def saveOnExit(): Unit =
@@ -239,21 +185,134 @@ final class SessionCommands(app: App):
 
   private def restore(saved: SessionSnapshot): Unit =
     if startOver() then
-      host.restoreTaskState(saved.task, saved.todos)
+      val (modelHint, successMsg) = SessionCommands.restoreInto(saved, app.models, agent, host)
       tui.resetTodos(saved.todos)
-      agent.restore(saved)
       app.updateStatus()
-      if saved.model != agent.model.ref then
-        val hint =
-          if Try(app.models.catalog.find(saved.model)).isSuccess then s" Run /model ${saved.model} to switch back."
-          else ""
-        tui.info(s"Using ${agent.model.ref}; the saved session used ${saved.model}.$hint")
-      tui.success(
-        s"Resumed ${Format.plural(saved.history.size, "message")} with fresh permissions and REPL state. No tool calls were replayed."
-      )
+      modelHint.foreach(tui.info)
+      tui.success(successMsg)
 
 object SessionCommands:
   private val PreviewMaxChars = 48
+
+  /** Outcome of switching sandbox modes via `/mode`. */
+  enum ModeResult:
+    case Invalid(message: String)
+    case Unchanged(message: String)
+    case Changed(mode: Mode, message: String)
+    case Failed
+
+  /** UI-neutral classification of an [[Agent.CompactOutcome]]. */
+  enum CompactNotice:
+    case Success(message: String)
+    case Info(message: String)
+    case Warn(message: String)
+
+  def describeCompact(outcome: Agent.CompactOutcome): CompactNotice = outcome match
+    case Agent.CompactOutcome.Compacted(compacted, kept, before, after) =>
+      CompactNotice.Success(AgentMessages.compactedInfo(compacted, kept, before, after))
+    case Agent.CompactOutcome.NothingToCompact =>
+      CompactNotice.Info("Nothing to compact: the conversation fits the retention budget; history unchanged.")
+    case Agent.CompactOutcome.SummaryNotSmaller =>
+      CompactNotice.Warn("The summary was no smaller than the history it would replace; history unchanged.")
+
+  /** Cycle (when `arg` is blank) or parse `arg` as a sandbox mode, restarting the REPL on change. */
+  def switchMode(
+    policy: Policy,
+    sandbox: SandboxRepl,
+    agent: Agent,
+    predictor: InputPredictor,
+    models: Models,
+    arg: String,
+  ): ModeResult =
+    val target =
+      if arg.trim.isEmpty then Right(policy.mode.next)
+      else
+        try Right(Mode.parse(arg))
+        catch case e: IllegalArgumentException => Left(Debug.message(e))
+    target match
+      case Left(err) => ModeResult.Invalid(err)
+      case Right(m) if m == policy.mode => ModeResult.Unchanged(s"mode: ${m.describe}")
+      case Right(m) =>
+        val previous = policy.mode
+        policy.mode = m
+        if SessionCore.restartRepl(sandbox, agent, predictor, s"the sandbox mode changed to ${m.label}") then
+          models.useMode(m)
+          ModeResult.Changed(m, s"mode -> ${m.describe} (fresh REPL)")
+        else
+          policy.mode = previous
+          ModeResult.Failed
+
+  /** Parent directory storing automatic and bare `/save` session files. */
+  def sessionsDir(autoSaveFile: Path): Path =
+    Option(autoSaveFile.toAbsolutePath.nn.normalize.nn.getParent).getOrElse(PlatformPath.userHome / ".atc" / "sessions")
+
+  /** Next unused timestamped save file beside `autoSaveFile`. */
+  def nextAutoSaveSibling(autoSaveFile: Path): Path =
+    val dir = sessionsDir(autoSaveFile)
+    val base = SessionStore.timestampedName()
+    val stem = base.stripSuffix(".json")
+    val first = dir / base
+    if !Files.exists(first) then first
+    else Iterator.from(2).map(n => dir / s"$stem-$n.json").find(!Files.exists(_)).get
+
+  /** Resolve a user-supplied `/save` or `/resume` path against `cwd`. */
+  def sessionPath(cwd: Path, value: String): Path =
+    val path = PlatformPath.parse(value)
+    (if path.isAbsolute then path else cwd / path).normalize.nn
+
+  /** Capture the current session snapshot tagged with the display form of `cwd`. */
+  def currentSnapshot(agent: Agent, cwd: Path): SessionSnapshot =
+    agent.snapshot.copy(cwd = Some(PlatformPath.display(cwd)))
+
+  /** Checkpoint `agent`'s non-empty session to `autoSaveFile`, reporting failures via `onError`. */
+  def checkpoint(autoSaveFile: Path, agent: Agent, cwd: Path, onError: String => Unit): Boolean =
+    val saved = currentSnapshot(agent, cwd)
+    if !saved.nonEmpty then false
+    else
+      try
+        SessionStore.checkpoint(autoSaveFile, saved)
+        true
+      catch
+        case NonFatal(error) =>
+          onError(s"Could not save the session: ${Debug.describe(error)}")
+          Debug.trace(error)
+          false
+
+  /** Write a new session snapshot to `arg` (or a timestamped sibling when blank). */
+  def save(autoSaveFile: Path, cwd: Path, agent: Agent, arg: String): Either[String, String] =
+    try
+      val cleaned = SessionStore.unquotePath(arg)
+      val path = if cleaned.isEmpty then nextAutoSaveSibling(autoSaveFile) else sessionPath(cwd, cleaned)
+      try
+        SessionStore.write(path, currentSnapshot(agent, cwd))
+        Right(s"Saved conversation to ${PlatformPath.display(path)}")
+      catch
+        case _: FileAlreadyExistsException =>
+          Left(s"Save file already exists: ${PlatformPath.display(path)}. Choose another filename.")
+    catch
+      case NonFatal(e) =>
+        Debug.trace(e)
+        Left(s"Could not save session: ${Debug.message(e)}")
+
+  /** Saved sessions in `autoSaveFile`'s directory, with this directory's auto-save first. */
+  def listOrdered(autoSaveFile: Path): List[(SessionStore.Summary, Boolean)] =
+    val sessions = SessionStore.listSaved(sessionsDir(autoSaveFile))
+    val (forHere, others) = sessions.partition(s => Config.samePath(s.path, autoSaveFile))
+    forHere.map(_ -> true) ++ others.map(_ -> false)
+
+  /** Restore `saved` into `host` and `agent` (after `startOver()`), returning an optional
+    * model-difference notice and the confirmation message. */
+  def restoreInto(saved: SessionSnapshot, models: Models, agent: Agent, host: Host): (Option[String], String) =
+    host.restoreTaskState(saved.task, saved.todos)
+    agent.restore(saved)
+    val modelHint = Option.when(saved.model != agent.model.ref):
+      val hint =
+        if Try(models.catalog.find(saved.model)).isSuccess then s" Run /model ${saved.model} to switch back."
+        else ""
+      s"Using ${agent.model.ref}; the saved session used ${saved.model}.$hint"
+    val msg =
+      s"Resumed ${Format.plural(saved.history.size, "message")} with fresh permissions and REPL state. No tool calls were replayed."
+    (modelHint, msg)
 
   /** One picker row for `/resume`: location tag, relative age, message count, model, and snippet. */
   private[commands] def formatEntry(
@@ -268,8 +327,7 @@ object SessionCommands:
     val raw = summary.preview
     val preview =
       if raw.isEmpty then "(no request)"
-      else if raw.length <= PreviewMaxChars then raw
-      else TextFiles.takeChars(raw, PreviewMaxChars) + "…"
+      else TextFiles.truncateEllipsis(raw, PreviewMaxChars)
     s"$where$age · ${Format.plural(summary.messages, "msg")} · ${summary.model} · $preview"
 
   private def shortDir(displayPath: String): String =

@@ -75,3 +75,19 @@ class JsonReporterSuite extends munit.FunSuite:
     assertEquals(result("usage")("cacheRead").num.toLong, 40L)
     assertEquals(result("context")("tokens").num.toLong, 3200L)
     assertEquals(result("context")("window").num.toInt, 128000)
+
+  test("maps every TurnOutcome explicitly to its expected wire name"):
+    val expected = List(
+      TurnOutcome.Finished -> "finished",
+      TurnOutcome.Interrupted -> "interrupted",
+      TurnOutcome.Blocked -> "blocked",
+      TurnOutcome.LimitReached -> "limitreached",
+      TurnOutcome.Failed -> "failed",
+    )
+    for (outcome, wire) <- expected do
+      val buffer = ByteArrayOutputStream()
+      val reporter = JsonReporter(PrintStream(buffer, true, UTF_8))
+      reporter.result(outcome, 0.1, 0, TokenUsage(), ContextManager.ContextUsage(0, None))
+      val ev = ujson.read(buffer.toString(UTF_8).trim)
+      assertEquals(ev("outcome").str, wire)
+      assertEquals(ev("exitCode").num.toInt, outcome.exitCode)

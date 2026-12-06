@@ -1,10 +1,10 @@
 package atc.commands
 
-import atc.{App, Debug}
-import atc.config.{Config, Configuration, Origin, ProjectTrust}
-import atc.platform.{OwnerOnlyFiles, PlatformPath}
+import atc.{App, Debug, Models}
+import atc.config.{Config, ConfigEdits, Configuration, Origin}
+import atc.platform.PlatformPath
 
-import java.nio.file.{Files, Path}
+import java.nio.file.Path
 import java.util.Locale
 import scala.annotation.tailrec
 import scala.util.control.NonFatal
@@ -38,22 +38,7 @@ final class ConfigCommands(app: App):
 
   /** The layers, the key bindings and the scalar settings in force. */
   def show(): Unit =
-    val current = models.configuration
-    tui.println("config layers, in order:")
-    current.layers.foreach(l => tui.println(l.describe))
-    val keys = current.keys
-    if keys.sources.nonEmpty then
-      tui.println(s"key bindings: ${keys.names.mkString(", ")} (from ${keys.sources.mkString(", ")})")
-    // The sandbox keeps the settings it started with; /config changes only the rest.
-    val started = app.config
-    val settings = List(
-      "safeMode" -> started.safeMode.toString,
-      "executionTimeoutMs" -> started.executionTimeoutMs.fold("none")(_.toString),
-      "maxToolCalls" -> started.maxToolCalls.toString,
-      "respectGitignore" -> started.respectGitignore.toString,
-    ) ++ Setting.values.map(s => s.key -> s.current(current.settings))
-    tui.println(settings.map((key, value) => s"$key=$value").mkString(" "))
-    tui.println(s"open permission scopes: ${app.policy.openScopeCount}")
+    tui.println(formatSummary(models.configuration, app.config, app.policy.openScopeCount))
 
   /** A row per setting, with its value in force, opening [[edit]]. */
   private def entries(): List[(String, () => Unit)] =
@@ -100,99 +85,74 @@ final class ConfigCommands(app: App):
   /** Scope names available in this working directory (omitting `project` when no project config is active). */
   def availableScopeNames: List[String] = available.map(_.name)
 
-  /** Where a setting can be kept: this session, the project config in force (when
-    * there is one) and the global config. */
-  private def available: List[Scope] =
-    val project = models.configuration.layers.find(_.origin == Origin.Project).flatMap(_.path)
-    List(Scope("session", "This session only", None)) ++
-      project.map(p => Scope("project", s"Project config  ${display(app.cwd, p)}", Some(p))) :+
-      Scope("global", s"Global config  ${PlatformPath.display(Config.globalPath)}", Some(Config.globalPath))
+  private def available: List[Scope] = availableScopes(models.configuration, app.cwd, Config.globalPath)
 
   /** Write the file of `scope`, if it has one, and use the value in this session
     * too. On failure the file is restored and nothing changes. */
   private def apply(setting: Setting, value: ujson.Value, scope: Scope): Unit =
-    try
-      def write(): Unit = scope.path.foreach(Config.setTopLevel(_, setting.key, value))
-      editConfigs(app.cwd, Config.globalDir, scope.path.toList)(write()):
-        models.setForSession(setting.key, value)
-        app.useSettings(models.configuration.settings)
-        app.updateStatus()
-        val shown = setting.current(models.configuration.settings)
-        val where = scope.path.fold(" (this session only)")(saved(models.configuration, app.cwd, setting.key, _))
-        tui.success(s"${setting.key} -> $shown$where")
-    catch case NonFatal(e) => tui.error(s"Nothing changed: ${Debug.message(e)}")
+    applySetting(app.cwd, Config.globalDir, models, setting, value, scope.path) { next =>
+      app.useSettings(next)
+      app.updateStatus()
+    } match
+      case Right(msg) => tui.success(msg)
+      case Left(err) => tui.error(err)
 
 object ConfigCommands:
-  private def normalized(path: Path): Path = path.toAbsolutePath.nn.normalize.nn
-
-  /** A path under `cwd` relative to it, others as [[PlatformPath.display]] shows them. */
-  private[atc] def display(cwd: Path, path: Path): String =
-    val base = normalized(cwd)
-    val abs = normalized(path)
-    if PlatformPath.within(abs, base) then PlatformPath.portable(base.relativize(abs).nn)
-    else PlatformPath.display(abs)
-
-  /** The note on a value of `key` saved to `path`, naming a config file that comes after it in
-    * `configuration`, sets the key too and so wins over it at the next start. */
-  private[atc] def saved(configuration: Configuration, cwd: Path, key: String, path: Path): String =
-    val later = configuration.layers.dropWhile(!_.path.exists(Config.samePath(_, path))).drop(1)
-      .filter(l => l.origin != Origin.Session && l.defines(key)).flatMap(_.path).lastOption
-    s" (saved to ${display(cwd, path)}" +
-      later.fold("")(p => s"; ${display(cwd, p)} also sets $key and wins at the next start") + ")"
-
-  /** Change config files with `write`, then run `use` (which loads them), so that a failure of
-    * either leaves the files as they were. `files` are those `write` may change; the global
-    * config of `atcDir` among them is created first when it is missing. A project the user
-    * trusted stays trusted when its config is among them, and one that was not trusted is not:
-    * the user's own edit must not make it ask again. It is trusted again once the files hold
-    * their final text, before `use` reads them. On failure the files get their bytes back, those
-    * created are deleted, trust is restored when all files were restored cleanly, and the failure
-    * is thrown again. */
-  private[atc] def editConfigs[A](cwd: Path, atcDir: Path, files: List[Path])(write: => Unit)(use: => A): A =
-    val global = normalized(atcDir.resolve("config.json").nn)
-    val uniqueFiles = files.distinctBy(normalized)
-    // A repository can ship `.atc`, or the config in it, as a link that points the write at
-    // another file. The global config is the user's own and may be a link they made; it is
-    // told apart by its name, since a link to it would resolve to the same file.
-    uniqueFiles.filterNot(normalized(_) == global).foreach: path =>
-      val abs = normalized(path)
-      val candidates = abs :: Option(abs.getParent).toList
-      candidates.find(PlatformPath.isLink).foreach: link =>
-        throw IllegalArgumentException(s"$link is a symbolic link; atc does not write a project config through it")
-    // Resolve symlinks (permitted for the user's global config) so rollback restores
-    // the link target in place rather than overwriting the symbolic link itself.
-    val originals = uniqueFiles.filter(Files.exists(_)).map: p =>
-      val target = p.toRealPath().nn
-      target -> Files.readAllBytes(target).nn
-    val created =
-      if uniqueFiles.exists(normalized(_) == global) && !Files.exists(global) then Config.ensureGlobal(global) else Nil
-    val project = Config.projectRoot(cwd).map(Config.projectPath)
-    val trusted = project.exists(p => uniqueFiles.exists(Config.samePath(_, p))) &&
-      ProjectTrust.pending(cwd, atcDir).isEmpty
-    def retrust(): Unit = if trusted then ProjectTrust.trust(cwd, atcDir)
-    try
-      write
-      retrust()
-      use
-    catch
-      case NonFatal(e) =>
-        var restoredCleanly = true
-        // Every step runs although one fails, and the failure that started it is what is thrown.
-        def restoring(step: => Unit): Unit =
-          try step
-          catch
-            case NonFatal(failure) =>
-              restoredCleanly = false
-              e.addSuppressed(failure)
-        originals.foreach((p, bytes) => restoring(OwnerOnlyFiles.replace(p, bytes, keepPermissions = true)))
-        created.foreach(p => restoring(Files.deleteIfExists(p)))
-        if restoredCleanly then restoring(retrust())
-        throw e
-
   /** The scopes `/config <setting> <value> <scope>` accepts. */
   val ScopeNames: List[String] = List("session", "project", "global")
 
-  private final case class Scope(name: String, label: String, path: Option[Path])
+  private[atc] final case class Scope(name: String, label: String, path: Option[Path])
+
+  /** Where a setting can be kept: this session, the project config in force (when
+    * there is one) and the global config. */
+  private[atc] def availableScopes(configuration: Configuration, cwd: Path, globalPath: Path): List[Scope] =
+    val project = configuration.layers.find(_.origin == Origin.Project).flatMap(_.path)
+    List(Scope("session", "This session only", None)) ++
+      project.map(p => Scope("project", s"Project config  ${ConfigEdits.display(cwd, p)}", Some(p))) :+
+      Scope("global", s"Global config  ${PlatformPath.display(globalPath)}", Some(globalPath))
+
+  /** Multi-line summary of active config layers, key bindings, settings, and open scopes. */
+  private[atc] def formatSummary(configuration: Configuration, startupConfig: Config, openScopeCount: Int): String =
+    val keys = configuration.keys
+    // The sandbox keeps the settings it started with; `/config` changes only the rest.
+    val settings = List(
+      "safeMode" -> startupConfig.safeMode.toString,
+      "executionTimeoutMs" -> startupConfig.executionTimeoutMs.fold("none")(_.toString),
+      "maxToolCalls" -> startupConfig.maxToolCalls.toString,
+      "respectGitignore" -> startupConfig.respectGitignore.toString,
+    ) ++ Setting.values.map(s => s.key -> s.current(configuration.settings))
+    val lines = ("config layers, in order:" :: configuration.layers.map(_.describe)) ++
+      Option.when(keys.sources.nonEmpty)(
+        s"key bindings: ${keys.names.mkString(", ")} (from ${keys.sources.mkString(", ")})"
+      ) ++
+      List(
+        settings.map((key, value) => s"$key=$value").mkString(" "),
+        s"open permission scopes: $openScopeCount",
+      )
+    lines.mkString("\n")
+
+  /** Write `setting` to `scopePath` (when defined), apply it for the session, invoke
+    * `onApplied`, and return the confirmation message or rollback error. */
+  private[atc] def applySetting(
+    cwd: Path,
+    globalDir: Path,
+    models: Models,
+    setting: Setting,
+    value: ujson.Value,
+    scopePath: Option[Path],
+  )(onApplied: Config => Unit): Either[String, String] =
+    try
+      def write(): Unit = scopePath.foreach(Config.setTopLevel(_, setting.key, value))
+      Right:
+        ConfigEdits.editConfigs(cwd, globalDir, scopePath.toList)(write()):
+          models.setForSession(setting.key, value)
+          val next = models.configuration.settings
+          onApplied(next)
+          val shown = setting.current(next)
+          val where =
+            scopePath.fold(" (this session only)")(ConfigEdits.saved(models.configuration, cwd, setting.key, _))
+          s"${setting.key} -> $shown$where"
+    catch case NonFatal(e) => Left(s"Nothing changed: ${Debug.message(e)}")
 
   /** A setting `/config` changes: none of them loosens the sandbox. */
   enum Setting(val key: String, val help: String, val choices: List[String]):

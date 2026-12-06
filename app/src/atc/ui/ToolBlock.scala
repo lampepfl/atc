@@ -3,7 +3,6 @@ package atc.ui
 import atc.host.FileChange
 import atc.sandbox.{ExecutionResult, ReplOutput}
 
-import scala.annotation.tailrec
 import scala.collection.mutable
 
 import Ansi.{Bold, Cyan, Dim, Green, Magenta, Red, Yellow}
@@ -547,38 +546,3 @@ private[atc] object ToolBlock:
   private val InlineOutputRows = 12
   /** Lines of a retained call that one `/output` page shows. */
   val RetainedPage = 200
-
-  /** Retained temporarily for legacy `IdeServer` until it migrates to `ExecutionResult.replText`. */
-  def withoutPrinted(body: String, printed: String): String =
-    val p = printed.stripTrailing()
-    if p.isEmpty then body
-    else
-      def skipHws(i: Int): Int =
-        var k = i
-        while k < body.length && (body.charAt(k) == ' ' || body.charAt(k) == '\t' || body.charAt(k) == '\r') do k += 1
-        k
-      val endsLine = printed.endsWith("\n") || printed.endsWith("\r")
-      @tailrec
-      def findMatch(from: Int): Option[(Int, Int)] =
-        val candidate = body.indexOf(p, from)
-        if candidate < 0 then None
-        else
-          val atLineStart = candidate == 0 || body.charAt(candidate - 1) == '\n'
-          val afterWs = skipHws(candidate + p.length)
-          val atLineEnd = !endsLine || afterWs == body.length || body.charAt(afterWs) == '\n'
-          if atLineStart && atLineEnd then Some((candidate, afterWs))
-          else findMatch(candidate + 1)
-      findMatch(0) match
-        case None => body
-        case Some((matchAt, afterWs)) =>
-          val before = body.substring(0, matchAt).stripTrailing()
-          val afterStart =
-            if afterWs < body.length && body.charAt(afterWs) == '\n' then
-              body.indexWhere(_ != '\n', afterWs + 1) match
-                case -1 => body.length
-                case idx => idx
-            else afterWs
-          val after = body.substring(afterStart)
-          if before.isEmpty then after
-          else if after.isEmpty then before
-          else s"$before\n$after"

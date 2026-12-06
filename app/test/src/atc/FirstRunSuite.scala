@@ -35,6 +35,8 @@ class FirstRunSuite extends munit.FunSuite:
 
   private val presets = ProviderPreset.all
   private def preset(name: String) = presets.find(_.name == name).get
+  private val openAiServer = FirstRun.CustomServers.find(_.api == "openai").get
+  private val anthropicServer = FirstRun.CustomServers.find(_.api == "anthropic").get
 
   /** A provider whose list needs the key `good`. */
   private def listing(asked: mutable.ListBuffer[Option[String]])(spec: ModelSpec): List[ModelSpec] =
@@ -80,9 +82,6 @@ class FirstRunSuite extends munit.FunSuite:
     assertEquals(FirstRun.run(own, presets, KeyBindings.empty, listing(asked), noSignIn), Outcome.ConfigureYourself)
     val escaped = Script(None)
     assertEquals(FirstRun.run(escaped, presets, KeyBindings.empty, listing(asked), noSignIn), Outcome.NotNow)
-
-  private val openAiServer = FirstRun.CustomServers.find(_.api == "openai").get
-  private val anthropicServer = FirstRun.CustomServers.find(_.api == "anthropic").get
 
   test("a custom server without a key: its name, its address and a model"):
     val asked = mutable.ListBuffer[Option[String]]()
