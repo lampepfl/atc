@@ -5,6 +5,7 @@ import atc.perms.{Access, FileRule, MemoryPattern, MemoryRule, Mode, PathPattern
 import atc.platform.PlatformPath
 
 import java.nio.file.{Files, Path}
+import scala.util.Using
 import scala.util.control.NonFatal
 
 /** The source and authority of a configuration layer. Global and explicit
@@ -49,9 +50,27 @@ final case class ConfigLayer(
     f"  ${origin.label}%-9s $source%-52s $role"
 
 object ConfigLayer:
+  private[config] val MaxConfigBytes: Int = 2 * 1024 * 1024
+  private[config] val MaxJsonDepth: Int = 32
+
+  /** Read a config file bounded by [[MaxConfigBytes]] and strict UTF-8 decoding so a
+    * pathological repository config cannot OOM the JVM before parsing. */
+  private[config] def readText(path: Path): String =
+    try
+      val bytes = Using.resource(Files.newInputStream(path).nn)(_.readNBytes(MaxConfigBytes + 1).nn)
+      if bytes.length > MaxConfigBytes then
+        throw IllegalArgumentException(s"Config $path exceeds the ${MaxConfigBytes / (1024 * 1024)} MiB size limit")
+      TextFiles.decodeStrictUtf8(bytes).getOrElse(
+        throw IllegalArgumentException(s"Cannot read config $path: invalid UTF-8")
+      )
+    catch
+      case e: IllegalArgumentException => throw e
+      case NonFatal(e) => throw IllegalArgumentException(s"Cannot read config $path: ${Debug.message(e)}")
+
   /** `text` parsed as a config, which must be a JSON object; `where` names it in errors. */
   private[config] def parse(text: String, where: String): ujson.Obj =
     val json = TextFiles.stripBom(text)
+    TextFiles.checkJsonDepth(json, MaxJsonDepth, s"Config $where")
     val parsed =
       try ujson.read(json)
       catch case NonFatal(e) => throw IllegalArgumentException(s"Cannot parse config $where: ${failure(e, json)}")
@@ -59,19 +78,21 @@ object ConfigLayer:
       case o: ujson.Obj => o
       case _ => throw IllegalArgumentException(s"Config $where must be a JSON object")
 
-  /** The config file at `path`, in the role `origin`. */
-  def read(origin: Origin, path: Path): ConfigLayer =
-    val text =
-      try Files.readString(path).nn
-      catch
-        case NonFatal(e) => throw IllegalArgumentException(s"Cannot read config $path: ${Debug.message(e)}")
+  /** The config file at `path`, in the role `origin`. For a project layer, `projectRoot`
+    * names the directory holding `.atc` (falling back to the parent of `.atc` when omitted). */
+  def read(origin: Origin, path: Path, projectRoot: Option[Path] = None): ConfigLayer =
+    val text = readText(path)
     // Relative patterns of a project config are read against the folder its
     // `.atc` sits in; every other layer reads them against the working directory.
     // The policy evaluates canonical paths, so the base is canonical too;
     // otherwise a project reached through a symlink would never grant access.
     val base = Option.when(origin == Origin.Project):
-      val normalized = path.toAbsolutePath.nn.normalize.nn
-      PlatformPath.canonical(normalized.getParent.nn.getParent.nn)
+      val root = projectRoot.getOrElse:
+        val normalized = path.toAbsolutePath.nn.normalize.nn
+        Option(normalized.getParent).flatMap(p => Option(p.getParent)).getOrElse(
+          throw IllegalArgumentException(s"Project config $path is not inside a .atc directory")
+        )
+      PlatformPath.canonical(root)
     val json = parse(text, path.toString)
     ConfigLayer(origin, Some(path), json, settings(json, path.toString), base)
 
@@ -191,7 +212,7 @@ final case class Configuration(
 
   /** The preset model catalog: the one shipped with the release, with the
     * user's own `~/.atc/models.json` layered over it. */
-  private def presets: ModelPresets = ModelPresets.load(Config.globalDir)
+  private lazy val presets: ModelPresets = ModelPresets.load(Config.globalDir)
 
   /** Configured child-process environment override pre-approvals from every active layer. */
   def environmentRules: List[atc.perms.EnvironmentRule] = layers.flatMap: layer =>
@@ -320,12 +341,13 @@ object Configuration:
       safeMode = base.safeMode || (layer.defines("safeMode") && n.safeMode),
       respectGitignore = base.respectGitignore || (layer.defines("respectGitignore") && n.respectGitignore),
       // A missing timeout means "no limit", so it is the *least* strict value.
-      executionTimeoutMs = onlyIfSet("executionTimeoutMs") {
-        (base.executionTimeoutMs, n.executionTimeoutMs) match
-          case (Some(a), Some(b)) => Some(a.min(b))
-          case (a, None) => a
-          case (None, b) => b
-      }(base.executionTimeoutMs),
+      executionTimeoutMs =
+        if !layer.defines("executionTimeoutMs") then base.executionTimeoutMs
+        else
+          (base.executionTimeoutMs, n.executionTimeoutMs) match
+            case (Some(a), Some(b)) => Some(a.min(b))
+            case (a, None) => a
+            case (None, b) => b,
       maxToolCalls = onlyIfSet("maxToolCalls")(base.maxToolCalls.min(n.maxToolCalls))(base.maxToolCalls),
       maxToolOutputChars =
         onlyIfSet("maxToolOutputChars")(base.maxToolOutputChars.min(n.maxToolOutputChars))(base.maxToolOutputChars),
@@ -353,28 +375,32 @@ object Configuration:
   private[atc] def mergeJson(base: ujson.Obj, over: ujson.Obj): ujson.Obj =
     overlay(base, over): (k, a, b) =>
       (a, b) match
-        case (x: ujson.Arr, y: ujson.Arr) if ListKeys.contains(k) => ujson.Arr(x.value ++ y.value)
+        case (x: ujson.Arr, y: ujson.Arr) if ListKeys.contains(k) =>
+          ujson.Arr.from(x.value.iterator.map(ujson.copy) ++ y.value.iterator.map(ujson.copy))
         case (x: ujson.Obj, y: ujson.Obj) if k == "providers" => mergeProviders(x, y)
-        case _ => b
+        case _ => ujson.copy(b)
 
   private def mergeProviders(base: ujson.Obj, over: ujson.Obj): ujson.Obj =
     overlay(base, over): (_, a, b) =>
       (a, b) match
         case (x: ujson.Obj, y: ujson.Obj) => mergeProvider(x, y)
-        case _ => b
+        case _ => ujson.copy(b)
 
   private def mergeProvider(base: ujson.Obj, over: ujson.Obj): ujson.Obj =
     overlay(base, over): (k, a, b) =>
       (a, b) match
-        case (x: ujson.Obj, y: ujson.Obj) if k == "models" => overlay(x, y)((_, _, m) => m)
-        case _ => b
+        case (x: ujson.Obj, y: ujson.Obj) if k == "models" => overlay(x, y)((_, _, m) => ujson.copy(m))
+        case _ => ujson.copy(b)
 
-  /** `over` laid over `base` key by key; `join` decides what happens where
-    * both define the same key. */
+  /** `over` laid over `base` key by key, deep-copying unmerged subtrees so downstream
+    * adjustments (such as [[preserveDisabledWebSearch]]) never mutate a layer's JSON in place. */
   private def overlay(base: ujson.Obj, over: ujson.Obj)(
     join: (String, ujson.Value, ujson.Value) => ujson.Value
   ): ujson.Obj =
     val out = ujson.Obj()
-    for (k, v) <- base.value do out(k) = v
-    for (k, v) <- over.value do out(k) = out.value.get(k).fold(v)(old => join(k, old, v))
+    for (k, v) <- base.value do out(k) = if over.value.contains(k) then v else ujson.copy(v)
+    for (k, v) <- over.value do
+      out(k) = out.value.get(k) match
+        case Some(old) => join(k, old, v)
+        case None => ujson.copy(v)
     out

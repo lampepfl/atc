@@ -1078,7 +1078,55 @@ class LayerSuite extends munit.FunSuite:
         "p": { "api": "echo", "models": { "m": { "name": "v1", "webSearch": false } } } } }""",
       project = """{ "providers": { "p": { "models": { "m": { "name": "v1" } } } } }""",
     )
-    assertEquals(Config.load(w.cwd, None, w.globalPath).catalog.find("m").settings.webSearch, Some(false))
+    val cfg = Config.load(w.cwd, None, w.globalPath)
+    assertEquals(cfg.catalog.find("m").settings.webSearch, Some(false))
+    // Regression (H1): combining layers must not mutate the narrowing layer's in-memory JSON in place.
+    val projectLayer = cfg.layers.find(_.origin == Origin.Project).get
+    val projectModel = projectLayer.json("providers")("p")("models")("m").obj
+    assert(!projectModel.contains("webSearch"), s"narrowing layer was mutated in place: $projectModel")
+
+  test("config reader rejects excessively deep or oversized project configs before parsing"):
+    val deep = "{\"a\":" * 40 + "{}" + "}" * 40
+    val deepErr = intercept[IllegalArgumentException](World(project = deep))
+    assert(deepErr.getMessage.nn.contains("depth"), deepErr.getMessage)
+    val huge = "{\"instructions\": \"" + ("x" * (ConfigLayer.MaxConfigBytes + 1024)) + "\"}"
+    val sizeErr = intercept[IllegalArgumentException](World(project = huge))
+    assert(sizeErr.getMessage.nn.contains("size limit"), sizeErr.getMessage)
+
+  test("ProjectTrust.promptSummary includes all applicable notes across first-time, legacy, and value-only changes"):
+    val w = World(project = """{ "commands": ["git status"] }""")
+    val atcDir = w.globalPath.getParent.nn
+    Files.writeString(Config.keysPath(w.cwd), "K=v1\n")
+    // First-time approval: no change notes.
+    val first = ProjectTrust.pending(w.cwd, atcDir).get
+    val firstSummary = ProjectTrust.promptSummary(first)
+    assertEquals(firstSummary.what, "project config")
+    assertEquals(firstSummary.notes, Nil)
+
+    // Legacy entry (no snapshot) with keys present: emits BOTH legacy note and hidden-fields note.
+    val storePath = atcDir.resolve(ProjectTrust.StoreFile).nn
+    val key = PlatformPath.portable(PlatformPath.canonical(w.cwd))
+    Files.writeString(storePath, ujson.write(ujson.Obj(key -> ujson.Str("stale-hash"))))
+    val legacy = ProjectTrust.pending(w.cwd, atcDir).get
+    val legacyNotes = ProjectTrust.promptSummary(legacy).notes
+    assertEquals(legacyNotes.size, 2, legacyNotes.toString)
+    assert(legacyNotes.exists(_.contains("did not record individual grants")), legacyNotes)
+    assert(legacyNotes.exists(_.contains("may also have changed")), legacyNotes)
+
+    // Recorded snapshot, then key value changes without any visible grant diff: emits value-only note.
+    ProjectTrust.trust(legacy, atcDir)
+    Files.writeString(Config.keysPath(w.cwd), "K=v2\n")
+    val valueOnly = ProjectTrust.pending(w.cwd, atcDir).get
+    val valueOnlyNotes = ProjectTrust.promptSummary(valueOnly).notes
+    assertEquals(valueOnlyNotes.size, 1, valueOnlyNotes.toString)
+    assert(valueOnlyNotes.head.contains("listed grants are unchanged"), valueOnlyNotes)
+
+    // Recorded snapshot, visible command diff while keys are present: emits hidden-fields note.
+    Files.writeString(Config.projectPath(w.cwd), """{ "commands": ["git status", "npm test"] }""")
+    val visibleWithKeys = ProjectTrust.pending(w.cwd, atcDir).get
+    val visibleNotes = ProjectTrust.promptSummary(visibleWithKeys).notes
+    assertEquals(visibleNotes.size, 1, visibleNotes.toString)
+    assert(visibleNotes.head.contains("may also have changed"), visibleNotes)
 
   test("ProjectTrust ignores a project keys.properties symlinked to the global keys file"):
     val w = World(project = "{}")

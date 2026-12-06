@@ -41,18 +41,21 @@ object ObjectText:
     // changing an earlier one would have no effect on the parsed value.
     obj.members.findLast(_.key == key) match
       case Some(m) => text.substring(0, m.valueStart) + rendered + text.substring(m.valueEnd)
+      case None => insertTopLevel(obj, key, rendered, after)
+
+  private def insertTopLevel(obj: ObjectText, key: String, rendered: String, after: List[String]): String =
+    val text = obj.text
+    val entry = s"${ujson.write(ujson.Str(key))}: $rendered"
+    after.flatMap(k => obj.members.findLast(_.key == k)).headOption match
+      case Some(prev) =>
+        text.substring(0, prev.valueEnd) + s",${obj.separator}$entry" + text.substring(prev.valueEnd)
+      case None if obj.members.isEmpty =>
+        val separator = obj.separator
+        val newline = TextFiles.lineEnding(separator)
+        text.substring(0, obj.open + 1) + separator + entry + newline + text.substring(obj.close)
       case None =>
-        val entry = s"${ujson.write(ujson.Str(key))}: $rendered"
-        after.flatMap(k => obj.members.findLast(_.key == k)).headOption match
-          case Some(prev) =>
-            text.substring(0, prev.valueEnd) + s",${obj.separator}$entry" + text.substring(prev.valueEnd)
-          case None if obj.members.isEmpty =>
-            val separator = obj.separator
-            val newline = TextFiles.lineEnding(separator)
-            text.substring(0, obj.open + 1) + separator + entry + newline + text.substring(obj.close)
-          case None =>
-            val afterComma = if obj.separator == " " && !text.startsWith(" ", obj.open + 1) then " " else ""
-            text.substring(0, obj.open + 1) + s"${obj.separator}$entry,$afterComma" + text.substring(obj.open + 1)
+        val afterComma = if obj.separator == " " && !text.startsWith(" ", obj.open + 1) then " " else ""
+        text.substring(0, obj.open + 1) + s"${obj.separator}$entry,$afterComma" + text.substring(obj.open + 1)
 
   /** `text` (a JSON object) with `values` appended to its top-level array `key`: scalar
     * entries join the last element's line so hand-formatted command/host lists keep their
@@ -69,8 +72,9 @@ object ObjectText:
     val parsed = ConfigLayer.parse(text, where)
     if values.isEmpty then text
     else
-      scan(text).members.findLast(_.key == key) match
-        case None => withAppended(withTopLevel(text, key, ujson.Arr(), after, where), key, values, after, where)
+      val obj = scan(text)
+      obj.members.findLast(_.key == key) match
+        case None => insertTopLevel(obj, key, oneLine(ujson.Arr.from(values)), after)
         case Some(m) =>
           if !parsed.value.get(key).exists(_.arrOpt.isDefined) then
             throw IllegalArgumentException(s"Config $where: \"$key\" is not a list")
@@ -81,7 +85,7 @@ object ObjectText:
             text.substring(0, m.valueStart + 1) + entries + text.substring(close)
           else
             val multiLine = TextFiles.firstLineEnding(text.substring(m.valueStart, close)).isDefined
-            if multiLine && values.forall(_.isInstanceOf[ujson.Obj]) then
+            if multiLine && values.forall(_.objOpt.isDefined) then
               val lineStart = TextFiles.lastLineEnding(text.substring(0, last)).fold(0)(e => e.index + e.text.length)
               val indent = text.substring(lineStart, last).takeWhile(c => c == ' ' || c == '\t')
               val sep = s",${TextFiles.lineEnding(text)}$indent"
@@ -141,11 +145,17 @@ object ObjectText:
   private[config] def scan(text: String): ObjectText =
     var i = TextFiles.bomLength(text)
     def skipSpace(): Unit = while i < text.length && text(i).isWhitespace do i += 1
-    /** From an opening quote at `i` to just past the closing one. */
-    def skipString(): Unit =
+    /** From an opening quote at `i` to just past the closing one; returns whether an escape was seen. */
+    def skipString(): Boolean =
+      var escaped = false
       i += 1
-      while text(i) != '"' do i += (if text(i) == '\\' then 2 else 1)
+      while text.charAt(i) != '"' do
+        if text.charAt(i) == '\\' then
+          escaped = true
+          i += 2
+        else i += 1
       i += 1
+      escaped
     skipSpace()
     val open = i
     i += 1
@@ -153,13 +163,15 @@ object ObjectText:
     var close = -1
     while close < 0 do
       skipSpace()
-      text(i) match
+      text.charAt(i) match
         case '}' => close = i
         case ',' => i += 1
         case _ =>
           val keyStart = i
-          skipString()
-          val key = ujson.read(text.substring(keyStart, i)).str
+          val escaped = skipString()
+          val key =
+            if !escaped then text.substring(keyStart + 1, i - 1)
+            else ujson.read(text.substring(keyStart, i)).str
           skipSpace()
           i += 1 // the colon
           skipSpace()
@@ -167,8 +179,8 @@ object ObjectText:
           var depth = 0
           var done = false
           while !done do
-            text(i) match
-              case '"' => skipString()
+            text.charAt(i) match
+              case '"' => val _ = skipString()
               case '{' | '[' =>
                 depth += 1
                 i += 1

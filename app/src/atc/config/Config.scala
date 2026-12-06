@@ -2,6 +2,7 @@ package atc.config
 
 import atc.{Debug, Resources, TextFiles}
 import atc.platform.{OwnerOnlyFiles, PlatformPath}
+import atc.platform.PlatformPath./
 
 import upickle.default.*
 
@@ -58,9 +59,19 @@ final case class ModelConfig(
 object ModelConfig:
   /** Every effort a provider `api` knows, lowest first. */
   val ReasoningEfforts: List[String] = List("none", "minimal", "low", "medium", "high", "xhigh", "max")
+  private val ReasoningEffortSet: Set[String] = ReasoningEfforts.toSet
 
   /** The effort choice that sends no effort, leaving it to the provider. */
   val DefaultEffort = "default"
+
+  /** Canonical lowercase reasoning effort if recognized, `None` otherwise. */
+  def normalizeEffort(value: String): Option[String] =
+    val normalized = value.trim.toLowerCase(Locale.ROOT)
+    Option.when(ReasoningEffortSet.contains(normalized))(normalized)
+
+  /** Recognized efforts in canonical lowercase, deduplicated in input order. */
+  def normalizeEfforts(values: List[String]): List[String] =
+    values.flatMap(normalizeEffort).distinct
 
 /** One LLM endpoint and the models reachable through it. `api` is the wire
   * protocol: `anthropic`, `openai` (Chat Completions; also any
@@ -282,19 +293,19 @@ final case class Config(
   * [[Configuration.combine]] merges the layers and [[ConfigValidation]] checks the result. */
 object Config:
   /** `~/.atc`: the global configuration and the state atc keeps between sessions. */
-  def globalDir: Path = PlatformPath.userHome.resolve(".atc").nn
+  def globalDir: Path = PlatformPath.userHome / ".atc"
 
   /** The global configuration, loaded before project and explicit layers. */
-  def globalPath: Path = globalDir.resolve("config.json").nn
+  def globalPath: Path = globalDir / "config.json"
 
   /** The global key bindings, `~/.atc/keys.properties`. */
-  def globalKeysPath: Path = globalDir.resolve(KeysFile).nn
+  def globalKeysPath: Path = globalDir / KeysFile
 
   /** `<dir>/.atc/config.json`, the project config of `dir`. */
-  def projectPath(dir: Path): Path = dir.resolve(".atc").nn.resolve("config.json").nn
+  def projectPath(dir: Path): Path = dir / ".atc" / "config.json"
 
   /** `<dir>/.atc/keys.properties`, the key bindings of `dir`. */
-  def keysPath(dir: Path): Path = dir.resolve(".atc").nn.resolve(KeysFile).nn
+  def keysPath(dir: Path): Path = dir / ".atc" / KeysFile
 
   /** The name of the key bindings file, in `.atc` beside a `config.json`. */
   val KeysFile = "keys.properties"
@@ -311,6 +322,11 @@ object Config:
     * above where atc runs, and its file rules and instructions need no trust. */
   def projectRoot(from: Path): Option[Path] = projectRoot(from, foreignOwner)
 
+  /** The enclosing project root distinct from `globalDir` (so `~/.atc` is never treated
+    * as a project config when running inside the home directory). */
+  def nonGlobalProjectRoot(cwd: Path, globalDir: Path = globalDir): Option[Path] =
+    projectRoot(cwd).filterNot(r => samePath(r / ".atc", globalDir))
+
   private[atc] def projectRoot(from: Path, foreign: Path => Option[String]): Option[Path] =
     projectDirs(from).find(foreign(_).isEmpty)
 
@@ -319,9 +335,12 @@ object Config:
   def foreignProjects(from: Path): List[(Path, String)] = foreignProjects(from, foreignOwner)
 
   private[atc] def foreignProjects(from: Path, foreign: Path => Option[String]): List[(Path, String)] =
-    projectDirs(from).map(dir => dir -> foreign(dir)).takeWhile(_._2.isDefined).collect {
-      case (dir, Some(owner)) => dir -> owner
-    }.toList
+    projectDirs(from)
+      .map(dir => dir -> foreign(dir))
+      .takeWhile(_._2.isDefined)
+      .collect:
+        case (dir, Some(owner)) => dir -> owner
+      .toList
 
   /** The directories at or above `from` whose `.atc` holds a project file, nearest first. */
   private def projectDirs(from: Path): Iterator[Path] =
@@ -333,14 +352,19 @@ object Config:
     * a file of the user's own. */
   private def foreignOwner(dir: Path): Option[String] =
     val candidates =
-      dir.resolve(".atc").nn :: List(projectPath(dir), keysPath(dir)).filter(Files.exists(_, LinkOption.NOFOLLOW_LINKS))
-    candidates.iterator.flatMap { path =>
-      OwnerOnlyFiles.foreignOwner(path).orElse:
-        if PlatformPath.isLink(path) then
-          try OwnerOnlyFiles.foreignOwner(PlatformPath.canonical(path))
-          catch case _: IOException => None
-        else None
-    }.nextOption()
+      (dir / ".atc") :: List(projectPath(dir), keysPath(dir)).filter(Files.exists(_, LinkOption.NOFOLLOW_LINKS))
+    candidates.iterator
+      .flatMap: path =>
+        OwnerOnlyFiles.foreignOwner(path).orElse:
+          if PlatformPath.isLink(path) then
+            try OwnerOnlyFiles.foreignOwner(PlatformPath.canonical(path))
+            catch case _: IOException => None
+          else None
+      .nextOption()
+
+  private def parentDir(path: Path): Path =
+    val abs = path.toAbsolutePath.nn.normalize.nn
+    Option(abs.getParent).getOrElse(throw IllegalArgumentException(s"Config path has no parent directory: $path"))
 
   /** Load every layer and combine them: `~/.atc/config.json` ← the project's
     * `.atc/config.json` ← `-c <file>`. See [[Configuration.combine]] for what
@@ -363,20 +387,22 @@ object Config:
     explicit.foreach: path =>
       if !Files.exists(path) then throw IllegalArgumentException(s"Explicit config does not exist: $path")
       if !Files.isRegularFile(path) then throw IllegalArgumentException(s"Explicit config is not a regular file: $path")
-    val root = projectRoot(cwd)
-    val atcDir = global.toAbsolutePath.nn.getParent.nn
-    val candidates =
-      List(Origin.Global -> global) ++ root.map(Origin.Project -> projectPath(_)) ++ explicit.map(Origin.Explicit -> _)
+    val atcDir = parentDir(global)
+    val root = nonGlobalProjectRoot(cwd, atcDir)
+    val candidates: List[(Origin, Path, Option[Path])] =
+      List((Origin.Global, global, None)) ++
+        root.map(r => (Origin.Project, projectPath(r), Some(r))) ++
+        explicit.map(p => (Origin.Explicit, p, None))
     // A file named twice, through links or not, is read once, in the first role it appears in.
     // That keeps `~/.atc/config.json` a granting layer when atc runs in the home
     // directory, and keeps `-c ./.atc/config.json` a narrowing one.
     val read = candidates
-      .filter((_, p) => Files.isRegularFile(p))
-      .distinctBy((_, p) => PlatformPath.canonical(p))
-      .map((origin, path) => ConfigLayer.read(origin, path))
+      .filter((_, p, _) => Files.isRegularFile(p))
+      .distinctBy((_, p, _) => PlatformPath.canonical(p))
+      .map((origin, path, projectRoot) => ConfigLayer.read(origin, path, projectRoot))
     // Keys are read separately, most specific first: they are secrets, not
     // settings, so they never take part in the layer merge.
-    val globalKeys = atcDir.resolve(KeysFile).nn
+    val globalKeys = atcDir / KeysFile
     val projectKeys = root.map(keysPath).filter(p => Files.isRegularFile(p) && !samePath(p, globalKeys))
     val keys = KeyBindings.load(projectKeys.toList :+ globalKeys)
     // Trust is judged on the same reading of the project's files that its layer and keys come from.
@@ -387,7 +413,7 @@ object Config:
     val layers = read.map(l => if untrusted && l.origin == Origin.Project then ProjectTrust.withoutGrants(l) else l)
     val bundled = Option.when(bundledGlobal && !layers.exists(_.origin == Origin.Global))(ConfigLayer.bundled)
     val trustedKeys =
-      if untrusted then KeyBindings(keys.files.filterNot((p, _) => projectKeys.exists(samePath(p, _))))
+      if untrusted then keys.copy(files = keys.files.filterNot((p, _) => projectKeys.exists(samePath(p, _))))
       else keys
     Configuration.combine(bundled.toList ++ layers, trustedKeys)
 
@@ -396,7 +422,7 @@ object Config:
     * readable only by the owner because they may contain API keys. Returns the
     * paths created. */
   def ensureGlobal(path: Path = globalPath, providers: List[ProviderPreset] = ProviderPreset.all): List[Path] =
-    val keys = path.toAbsolutePath.nn.getParent.nn.resolve(KeysFile).nn
+    val keys = parentDir(path) / KeysFile
     List(writeGlobalConfig(path, providers), writeIfMissing(keys, keysTemplate, ownerOnly = true)).flatten
 
   /** Write the starting global config with `providers` unless the file exists. */
@@ -424,7 +450,7 @@ object Config:
   def initProject(dir: Path, global: Path): List[Path] =
     val config = projectPath(dir)
     val atc = config.getParent.nn
-    val ignore = atc.resolve(".gitignore").nn
+    val ignore = atc / ".gitignore"
     if samePath(config, global) then
       throw IllegalArgumentException(s"$config is the global config; atc --init-global writes that one")
     if Files.exists(config, LinkOption.NOFOLLOW_LINKS) then Nil
@@ -457,14 +483,15 @@ object Config:
 
   private def trimTrailingUnescapedSpaces(line: String): String =
     var end = line.length
-    while end > 0 && line.charAt(end - 1) == ' ' do
+    var escaped = false
+    while end > 0 && !escaped && line.charAt(end - 1) == ' ' do
       var slashes = 0
       var i = end - 2
       while i >= 0 && line.charAt(i) == '\\' do
         slashes += 1
         i -= 1
-      if (slashes & 1) == 1 then return line.substring(0, end)
-      end -= 1
+      if (slashes & 1) == 1 then escaped = true
+      else end -= 1
     line.substring(0, end)
 
   /** Set one top-level key of a config file, keeping the rest of the text as
