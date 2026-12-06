@@ -7,7 +7,7 @@
   "license": "Apache-2.0",
   "icon": "media/atc-icon.png",
   "galleryBanner": {
-    "color": "#0f172a",
+    "color": "#073140",
     "theme": "dark"
   },
   "homepage": "https://lampepfl.github.io/atc/",
