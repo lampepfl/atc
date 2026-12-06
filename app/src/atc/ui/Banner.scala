@@ -13,8 +13,6 @@ private[ui] object Banner:
   private val SideMinWidth = 54
   private val TowerMinWidth = Indent.length + TowerWidth + 1
 
-  private def cleanLine(text: String): String = Ansi.sanitize(text).replace('\n', ' ').replace('\t', ' ')
-
   /** Render the complete banner as lines (without trailing newlines) for `screen`. */
   def render(
     screen: Screen,
@@ -25,13 +23,13 @@ private[ui] object Banner:
     hints: List[(String, String)],
   ): List[String] =
     import screen.{g, styled, width}
-    val cleanTitle = cleanLine(title)
-    val cleanVersion = cleanLine(version)
-    val cleanSubtitle = cleanLine(subtitle)
+    val cleanTitle = Ansi.sanitizeInline(title)
+    val cleanVersion = Ansi.sanitizeInline(version)
+    val cleanSubtitle = Ansi.sanitizeInline(subtitle)
     val header =
       if cleanVersion.isEmpty then styled(cleanTitle, Cyan, Bold)
       else s"${styled(cleanTitle, Cyan, Bold)} ${styled(cleanVersion, Dim)}"
-    val cleanRows = rows.map(row => styled(cleanLine(row.label), Dim) -> styleValue(screen, row))
+    val cleanRows = rows.map(row => styled(Ansi.sanitizeInline(row.label), Dim) -> styleValue(screen, row))
     val art = tower(screen)
 
     val body =
@@ -41,7 +39,8 @@ private[ui] object Banner:
         val subtitleLines =
           if cleanSubtitle.isEmpty then Nil
           else TextLayout.wrap(cleanSubtitle, rightRoom, origin = SideOrigin).map(styled(_, Italic, Dim))
-        val fieldLines = sideFields(cleanRows, width - SideOrigin, SideOrigin)
+        val fieldLines =
+          TextLayout.fields(cleanRows, width - SideOrigin, indent = "", origin = SideOrigin, minValueWidth = 24)
         // Offset by one row so the tower beacon rises above the title.
         val right = "" :: titleLines ++ subtitleLines ++ (if fieldLines.nonEmpty then "" :: fieldLines else Nil)
         val height = math.max(art.length, right.length)
@@ -65,9 +64,9 @@ private[ui] object Banner:
 
     val sep = styled(s" ${g.dot} ", Dim)
     val controls = hints.map: (key, action) =>
-      val cleanKey = cleanLine(key)
+      val cleanKey = Ansi.sanitizeInline(key)
       val k = if g == Glyphs.ascii then cleanKey.replace("→", "Right") else cleanKey
-      val a = cleanLine(action)
+      val a = Ansi.sanitizeInline(action)
       if a.isEmpty then styled(k, Cyan) else s"${styled(k, Cyan)} ${styled(a, Dim)}"
     // Rows of whole controls: a row break inside one would split a key from what it does.
     val hintRows = controls.foldLeft(List.empty[String]):
@@ -80,8 +79,8 @@ private[ui] object Banner:
     if hintLines.isEmpty then body else body ++ ("" :: hintLines)
 
   private def styleValue(screen: Screen, row: BannerRow): String =
-    val cleanVal = cleanLine(row.value)
-    val cleanRest = cleanLine(row.rest)
+    val cleanVal = Ansi.sanitizeInline(row.value)
+    val cleanRest = Ansi.sanitizeInline(row.rest)
     val accented = row.tone match
       case BannerTone.Default => cleanVal
       case BannerTone.Accent =>
@@ -117,17 +116,3 @@ private[ui] object Banner:
         s"    ${styled("┃ ┃", Cyan, Dim)}",
         s"${styled("━━━━", Dim)}${styled("┻━┻", Cyan, Dim)}${styled("━━━━", Dim)}",
       )
-
-  /** Format label/value rows within a right-hand column starting at `origin`. */
-  private def sideFields(rows: List[(String, String)], columns: Int, origin: Int): List[String] =
-    val labelWidth = rows.map(row => Screen.displayWidth(row._1)).maxOption.getOrElse(0)
-    val valueWidth = columns - labelWidth - 3
-    rows.flatMap: (label, value) =>
-      if valueWidth < 24 then
-        TextLayout.wrap(label, columns - 1, origin = origin) ++
-          TextLayout.wrap(value, columns - 3, origin = origin + 2).map("  " + _)
-      else
-        val prefix = label + " " * (labelWidth - Screen.displayWidth(label) + 2)
-        val continuation = " " * (labelWidth + 2)
-        TextLayout.wrap(value, valueWidth, origin = origin + labelWidth + 2).zipWithIndex
-          .map((line, index) => (if index == 0 then prefix else continuation) + line)

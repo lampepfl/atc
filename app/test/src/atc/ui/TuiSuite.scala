@@ -2,8 +2,9 @@ package atc.ui
 
 import atc.TestEnv
 
-import java.io.{ByteArrayInputStream, ByteArrayOutputStream}
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, InputStream, PrintStream}
 import java.nio.charset.StandardCharsets
+import scala.util.Using
 
 /** The terminal front-end on a non-interactive terminal, and the helpers no other
   * ui suite owns: formatting, sanitizing, the tail buffer and multi-line input. */
@@ -25,16 +26,14 @@ class TuiSuite extends munit.FunSuite:
       assertEquals(terminal.encoding(), StandardCharsets.UTF_8)
     finally terminal.close()
 
-  /** A scripted (`-p`) Tui, which writes to the `System.out` and `System.err` of when it is
-    * built: the model's answer to `answer`, everything else to `rest`. */
+  /** A scripted (`-p`) Tui writing the model's answer to `answer` and everything else to `rest`. */
   private def scripted(answer: ByteArrayOutputStream, rest: ByteArrayOutputStream): Tui =
-    val (savedOut, savedErr) = (System.out, System.err)
-    System.setOut(java.io.PrintStream(answer, true, StandardCharsets.UTF_8))
-    System.setErr(java.io.PrintStream(rest, true, StandardCharsets.UTF_8))
-    try Tui(TestEnv.tempDir("atc-tui").resolve("history").nn, nonInteractive = true)
-    finally
-      System.setOut(savedOut)
-      System.setErr(savedErr)
+    val terminal = Tui.openTerminal(nonInteractive = true, InputStream.nullInputStream().nn, rest)
+    Tui.onTerminal(
+      terminal,
+      TestEnv.tempDir("atc-tui").resolve("history").nn,
+      answerStream = Some(PrintStream(answer, true, StandardCharsets.UTF_8)),
+    )
 
   test("diffLine styles additions green and removals red, preserves plain markers, and escapes controls"):
     val spans = List(
@@ -132,11 +131,11 @@ class TuiSuite extends munit.FunSuite:
       assert(shown(plan :+ Todo("ship")).exists(_.endsWith("read")), "a new list is shown whole")
     finally tui.close()
 
-  test("showHelp lists both slash commands and keyboard shortcuts"):
+  test("showHelpSections lists both slash commands and keyboard shortcuts"):
     val out = ByteArrayOutputStream()
     val tui = scripted(out, out)
     try
-      tui.showHelp(List("/help" -> "Show this help"))
+      tui.showHelpSections(List("Commands" -> List("/help" -> "Show this help")))
       val text = out.toString(StandardCharsets.UTF_8)
       assert(text.contains("Commands:") && text.contains("/help"), text)
       assert(text.contains("Shortcuts:") && text.contains("Shift-Tab") && text.contains("Ctrl-O"), text)
@@ -282,3 +281,57 @@ class TuiSuite extends munit.FunSuite:
     assertEquals(pending("val x = 1\nx + 1", block = true), Some(0))
     assertEquals(pending("val x = 1\n", block = true), None)
     assertEquals(pending("", block = true), None)
+
+  test("TailBuffer.endsWithNewline and headLines work without full buffer copies"):
+    val empty = TailBuffer(100)
+    assert(!empty.endsWithNewline)
+    assertEquals(empty.headLines(5), (Nil, 0))
+
+    val b = TailBuffer(1000)
+    b.append("one\ntwo\r\nthree\nfour")
+    assert(!b.endsWithNewline)
+    assertEquals(b.headLines(2), (List("one", "two"), 4))
+    assertEquals(b.headLines(10), (List("one", "two", "three", "four"), 4))
+
+    b.append("\n")
+    assert(b.endsWithNewline)
+    assertEquals(b.headLines(3), (List("one", "two", "three"), 4))
+
+  test("Ansi.sanitizeInline flattens newlines/tabs and strips controls; fixed-arity sgr/styled match varargs"):
+    val clean = "hello world"
+    assertEquals(Ansi.sanitizeInline(clean), clean)
+    assertEquals(Ansi.sanitizeInline("a\nb\tc\r\u001b[31md\u202e"), "a b c[31md")
+    assertEquals(Ansi.sgr(Ansi.Cyan), "\u001b[36m")
+    assertEquals(Ansi.sgr(Ansi.Cyan, Ansi.Bold), "\u001b[36;1m")
+    assertEquals(Ansi.styled("hi", Ansi.Green), "\u001b[32mhi\u001b[0m")
+    assertEquals(Ansi.styled("hi", Ansi.Yellow, Ansi.Bold), "\u001b[33;1mhi\u001b[0m")
+    assertEquals(Ansi.styled("", Ansi.Red), "")
+
+  test("Screen.markNewline updates tail safely and Tui.modeColor matches Mode exhaustively"):
+    Using.resource(TestTerminal()): terminal =>
+      val screen = Screen(terminal, plain = false, Glyphs.unicode)
+      screen.write("abc")
+      assert(!screen.atLineStart)
+      screen.markNewline()
+      assert(screen.atLineStart)
+    assertEquals(Tui.modeColor(atc.perms.Mode.ReadOnly), Ansi.Green)
+    assertEquals(Tui.modeColor(atc.perms.Mode.Local), Ansi.Cyan)
+    assertEquals(Tui.modeColor(atc.perms.Mode.Full), Ansi.Yellow)
+    assertEquals(Tui.modeColor("read-only"), Some(Ansi.Green))
+    assertEquals(Tui.modeColor("unknown"), None)
+
+  test("Tui.menuLoop exits when empty if requested and clamps cursor when entries shrink"):
+    val out = ByteArrayOutputStream()
+    // Select item 2 (index 1), which deletes itself so 1 item remains, then press Enter to delete item 1,
+    // after which exitWhenEmpty closes the loop automatically.
+    val terminal = TestTerminal(input = ByteArrayInputStream("2\r".getBytes(StandardCharsets.UTF_8)), output = out)
+    val tui = Tui.onTerminal(terminal, TestEnv.tempDir("atc-menuloop").resolve("h").nn, enterDelayNanos = 0L)
+    try
+      var items = List("first", "second")
+      val deleted = scala.collection.mutable.ListBuffer[String]()
+      tui.menuLoop("Items", exitWhenEmpty = true): () =>
+        items.map: item =>
+          item -> (() => { deleted += item; items = items.filterNot(_ == item) })
+      assertEquals(deleted.toList, List("second", "first"))
+      assertEquals(items, Nil)
+    finally tui.close()

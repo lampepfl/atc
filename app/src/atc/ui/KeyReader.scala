@@ -9,9 +9,10 @@ import java.io.IOException
 import scala.util.control.NonFatal
 
 /** During turns, read corrections and Ctrl-O in raw mode on a thread of its own.
-  * Enter submits a correction (`onSubmit`); unsent text is reported as a draft
-  * (`onDraft`) and handed to the next prompt. Pop-ups take exclusive control of
-  * input with `withPaused`. */
+  * Enter submits a correction (`onSubmit`); unsent text changes are reported as a draft
+  * (`onDraft`) and handed to the next prompt, while `onTick` fires on idle poll intervals
+  * to refresh the elapsed clock and flush throttled live views. Pop-ups take exclusive
+  * control of input with `withPaused`. */
 private[ui] final class KeyReader(
   terminal: Terminal,
   plain: Boolean,
@@ -20,6 +21,7 @@ private[ui] final class KeyReader(
   onSubmit: String => Unit,
   onDraft: String => Unit,
   emit: Option[String => Unit] = None,
+  onTick: () => Unit = () => (),
 ):
   private val out = terminal.writer()
   private val writeControl: String => Unit = emit.getOrElse: text =>
@@ -73,7 +75,7 @@ private[ui] final class KeyReader(
 
   /** Run `body` with the key thread idle (a pop-up is about to read the terminal). */
   def withPaused[T](body: => T): T =
-    pauseLock.synchronized { pauseDepth += 1 }
+    pauseLock.synchronized(pauseDepth += 1)
     try
       pauseLock.synchronized:
         while reading do pauseLock.wait()
@@ -90,14 +92,16 @@ private[ui] final class KeyReader(
         alerts.reportFocus(true) // an answer read by the line reader turned it off
         writeControl(Ansi.PasteOn)
 
+  /** Number of UTF-16 code units occupied by the last code point ending at `end`. */
+  private def charStepBack(sb: StringBuilder, end: Int): Int =
+    if end >= 2 && Character.isSurrogatePair(sb.charAt(end - 2), sb.charAt(end - 1)) then 2 else 1
+
   /** Remove trailing spaces/tabs and the preceding word from the unsent draft. */
   private def deleteLastWord(): Unit = typeAhead.synchronized:
     var end = typeAhead.length
     while end > 0 && (typeAhead.charAt(end - 1) == ' ' || typeAhead.charAt(end - 1) == '\t') do end -= 1
     while end > 0 && !typeAhead.charAt(end - 1).isWhitespace do
-      val step =
-        if end >= 2 && Character.isSurrogatePair(typeAhead.charAt(end - 2), typeAhead.charAt(end - 1)) then 2 else 1
-      end -= step
+      end -= charStepBack(typeAhead, end)
     typeAhead.setLength(end)
 
   /** Hand the type-ahead to the next prompt. */
@@ -109,6 +113,7 @@ private[ui] final class KeyReader(
   private def loop(): Unit =
     val in: NonBlockingReader = terminal.reader()
     var skipLf = false // a CR already added the newline of a CRLF
+    var lastReportedDraft = ""
     /** Enter, typed: a `\` right before it continues the line, as at the prompt. A terminal
       * that cannot report Shift-Enter is set up to send that pair. Returns submitted text if any. */
     def enter(): Option[String] = typeAhead.synchronized:
@@ -129,6 +134,7 @@ private[ui] final class KeyReader(
         reading
       if mayRead then
         var toggle = false
+        var tick = false
         var submitted = Option.empty[String]
         var draftUpdate = Option.empty[String]
         try
@@ -137,7 +143,7 @@ private[ui] final class KeyReader(
             catch case NonFatal(_) => -1
           if c >= 0 && c != 27 then alerts.touch()
           c match
-            case NonBlockingReader.READ_EXPIRED => () // no key read: leave skipLf pending
+            case NonBlockingReader.READ_EXPIRED => tick = true // no key read: leave skipLf pending
             case -1 => running = false
             case '\r' =>
               if pasting then typeAhead.synchronized(typeAhead.append('\n'))
@@ -171,11 +177,7 @@ private[ui] final class KeyReader(
                   typeAhead.synchronized:
                     if typeAhead.nonEmpty then
                       val end = typeAhead.length
-                      val removed =
-                        if end >= 2 && Character.isSurrogatePair(typeAhead.charAt(end - 2), typeAhead.charAt(end - 1))
-                        then 2
-                        else 1
-                      typeAhead.setLength(end - removed)
+                      typeAhead.setLength(end - charStepBack(typeAhead, end))
                 // ch.toChar alone would truncate a non-BMP code point; UTF-16 units
                 // (a reader that delivers surrogates) pass through reassembled.
                 case ch if ch > 0xffff => typeAhead.synchronized(typeAhead.append(String(Character.toChars(ch))))
@@ -183,9 +185,12 @@ private[ui] final class KeyReader(
                   typeAhead.synchronized(typeAhead.append(ch.toChar))
                 case _ => ()
           // A paste reports its text once, at its end, not with every byte; a pause
-          // in the input still reports it, which also keeps the footer's clock going.
-          if !pasting || c == NonBlockingReader.READ_EXPIRED then
-            draftUpdate = Some(typeAhead.synchronized(typeAhead.toString))
+          // in the input still reports it, while idle ticks use `onTick`.
+          if !pasting || tick then
+            val current = typeAhead.synchronized(typeAhead.toString)
+            if current != lastReportedDraft then
+              lastReportedDraft = current
+              draftUpdate = Some(current)
         finally
           pauseLock.synchronized:
             reading = false
@@ -194,6 +199,7 @@ private[ui] final class KeyReader(
         if toggle then onToggle()
         submitted.foreach(onSubmit)
         draftUpdate.foreach(onDraft)
+        if tick then onTick()
 
 private[ui] object KeyReader:
   /** Consume CSI/SS3 bytes after ESC, stopping on a final byte, EOF or timeout. */

@@ -6,7 +6,11 @@ import Ansi.Dim
   * last lines that collapses to a one-line summary when the reasoning ends.
   * Plain or expanded view: written out in full, the block staying open so
   * later deltas append. Called with the screen's lock held. */
-private[ui] final class ThinkingView(screen: Screen, expanded: () => Boolean, beginBlock: () => Unit):
+private[ui] final class ThinkingView(
+  screen: Screen,
+  expanded: () => Boolean,
+  beginBlock: () => Unit,
+):
   import screen.{g, styled, Indent}
 
   private val buf = TailBuffer(TailBuffer.MaxChars)
@@ -14,10 +18,12 @@ private[ui] final class ThinkingView(screen: Screen, expanded: () => Boolean, be
   /** Written out in full (plain/expanded), so the block is still open. */
   private var streaming = false
   private var started = 0L
+  private val throttle = RedrawThrottle()
 
   def active: Boolean = streaming || region.isDefined
 
-  def resize(): Unit = region.foreach(_.redraw(window(), force = true))
+  def resize(): Unit = region.foreach: live =>
+    throttle.run(immediate = true)(live.redraw(window(), force = true, preFitted = true))
 
   private def dimChunk(text: String): String =
     if screen.colors <= 0 || text.isEmpty then text
@@ -27,10 +33,13 @@ private[ui] final class ThinkingView(screen: Screen, expanded: () => Boolean, be
     screen.stopSpinner()
     if started == 0L then started = System.nanoTime()
     buf.append(text)
-    if streaming then screen.writeGuttered(dimChunk(text), Indent) else render()
+    if streaming then screen.writeGuttered(dimChunk(text), Indent)
+    else render(immediate = region.isEmpty)
 
   /** (Re)draw everything gathered so far in the current view. */
-  def render(): Unit =
+  def render(): Unit = render(immediate = true)
+
+  private def render(immediate: Boolean): Unit =
     if screen.plain || expanded() then
       clearRegion()
       beginBlock()
@@ -38,8 +47,16 @@ private[ui] final class ThinkingView(screen: Screen, expanded: () => Boolean, be
       streaming = true
       screen.writeGuttered(dimChunk(buf.text.dropWhile(_ == '\n')), Indent)
     else
-      val live = region.getOrElse { beginBlock(); val r = screen.LiveRegion(); region = Some(r); r }
-      live.redraw(window())
+      val live = region.getOrElse:
+        beginBlock()
+        val r = screen.LiveRegion()
+        region = Some(r)
+        r
+      throttle.run(immediate)(live.redraw(window(), preFitted = true))
+
+  /** Flush any throttled compact redraw (called periodically on key-reader ticks). */
+  def flushPending(): Unit =
+    region.foreach(live => throttle.flush(live.redraw(window(), preFitted = true)))
 
   /** Take the rendering off the screen but keep the reasoning (Ctrl-O). */
   def detach(): Unit =
@@ -57,16 +74,19 @@ private[ui] final class ThinkingView(screen: Screen, expanded: () => Boolean, be
     buf.clear()
     started = 0L
 
-  private def clearRegion(): Unit = { region.foreach(_.clear()); region = None }
+  private def clearRegion(): Unit =
+    region.foreach(_.clear())
+    region = None
+    throttle.reset()
 
   private def summary(): String =
     val secs = (System.nanoTime() - started) / 1e9
     styled(s"${g.bullet} reasoning ${g.dot} ${Format.duration(secs)}", Dim) + "\n"
 
-  /** Header + the last few lines of the reasoning so far. */
+  /** Header + the last few lines of the reasoning so far, each pre-fitted to screen width. */
   private def window(): List[String] =
     val maxLines = (screen.height - 4).min(ThinkingView.Lines).max(1)
-    styled(s"${g.bullet} thinking${g.ellipsis} (Ctrl-O to expand)", Dim) ::
+    screen.fit(styled(s"${g.bullet} thinking${g.ellipsis} (Ctrl-O to expand)", Dim), 0) ::
       buf.tail(maxLines).map(l => Indent + styled(screen.fit(l, Indent.length), Dim))
 
 private[ui] object ThinkingView:

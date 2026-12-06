@@ -151,3 +151,35 @@ class StatusViewsSuite extends munit.FunSuite:
     assert(!plainNarrow.contains("\u0007"), plainNarrow)
     assert(!plainNarrow.contains("\u202e"), plainNarrow)
     narrowLines.foreach(l => assert(Screen.displayWidth(l) <= 43, s"width=${Screen.displayWidth(l)}: $l"))
+
+  test("wrapGuttered wraps continuation lines to continuationIndent width without double-wrap orphans"):
+    val screen = TestTerminal.screen(width = 30)
+    // gutterWidth=4, indent="" (firstRoom=25), continuationIndent="    " (contRoom=21).
+    val lines = StatusViews.wrapGuttered(screen, "alpha beta gamma delta epsilon zeta eta", "", "    ")
+    val plain = plainText(lines)
+    assert(plain.forall(l => Screen.displayWidth(l) <= 29), plain)
+    assert(plain.head.startsWith("  │ alpha"), plain)
+    assert(plain.tail.forall(_.startsWith("  │     ")), plain)
+    // No single-word orphan caused by wrapping first to 25 and re-wrapping each line to 21.
+    assertEquals(plain.size, 2, s"expected clean 2-line wrap without double-wrap orphan: $plain")
+
+  test("renderPurposeTable aligns CJK purpose names by displayWidth and tolerates empty input"):
+    val screen = TestTerminal.screen(width = 80)
+    val empty = StatusViews.renderPurposeTable(screen, Nil, room = 60)
+    assertEquals(empty.size, 2) // header + rule only, no exception
+    val wide = List(
+      "翻译" -> TokenUsage(input = 1000, output = 200, cacheRead = 500),
+      "turns" -> TokenUsage(input = 1000, output = 200, cacheRead = 0),
+    )
+    val table = plainText(StatusViews.renderPurposeTable(screen, wide, room = 60))
+    // Both data rows have identical display width and aligned numeric columns.
+    assertEquals(Screen.displayWidth(table(2)), Screen.displayWidth(table(3)), table.mkString("\n"))
+    assertEquals(table(2).indexOf("1,000") + 2, table(3).indexOf("1,000"), table.mkString("\n"))
+
+  test("renderCost uses run-length SGR escapes for the context bar"):
+    val screen = TestTerminal.screen(width = 80)
+    val lines = StatusViews.renderCost(screen, "openai/gpt-5", sampleUsage.take(1), 1, sampleBreakdown, 0.8)
+    val barLine = lines.find(_.contains("▓")).getOrElse(fail("missing context bar"))
+    val resets = java.util.regex.Pattern.quote(Ansi.Reset).r.findAllIn(barLine).size
+    // A 40-cell bar grouped by style needs only ~5-7 resets (gutter + segments), not 40+.
+    assert(resets < 12, s"expected run-length grouped SGR escapes, got $resets resets in $barLine")

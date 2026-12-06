@@ -2,11 +2,29 @@ package atc.ui
 
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream}
 import java.nio.charset.StandardCharsets.UTF_8
+import scala.util.Using
 
 /** Menus: keys, the cursor and window, filtering, ticks, and what is drawn. */
 class ListMenuSuite extends munit.FunSuite:
   import MenuKey.*
   import MenuState.Outcome.*
+
+  private val DelayNanos = ListMenu.EnterDelayNanos
+
+  /** A virtual clock that returns each timestamp in `ns` in turn, then repeats the last. */
+  private def times(ns: Long*): () => Long =
+    var idx = 0
+    () =>
+      val value = ns(idx.min(ns.size - 1))
+      idx += 1
+      value
+
+  /** A virtual clock starting at 0 and advancing by `stepNanos` on each read. */
+  private def stepped(stepNanos: Long): () => Long =
+    var now = -stepNanos
+    () =>
+      now += stepNanos
+      now
 
   private def keys(bytes: String): List[MenuKey] =
     val it = bytes.iterator
@@ -73,76 +91,75 @@ class ListMenuSuite extends munit.FunSuite:
     assertEquals(menu.matches.take(3).map(models), Vector("gemini-2.5-pro", "gemini-3.8-flash", "gemini-2.5-flash"))
 
   test("the menu fits the screen: title and counts stay, rows scroll, long labels are cut"):
-    val screen = Screen(TestTerminal(50, 16), plain = false, Glyphs.unicode)
-    val menu = MenuState(models :+ ("x" * 80), multi = true, 0, Set(4))
-    // As the menu's live region draws them: cut to one row.
-    def plain(lines: List[String]) =
-      lines.map(line => org.jline.utils.AttributedString.fromAnsi(screen.fit(line, 0)).nn.toString)
-    val (lines, rows) = ListMenu.render(menu, "Models gemini offers", "keys", keysInMenu = false, screen)
-    val shown = plain(lines)
-    assert(lines.size < 16 - 1, shown)
-    assert(shown.forall(Screen.displayWidth(_) < 50), shown)
-    assertEquals(shown.head, "? Models gemini offers  · 1 of 26 ticked")
-    assertEquals(shown(1), "  Type to filter · 26 items")
-    assertEquals(shown(3), "❯ ◉ gemini-3.8-flash")
-    assertEquals(shown.last, s"  ▼ ${26 - rows} more")
-    menu(End, rows)
-    val end = plain(ListMenu.render(menu, "Models gemini offers", "keys", keysInMenu = true, screen)._1)
-    assert(end.exists(_.startsWith("❯ ◯ xxxx")) && end.exists(_.endsWith("…")), end)
-    assertEquals(end.last, "  keys")
-    // under a question: no title row, only the count, and every row indented
-    val under = plain(ListMenu.render(menu, "", "keys", keysInMenu = false, screen, indent = "    ")._1)
-    assertEquals(under.head, "    · 1 of 26 ticked")
-    assert(under.drop(1).filter(_.nonEmpty).forall(_.startsWith("    ")), under)
+    Using.resource(TestTerminal(50, 16)): terminal =>
+      val screen = Screen(terminal, plain = false, Glyphs.unicode)
+      val menu = MenuState(models :+ ("x" * 80), multi = true, 0, Set(4))
+      // As the menu's live region draws them: cut to one row.
+      def plain(lines: List[String]) =
+        lines.map(line => org.jline.utils.AttributedString.fromAnsi(screen.fit(line, 0)).nn.toString)
+      val (lines, rows) = ListMenu.render(menu, "Models gemini offers", "keys", keysInMenu = false, screen)
+      val shown = plain(lines)
+      assert(lines.size < 16 - 1, shown)
+      assert(shown.forall(Screen.displayWidth(_) < 50), shown)
+      assertEquals(shown.head, "? Models gemini offers  · 1 of 26 ticked")
+      assertEquals(shown(1), "  Type to filter · 26 items")
+      assertEquals(shown(3), "❯ ◉ gemini-3.8-flash")
+      assertEquals(shown.last, s"  ▼ ${26 - rows} more")
+      menu(End, rows)
+      val end = plain(ListMenu.render(menu, "Models gemini offers", "keys", keysInMenu = true, screen)._1)
+      assert(end.exists(_.startsWith("❯ ◯ xxxx")) && end.exists(_.endsWith("…")), end)
+      assertEquals(end.last, "  keys")
+      // under a question: no title row, only the count, and every row indented
+      val under = plain(ListMenu.render(menu, "", "keys", keysInMenu = false, screen, indent = "    ")._1)
+      assertEquals(under.head, "    · 1 of 26 ticked")
+      assert(under.drop(1).filter(_.nonEmpty).forall(_.startsWith("    ")), under)
 
-  /** Run a two-row menu on a terminal that sends `input` after `delayMillis`, then ends;
-    * what the menu writes goes to `out`. */
+  /** Run a two-row menu on a terminal that sends `input`, using a deterministic `clock`,
+    * closing `StatusLine`, `Alerts`, and `Terminal` afterwards. */
   private def choose(
     input: String,
-    delayMillis: Long = 0,
     glyphs: Glyphs = Glyphs.unicode,
     out: ByteArrayOutputStream = ByteArrayOutputStream(),
-    gapMillis: Long = 0,
+    enterDelayNanos: Long = 0L,
+    clock: () => Long = () => 0L,
   ): Option[List[Int]] =
-    val bytes = ByteArrayInputStream(input.getBytes(UTF_8))
-    val source = new java.io.InputStream:
-      private var waited = false
-      override def read(): Int =
-        if !waited then { Thread.sleep(delayMillis); waited = true }
-        else Thread.sleep(gapMillis)
-        bytes.read()
+    val source = ByteArrayInputStream(input.getBytes(UTF_8))
     val terminal = TestTerminal(input = source, output = out)
     val screen = Screen(terminal, plain = false, glyphs)
     val alerts = Alerts(terminal, plain = false, _ => ())
     val status = StatusLine(screen, () => true, () => true, () => 0)
-    ListMenu(screen, status, alerts).run("Allow?", List("Allow once", "Deny"), multi = false, 0, Set.empty, "deny")
+    try
+      ListMenu(screen, status, alerts, enterDelayNanos, clock)
+        .run("Allow?", List("Allow once", "Deny"), multi = false, 0, Set.empty, "deny")
+    finally
+      status.close()
+      alerts.close()
+      terminal.close()
 
   test("a newline that arrives as the menu opens, or inside a paste, chooses nothing"):
-    assertEquals(choose("\r"), None)
-    assertEquals(choose("\n\r\n"), None)
-    assertEquals(choose("\u001b[200~yes\r\u001b[201~", delayMillis = 500), None)
-    assertEquals(
-      choose("\u001b[200~x\u001b[201~\u001b[B\r", delayMillis = 500),
-      Some(List(1)),
-      "keys after a paste count"
-    )
-    assertEquals(choose("\r", delayMillis = 500), Some(List(0)))
+    assertEquals(choose("\r", enterDelayNanos = DelayNanos), None)
+    assertEquals(choose("\n\r\n", enterDelayNanos = DelayNanos), None)
+    assertEquals(choose("\u001b[200~yes\r\u001b[201~"), None)
+    assertEquals(choose("\u001b[200~x\u001b[201~\u001b[B\r"), Some(List(1)), "keys after a paste count")
+    assertEquals(choose("\r", enterDelayNanos = DelayNanos, clock = times(0L, DelayNanos + 1L)), Some(List(0)))
 
   test("an Enter that comes too early starts the wait over, so a held key chooses nothing"):
-    // Key repeat, or an impatient second press: every one of them is early. The presses go on
-    // for twice the delay, and each gap is far below it, so a stalled CI machine stays early.
-    assertEquals(choose("\r" * 20, delayMillis = 30, gapMillis = 30), None)
-    // One press after a pause chooses, the pause well past the delay for the same reason.
-    assertEquals(choose("\r\r", delayMillis = 100, gapMillis = 800), Some(List(0)))
+    // Key repeat, or an impatient second press: every one of them is early.
+    assertEquals(choose("\r" * 10, enterDelayNanos = DelayNanos, clock = stepped(100_000_000L)), None)
+    // One press after a pause well past the delay chooses.
+    assertEquals(
+      choose("\r\r", enterDelayNanos = DelayNanos, clock = times(0L, 100_000_000L, 500_000_000L)),
+      Some(List(0)),
+    )
 
   test("Enter right after text the menu ignores chooses nothing"):
     // A correction typed during a turn runs on into a permission menu that opens meanwhile.
-    assertEquals(choose("fix the test\r", delayMillis = 500), None)
-    assertEquals(choose("ok \u007f\r", delayMillis = 500), None)
+    assertEquals(choose("fix the test\r", enterDelayNanos = DelayNanos, clock = stepped(50_000_000L)), None)
+    assertEquals(choose("ok \u007f\r", enterDelayNanos = DelayNanos, clock = stepped(100_000_000L)), None)
 
   test("a menu turns bracketed paste on while it reads, and off when it ends"):
     val out = ByteArrayOutputStream()
-    assertEquals(choose("\r", delayMillis = 500, out = out), Some(List(0)))
+    assertEquals(choose("\r", out = out), Some(List(0)))
     val text = out.toString(UTF_8)
     val on = text.indexOf("\u001b[?2004h")
     assert(on >= 0 && on < text.indexOf("Allow once"), text.replace("\u001b", "ESC"))
@@ -150,15 +167,56 @@ class ListMenuSuite extends munit.FunSuite:
 
   test("with ASCII glyphs a menu writes only ASCII"):
     val out = ByteArrayOutputStream()
-    assertEquals(choose("\r", delayMillis = 500, glyphs = Glyphs.ascii, out = out), Some(List(0)))
+    assertEquals(choose("\r", glyphs = Glyphs.ascii, out = out), Some(List(0)))
     val text = out.toString(UTF_8)
     assert(text.forall(_ < 128), text.filter(_ >= 128))
     assert(Ansi.Sgr.replaceAllIn(text, "").contains("Allow? > Allow once"), text.replace("\u001b", "ESC"))
 
   test("short single-choice menus accept 1..N hotkeys after the open delay, never early or inside a paste"):
-    assertEquals(choose("2"), None, "digit arriving immediately on open is ignored")
-    assertEquals(choose("\u001b[200~2\u001b[201~", delayMillis = 500), None, "digit inside paste is ignored")
-    assertEquals(choose("fix 2\r", delayMillis = 500), None, "digit right after ignored typing is ignored")
-    assertEquals(choose("2", delayMillis = 500), Some(List(1)))
-    assertEquals(choose("1", delayMillis = 500), Some(List(0)))
-    assertEquals(choose("9", delayMillis = 500), None, "out-of-range digit chooses nothing")
+    assertEquals(choose("2", enterDelayNanos = DelayNanos), None, "digit arriving immediately on open is ignored")
+    assertEquals(choose("\u001b[200~2\u001b[201~"), None, "digit inside paste is ignored")
+    assertEquals(
+      choose("fix 2\r", enterDelayNanos = DelayNanos, clock = stepped(100_000_000L)),
+      None,
+      "digit right after ignored typing is ignored",
+    )
+    assertEquals(choose("2"), Some(List(1)))
+    assertEquals(choose("1"), Some(List(0)))
+    assertEquals(choose("9"), None, "out-of-range digit chooses nothing")
+
+  test("ListMenu with enterDelayNanos = 0 accepts immediate Enter and isolates cleanup failures"):
+    val out = ByteArrayOutputStream()
+    var savedAttr: Option[org.jline.terminal.Attributes] = None
+    var restoreFailed = false
+    val terminal = new org.jline.terminal.impl.DumbTerminal(
+      "test",
+      "xterm-256color",
+      ByteArrayInputStream("\r".getBytes(UTF_8)),
+      out,
+      UTF_8,
+    ):
+      override def enterRawMode(): org.jline.terminal.Attributes =
+        val saved = super.enterRawMode()
+        savedAttr = Some(saved)
+        saved
+      override def setAttributes(attr: org.jline.terminal.Attributes): Unit =
+        if savedAttr.exists(_ eq attr) then
+          restoreFailed = true
+          throw RuntimeException("simulated setAttributes failure")
+        else super.setAttributes(attr)
+    val screen = Screen(terminal, plain = false, Glyphs.unicode)
+    val alerts = Alerts(terminal, plain = false, _ => ())
+    val status = StatusLine(screen, () => true, () => true, () => 0)
+    val chosen =
+      try
+        ListMenu(screen, status, alerts, enterDelayNanos = 0L)
+          .run("Pick", List("A", "B"), multi = false, 0, Set.empty, "cancel")
+      finally
+        status.close()
+        alerts.close()
+        terminal.close()
+    assertEquals(chosen, Some(List(0)))
+    assert(restoreFailed, "expected attribute restoration to be attempted")
+    val written = out.toString(UTF_8)
+    assert(written.contains(Ansi.PasteOff), "PasteOff must still run even when setAttributes throws")
+    assert(written.contains(Ansi.ShowCursor), "ShowCursor must still run even when setAttributes throws")

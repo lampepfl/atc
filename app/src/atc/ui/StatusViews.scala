@@ -2,7 +2,7 @@ package atc.ui
 
 import atc.agent.ContextManager
 import atc.llm.TokenUsage
-import atc.perms.{Access, FileRule, MemoryRule, Mode, PermissionRequest, Policy, SessionGrant}
+import atc.perms.{Access, Mode, Policy, SessionGrant}
 import atc.platform.PlatformPath
 
 import Ansi.{Bold, Cyan, Dim, Green, Magenta, Red, Yellow}
@@ -13,27 +13,27 @@ import Ansi.{Bold, Cyan, Dim, Green, Magenta, Red, Yellow}
 private[ui] object StatusViews:
   private val LabelWidth = 10
 
-  private def cleanInline(text: String): String =
-    PermissionRequest.visible(text.replace('\n', ' ').replace('\r', ' ').replace('\t', ' '))
-
-  private def wrapGuttered(
+  private[ui] def wrapGuttered(
     screen: Screen,
     content: String,
     indent: String = "",
     continuationIndent: String = "",
   ): List[String] =
-    val gutter = screen.Indent + screen.styled(screen.g.bar, Dim) + " "
+    val gutter = screen.gutter(Dim)
     val gutterWidth = screen.GutterWidth
     val indentWidth = Screen.displayWidth(indent)
     val contWidth = Screen.displayWidth(continuationIndent)
     val firstRoom = (screen.width - gutterWidth - indentWidth - 1).max(8)
-    val lines = TextLayout.wrap(content, firstRoom, origin = gutterWidth + indentWidth)
-    lines.zipWithIndex.flatMap: (line, idx) =>
-      if idx == 0 then List(gutter + indent + line)
-      else
-        val contRoom = (screen.width - gutterWidth - contWidth - 1).max(8)
-        if Screen.displayWidth(line) <= contRoom then List(gutter + continuationIndent + line)
-        else TextLayout.wrap(line, contRoom, origin = gutterWidth + contWidth).map(gutter + continuationIndent + _)
+    val contRoom = (screen.width - gutterWidth - contWidth - 1).max(8)
+    val lines = TextLayout.wrap(
+      content,
+      firstRoom,
+      origin = gutterWidth + indentWidth,
+      continuationColumns = contRoom,
+      continuationOrigin = gutterWidth + contWidth,
+    )
+    lines.zipWithIndex.map: (line, idx) =>
+      gutter + (if idx == 0 then indent else continuationIndent) + line
 
   private def wrapLabeled(
     screen: Screen,
@@ -42,7 +42,7 @@ private[ui] object StatusViews:
     indent: String,
     contIndent: String,
   ): List[String] =
-    val gutter = screen.Indent + screen.styled(screen.g.bar, Dim) + " "
+    val gutter = screen.gutter(Dim)
     val gutterWidth = screen.GutterWidth
     val indentWidth = Screen.displayWidth(indent)
     val labelWidth = Screen.displayWidth(label)
@@ -66,7 +66,7 @@ private[ui] object StatusViews:
       else s"${screen.styled(title, Bold)}  $subtitle"
     val room = (screen.width - screen.GutterWidth - 1).max(10)
     val wrapped = TextLayout.wrap(head, room, origin = screen.GutterWidth)
-    val contPrefix = screen.Indent + screen.styled(screen.g.bar, Dim) + " "
+    val contPrefix = screen.gutter(Dim)
     wrapped.zipWithIndex.map((line, i) => (if i == 0 then prefix else contPrefix) + line)
 
   private def footerLine(screen: Screen, hint: String): List[String] =
@@ -106,7 +106,7 @@ private[ui] object StatusViews:
           (firstLine :: restLines).flatMap(l => wrapGuttered(screen, l, "  ", "  "))
 
     val out = List.newBuilder[String]
-    val cleanModel = cleanInline(modelRef)
+    val cleanModel = Ansi.sanitizeInline(modelRef)
     val modelSub = if cleanModel.isEmpty then "" else styled(cleanModel, Cyan)
     out ++= headerLine(screen, "Usage & Context", modelSub, Cyan)
     out += blankGutter(screen)
@@ -116,7 +116,7 @@ private[ui] object StatusViews:
     val autoPct = math.round(autoCompactThreshold * 100)
     breakdown.window match
       case Some(w) if w > 0 =>
-        val pct = ((breakdown.tokens * 100L + w / 2) / w).max(0L)
+        val pct = Format.percent(breakdown.tokens, w)
         val levelColor = if pct >= 90 then Red else if pct >= 70 then Yellow else Green
         val statusLabel = if pct >= 90 then "near limit" else if pct >= 70 then "filling" else "healthy"
         val headline =
@@ -153,11 +153,7 @@ private[ui] object StatusViews:
     val cachePart =
       if total.cacheRead <= 0 then ""
       else
-        val pct =
-          if total.input > 0 then
-            val p = math.min(100L, math.round(total.cacheRead.toDouble * 100.0 / total.input))
-            " " + styled(s"($p%)", Green)
-          else ""
+        val pct = Format.cacheHitPercent(total.cacheRead, total.input).fold("")(p => " " + styled(s"($p%)", Green))
         s"$sep${styled("cached", Dim)} ${Format.grouped(total.cacheRead)}$pct"
     val detailLine =
       s"${styled("input", Dim)} ${Format.grouped(total.input)}$sep" +
@@ -216,18 +212,30 @@ private[ui] object StatusViews:
 
     val sb = StringBuilder()
     if isAscii then sb.append('[')
+    var runCode = -1
+    val runText = StringBuilder()
+    def flushRun(): Unit =
+      if runText.nonEmpty then
+        sb.append(screen.styled(runText.toString, runCode))
+        runText.clear()
     var i = 0
     while i < barWidth do
-      if thresholdCell.contains(i) then sb.append(screen.styled(threshCh, Bold))
-      else if i < fixedCells then sb.append(screen.styled(fixedCh, Dim))
-      else if i < totalCells then sb.append(screen.styled(histCh, levelColor))
-      else if i >= barWidth - reserveCells then sb.append(screen.styled(reserveCh, Dim))
-      else sb.append(screen.styled(emptyCh, Dim))
+      val (ch, code) =
+        if thresholdCell.contains(i) then (threshCh, Bold)
+        else if i < fixedCells then (fixedCh, Dim)
+        else if i < totalCells then (histCh, levelColor)
+        else if i >= barWidth - reserveCells then (reserveCh, Dim)
+        else (emptyCh, Dim)
+      if code != runCode then
+        flushRun()
+        runCode = code
+      runText.append(ch)
       i += 1
+    flushRun()
     if isAscii then sb.append(']')
     sb.toString
 
-  private def renderPurposeTable(
+  private[ui] def renderPurposeTable(
     screen: Screen,
     byPurpose: List[(String, TokenUsage)],
     room: Int,
@@ -236,21 +244,18 @@ private[ui] object StatusViews:
     def formatRows(compact: Boolean): (List[(String, String, String, String, String)], Int, Int, Int, Int) =
       def fmt(n: Long): String = if compact then Format.count(n) else Format.grouped(n)
       val rows = byPurpose.map: (purpose, u) =>
-        val name = cleanInline(purpose)
+        val name = Ansi.sanitizeInline(purpose)
         val inStr = fmt(u.input)
         val outStr = fmt(u.output)
         val (cacheStr, pctStr) =
           if u.cacheRead <= 0 then ("-", "")
-          else
-            val pct =
-              if u.input > 0 then s" (${math.min(100L, math.round(u.cacheRead.toDouble * 100.0 / u.input))}%)"
-              else ""
-            (fmt(u.cacheRead), pct)
+          else (fmt(u.cacheRead), Format.cacheHitPercent(u.cacheRead, u.input).fold("")(p => s" ($p%)"))
         (name, inStr, outStr, cacheStr, pctStr)
-      val nameW = rows.map(_._1.length).max.max("Purpose".length)
-      val inW = rows.map(_._2.length).max.max("Input".length)
-      val outW = rows.map(_._3.length).max.max("Output".length)
-      val cacheW = rows.map(r => r._4.length + r._5.length).max.max("Cached".length)
+      val nameW = rows.map(r => Screen.displayWidth(r._1)).maxOption.getOrElse(0).max("Purpose".length)
+      val inW = rows.map(r => Screen.displayWidth(r._2)).maxOption.getOrElse(0).max("Input".length)
+      val outW = rows.map(r => Screen.displayWidth(r._3)).maxOption.getOrElse(0).max("Output".length)
+      val cacheW = rows.map(r => Screen.displayWidth(r._4) + Screen.displayWidth(r._5)).maxOption.getOrElse(0)
+        .max("Cached".length)
       (rows, nameW, inW, outW, cacheW)
 
     val full = formatRows(compact = false)
@@ -259,8 +264,8 @@ private[ui] object StatusViews:
       if fullTotalW <= room then full else formatRows(compact = true)
     val totalW = (nameW + inW + outW + cacheW + 6).min(room)
 
-    def padRight(s: String, w: Int): String = s + " " * (w - s.length).max(0)
-    def padLeft(s: String, w: Int): String = " " * (w - s.length).max(0) + s
+    def padRight(s: String, w: Int): String = s + " " * (w - Screen.displayWidth(s)).max(0)
+    def padLeft(s: String, w: Int): String = " " * (w - Screen.displayWidth(s)).max(0) + s
 
     val header = styled(
       s"${padRight("Purpose", nameW)}  ${padLeft("Input", inW)}  ${padLeft("Output", outW)}  ${padLeft("Cached", cacheW)}",
@@ -268,12 +273,12 @@ private[ui] object StatusViews:
     )
     val rule = styled(g.rule * totalW, Dim)
     val dataLines = rows.map: (name, inStr, outStr, cacheStr, pctStr) =>
-      val cachePlainLen = cacheStr.length + pctStr.length
+      val cachePlainW = Screen.displayWidth(cacheStr) + Screen.displayWidth(pctStr)
       val cacheStyled =
         if cacheStr == "-" then styled("-", Dim)
         else if pctStr.isEmpty then cacheStr
         else s"$cacheStr${styled(pctStr, Green)}"
-      val cacheCell = " " * (cacheW - cachePlainLen).max(0) + cacheStyled
+      val cacheCell = " " * (cacheW - cachePlainW).max(0) + cacheStyled
       s"${styled(padRight(name, nameW), Cyan)}  ${padLeft(inStr, inW)}  ${padLeft(outStr, outW)}  $cacheCell"
     header :: rule :: dataLines
 
@@ -293,7 +298,7 @@ private[ui] object StatusViews:
     val bodyRoom = (screen.width - screen.GutterWidth - 1).max(16)
     val out = List.newBuilder[String]
 
-    val modeStyled = Tui.modeColor(mode.label).fold(styled(mode.label, Bold))(c => styled(mode.label, c, Bold))
+    val modeStyled = styled(mode.label, Tui.modeColor(mode), Bold)
     val oneLineSub = s"$modeStyled$sep${styled(mode.description, Dim)}"
     val oneLineHeader = s"${styled("Permissions", Bold)}  $oneLineSub"
     if Screen.displayWidth(oneLineHeader) <= bodyRoom then
@@ -328,69 +333,34 @@ private[ui] object StatusViews:
     out += blankGutter(screen)
 
     // 2. Files
-    val fileHead =
-      s"${styled("Files", Bold)}  ${styled(s"strictest match wins ${g.dot} unmatched paths require approval", Dim)}"
-    out ++= wrapGuttered(screen, fileHead)
-    if snapshot.fileRules.isEmpty then
-      out ++= wrapGuttered(screen, styled("(no explicit file rules)", Dim), "  ", "  ")
-    else
-      val cleanRules = snapshot.fileRules.map(r => r -> cleanInline(r.pattern.toString))
-      val maxCol = (bodyRoom * 45 / 100).max(10).min(34)
-      val colWidth = cleanRules.map((_, p) => Screen.displayWidth(p)).filter(_ <= maxCol).maxOption.getOrElse(0)
-      cleanRules.foreach: (rule, pattern) =>
-        val badges = formatFileBadges(screen, rule)
-        val patW = Screen.displayWidth(pattern)
-        val badgeW = Screen.displayWidth(badges)
-        if colWidth > 0 && patW <= colWidth && 2 + colWidth + 2 + badgeW <= bodyRoom then
-          val pad = " " * (colWidth - patW + 2)
-          out ++= wrapGuttered(screen, s"$pattern$pad$badges", "  ", "    ")
-        else if 2 + patW + 2 + badgeW <= bodyRoom then
-          out ++= wrapGuttered(screen, s"$pattern  $badges", "  ", "    ")
-        else
-          out ++= wrapGuttered(screen, pattern, "  ", "    ")
-          out ++= wrapGuttered(screen, badges, "    ", "    ")
-
-    if snapshot.classifiedPatterns.nonEmpty then
-      val patterns = snapshot.classifiedPatterns.map(cleanInline).mkString(", ")
-      val label = styled(s"classified (${snapshot.classifiedPatterns.size}):", Magenta) + " "
-      if 2 + Screen.displayWidth(label) + 18 <= bodyRoom then
-        out ++= wrapLabeled(screen, label, styled(patterns, Dim), "  ", "    ")
-      else
-        out ++= wrapGuttered(screen, label.stripTrailing, "  ", "  ")
-        out ++= wrapGuttered(screen, styled(patterns, Dim), "    ", "    ")
+    val fileRows = snapshot.fileRules.map: r =>
+      Ansi.sanitizeInline(r.pattern.toString) ->
+        formatRuleBadges(screen, r.access, r.classified, r.locked, r.grantsWithin.isDefined)
+    out ++= renderRuleSection(
+      screen,
+      title = "Files",
+      subtitle = s"strictest match wins ${g.dot} unmatched paths require approval",
+      emptyLabel = "(no explicit file rules)",
+      rules = fileRows,
+      classifiedPatterns = snapshot.classifiedPatterns,
+      bodyRoom = bodyRoom,
+    )
 
     // 2b. Memory (when configured)
     if snapshot.memoryRules.nonEmpty || snapshot.classifiedMemoryPatterns.nonEmpty then
       out += blankGutter(screen)
-      val memHead =
-        s"${styled("Memory", Bold)}  ${styled(s"strictest match wins ${g.dot} unmatched namespaces require approval", Dim)}"
-      out ++= wrapGuttered(screen, memHead)
-      if snapshot.memoryRules.isEmpty then
-        out ++= wrapGuttered(screen, styled("(no explicit memory rules)", Dim), "  ", "  ")
-      else
-        val cleanRules = snapshot.memoryRules.map(r => r -> cleanInline(r.pattern.toString))
-        val maxCol = (bodyRoom * 45 / 100).max(10).min(34)
-        val colWidth = cleanRules.map((_, p) => Screen.displayWidth(p)).filter(_ <= maxCol).maxOption.getOrElse(0)
-        cleanRules.foreach: (rule, pattern) =>
-          val badges = formatMemoryBadges(screen, rule)
-          val patW = Screen.displayWidth(pattern)
-          val badgeW = Screen.displayWidth(badges)
-          if colWidth > 0 && patW <= colWidth && 2 + colWidth + 2 + badgeW <= bodyRoom then
-            val pad = " " * (colWidth - patW + 2)
-            out ++= wrapGuttered(screen, s"$pattern$pad$badges", "  ", "    ")
-          else if 2 + patW + 2 + badgeW <= bodyRoom then
-            out ++= wrapGuttered(screen, s"$pattern  $badges", "  ", "    ")
-          else
-            out ++= wrapGuttered(screen, pattern, "  ", "    ")
-            out ++= wrapGuttered(screen, badges, "    ", "    ")
-      if snapshot.classifiedMemoryPatterns.nonEmpty then
-        val patterns = snapshot.classifiedMemoryPatterns.map(cleanInline).mkString(", ")
-        val label = styled(s"classified (${snapshot.classifiedMemoryPatterns.size}):", Magenta) + " "
-        if 2 + Screen.displayWidth(label) + 18 <= bodyRoom then
-          out ++= wrapLabeled(screen, label, styled(patterns, Dim), "  ", "    ")
-        else
-          out ++= wrapGuttered(screen, label.stripTrailing, "  ", "  ")
-          out ++= wrapGuttered(screen, styled(patterns, Dim), "    ", "    ")
+      val memRows = snapshot.memoryRules.map: r =>
+        Ansi.sanitizeInline(r.pattern.toString) ->
+          formatRuleBadges(screen, r.access, r.classified, r.locked, r.projectOnly)
+      out ++= renderRuleSection(
+        screen,
+        title = "Memory",
+        subtitle = s"strictest match wins ${g.dot} unmatched namespaces require approval",
+        emptyLabel = "(no explicit memory rules)",
+        rules = memRows,
+        classifiedPatterns = snapshot.classifiedMemoryPatterns,
+        bodyRoom = bodyRoom,
+      )
 
     out += blankGutter(screen)
 
@@ -420,7 +390,7 @@ private[ui] object StatusViews:
       out ++= wrapGuttered(screen, styled("Environment", Bold))
       snapshot.environment.foreach: envDesc =>
         val label = styled("allowed", Dim) + "   "
-        out ++= wrapLabeled(screen, label, cleanInline(envDesc), "  ", "            ")
+        out ++= wrapLabeled(screen, label, Ansi.sanitizeInline(envDesc), "  ", "            ")
       if snapshot.denyEnvironment.nonEmpty then
         out ++= renderRuleList(screen, "refused", snapshot.denyEnvironment, "", Red)
 
@@ -430,57 +400,77 @@ private[ui] object StatusViews:
     out ++= footerLine(screen, hint)
     out.result()
 
+  private def renderRuleSection(
+    screen: Screen,
+    title: String,
+    subtitle: String,
+    emptyLabel: String,
+    rules: List[(String, String)],
+    classifiedPatterns: List[String],
+    bodyRoom: Int,
+  ): List[String] =
+    import screen.styled
+    val out = List.newBuilder[String]
+    out ++= wrapGuttered(screen, s"${styled(title, Bold)}  ${styled(subtitle, Dim)}")
+    if rules.isEmpty then
+      out ++= wrapGuttered(screen, styled(emptyLabel, Dim), "  ", "  ")
+    else
+      val maxCol = (bodyRoom * 45 / 100).max(10).min(34)
+      val colWidth = rules.map((p, _) => Screen.displayWidth(p)).filter(_ <= maxCol).maxOption.getOrElse(0)
+      rules.foreach: (pattern, badges) =>
+        val patW = Screen.displayWidth(pattern)
+        val badgeW = Screen.displayWidth(badges)
+        if colWidth > 0 && patW <= colWidth && 2 + colWidth + 2 + badgeW <= bodyRoom then
+          val pad = " " * (colWidth - patW + 2)
+          out ++= wrapGuttered(screen, s"$pattern$pad$badges", "  ", "    ")
+        else if 2 + patW + 2 + badgeW <= bodyRoom then
+          out ++= wrapGuttered(screen, s"$pattern  $badges", "  ", "    ")
+        else
+          out ++= wrapGuttered(screen, pattern, "  ", "    ")
+          out ++= wrapGuttered(screen, badges, "    ", "    ")
+    if classifiedPatterns.nonEmpty then
+      val patterns = classifiedPatterns.map(Ansi.sanitizeInline).mkString(", ")
+      val label = styled(s"classified (${classifiedPatterns.size}):", Magenta) + " "
+      if 2 + Screen.displayWidth(label) + 18 <= bodyRoom then
+        out ++= wrapLabeled(screen, label, styled(patterns, Dim), "  ", "    ")
+      else
+        out ++= wrapGuttered(screen, label.stripTrailing, "  ", "  ")
+        out ++= wrapGuttered(screen, styled(patterns, Dim), "    ", "    ")
+    out.result()
+
+  private def accessColor(access: Access): Int = access match
+    case Access.Write => Cyan
+    case Access.Read => Green
+    case Access.None => Red
+
   private def formatGrant(screen: Screen, grant: SessionGrant): (String, String) =
     import screen.styled
     grant match
       case SessionGrant.File(path, access) =>
-        val color = access match
-          case Access.Read => Green
-          case Access.Write => Cyan
-          case Access.None => Red
         val label = s"[${access.label}]"
-        val padded = styled(label, color) + " " * (7 - label.length).max(0)
-        (padded, cleanInline(PlatformPath.portable(path)))
+        val padded = styled(label, accessColor(access)) + " " * (7 - label.length).max(0)
+        (padded, Ansi.sanitizeInline(PlatformPath.portable(path)))
       case SessionGrant.Memory(namespace, access) =>
-        val color = access match
-          case Access.Read => Green
-          case Access.Write => Cyan
-          case Access.None => Red
         val label = s"[mem:${access.label}]"
-        (styled(label, color), cleanInline(namespace))
+        (styled(label, accessColor(access)), Ansi.sanitizeInline(namespace))
       case SessionGrant.Command(pattern) =>
-        (styled("[cmd]", Cyan) + "  ", cleanInline(pattern))
+        (styled("[cmd]", Cyan) + "  ", Ansi.sanitizeInline(pattern))
       case SessionGrant.Host(pattern) =>
-        (styled("[net]", Yellow) + "  ", cleanInline(pattern))
+        (styled("[net]", Yellow) + "  ", Ansi.sanitizeInline(pattern))
 
-  private def formatFileBadges(screen: Screen, rule: FileRule): String =
+  private def formatRuleBadges(
+    screen: Screen,
+    access: Option[Access],
+    classified: Option[Boolean],
+    locked: Boolean,
+    projectOnly: Boolean,
+  ): String =
     import screen.styled
     val badges = List.newBuilder[String]
-    rule.access.foreach: a =>
-      val color = a match
-        case Access.Write => Cyan
-        case Access.Read => Green
-        case Access.None => Red
-      badges += styled(s"[${a.label}]", color)
-    if rule.classified.contains(true) then badges += styled("[classified]", Magenta)
-    if rule.locked then badges += styled("[locked]", Yellow)
-    rule.grantsWithin.filter(_ => rule.access.exists(_ != Access.None)).foreach: _ =>
-      badges += styled("project", Dim)
-    val built = badges.result()
-    if built.isEmpty then styled("(no constraint)", Dim) else built.mkString(" ")
-
-  private def formatMemoryBadges(screen: Screen, rule: MemoryRule): String =
-    import screen.styled
-    val badges = List.newBuilder[String]
-    rule.access.foreach: a =>
-      val color = a match
-        case Access.Write => Cyan
-        case Access.Read => Green
-        case Access.None => Red
-      badges += styled(s"[${a.label}]", color)
-    if rule.classified.contains(true) then badges += styled("[classified]", Magenta)
-    if rule.locked then badges += styled("[locked]", Yellow)
-    if rule.projectOnly && rule.access.exists(_ != Access.None) then badges += styled("project", Dim)
+    access.foreach(a => badges += styled(s"[${a.label}]", accessColor(a)))
+    if classified.contains(true) then badges += styled("[classified]", Magenta)
+    if locked then badges += styled("[locked]", Yellow)
+    if projectOnly && access.exists(_ != Access.None) then badges += styled("project", Dim)
     val built = badges.result()
     if built.isEmpty then styled("(no constraint)", Dim) else built.mkString(" ")
 
@@ -497,5 +487,5 @@ private[ui] object StatusViews:
     val sep = styled(s" ${g.dot} ", Dim)
     val body =
       if patterns.isEmpty then styled(emptyText, Dim)
-      else patterns.map(p => styled(cleanInline(p), color)).mkString(sep)
+      else patterns.map(p => styled(Ansi.sanitizeInline(p), color)).mkString(sep)
     wrapLabeled(screen, prefix, body, "  ", cont)

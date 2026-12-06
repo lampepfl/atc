@@ -21,7 +21,7 @@ import scala.jdk.CollectionConverters.*
   * shows. The program status (OSC 7501) says the same to terminals that track it:
   * `working`, `blocked` on a pop-up, then `done`, `error` or `idle` when the turn ends.
   *
-  * Updates run with the screen's lock held and redraw only what changed. */
+  * Updates run under `screen`'s monitor and redraw only what changed. */
 private[ui] final class StatusLine(
   screen: Screen,
   busy: () => Boolean,
@@ -44,6 +44,11 @@ private[ui] final class StatusLine(
   private var lastFooter = ""
   private var context = ""
   private var contextFields: Option[(mode: String, model: String, directory: String)] = None
+  /** Whether atc names the terminal tab and tmux window (config `terminalTitle`). */
+  @volatile private var showTerminalTitle = true
+  /** The tab's name unless `/title` or the agent gave it one: `atc · <directory>`. */
+  private var directoryTitle = "atc"
+  private var givenTitle: Option[String] = None
   /** The tab's name; `None` leaves the title alone (config `terminalTitle`, and before it is read). */
   private var titleBase: Option[String] = None
   private var titlePushed = false
@@ -76,30 +81,51 @@ private[ui] final class StatusLine(
   /** Whether there is a footer to show progress in (otherwise a spinner line shows it). */
   def shown: Boolean = footer.isDefined
 
+  def terminalTitle: Boolean = showTerminalTitle
+  def terminalTitle_=(on: Boolean): Unit = screen.synchronized:
+    showTerminalTitle = on
+    syncTabTitle()
+    refresh()
+
+  def currentDirectoryTitle: String = screen.synchronized(directoryTitle)
+
+  /** `/title` and the agent's `setTitle`: name the terminal tab `name` until the session ends,
+    * or give it its own name back (empty). Returns the active title, or `None` when disabled. */
+  def nameTab(name: String): Option[String] = screen.synchronized:
+    givenTitle = Some(Notifier.clean(name)).filter(_.nonEmpty)
+    syncTabTitle()
+    refresh()
+    Option.when(showTerminalTitle && !plain)(givenTitle.getOrElse(directoryTitle))
+
+  private def syncTabTitle(): Unit =
+    titleBase = Option.when(showTerminalTitle)(givenTitle.getOrElse(directoryTitle))
+
   /** What the footer shows between turns: a plain label. */
-  def setContext(label: String): Unit =
+  def setContext(label: String): Unit = screen.synchronized:
     context = label
     contextFields = None
     refresh()
 
   /** What the footer shows between turns: the mode, model and directory, styled individually. */
-  def setContext(mode: String, model: String, directory: String): Unit =
+  def setContext(mode: String, model: String, directory: String): Unit = screen.synchronized:
     context = s"$mode ${g.dot} $model ${g.dot} $directory"
     contextFields = Some((mode, model, directory))
+    directoryTitle = s"atc ${g.dot} $directory"
+    syncTabTitle()
     refresh()
 
   /** Name the tab `title`; `None` leaves the terminal's title and the tmux window's name alone. */
-  def setTitle(title: Option[String]): Unit =
+  def setTitle(title: Option[String]): Unit = screen.synchronized:
     titleBase = title
     refresh()
 
   /** A turn starts: the elapsed time counts from now. */
-  def beginTurn(): Unit =
+  def beginTurn(): Unit = screen.synchronized:
     turnStarted = System.nanoTime()
     operation = "starting turn"
     refresh()
 
-  def setOperation(label: String): Unit =
+  def setOperation(label: String): Unit = screen.synchronized:
     if operation != label then
       operation = label
       refresh()
@@ -118,33 +144,34 @@ private[ui] final class StatusLine(
     finally show(current)
 
   /** Redraw the window title and send the program status where they changed. */
-  def refreshTitle(): Unit = if !plain && !closed then
-    val waiting = busy() && popupOpen()
-    val marker = if waiting then "? " else if busy() then s"${g.bullet} " else ""
-    val title = titleBase
-      .map(base => Ansi.sanitize(marker + base).replace('\n', ' ').replace('\t', ' '))
-      .filter(_ != lastTitle)
-    val status: StatusLine.Program =
-      if waiting then ("blocked", waitingFor.kind, waitingFor.message)
-      else if busy() then ("working", "", operation)
-      else resting
-    if title.isDefined || status != lastStatus then
-      title.foreach: name =>
-        if !titlePushed then
-          screen.writeStyle(s"${Ansi.Esc}[22;0t")
-          titlePushed = true
-        screen.writeStyle(s"${Ansi.Esc}]0;$name${Ansi.Bel}")
-        window.foreach(_.rename(name))
-        lastTitle = name
-      if status != lastStatus then
-        screen.writeStyle(StatusLine.programStatus(status.state, status.kind, status.message))
-      lastStatus = status
-      screen.flush()
+  def refreshTitle(): Unit = screen.synchronized:
+    if !plain && !closed then
+      val waiting = busy() && popupOpen()
+      val marker = if waiting then "? " else if busy() then s"${g.bullet} " else ""
+      val title = titleBase
+        .map(base => Ansi.sanitizeInline(marker + base))
+        .filter(_ != lastTitle)
+      val status: StatusLine.Program =
+        if waiting then ("blocked", waitingFor.kind, waitingFor.message)
+        else if busy() then ("working", "", operation)
+        else resting
+      if title.isDefined || status != lastStatus then
+        title.foreach: name =>
+          if !titlePushed then
+            screen.writeStyle(s"${Ansi.Esc}[22;0t")
+            titlePushed = true
+          screen.writeStyle(s"${Ansi.Esc}]0;$name${Ansi.Bel}")
+          window.foreach(_.rename(name))
+          lastTitle = name
+        if status != lastStatus then
+          screen.writeStyle(StatusLine.programStatus(status.state, status.kind, status.message))
+        lastStatus = status
+        screen.flush()
 
   /** Report how a turn ended until the next one starts: `done` with `summary` when it
     * finished, `error` when it stopped otherwise, `idle` after an interruption or for
     * work that is not a turn (`None`). */
-  def turnEnded(result: Option[(TurnOutcome, String)]): Unit =
+  def turnEnded(result: Option[(TurnOutcome, String)]): Unit = screen.synchronized:
     resting = result match
       case Some((TurnOutcome.Finished, summary)) => ("done", "", summary)
       case Some((TurnOutcome.Interrupted, _)) | None => ("idle", "", "")
@@ -152,7 +179,7 @@ private[ui] final class StatusLine(
 
   /** Redraw the title and the footer where they changed; the footer also after a resize,
     * at the size the screen measured when the terminal said it changed. */
-  def refresh(): Unit =
+  def refresh(): Unit = screen.synchronized:
     refreshTitle()
     if !closed then
       footer.foreach: status =>
@@ -168,52 +195,40 @@ private[ui] final class StatusLine(
           lastFooter = text
 
   /** Draw the footer again from nothing, after the screen was cleared under it. */
-  def redraw(): Unit =
+  def redraw(): Unit = screen.synchronized:
     footer.foreach(_.reset())
     footerSize = (0, 0)
     lastFooter = ""
     refresh()
 
-  private def clean(text: String): String = Ansi.sanitize(text).replace('\n', ' ').replace('\t', ' ')
+  private def sep: String = screen.styled(s" ${g.dot} ", Ansi.Dim)
 
-  private def sep(useStyle: Boolean): String =
-    val raw = s" ${g.dot} "
-    if useStyle then screen.styled(raw, Ansi.Dim) else raw
-
-  private def formatContext(useStyle: Boolean): String =
+  private def formatContext: String =
     contextFields match
       case Some((mode, model, directory)) =>
-        val cleanMode = clean(mode)
-        val cleanModel = clean(model)
-        val cleanDir = clean(directory)
-        if !useStyle then s"$cleanMode ${g.dot} $cleanModel ${g.dot} $cleanDir"
-        else
-          val s = sep(useStyle = true)
-          val styledMode = Tui.modeColor(cleanMode).fold(cleanMode)(screen.styled(cleanMode, _))
-          val styledModel = screen.styled(cleanModel, Ansi.Cyan)
-          val styledDir = screen.styled(cleanDir, Ansi.Dim)
-          s"$styledMode$s$styledModel$s$styledDir"
-      case None => clean(context)
+        val cleanMode = Ansi.sanitizeInline(mode)
+        val cleanModel = Ansi.sanitizeInline(model)
+        val cleanDir = Ansi.sanitizeInline(directory)
+        val styledMode = Tui.modeColor(cleanMode).fold(cleanMode)(screen.styled(cleanMode, _))
+        val styledModel = screen.styled(cleanModel, Ansi.Cyan)
+        val styledDir = screen.styled(cleanDir, Ansi.Dim)
+        s"$styledMode$sep$styledModel$sep$styledDir"
+      case None => Ansi.sanitizeInline(context)
 
-  private def contextBadge(useStyle: Boolean): String =
+  private def contextBadge: String =
     contextUsage match
       case Some((tokens, Some(w))) if tokens > 0 && w > 0 =>
-        val pct = ((tokens * 100L + w / 2) / w).max(0L)
+        val pct = Format.percent(tokens, w)
         val text = s"$pct% ctx"
-        if !useStyle then text
-        else if pct >= 90 then screen.styled(text, Ansi.Red, Ansi.Bold)
+        if pct >= 90 then screen.styled(text, Ansi.Red, Ansi.Bold)
         else if pct >= 70 then screen.styled(text, Ansi.Yellow)
         else screen.styled(text, Ansi.Green)
       case Some((tokens, None)) if tokens > 0 =>
-        val text = s"~${Format.count(tokens)} ctx"
-        if useStyle then screen.styled(text, Ansi.Dim) else text
+        screen.styled(s"~${Format.count(tokens)} ctx", Ansi.Dim)
       case _ => ""
 
-  private def expandedBadge(useStyle: Boolean): String =
-    if !expandedView then ""
-    else
-      val text = if useStyle then screen.styled("expanded", Ansi.Dim) else "expanded"
-      s"${sep(useStyle)}$text"
+  private def expandedBadge: String =
+    if expandedView then s"$sep${screen.styled("expanded", Ansi.Dim)}" else ""
 
   /** Place `right` flush at the right edge of the footer (`width - 1` cells), truncating
     * `left` first when needed so the right badge stays visible whenever room permits. */
@@ -230,47 +245,38 @@ private[ui] final class StatusLine(
         val pad = (room - Screen.displayWidth(fittedLeft) - rightWidth).max(minGap)
         fittedLeft + (" " * pad) + right
 
-  private[ui] def label: String = formatLabel(useStyle = false)
+  private[ui] def label: String = Ansi.Sgr.replaceAllIn(renderedLabel, "")
 
-  private[ui] def renderedLabel: String = formatLabel(useStyle = true)
-
-  private def formatLabel(useStyle: Boolean): String =
-    val s = sep(useStyle)
-    val elapsedText = if busy() then Format.duration((System.nanoTime() - turnStarted) / 1e9) else ""
-    val elapsed =
-      if elapsedText.isEmpty then ""
-      else if useStyle then s" ${screen.styled(elapsedText, Ansi.Dim)}"
-      else s" $elapsedText"
-    val queued = queuedInputs()
-    val waiting =
-      if queued <= 0 then ""
+  private[ui] def renderedLabel: String = screen.synchronized:
+    if hint.nonEmpty then Ansi.sanitizeInline(hint)
+    else
+      def waitingText: String =
+        val queued = queuedInputs()
+        if queued <= 0 then ""
+        else s"$sep${screen.styled(s"${Format.plural(queued, "message")} queued", Ansi.Yellow)}"
+      if draft.nonEmpty then
+        val snippet = TextFiles.takeRightChars(Ansi.sanitizeInline(draft), (width - 38).max(10))
+        s"${screen.styled("Update:", Ansi.Cyan, Ansi.Bold)} $snippet$sep" +
+          s"${screen.styled("Enter", Ansi.Cyan)} ${screen.styled("send", Ansi.Dim)}$sep" +
+          s"${screen.styled("Esc", Ansi.Cyan)} ${screen.styled("clear", Ansi.Dim)}$waitingText"
       else
-        val text = s"${Format.plural(queued, "message")} queued"
-        s"$s${if useStyle then screen.styled(text, Ansi.Yellow) else text}"
-    val (processes, monitors) = background
-    val live = List(
-      Option.when(processes > 0)(Format.plural(processes, "process", "processes")),
-      Option.when(monitors > 0)(Format.plural(monitors, "monitor")),
-    ).flatten.map(count => s"$s${if useStyle then screen.styled(count, Ansi.Magenta) else count}").mkString
-    val ctx = contextBadge(useStyle)
-    val exp = expandedBadge(useStyle)
-    val ctxText = formatContext(useStyle)
-    if hint.nonEmpty then clean(hint)
-    else if draft.nonEmpty then
-      val snippet = TextFiles.takeRightChars(clean(draft), (width - 38).max(10))
-      if !useStyle then s"Update: $snippet ${g.dot} Enter send ${g.dot} Esc clear$waiting"
-      else
-        s"${screen.styled("Update:", Ansi.Cyan, Ansi.Bold)} $snippet$s" +
-          s"${screen.styled("Enter", Ansi.Cyan)} ${screen.styled("send", Ansi.Dim)}$s" +
-          s"${screen.styled("Esc", Ansi.Cyan)} ${screen.styled("clear", Ansi.Dim)}$waiting"
-    else if busy() then
-      val step = Math.floorMod((System.nanoTime() - turnStarted) / 100_000_000L, g.spinner.length.toLong).toInt
-      val rawFrame = g.spinner(step)
-      val frame = if useStyle then screen.styled(rawFrame, Ansi.Cyan, Ansi.Bold) else rawFrame
-      val left =
-        s"$frame ${TextFiles.takeChars(clean(operation), (width / 2).max(20))}$elapsed$waiting$s$ctxText$live$exp"
-      placeRight(left, ctx)
-    else placeRight(s"$ctxText$live$exp", ctx)
+        val (processes, monitors) = background
+        val live = List(
+          Option.when(processes > 0)(Format.plural(processes, "process", "processes")),
+          Option.when(monitors > 0)(Format.plural(monitors, "monitor")),
+        ).flatten.map(count => s"$sep${screen.styled(count, Ansi.Magenta)}").mkString
+        val ctx = contextBadge
+        val exp = expandedBadge
+        val ctxText = formatContext
+        if busy() then
+          val now = System.nanoTime()
+          val elapsed = s" ${screen.styled(Format.duration((now - turnStarted) / 1e9), Ansi.Dim)}"
+          val step = Math.floorMod((now - turnStarted) / 100_000_000L, g.spinner.length.toLong).toInt
+          val frame = screen.styled(g.spinner(step), Ansi.Cyan, Ansi.Bold)
+          val left =
+            s"$frame ${TextFiles.takeChars(Ansi.sanitizeInline(operation), (width / 2).max(20))}$elapsed$waitingText$sep$ctxText$live$exp"
+          placeRight(left, ctx)
+        else placeRight(s"$ctxText$live$exp", ctx)
 
   /** Restore the terminal's title and the tmux window's name, clear the program status and
     * take the footer down; later updates draw nothing. */

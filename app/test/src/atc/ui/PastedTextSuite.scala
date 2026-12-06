@@ -42,17 +42,21 @@ class PastedTextSuite extends munit.FunSuite:
     val second = pasted.collapse(tricky).get
     assertEquals(pasted.expand(second), tricky)
 
-  test("endingAt finds the placeholder that ends at the cursor"):
-    val pasted = PastedText()
-    val placeholder = pasted.collapse(fourLines).get
-    val line = s"see $placeholder now"
-    assertEquals(pasted.endingAt(line, 4 + placeholder.length), Some(placeholder))
-    assertEquals(pasted.endingAt(line, 3 + placeholder.length), None)
-    assertEquals(pasted.endingAt(line, line.length), None)
-    assertEquals(pasted.endingAt(line, 2), None)
-
-  test("endingWith finds a placeholder after non-BMP characters"):
+  test("endingWith finds a placeholder after non-BMP characters and ignores partial prefixes"):
     val pasted = PastedText()
     val placeholder = pasted.collapse(fourLines).get
     assertEquals(pasted.endingWith(s"😀 $placeholder"), Some(placeholder))
     assertEquals(pasted.endingWith(s"😀 $placeholder "), None)
+    assertEquals(pasted.endingWith(s"see ${placeholder.dropRight(1)}"), None)
+    assertEquals(pasted.endingWith("see "), None)
+
+  test("PastedImages.placeholder truncates long non-BMP labels without splitting surrogate pairs"):
+    // 15 emojis = 30 UTF-16 units; 16 emojis = 32; 17 emojis = 34 -> takeChars(31) backs off to 30 (15 complete emojis).
+    val emojiLabel = "😀" * 17
+    val img = atc.llm.ImageInput("image/png", "AA", label = emojiLabel, width = 100, height = 50, byteSize = 2)
+    val chip = PastedImages.placeholder(1, img)
+    assertEquals(chip, s"[Image #1: ${"😀" * 15}… 100x50]")
+    // Also verify odd-offset high surrogate at index 30 ("a" * 30 + "😀" + "b").
+    val oddLabel = "a" * 30 + "😀b"
+    val oddChip = PastedImages.placeholder(2, img.copy(label = oddLabel))
+    assertEquals(oddChip, s"[Image #2: ${"a" * 30}… 100x50]")

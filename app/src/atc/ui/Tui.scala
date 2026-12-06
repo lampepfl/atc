@@ -2,10 +2,11 @@ package atc.ui
 
 import atc.{Debug, ProcessEnvironment, TextFiles}
 import atc.agent.{AgentUI, ContextManager, TurnOutcome}
-import atc.lib.{Todo, TodoStatus}
+import atc.host.FileChange
+import atc.lib.Todo
 import atc.llm.{ImageInput, TokenUsage}
 import atc.perms.*
-import atc.host.FileChange
+import atc.platform.OwnerOnlyFiles
 import atc.sandbox.ExecutionResult
 import atc.skills.SkillWritePreview
 
@@ -18,30 +19,31 @@ import java.nio.charset.{Charset, StandardCharsets}
 import java.nio.file.Path
 import java.util.Locale
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
-import scala.collection.mutable
 import scala.util.control.NonFatal
 
 import Ansi.{Blue, Bold, Cyan, Dim, Green, Red, Yellow}
 
 /** JLine terminal interface for input, streaming responses, tool output and menus.
   * Ctrl-O toggles expanded output; non-interactive terminals print all output.
-  * The views it composes ([[StatusLine]], [[ThinkingView]], [[ToolBlock]], [[Dialogs]])
-  * write through one [[Screen]], whose monitor is the TUI's lock. See
-  * `doc/development.md` for the layout and keyboard controls. */
+  * The views it composes ([[StatusLine]], [[ThinkingView]], [[ToolBlock]], [[Dialogs]],
+  * [[TodoView]], [[ProcessLog]]) write through one [[Screen]], whose monitor is the
+  * TUI's lock. See `doc/development.md` for the layout and keyboard controls. */
 final class Tui private (
   historyFile: Path,
   private val terminal: Terminal,
   answerStream: Option[PrintStream],
+  enterDelayNanos: Long,
 ) extends AgentUI:
   def this(historyFile: Path, nonInteractive: Boolean = false) = this(
     historyFile,
     Tui.openTerminal(nonInteractive),
     Option.when(nonInteractive)(PrintStream(System.out, true, StandardCharsets.UTF_8)),
+    ListMenu.EnterDelayNanos,
   )
 
-  private val historyPath = PromptReader.secureHistoryFile(historyFile)
+  private val historyPath = OwnerOnlyFiles.secureHistoryFile(historyFile)
   Debug.log(
     s"terminal: ${terminal.getClass.getSimpleName} type=${terminal.getType} size=${terminal.getSize} encoding=${terminal.encoding()}"
   )
@@ -80,23 +82,29 @@ final class Tui private (
   def onPastedPaths: String => Option[Either[String, List[ImageInput]]] = prompt.onPastedPaths
   def onPastedPaths_=(value: String => Option[Either[String, List[ImageInput]]]): Unit = prompt.onPastedPaths = value
 
+  /** Inline images currently attached in the active prompt read. */
+  private[atc] def pastedImageCount: Int = prompt.pastedImageCount
+
+  /** Shared remaining image capacity (staged + inline) for prompt image attachment. */
+  private[atc] def remainingImageSlots: () => Int = prompt.remainingImageSlots
+  private[atc] def remainingImageSlots_=(value: () => Int): Unit = prompt.remainingImageSlots = value
+
   // ── state ─────────────────────────────────────────────────────────
 
   /** Set by Ctrl-C during a turn; `beginTurn` clears it. */
   private val interrupted = AtomicBoolean(false)
   @volatile private var busy = false
   private val closed = AtomicBoolean(false)
-  /** The open assistant prose block (bullet already printed), rendering Markdown as it streams. */
-  private var prose: Option[MarkdownStream] = None
+  /** Whether an assistant prose block is open (bullet already printed), and its optional Markdown stream. */
+  private var proseOpen = false
+  private var markdown: Option[MarkdownStream] = None
   private var popupDepth = 0
-  private val pendingProcessEvents = mutable.Queue[String]()
-  /** TODO list changed during the current tool call; drawn once when it ends. */
-  @volatile private var pendingTodos: Option[List[Todo]] = None
   /** Ctrl-O: show thinking in full and never fold output. Sticks for the session. */
   @volatile private var expanded = false
 
   private val thinking = ThinkingView(screen, () => expanded, () => beginBlock())
   private val tool = ToolBlock(screen, () => expanded)
+  private val todoView = TodoView(screen)
 
   /** Extra action on Ctrl-C during a turn (e.g. interrupt the REPL evaluation). */
   @volatile var onInterrupt: () => Unit = () => ()
@@ -105,14 +113,25 @@ final class Tui private (
   /** How many corrections wait for the next tool boundary; the footer shows the count. */
   @volatile var queuedInputs: () => Int = () => 0
 
+  private def updateDraft(text: String): Unit = frame:
+    if busy then
+      statusLine.draft = text
+      statusLine.refresh()
+
   private val keys = KeyReader(
     terminal,
     plain,
     alerts,
-    () => toggleExpanded(),
-    text => onSubmit(text),
-    text => frame { if busy then { statusLine.draft = text; statusLine.refresh() } },
-    Some(text => frame(screen.writeStyle(text))),
+    onToggle = () => toggleExpanded(),
+    onSubmit = text => onSubmit(text),
+    onDraft = updateDraft,
+    emit = Some(text => frame(screen.writeStyle(text))),
+    onTick = () =>
+      frame:
+        if busy then
+          thinking.flushPending()
+          tool.flushPending()
+          statusLine.refresh(),
   )
   private val statusLine =
     StatusLine(
@@ -122,7 +141,9 @@ final class Tui private (
       () => queuedInputs(),
       if plain then None else TmuxWindow.current(ProcessEnvironment.get),
     )
-  private val dialogs = Dialogs(screen, alerts, statusLine, prompt)
+  private val dialogs = Dialogs(screen, alerts, statusLine, prompt, enterDelayNanos)
+  private val processLog =
+    ProcessLog(screen, prompt, tool, () => busy, () => popupDepth > 0, () => closed.get(), renderedLine)
 
   def fileChanged(change: FileChange): Unit = screen.synchronized(tool.fileChanged(change))
 
@@ -150,10 +171,8 @@ final class Tui private (
     if from > lines then error(s"Tool ${entry.id} has ${Format.plural(lines, "line")} of retained output.")
 
   def setContext(mode: String, model: String, directory: String): Unit = screen.synchronized:
-    directoryTitle = s"atc ${g.dot} $directory"
-    alerts.title = directoryTitle
     statusLine.setContext(mode, model, directory)
-    showTitle()
+    alerts.title = statusLine.currentDirectoryTitle
 
   /** Update the context usage indicator shown in the footer between turns. */
   def setContextUsage(tokens: Long, window: Option[Int]): Unit = frame:
@@ -161,25 +180,13 @@ final class Tui private (
     statusLine.refresh()
 
   /** Whether atc names the terminal tab, and the tmux window (config `terminalTitle`). */
-  @volatile private var showTerminalTitle: Boolean = true
-  def terminalTitle: Boolean = showTerminalTitle
-  def terminalTitle_=(on: Boolean): Unit = screen.synchronized:
-    showTerminalTitle = on
-    showTitle()
-  /** The tab's name unless `/title` or the agent gave it one: `atc · <directory>`. */
-  private var directoryTitle = "atc"
-  private var givenTitle: Option[String] = None
-
-  private def showTitle(): Unit =
-    statusLine.setTitle(Option.when(showTerminalTitle)(givenTitle.getOrElse(directoryTitle)))
+  def terminalTitle: Boolean = statusLine.terminalTitle
+  def terminalTitle_=(on: Boolean): Unit = statusLine.terminalTitle = on
 
   /** `/title` and the agent's `setTitle`: name the terminal tab `name` until the session ends,
     * or give it its own name back (empty). The name in use, on one line; `None` when this
     * terminal's tab is not named. */
-  def nameTab(name: String): Option[String] = screen.synchronized:
-    givenTitle = Some(Notifier.clean(name)).filter(_.nonEmpty)
-    showTitle()
-    Option.when(showTerminalTitle && !plain)(givenTitle.getOrElse(directoryTitle))
+  def nameTab(name: String): Option[String] = statusLine.nameTab(name)
 
   override def inputAccepted(text: String): Unit = frame:
     beginBlock()
@@ -243,8 +250,8 @@ final class Tui private (
       busy = false
       statusLine.operation = stats.fold("ready")(_.outcome.label)
       tool.endTurn()
-      flushTodos()
-      flushProcessEvents()
+      todoView.flush()
+      processLog.flush()
       stats.foreach: s =>
         statusLine.contextUsage = Option.when(s.context > 0)(s.context -> s.window)
         blankLine()
@@ -288,6 +295,7 @@ final class Tui private (
     val clean = Ansi.sanitize(code.stripTrailing)
     val lines = if screen.colors > 0 then Highlight.scala(clean) else clean.split("\n", -1).toList
     renderedLine(lines.mkString("\n"))
+
   /** Print an indented line whose added and removed spans are colored green and red;
     * their `+ ` / `- ` prefixes stay visible on terminals without color. */
   def diffLine(spans: List[Tui.DiffSpan]): Unit =
@@ -303,14 +311,6 @@ final class Tui private (
   def error(s: String): Unit =
     if busy then alerts.turnError(s)
     renderedLine(styled(s"${g.cross} ${Ansi.sanitize(s)}", Red))
-
-  /** Print a multi-line block with hanging-indent wrapping on interactive terminals. */
-  def showIndented(s: String): Unit = frame:
-    val clean = Ansi.sanitize(s)
-    val lines = if plain then clean.split("\n", -1).toList else TextLayout.hanging(clean, width)
-    lines.foreach(renderedLine)
-
-  def showHelp(rows: List[(String, String)]): Unit = showHelpSections(List("Commands" -> rows))
 
   def showHelpSections(sections: List[(String, List[(String, String)])]): Unit = frame:
     sections.filter(_._2.nonEmpty).zipWithIndex.foreach:
@@ -389,41 +389,36 @@ final class Tui private (
     statusLine.setOperation("responding")
     screen.stopSpinner()
     val clean = Ansi.sanitize(text) // model text: no terminal control may reach the screen
-    prose match
-      case Some(md) =>
-        alerts.proseDelta(clean, newBlock = false)
-        writeGuttered(md.push(clean), Indent, isAnswer = true)
-      case None =>
-        val t = clean.dropWhile(_ == '\n')
-        if t.nonEmpty then
-          alerts.proseDelta(t, newBlock = true)
-          beginBlock()
-          write(styled(g.bullet, Bold) + " ")
-          val md = newProse()
-          prose = Some(md)
-          writeGuttered(md.push(t), Indent, isAnswer = true)
-
-  /** Markdown renderer for one prose block; plain pass-through when styling is disabled. */
-  private def newProse(): MarkdownStream =
-    if screen.colors > 0 then
-      MarkdownStream(
-        MarkdownStream.Glyphs(g.bullet2, g.quote, g.rule, styled(g.bar, Blue) + " ", g.bar, g.junction),
-        Highlight.scalaTail,
-        () => width - Indent.length - 1,
-      )
-    else MarkdownStream.plain
+    if proseOpen then
+      alerts.proseDelta(clean, newBlock = false)
+      writeGuttered(markdown.fold(clean)(_.push(clean)), Indent, isAnswer = true)
+    else
+      val t = clean.dropWhile(_ == '\n')
+      if t.nonEmpty then
+        alerts.proseDelta(t, newBlock = true)
+        beginBlock()
+        write(styled(g.bullet, Bold) + " ")
+        proseOpen = true
+        markdown = Option.when(screen.colors > 0):
+          MarkdownStream(
+            MarkdownStream.Glyphs(g.bullet2, g.quote, g.rule, styled(g.bar, Blue) + " ", g.bar, g.junction),
+            Highlight.scalaTail,
+            () => width - Indent.length - 1,
+          )
+        writeGuttered(markdown.fold(t)(_.push(t)), Indent, isAnswer = true)
 
   /** Stop the spinner and end the reasoning and prose blocks; the Markdown renderer
     * writes what it still holds. */
   private def endText(): Unit =
     screen.stopSpinner()
     thinking.end()
-    prose.foreach: md =>
-      writeGuttered(md.finish(), Indent, isAnswer = true)
+    if proseOpen then
+      markdown.foreach(md => writeGuttered(md.finish(), Indent, isAnswer = true))
       // The answer's own line end, so that its blocks stay on lines of their own where the
       // answer is written apart from the rest.
       if !screen.atLineStart then screen.writeAnswer("\n")
-    prose = None
+      proseOpen = false
+      markdown = None
 
   /** Out-of-band note during streaming ("web search"): a spinner until the
     * next text; empty = paragraph break within the same prose block. */
@@ -431,9 +426,8 @@ final class Tui private (
     screen.stopSpinner()
     thinking.end()
     if text.isEmpty then
-      prose match
-        case Some(md) => writeGuttered(md.push("\n"), Indent, isAnswer = true)
-        case None => ensureNewline()
+      if proseOpen then writeGuttered(markdown.fold("\n")(_.push("\n")), Indent, isAnswer = true)
+      else ensureNewline()
     else
       ensureNewline()
       status(text)
@@ -464,7 +458,7 @@ final class Tui private (
       statusLine.setOperation("running Scala")
       beginBlock()
       tool.start(code, title, texts, inlineOutput)
-      flushProcessEvents()
+      processLog.flush()
       if !plain && !statusLine.shown then screen.spin(Indent, "running")
 
   /** Live output of the agent's `println` (see `HostOutput.print`); `userText` differs
@@ -483,39 +477,12 @@ final class Tui private (
   /** Process notifications wait while a menu is open, and during a turn until a tool
     * block opens or the turn ends: written into streaming prose they would break its
     * lines. A tool block shows them in its output, and the prompt keeps its input. */
-  def processEvent(text: String): Unit =
-    if !closed.get() then
-      val above = screen.synchronized:
-        if pendingProcessEvents.size >= 100 then pendingProcessEvents.dequeue()
-        pendingProcessEvents.enqueue(text.take(2000))
-        if popupDepth == 0 && !busy && !tool.isOpen then
-          val items = pendingProcessEvents.toList
-          pendingProcessEvents.clear()
-          items.map(e => e -> styled(Ansi.sanitize(e), Cyan))
-        else
-          flushProcessEvents()
-          Nil
-      // Call `prompt.printAbove` outside `screen`'s lock so it never inverts lock order with JLine widgets.
-      above.foreach: (raw, line) =>
-        if !prompt.printAbove(line) then
-          frame:
-            if popupDepth == 0 && !busy && !tool.isOpen then renderedLine(line)
-            else if tool.isOpen && popupDepth == 0 then tool.emit(line + "\n")
-            else
-              if pendingProcessEvents.size >= 100 then pendingProcessEvents.dequeue()
-              pendingProcessEvents.enqueue(raw)
-
-  private def flushProcessEvents(): Unit =
-    if popupDepth == 0 && (!busy || tool.isOpen) then
-      while pendingProcessEvents.nonEmpty do
-        val line = styled(Ansi.sanitize(pendingProcessEvents.dequeue()), Cyan)
-        if tool.isOpen then tool.emit(line + "\n")
-        else renderedLine(line)
+  def processEvent(text: String): Unit = processLog.enqueue(text)
 
   def toolEnd(r: ExecutionResult, millis: Long): Unit = frame:
     statusLine.setOperation(if r.success then "tool completed" else "tool failed")
     tool.end(r, millis)
-    flushTodos()
+    todoView.flush()
 
   /** Ctrl-O: switch between the compact and the expanded view. */
   private def toggleExpanded(): Unit = frame:
@@ -536,11 +503,12 @@ final class Tui private (
   /** Ctrl-O while a prompt reads: nothing is live, so the view changes for what comes next,
     * and the note goes above the line being typed. */
   prompt.onToggle = () =>
-    expanded = !expanded
-    prompt.printAbove(styled(viewNote, Dim))
-    frame:
+    val note = frame:
+      expanded = !expanded
       statusLine.expandedView = expanded
       statusLine.refresh()
+      styled(viewNote, Dim)
+    prompt.printAbove(note)
     ()
 
   // ── pop-ups: permission requests and questions from the agent ─────
@@ -567,7 +535,7 @@ final class Tui private (
           statusLine.refreshTitle()
           tool.endOutput()
           tool.hold()
-          flushTodos()
+          todoView.flush()
           beginBlock()
         try body
         finally frame:
@@ -579,7 +547,7 @@ final class Tui private (
             statusLine.refreshTitle()
             if popupDepth == 0 then
               tool.release()
-              flushProcessEvents()
+              processLog.flush()
     finally popupLock.unlock()
 
   /** A single-choice pop-up for a slash command (`/model`, `/classifiedmodel`).
@@ -598,18 +566,23 @@ final class Tui private (
 
   /** A menu the user comes back to after each choice: `entries`, labels with what
     * choosing them does, are built again every time, and the last row, Done, or
-    * Esc leaves it. It comes back with the cursor on the row last chosen. Without
-    * menus it does nothing: see [[menusAvailable]]. */
-  def menuLoop(title: String)(entries: () => List[(String, () => Unit)]): Unit =
+    * Esc leaves it. It comes back with the cursor on the row last chosen (clamped when
+    * entries shrink). When `exitWhenEmpty` is true, an empty entry list closes the menu.
+    * Without menus it does nothing: see [[menusAvailable]]. */
+  def menuLoop(title: String, exitWhenEmpty: Boolean = false)(entries: () => List[(String, () => Unit)]): Unit =
     var open = true
     var last = 0
     while open do
       val current = entries()
-      chooseIndex(title, current.map(_._1) :+ Menus.DoneLabel, last).flatMap(i => current.lift(i).map(i -> _)) match
-        case Some((i, (_, act))) =>
-          last = i
-          act()
-        case None => open = false
+      if exitWhenEmpty && current.isEmpty then open = false
+      else
+        val initial = if current.isEmpty then 0 else math.min(last, current.size - 1)
+        chooseIndex(title, current.map(_._1) :+ Menus.DoneLabel, initial)
+          .flatMap(i => current.lift(i).map(i -> _)) match
+          case Some((i, (_, act))) =>
+            last = i
+            act()
+          case None => open = false
 
   def chooseIndex(title: String, options: List[String], initial: Int = 0): Option[Int] =
     if plain || options.isEmpty then None
@@ -654,7 +627,7 @@ final class Tui private (
     if done.isDone then None
     else
       popupBlock("auth", question):
-        val lock = new AnyRef
+        val lock = Object()
         var active: Thread | Null = Thread.currentThread
         val hook = done.whenComplete: (_, _) =>
           lock.synchronized:
@@ -681,50 +654,11 @@ final class Tui private (
 
   // ── TODO panel ────────────────────────────────────────────────────
 
-  /** Record a change; the panel is drawn once when the current tool call
-    * ends (or before the next pop-up), not on every `markTodo`. Under the
-    * screen lock, which `flushTodos` holds: a change from a `parallel` task
-    * while it draws must not be cleared unseen. */
-  def showTodos(todos: List[Todo]): Unit = screen.synchronized { pendingTodos = Some(todos) }
+  def showTodos(todos: List[Todo]): Unit = todoView.record(todos)
 
-  /** Synchronize displayed TODO state after `/new` or `/resume` without printing a panel. */
-  def resetTodos(todos: List[Todo] = Nil): Unit = screen.synchronized:
-    pendingTodos = None
-    shownTodos = todos
+  def resetTodos(todos: List[Todo] = Nil): Unit = todoView.reset(todos)
 
-  /** The list the panel last showed, to tell a status change from a new list. */
-  private var shownTodos: List[Todo] = Nil
-
-  /** A new list is shown whole; when only statuses changed, the changed items are shown
-    * with the progress, since the agent marks one item per call and the whole list again
-    * each time buries the work between. */
-  private def flushTodos(): Unit =
-    pendingTodos.foreach: todos =>
-      if todos.isEmpty || todos.map(_.text) != shownTodos.map(_.text) then showTodosNow(todos)
-      else
-        val changed = todos.zip(shownTodos).collect { case (now, before) if now.status != before.status => now }
-        if changed.nonEmpty then drawTodos(todos, changed)
-    pendingTodos = None
-
-  def showTodosNow(todos: List[Todo]): Unit = drawTodos(todos, todos)
-
-  /** The panel: its header, then `rows`, the whole list or the items that changed. */
-  private def drawTodos(todos: List[Todo], rows: List[Todo]): Unit = frame:
-    shownTodos = todos
-    screen.stopSpinner()
-    ensureNewline()
-    val note =
-      if todos.isEmpty then " (empty)"
-      else if rows.size < todos.size then s" ${g.dot} ${todos.count(_.status == TodoStatus.Done)} of ${todos.size} done"
-      else ""
-    write(Indent + styled(s"${g.todo} TODO", Blue, Bold) + styled(note, Dim) + "\n")
-    rows.foreach: t =>
-      val text = Ansi.sanitize(t.text) // model-written
-      val line = t.status match
-        case TodoStatus.Done => styled(s"${g.done} $text", Dim)
-        case TodoStatus.InProgress => styled(s"${g.inProgress} $text", Yellow)
-        case TodoStatus.Pending => s"${g.pending} $text"
-      TextLayout.wrap(line, width - 5, 2 * Indent.length).foreach(row => write(Indent + Indent + row + "\n"))
+  def showTodosNow(todos: List[Todo]): Unit = todoView.showNow(todos)
 
   // ── input ─────────────────────────────────────────────────────────
 
@@ -759,9 +693,10 @@ final class Tui private (
   @volatile var wakeWanted: () => Boolean = () => false
   /** Ctrl-C at the main prompt, where it otherwise only clears the line. */
   @volatile var onPromptInterrupt: () => Unit = () => ()
-  /** The thread in the main prompt's read, which [[wake]] interrupts; guarded by itself, as is
-    * [[woken]]. */
-  private val reading = AtomicReference[Thread | Null](null)
+  /** Guards [[readingThread]], [[woken]], and [[readInitialNonEmpty]]. */
+  private val readLock = Object()
+  /** The thread in the main prompt's read, which [[wake]] interrupts. */
+  private var readingThread: Thread | Null = null
   /** Whether [[wake]], not the user, interrupted the read. */
   private var woken = false
   /** Whether the active wakeable read started with pre-filled draft text. */
@@ -770,8 +705,8 @@ final class Tui private (
   /** End the main prompt's read unless the user is typing in it: the read returns "" and the
     * next prompt starts with any text that was there. JLine ends a read whose thread is
     * interrupted with the partial line. */
-  def wake(): Unit = reading.synchronized:
-    val thread = reading.get()
+  def wake(): Unit = readLock.synchronized:
+    val thread = readingThread
     if thread != null && !prompt.typing && !(readInitialNonEmpty && !prompt.isReading) then
       woken = true
       thread.interrupt()
@@ -779,18 +714,18 @@ final class Tui private (
   /** `prompt.read`, which [[wake]] can end: `Left` with the partial line when it did. */
   private def readWakeable(text: String, typed: String): Either[String, String] =
     val wakeable = !prompt.blockMode
-    reading.synchronized:
+    readLock.synchronized:
       woken = false
       readInitialNonEmpty = typed.nonEmpty
-      if wakeable then reading.set(Thread.currentThread)
+      if wakeable then readingThread = Thread.currentThread
     try
       // Input that waited before the read began ends it at once, unless text is there.
       if wakeable && typed.isEmpty && wakeWanted() then Left("")
       else Right(prompt.read(text, typed))
-    catch case e: UserInterruptException if reading.synchronized(woken) => Left(Option(e.getPartialLine).getOrElse(""))
+    catch case e: UserInterruptException if readLock.synchronized(woken) => Left(Option(e.getPartialLine).getOrElse(""))
     finally
-      reading.synchronized:
-        reading.set(null)
+      readLock.synchronized:
+        readingThread = null
         woken = false
         readInitialNonEmpty = false
         Thread.interrupted() // a wake that came as the read returned
@@ -806,7 +741,9 @@ final class Tui private (
         // A line apart, as queued corrections are joined.
         val typed = List(nextDraft, keys.takeTypeAhead()).filter(_.nonEmpty).mkString("\n")
         nextDraft = ""
-        frame { statusLine.draft = ""; statusLine.refresh() }
+        frame:
+          statusLine.draft = ""
+          statusLine.refresh()
         result = readWakeable(styled(promptText, Cyan, Bold), typed) match
           case Right(line) =>
             val (text, images) = prompt.extractPastedImages(line)
@@ -830,7 +767,7 @@ final class Tui private (
           Debug.trace(e)
           throw e
       finally
-        screen.tail = "\n" // the reader echoed the line and moved to the next one
+        screen.markNewline() // the reader echoed the line and moved to the next one
         alerts.touch()
         catchUpOnResize()
     result
@@ -871,11 +808,21 @@ object Tui:
   /** A non-interactive plain TUI writing to `out` without claiming `System.out` for answers.
     * Used by `--output json`, where stdout carries the JSONL event stream exclusively. */
   def plainOn(out: OutputStream, historyFile: Path): Tui =
-    new Tui(historyFile, openTerminal(nonInteractive = true, InputStream.nullInputStream().nn, out), None)
+    new Tui(
+      historyFile,
+      openTerminal(nonInteractive = true, InputStream.nullInputStream().nn, out),
+      None,
+      ListMenu.EnterDelayNanos,
+    )
 
-  /** A TUI attached to a caller-supplied terminal (for UI tests with color support). */
-  private[ui] def onTerminal(terminal: Terminal, historyFile: Path): Tui =
-    new Tui(historyFile, terminal, None)
+  /** A TUI attached to a caller-supplied terminal (for UI and command tests with color support). */
+  private[atc] def onTerminal(
+    terminal: Terminal,
+    historyFile: Path,
+    enterDelayNanos: Long = ListMenu.EnterDelayNanos,
+    answerStream: Option[PrintStream] = None,
+  ): Tui =
+    new Tui(historyFile, terminal, answerStream, enterDelayNanos)
 
   /** A scripted `-p` run never needs console discovery or raw mode, and its terminal is its
     * standard error: standard output is kept for the answer ([[Screen.writeAnswer]]). Giving it
@@ -888,7 +835,7 @@ object Tui:
     input: InputStream = System.in.nn,
     output: OutputStream = System.err.nn,
   ): Terminal =
-    if nonInteractive then new DumbTerminal("atc", Terminal.TYPE_DUMB, input, output, StandardCharsets.UTF_8)
+    if nonInteractive then DumbTerminal("atc", Terminal.TYPE_DUMB, input, output, StandardCharsets.UTF_8)
     else TerminalBuilder.builder().system(true).graphemeCluster(false).build().nn
 
   /** Choose safe layout characters. Dumb/non-interactive terminals may report
@@ -910,12 +857,16 @@ object Tui:
     rest: String = "",
   )
 
-  /** Semantic color for a sandbox mode label (`read-only`, `local`, `full`). */
-  private[ui] def modeColor(mode: String): Option[Int] = mode match
-    case "read-only" => Some(Green)
-    case "local" => Some(Cyan)
-    case "full" => Some(Yellow)
-    case _ => None
+  /** Semantic color for a sandbox mode (`read-only`, `local`, `full`). */
+  private[ui] def modeColor(mode: Mode): Int = mode match
+    case Mode.ReadOnly => Green
+    case Mode.Local => Cyan
+    case Mode.Full => Yellow
+
+  /** Semantic color for a mode label parsed via [[Mode.parse]]. */
+  private[ui] def modeColor(mode: String): Option[Int] =
+    try Some(modeColor(Mode.parse(mode)))
+    catch case _: IllegalArgumentException => None
 
   /** One span of an inline diff line: unchanged text, an addition (`+ `), or a removal (`- `). */
   enum DiffSpan(val text: String):

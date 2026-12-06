@@ -30,10 +30,14 @@ object Ansi:
   val Magenta = 35 // tool calls
   val Cyan = 36 // the user, questions, inline code in prose
 
-  /** The SGR sequence selecting `codes`. */
+  /** The SGR sequence selecting `codes`. Fixed-arity overloads avoid varargs boxing on hot paths. */
+  def sgr(code: Int): String = s"$Esc[${code}m"
+  def sgr(a: Int, b: Int): String = s"$Esc[$a;${b}m"
   def sgr(codes: Int*): String = s"$Esc[${codes.mkString(";")}m"
 
   /** `s` wrapped in `codes` and a reset; the empty string stays empty. */
+  def styled(s: String, code: Int): String = if s.isEmpty then s else sgr(code) + s + Reset
+  def styled(s: String, a: Int, b: Int): String = if s.isEmpty then s else sgr(a, b) + s + Reset
   def styled(s: String, codes: Int*): String = if s.isEmpty then s else sgr(codes*) + s + Reset
 
   /** Matches one SGR sequence. */
@@ -46,8 +50,35 @@ object Ansi:
     * broken as well. Applied where such text enters the TUI, never to the TUI's
     * own styled output. */
   def sanitize(s: String): String =
-    if !s.exists(isControl) then s
-    else s.filterNot(isControl)
+    val n = s.length
+    var i = 0
+    while i < n && !isControl(s.charAt(i)) do i += 1
+    if i == n then s
+    else
+      val sb = java.lang.StringBuilder(n)
+      sb.append(s, 0, i)
+      i += 1
+      while i < n do
+        val c = s.charAt(i)
+        if !isControl(c) then sb.append(c)
+        i += 1
+      sb.toString
+
+  /** Strip terminal control characters and flatten newlines and tabs into spaces in a single pass. */
+  def sanitizeInline(s: String): String =
+    val n = s.length
+    var i = 0
+    while i < n && { val c = s.charAt(i); !isControl(c) && c != '\n' && c != '\t' } do i += 1
+    if i == n then s
+    else
+      val sb = java.lang.StringBuilder(n)
+      sb.append(s, 0, i)
+      while i < n do
+        val c = s.charAt(i)
+        if c == '\n' || c == '\t' then sb.append(' ')
+        else if !isControl(c) then sb.append(c)
+        i += 1
+      sb.toString
 
   private inline def isControl(c: Char): Boolean =
     (c < ' ' && c != '\n' && c != '\t') ||

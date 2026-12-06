@@ -1,5 +1,6 @@
 package atc.ui
 
+import atc.TextFiles
 import atc.llm.ImageInput
 
 import java.util.regex.Pattern
@@ -10,15 +11,12 @@ import scala.collection.mutable
   * shown as a styled chip (e.g. `[Image #1: shot.png 1280x720]`), Backspace removes it as a
   * unit, and deleting a placeholder before pressing Enter drops that attachment from the turn. */
 private[ui] final class PastedImages:
-  /** Placeholder text -> prepared image, in insertion order. */
   private val held = mutable.LinkedHashMap[String, ImageInput]()
-  private var nextNumber = 0
   private var cachedPattern: Option[Pattern] = None
 
   /** Forget all inline image placeholders for a fresh read. */
   def clear(): Unit =
     held.clear()
-    nextNumber = 0
     cachedPattern = None
 
   /** Number of placeholders currently tracked in this read. */
@@ -26,15 +24,13 @@ private[ui] final class PastedImages:
 
   /** Record `image` and return its unique numbered placeholder chip for the buffer. */
   def add(image: ImageInput): String =
-    nextNumber += 1
-    val placeholder = PastedImages.placeholder(nextNumber, image)
+    val placeholder = PastedImages.placeholder(held.size + 1, image)
     held(placeholder) = image
     cachedPattern = None
     placeholder
 
   /** The placeholder that ends `prefix`, which Backspace removes whole. */
-  def endingWith(prefix: String): Option[String] =
-    held.keysIterator.find(prefix.endsWith)
+  def endingWith(prefix: String): Option[String] = held.keysIterator.find(prefix.endsWith)
 
   /** Regex matching all tracked image placeholders for Cyan highlighting; `None` when empty. */
   def pattern: Option[Pattern] =
@@ -69,8 +65,8 @@ private[ui] object PastedImages:
   /** Build a concise chip such as `[Image #1: shot.png 1280x720]` or `[Image #2: clipboard]`. */
   def placeholder(number: Int, image: ImageInput): String =
     val name =
-      val clean = Ansi.sanitize(image.label).trim
-      val short = if clean.length <= 32 then clean else clean.take(31) + "…"
+      val clean = Ansi.sanitizeInline(image.label).trim
+      val short = if clean.length <= 32 then clean else TextFiles.takeChars(clean, 31) + "…"
       if short.isEmpty then image.mediaType.stripPrefix("image/") else short
     val dims = Option.when(image.width > 0 && image.height > 0)(s"${image.width}x${image.height}")
     val detail = (name :: dims.toList).mkString(" ")

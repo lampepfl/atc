@@ -1,7 +1,7 @@
 package atc.ui
 
 import atc.host.FileChange
-import atc.sandbox.{ExecutionResult, ReplSession}
+import atc.sandbox.{ExecutionResult, ReplOutput}
 
 import scala.annotation.tailrec
 import scala.collection.mutable
@@ -17,7 +17,11 @@ import Ansi.{Bold, Cyan, Dim, Green, Magenta, Red, Yellow}
   * screen so it can always be redrawn. When the call ends the region is replaced by a
   * summary: the code's first line, the files changed and the verdict, with the rest in
   * `/output`. The expanded view (Ctrl-O) and a plain terminal write everything out. */
-private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
+private[ui] final class ToolBlock(
+  screen: Screen,
+  expanded: () => Boolean,
+  redrawIntervalNanos: Long = RedrawThrottle.DefaultIntervalNanos,
+):
   import screen.{GutterWidth, Indent, ensureNewline, g, gutter, plain, styled, width, write}
 
   /** Recent results for `/output`. */
@@ -27,9 +31,6 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
   private var outputStarted = false
   /** Cells on the output's current row, where the expanded view breaks long lines. */
   private var outputColumn = 0
-  /** Agent-visible text printed during the current tool call, as it appears in
-    * the REPL's captured output; `end` subtracts it from the result panel. */
-  private val printed = StringBuilder()
   private val liveCaptured = StringBuilder()
   private var liveTruncated = false
   private val fileChanges = mutable.ListBuffer[FileChange]()
@@ -49,6 +50,7 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
   private var region: Option[screen.LiveRegion] = None
   private var headed = false
   private var shownFrom = 0L
+  private val throttle = RedrawThrottle(redrawIntervalNanos)
 
   def isOpen: Boolean = open
 
@@ -66,11 +68,11 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
     open = true
     outputStarted = false
     this.inlineOutput = inlineOutput
-    printed.clear()
     liveCaptured.clear()
     liveTruncated = false
     fileChanges.clear()
     output.clear()
+    throttle.reset()
     // While the block is open, `compact == !plain && !expanded()`: Ctrl-O flips `expanded` and
     // calls `reattach` in one frame. So `end` writes the result out only on a plain terminal
     // or in the expanded view.
@@ -78,7 +80,7 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
     if compact then
       headed = true
       shownFrom = 0
-      redraw()
+      redraw(immediate = true)
     else writeHead()
 
   private def titleRow(title: String): String =
@@ -108,19 +110,14 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
 
   /** The heading of a text: how the code names it, on one row whatever the name holds. */
   private def textHeading(name: String): String =
-    section(Ansi.sanitize(s"""texts("$name")""").map(c => if c == '\n' || c == '\t' then ' ' else c), Dim)
+    section(Ansi.sanitizeInline(s"""texts("$name")"""), Dim)
 
   def fileChanged(change: FileChange): Unit =
     if open && fileChanges.size < 50 then fileChanges += change
 
   /** The agent's `println`. Classified content, where the two texts differ, is marked so
-    * the user knows the model cannot see it. `printed` keeps the raw text, which `end`
-    * matches verbatim against the REPL capture; only the display is sanitized. */
+    * the user knows the model cannot see it. Only the display is sanitized. */
   def print(agentText: String, userText: String): Unit =
-    // Text beyond the REPL capture limit cannot be subtracted from its result. The
-    // limit is in bytes and this length in chars, so the budget is approximate.
-    val room = ReplSession.MaxOutputBytes - printed.length
-    if room > 0 then printed.append(agentText.take(room))
     if agentText == userText then emit(Ansi.sanitize(userText))
     else
       // Every line is marked: the gutter at each line start resets the style.
@@ -145,7 +142,7 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
         output.append(text)
         if compact then
           outputStarted = true
-          redraw()
+          redraw(immediate = region.isEmpty)
         else writeOutput(text)
 
   /** Write `text` out in the output section, which the first output opens. Long lines break
@@ -180,9 +177,17 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
 
   // ── the compact view ──────────────────────────────────────────────
 
-  private def liveRegion(): screen.LiveRegion = region.getOrElse { val r = screen.LiveRegion(); region = Some(r); r }
+  private def liveRegion(): screen.LiveRegion = region.getOrElse:
+    val r = screen.LiveRegion()
+    region = Some(r)
+    r
 
-  private def redraw(force: Boolean = false): Unit = liveRegion().redraw(liveRows(), force)
+  private def redraw(force: Boolean = false, immediate: Boolean = false): Unit =
+    throttle.run(force || immediate)(liveRegion().redraw(liveRows(), force, preFitted = true))
+
+  /** Flush any throttled compact redraw (called periodically on key-reader ticks). */
+  def flushPending(): Unit =
+    if compact && open then throttle.flush(liveRegion().redraw(liveRows(), preFitted = true))
 
   /** The running block: the title and the start of the code, then the tail of the
     * output. Code gives way first when the screen is short: the rows must fit
@@ -195,29 +200,50 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
     val lastLines =
       output.tail(ToolBlock.OutputTailRows.toLong.min(lines).toInt).map(l => gutter(Dim) + screen.fit(l, GutterWidth))
     def moreLines(hidden: Long, bar: Int): String =
-      gutter(bar) + styled(s"${g.ellipsis} ${Format.plural(hidden, "more line")}", Dim)
-    def codePart(max: Int): List[String] =
-      if code.size <= max then code else code.take(max - 1) :+ moreLines(code.size - max + 1, Magenta)
-    def outputPart(max: Int): List[String] =
-      val tail = lastLines.takeRight(max)
-      val hidden = lines - tail.size
-      Indent + styled(s"${g.tee} output", Dim) :: Option.when(hidden > 0)(moreLines(hidden, Dim)).toList ++ tail
-    def rows(codeMax: Int, tailMax: Int): List[String] =
-      (if headed then titleRow(title) :: codePart(codeMax) else Nil) ++
-        (if outputStarted then outputPart(tailMax) else Nil)
-    var codeMax = ToolBlock.CodePreviewRows
-    var tailMax = ToolBlock.OutputTailRows
-    while rows(codeMax, tailMax).size > room && codeMax > 1 do codeMax -= 1
-    while rows(codeMax, tailMax).size > room && tailMax > 1 do tailMax -= 1
-    rows(codeMax, tailMax)
+      screen.fit(gutter(bar) + styled(s"${g.ellipsis} ${Format.plural(hidden, "more line")}", Dim), 0)
+    def outputRowCount(tailMax: Int): Int =
+      if !outputStarted then 0
+      else
+        val shown = math.min(lastLines.size, tailMax)
+        1 + (if lines > shown then 1 else 0) + shown
+    val initialOutCount = outputRowCount(ToolBlock.OutputTailRows)
+    val codeMax =
+      if !headed then ToolBlock.CodePreviewRows
+      else math.max(1, math.min(ToolBlock.CodePreviewRows, room - 1 - initialOutCount))
+    val codeCount = if headed then 1 + math.min(code.size, codeMax) else 0
+    val tailMax =
+      if !outputStarted || codeCount + initialOutCount <= room then ToolBlock.OutputTailRows
+      else math.max(1, math.min(ToolBlock.OutputTailRows, room - codeCount - 2))
+
+    val codePart =
+      if !headed then Nil
+      else
+        val body =
+          if code.size <= codeMax then code
+          else code.take(codeMax - 1) :+ moreLines(code.size - codeMax + 1, Magenta)
+        screen.fit(titleRow(title), 0) :: body
+    val outputPart =
+      if !outputStarted then Nil
+      else
+        val tail = lastLines.takeRight(tailMax)
+        val hidden = lines - tail.size
+        screen.fit(Indent + styled(s"${g.tee} output", Dim), 0) ::
+          Option.when(hidden > 0)(moreLines(hidden, Dim)).toList ++ tail
+    codePart ++ outputPart
+
+  /** First non-empty sanitized line of `code`, with a trailing ellipsis when more non-empty lines follow. */
+  private def codeHeadline(code: String): String =
+    val it = Ansi.sanitize(code).linesIterator.map(_.trim).filter(_.nonEmpty)
+    if !it.hasNext then ""
+    else
+      val first = it.next()
+      if it.hasNext then s"$first ${g.ellipsis}" else first
 
   /** The finished block: the title with the code's first line, the files changed and
     * the verdict, each cut to one row by the region. Blocks with `inlineOutput` (such as
     * `/run`) also render bounded output and result lines directly in the compact summary. */
   private def summaryRows(r: ExecutionResult, millis: Long, id: Int): List[String] =
-    val first = Ansi.sanitize(currentCode).linesIterator.map(_.trim).find(_.nonEmpty).getOrElse("")
-    val more = if currentCode.trim.linesIterator.size > 1 then s" ${g.ellipsis}" else ""
-    val head = Option.when(headed)(titleRow(title) + "  " + styled(first + more, Dim))
+    val head = Option.when(headed)(titleRow(title) + "  " + styled(codeHeadline(currentCode), Dim))
     val inlineRows = if inlineOutput then inlineOutputRows(r, id) else Nil
     val start = verdict(r.success, millis)
     val link = outputLink(id)
@@ -227,29 +253,43 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
         val lines = output.lineCount
         if lines > 0 then styled(s" ${g.dot} ${Format.plural(lines, "line")} of output", Dim) else ""
       else
-        ToolBlock.firstProblem(r, printed.toString).map(Ansi.sanitize).fold(""): problem =>
+        ReplOutput.firstProblem(r).map(Ansi.sanitize).fold(""): problem =>
           val used = Screen.displayWidth(start) + Screen.displayWidth(link) + 3
           styled(s" ${g.dot} ", Red) + styled(screen.fit(problem, used), Red)
     head.toList ++ inlineRows ++ compactChangeRows(fileChanges.toList) :+ (start + detail + link)
 
+  private def extraResultLines(r: ExecutionResult): Iterator[String] =
+    val repl = r.replText
+    List(Option.when(repl.nonEmpty)(repl), r.error).flatten.mkString("\n").linesIterator
+
   /** Bounded output/result lines shown inline in compact mode for user `/run` blocks. */
   private def inlineOutputRows(r: ExecutionResult, id: Int): List[String] =
-    val streamed = if output.lineCount == 0 then Nil else output.text.linesIterator.toList
-    val droppedBeforeTail = (output.lineCount - streamed.size).max(0L)
-    val body = List(Option(r.output).filter(_.nonEmpty), r.error).flatten.mkString("\n")
-    val extra = ToolBlock.withoutPrinted(body, printed.toString).linesIterator.map(Ansi.sanitize).toList
-    val bar = if r.success then Dim else Red
-    val rendered =
-      streamed.map(line => gutter(Dim) + screen.fit(line, GutterWidth)) ++
-        extra.map: line =>
-          val fitted = screen.fit(line, GutterWidth)
-          gutter(bar) + (if r.success then styled(fitted, Dim) else fitted)
-    if rendered.isEmpty then Nil
-    else if rendered.size <= ToolBlock.InlineOutputRows && droppedBeforeTail == 0 then rendered
+    val maxRows = ToolBlock.InlineOutputRows
+    val (streamedHead, streamedCount) = if output.lineCount == 0 then (Nil, 0) else output.headLines(maxRows)
+    val droppedBeforeTail = (output.lineCount - streamedCount).max(0L)
+    val extraIt = extraResultLines(r)
+    val shown = List.newBuilder[String]
+    var shownCount = 0
+    val dimGutter = gutter(Dim)
+    val extraBar = gutter(if r.success then Dim else Red)
+    streamedHead.foreach: line =>
+      shown += dimGutter + screen.fit(line, GutterWidth)
+      shownCount += 1
+    var extraCount = 0L
+    while extraIt.hasNext do
+      val raw = extraIt.next()
+      extraCount += 1L
+      if shownCount < maxRows then
+        val fitted = screen.fit(Ansi.sanitize(raw), GutterWidth)
+        shown += extraBar + (if r.success then styled(fitted, Dim) else fitted)
+        shownCount += 1
+    val totalRetained = streamedCount.toLong + extraCount
+    if totalRetained == 0L then Nil
+    else if totalRetained <= maxRows && droppedBeforeTail == 0L then shown.result()
     else
-      val shown = rendered.take(ToolBlock.InlineOutputRows)
-      val hidden = droppedBeforeTail + (rendered.size - shown.size)
-      shown :+ (gutter(Dim) + styled(s"${g.ellipsis} ${Format.plural(hidden, "more line")} ${g.dot} /output $id", Dim))
+      val hidden = droppedBeforeTail + (totalRetained - shownCount)
+      shown.result() :+
+        (dimGutter + styled(s"${g.ellipsis} ${Format.plural(hidden, "more line")} ${g.dot} /output $id", Dim))
 
   /** The start of the verdict row: `└ ok 12 ms` or `└ failed 12 ms`. */
   private def verdict(success: Boolean, millis: Long): String =
@@ -261,7 +301,7 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
 
   /** One-line sanitized heading text for a file change. */
   private def changeLabel(change: FileChange): String =
-    Ansi.sanitize(s"${change.path}: ${change.summary}").map(c => if c == '\n' || c == '\t' then ' ' else c)
+    Ansi.sanitizeInline(s"${change.path}: ${change.summary}")
 
   /** A row per file change, with a change repeated in a row (four one-line edits of a
     * file) folded into one row that counts them. */
@@ -272,48 +312,59 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
         case (line, rest) => (line, 1) :: rest
     folded.map((line, n) => Indent + styled(if n == 1 then line else s"$line, $n times", Cyan))
 
+  /** Walk `changes`, batching consecutive entries without rendered diff previews through
+    * `emitPlain` (folded by [[changeRows]]) while passing previewed entries to `emitDiff`. */
+  private def visitChanges(
+    changes: List[FileChange],
+    previewLines: FileChange => List[String],
+    emitPlain: List[String] => Unit,
+    emitDiff: (FileChange, List[String]) => Unit,
+  ): Unit =
+    val plainBatch = mutable.ListBuffer[FileChange]()
+    def flushPlain(): Unit =
+      if plainBatch.nonEmpty then
+        emitPlain(changeRows(plainBatch.toList))
+        plainBatch.clear()
+    changes.foreach: change =>
+      val lines = previewLines(change)
+      if lines.nonEmpty then
+        flushPlain()
+        emitDiff(change, lines)
+      else plainBatch += change
+    flushPlain()
+
   /** Compact file-change rows: show a bounded inline colored diff for text edits, and
     * fold consecutive preview-less or over-budget changes into counted summary rows. */
   private def compactChangeRows(changes: List[FileChange]): List[String] =
     val out = mutable.ListBuffer[String]()
     var remaining = ToolBlock.CompactDiffRows
-    val plainBatch = mutable.ListBuffer[FileChange]()
-    def flushPlain(): Unit =
-      if plainBatch.nonEmpty then
-        out ++= changeRows(plainBatch.toList)
-        plainBatch.clear()
-    changes.foreach: change =>
-      val lines =
-        if change.preview.nonEmpty && !change.preview.startsWith("[text preview unavailable") then
+    visitChanges(
+      changes,
+      change =>
+        if remaining > 0 && change.hasDiffPreview && change.preview.nonEmpty then
           change.preview.linesIterator.map(Ansi.sanitize).toList
-        else Nil
-      if lines.nonEmpty && remaining > 0 then
-        flushPlain()
+        else Nil,
+      rows => out ++= rows,
+      (change, lines) =>
         out += Indent + styled(s"${g.tee} ${changeLabel(change)}", Cyan)
         val shown = lines.take(remaining)
         shown.foreach(line => out += gutter(Dim) + diffLine(line))
         if lines.size > shown.size then
           out += gutter(Dim) + styled(s"${g.ellipsis} ${Format.plural(lines.size - shown.size, "more diff line")}", Dim)
-        remaining -= shown.size
-      else plainBatch += change
-    flushPlain()
+        remaining -= shown.size,
+    )
     out.toList
 
   /** Expanded file-change sections: full colored diff previews when available, summary rows otherwise. */
   private def writeChanges(changes: List[FileChange]): Unit =
-    val plainBatch = mutable.ListBuffer[FileChange]()
-    def flushPlain(): Unit =
-      if plainBatch.nonEmpty then
-        changeRows(plainBatch.toList).foreach(row => write(row + "\n"))
-        plainBatch.clear()
-    changes.foreach: change =>
-      val lines = change.preview.linesIterator.map(Ansi.sanitize).toList
-      if lines.nonEmpty then
-        flushPlain()
+    visitChanges(
+      changes,
+      _.preview.linesIterator.map(Ansi.sanitize).toList,
+      rows => rows.foreach(row => write(row + "\n")),
+      (change, lines) =>
         write(section(changeLabel(change), Cyan))
-        lines.map(diffLine).flatMap(outputRows).foreach(row => write(gutter(Dim) + row + "\n"))
-      else plainBatch += change
-    flushPlain()
+        lines.map(diffLine).flatMap(outputRows).foreach(row => write(gutter(Dim) + row + "\n")),
+    )
 
   // ── the end of a block ────────────────────────────────────────────
 
@@ -336,7 +387,7 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
     open = false
     compact = false
     inlineOutput = false
-    printed.clear()
+    throttle.reset()
     liveCaptured.clear()
     liveTruncated = false
     fileChanges.clear()
@@ -351,12 +402,9 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
 
   private def writeResult(r: ExecutionResult, millis: Long, id: Int): Unit =
     ensureNewline()
-    val body =
-      List(Option(r.output).filter(_.nonEmpty), r.error).flatten.mkString("\n")
-    val lines = ToolBlock.withoutPrinted(body, printed.toString).linesIterator.toList
+    val lines = extraResultLines(r).toList
     if lines.nonEmpty then
-      // REPL output holds the agent's raw prints and compiler diagnostics: sanitize
-      // before display. The subtraction above runs on the raw text, before this.
+      // REPL output holds diagnostics, echoes, and exception traces: sanitize before display.
       val cleaned = lines.map(Ansi.sanitize).flatMap(outputRows)
       if r.success then
         write(section("result", Dim))
@@ -369,20 +417,26 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
 
   /** A line of output in rows inside the gutter. A compiler heading wider than the row
     * (`-- [E007] Type Mismatch Error: ----`) has its rule cut to the row instead of wrapped. */
-  private def outputRows(line: String): List[String] =
-    val room = width - GutterWidth - 1
-    val heading = line.reverse.dropWhile(_ == '-').reverse
+  private[ui] def outputRows(line: String): List[String] =
     if plain then List(line)
-    else if line.startsWith("-- ") && line.endsWith("---") && Screen.displayWidth(line) > room
-      && Screen.displayWidth(heading) + 3 <= room
-    then List(heading + "-" * (room - Screen.displayWidth(heading)))
-    else TextLayout.wrap(line, room, GutterWidth)
+    else
+      val room = width - GutterWidth - 1
+      if line.startsWith("-- ") && line.endsWith("---") && Screen.displayWidth(line) > room then
+        var end = line.length
+        while end > 0 && line.charAt(end - 1) == '-' do end -= 1
+        val heading = line.substring(0, end)
+        val headingWidth = Screen.displayWidth(heading)
+        if headingWidth + 3 <= room then List(heading + "-" * (room - headingWidth))
+        else TextLayout.wrap(line, room, GutterWidth)
+      else TextLayout.wrap(line, room, GutterWidth)
 
   /** Something else takes the screen (a pop-up, a notice): what the running block shows
     * stays as ordinary output, and what follows is drawn below it. */
   def endOutput(): Unit = region.foreach: live =>
+    if compact then throttle.flush(live.redraw(liveRows(), preFitted = true))
     live.freeze()
     region = None
+    throttle.reset()
     headed = false
     outputStarted = false
     shownFrom = output.lineCount
@@ -398,6 +452,7 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
   def detach(): Unit = region.foreach: live =>
     live.clear()
     region = None
+    throttle.reset()
 
   /** Ctrl-O, second half. The expanded view writes out the running block in full (its
     * output as far as it is kept) and continues directly; the compact view draws what
@@ -411,7 +466,7 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
         val started = outputStarted
         outputStarted = false // the region's output section is gone: a new one opens
         if started && lines > 0 then
-          val suffix = if output.text.endsWith("\n") then "\n" else ""
+          val suffix = if output.endsWithNewline then "\n" else ""
           writeOutput(output.tail(lines.min(Int.MaxValue).toInt).mkString("", "\n", suffix))
     else if !compact then
       compact = true
@@ -438,9 +493,7 @@ private[ui] final class ToolBlock(screen: Screen, expanded: () => Boolean):
       val (word, color) = if e.success then ("ok    ", Green) else ("failed", Red)
       val head = Indent + styled(ids(i), Bold) + "  " + styled(titles(i), Magenta) + "  " +
         styled(word, color) + " " + styled(s"${times(i)} ms", Dim) + "  "
-      val code = Ansi.sanitize(e.code).linesIterator.map(_.trim).filter(_.nonEmpty).toList
-      val first = code.headOption.getOrElse("") + (if code.size > 1 then s" ${g.ellipsis}" else "")
-      write(head + screen.fit(first, Screen.displayWidth(head)) + "\n")
+      write(head + screen.fit(codeHeadline(e.code), Screen.displayWidth(head)) + "\n")
 
   /** Render retained call `e` for `/output <id> [line]` in expanded block layout.
     * Code, texts, output, command output, and file previews are numbered continuously
@@ -495,29 +548,7 @@ private[atc] object ToolBlock:
   /** Lines of a retained call that one `/output` page shows. */
   val RetainedPage = 200
 
-  /** The first line that says why a call failed: its error, else the first line of
-    * what the REPL wrote besides the agent's own prints. A compiler diagnostic's
-    * heading (`-- [E007] Type Mismatch Error: ----`) loses its rule, and one without
-    * an error code (`-- Error: ----`) gives way to its first message line. */
-  private[ui] def firstProblem(r: ExecutionResult, printed: String): Option[String] =
-    def first(text: String): Option[String] =
-      val lines = text.linesIterator.map(_.trim).filter(_.nonEmpty).toList
-      lines.headOption.map: line =>
-        if !line.startsWith("-- ") then line
-        else
-          val heading = line.stripPrefix("-- ").reverse.dropWhile(c => c == '-' || c == ':' || c == ' ').reverse
-          // Source lines (`1 |code`) and carets come before the message, which follows a bare `|`.
-          val message = lines.drop(1).filter(_.startsWith("|")).map(_.stripPrefix("|").trim)
-            .find(m => m.nonEmpty && !m.forall(c => c == '^' || c == ' '))
-          if heading.startsWith("[") then heading else message.getOrElse(heading)
-    r.error.flatMap(first).orElse(first(withoutPrinted(r.output, printed)))
-      .map(_.replaceFirst("^java\\.lang\\.(?=\\w+(?:Exception|Error)\\b)", ""))
-      .filter(_.nonEmpty)
-
-  /** The REPL output without the agent's own prints. The host wrote those to
-    * the same stream, so they occur verbatim and contiguously: remove the
-    * first occurrence of `printed`. If it cannot be found (truncated capture),
-    * the body is shown as is. */
+  /** Retained temporarily for legacy `IdeServer` until it migrates to `ExecutionResult.replText`. */
   def withoutPrinted(body: String, printed: String): String =
     val p = printed.stripTrailing()
     if p.isEmpty then body
