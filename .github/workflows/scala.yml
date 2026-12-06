@@ -72,10 +72,18 @@ jobs:
       if: ${{ !cancelled() && runner.os != 'Windows' }}
       shell: bash
       run: ./mill app.test
+    - name: Run REPL interruption suite in isolation
+      if: ${{ !cancelled() && runner.os != 'Windows' }}
+      shell: bash
+      run: ./mill app.test.testOnly atc.sandbox.ReplInterruptionSuite
     - name: Run tests (Windows, serial)
       if: ${{ !cancelled() && runner.os == 'Windows' }}
       shell: pwsh
       run: ./mill.bat --no-daemon app.test
+    - name: Run REPL interruption suite in isolation (Windows)
+      if: ${{ !cancelled() && runner.os == 'Windows' }}
+      shell: pwsh
+      run: ./mill.bat --no-daemon app.test.testOnly atc.sandbox.ReplInterruptionSuite
     - name: Set up Node.js 22
       uses: actions/setup-node@v4
       with:
