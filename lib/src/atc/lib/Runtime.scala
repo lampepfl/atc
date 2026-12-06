@@ -35,7 +35,7 @@ object Runtime:
   private def host: Interface & Derivations =
     installed match
       case null => throw IllegalStateException("The sandbox has no host installed.")
-      case a    => a
+      case a => a
 
   def current: Interface = host
 

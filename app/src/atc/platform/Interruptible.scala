@@ -11,10 +11,11 @@ private[atc] final class Interruptible(text: CharSequence) extends CharSequence:
   def length: Int = text.length
 
   def charAt(index: Int): Char =
-    reads += 1
-    // Not on every read: the check costs more than the read.
+    // Check on the first read (0) and every 1024th read thereafter so short-line
+    // loops still observe interruption without paying the check on every character.
     if (reads & 0x3ff) == 0 && Thread.currentThread.nn.isInterrupted then
       throw InterruptedException("interrupted while matching a pattern")
+    reads += 1
     text.charAt(index)
 
   def subSequence(start: Int, end: Int): CharSequence = Interruptible(text.subSequence(start, end).nn)

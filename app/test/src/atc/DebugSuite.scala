@@ -36,3 +36,10 @@ class DebugSuite extends munit.FunSuite:
       Debug.line("provider said \u001b]0;evil\u0007\u001b[2Jhi\nnext"),
       "[atc] provider said ]0;evil[2Jhi\nnext"
     )
+
+  test("anonymous exception subclasses fall back to full class name instead of empty string"):
+    val anon = new RuntimeException() {}
+    assertEquals(anon.getClass.getSimpleName, "")
+    val msg = Debug.message(anon)
+    assert(msg.nonEmpty && msg == anon.getClass.getName, msg)
+    assertEquals(Debug.describe(anon), anon.getClass.getName)

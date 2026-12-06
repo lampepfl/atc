@@ -102,3 +102,21 @@ class JsonSuite extends munit.FunSuite:
     val dup = Json.parse("""{"a":1,"b":2,"a":3}""")
     assertEquals(dup("a").int, 3)
     assertEquals(dup.updated("a", Json.Num(4)).render, """{"b":2,"a":4}""")
+
+  test("renderPrefix matches full compact rendering prefix and bounds large inputs"):
+    val huge = Json.Arr(List.fill(10_000)(Json.Str("abcdefghij")))
+    val prefix = atc.lib.JsonCodec.renderPrefix(huge, 120)
+    assertEquals(prefix.length, 120)
+    assert(prefix.startsWith("[\"abcdefghij\",\"abcdefghij\","), prefix)
+    val err = intercept[IllegalArgumentException](huge.str)
+    assert(err.getMessage.nn.contains(prefix), err.getMessage)
+    assertEquals(atc.lib.JsonCodec.renderPrefix(Json.Str("hi\nthere"), 5), "\"hi\\n")
+    assertEquals(atc.lib.JsonCodec.renderPrefix(Json.Null, 120), "null")
+    assertEquals(atc.lib.JsonCodec.renderPrefix(Json.Null, 0), "")
+
+  test("negative array index returns Null and unescaped/escaped strings parse identically"):
+    val arr = Json.parse("""["plain","with\"escape\\n\u0041"]""")
+    assert(arr(-1).isNull)
+    assertEquals(arr(0).str, "plain")
+    assertEquals(arr(1).str, "with\"escape\\nA")
+    assert(arr(2).isNull)

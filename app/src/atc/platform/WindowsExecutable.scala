@@ -1,8 +1,9 @@
 package atc.platform
 
 import atc.ProcessEnvironment
+import atc.platform.PlatformPath./
 
-import java.io.IOException
+import java.io.{File, IOException}
 import java.nio.file.{Files, Path}
 import java.util.Locale
 import scala.util.Try
@@ -15,10 +16,14 @@ import scala.util.Try
   */
 private[atc] object WindowsExecutable:
   private val DefaultExtensions = ".COM;.EXE;.BAT;.CMD"
+  private val AllowAmbiguousCommands = "jdk.lang.Process.allowAmbiguousCommands"
+  @volatile private var configured = false
 
   /** Disable OpenJDK's ambiguous legacy command/batch quoting on Windows. */
   def configureProcessRuntime(): Unit =
-    if Platform.isWindows then System.setProperty("jdk.lang.Process.allowAmbiguousCommands", "false")
+    if Platform.isWindows && (!configured || System.getProperty(AllowAmbiguousCommands) != "false") then
+      System.setProperty(AllowAmbiguousCommands, "false")
+      configured = true
 
   /** Resolve `argv.head` safely on Windows; other platforms pass `argv` through. */
   def resolve(
@@ -35,12 +40,15 @@ private[atc] object WindowsExecutable:
       PlatformPath.driveRelativeValidationError(command).foreach: reason =>
         throw IllegalArgumentException(s"Invalid executable path '$command': $reason")
       val extensions = environmentValue(environment, "PATHEXT").getOrElse(DefaultExtensions)
-        .split(";", -1).iterator.map(_.trim).filter(_.nonEmpty)
-        .map(extension => if extension.startsWith(".") then extension else s".$extension").toList
+        .split(';').iterator.map(_.trim).filter(_.nonEmpty)
+        .map: extension =>
+          val dotted = if extension.startsWith(".") then extension else s".$extension"
+          (dotted, dotted.toLowerCase(Locale.ROOT))
+        .toList
       val raw = workingDir.getFileSystem.nn.getPath(command).nn
       val explicit = raw.isAbsolute || command.exists(char => char == '/' || char == '\\')
       val bases =
-        if explicit then List(if raw.isAbsolute then raw else workingDir.resolve(raw).nn)
+        if explicit then List(if raw.isAbsolute then raw else workingDir / raw)
         else pathBases(command, workingDir, environment)
 
       val resolved = bases.iterator.flatMap(candidates(_, extensions)).find(Files.isRegularFile(_))
@@ -63,23 +71,23 @@ private[atc] object WindowsExecutable:
     workingDir: Path,
     environment: collection.Map[String, String],
   ): List[Path] =
-    environmentValue(environment, "PATH").toList.flatMap(_.split(Platform.pathListSeparator, -1))
+    environmentValue(environment, "PATH").toList.flatMap(_.split(File.pathSeparatorChar))
       .map(_.trim).filter(_.nonEmpty)
       .flatMap: value =>
         // Empty and relative PATH entries mean "the current directory" on
         // Windows. Ignore them so they cannot restore cwd shadowing.
         val unquoted = value.stripPrefix("\"").stripSuffix("\"")
-        Try(workingDir.getFileSystem.nn.getPath(unquoted).nn).toOption.filter(_.isAbsolute).map(_.resolve(command).nn)
+        Try(workingDir.getFileSystem.nn.getPath(unquoted).nn).toOption.filter(_.isAbsolute).map(_ / command)
 
-  private def candidates(base: Path, extensions: List[String]): List[Path] =
+  private def candidates(base: Path, extensions: List[(String, String)]): List[Path] =
     val name = Option(base.getFileName).fold("")(_.toString)
     if name.isEmpty then Nil
     else
       val exact = List(base)
       val lower = name.toLowerCase(Locale.ROOT)
-      val hasKnownExtension = extensions.exists(ext => lower.endsWith(ext.toLowerCase(Locale.ROOT)))
+      val hasKnownExtension = extensions.exists((_, lowerExt) => lower.endsWith(lowerExt))
       if hasKnownExtension then exact
-      else extensions.map(extension => base.resolveSibling(name + extension).nn) ++ exact
+      else extensions.map((extension, _) => base.resolveSibling(name + extension).nn) ++ exact
 
   private def validate(path: Path, argv: List[String], command: String): List[String] =
     val resolved = path.toString :: argv.tail

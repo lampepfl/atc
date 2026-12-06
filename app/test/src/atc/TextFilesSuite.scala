@@ -48,3 +48,30 @@ class TextFilesSuite extends munit.FunSuite:
       assertEquals(TextFiles.appendLine(s"\uFEFFfirst$ending", "second"), s"\uFEFFfirst${ending}second$ending")
       assertEquals(TextFiles.appendLine("first", "second"), "first\nsecond\n")
     assertEquals(TextFiles.appendLine("first\r\n\r\n", "second"), "first\r\n\r\nsecond\r\n")
+
+  test("strictUtf8 rejects lone surrogates"):
+    intercept[java.nio.charset.CharacterCodingException](TextFiles.strictUtf8("bad\uD83D"))
+    assertEquals(TextFiles.decodeStrictUtf8(TextFiles.strictUtf8("ok\uD83D\uDE00")), Some("ok\uD83D\uDE00"))
+
+  test("normalizeLf, truncateEllipsis, collapseWhitespace, unquote, and checkJsonDepth"):
+    assertEquals(TextFiles.normalizeLf("a\r\nb\rc\n"), "a\nb\nc\n")
+    val unix = "a\nb\n"
+    assert(TextFiles.normalizeLf(unix) eq unix)
+
+    assertEquals(TextFiles.truncateEllipsis("hello", 5), "hello")
+    assertEquals(TextFiles.truncateEllipsis("hello", 4), "hel…")
+    assertEquals(TextFiles.truncateEllipsis("word next", 6), "word…")
+    assertEquals(TextFiles.truncateEllipsis("hello", 1), "…")
+    assertEquals(TextFiles.truncateEllipsis("hello", 0), "")
+    assertEquals(TextFiles.truncateEllipsis("ab\uD83D\uDE00cd", 4), "ab…")
+
+    assertEquals(TextFiles.collapseWhitespace("  hello \t\n  world \r\n "), "hello world")
+
+    assertEquals(TextFiles.unquote(" \"a/b\" "), "a/b")
+    assertEquals(TextFiles.unquote("'a/b'"), "a/b")
+    assertEquals(TextFiles.unquote("\"a/b'"), "\"a/b'")
+    assertEquals(TextFiles.unquote("`code`", quotes = "`"), "code")
+
+    TextFiles.checkJsonDepth("""{"a":[[1,2],"[[[[[[[[[["]}""", 4)
+    val depthErr = intercept[IllegalArgumentException](TextFiles.checkJsonDepth("[[[[[]]]]]", 4, "Test JSON"))
+    assert(depthErr.getMessage.nn.contains("too deeply nested") && depthErr.getMessage.nn.contains("depth"))

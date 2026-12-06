@@ -9,6 +9,10 @@ import java.util.Locale
   * forward slashes; input is converted to native separators only where the
   * current filesystem requires it. */
 private[atc] object PlatformPath:
+  extension (p: Path)
+    def /(child: String): Path = p.resolve(child).nn
+    def /(child: Path): Path = p.resolve(child).nn
+
   val userHome: Path = Paths.get(scala.util.Properties.userHome).nn
 
   /** Stable path text exposed to agent code and shown in prompts. */
@@ -23,6 +27,25 @@ private[atc] object PlatformPath:
       else "~/" + portable(path.subpath(userHome.getNameCount, path.getNameCount).nn)
     else portable(path)
 
+  /** `target` relative to `base` with `/` separators when `target` lies inside `base`
+    * (`"."` when equal), or `None` when outside. Both paths should already be normalized
+    * in the same coordinate space (lexical or canonical). */
+  def relativeTo(base: Path, target: Path): Option[String] =
+    if within(target, base) then
+      if target.getNameCount == base.getNameCount then Some(".")
+      else Some(portable(target.subpath(base.getNameCount, target.getNameCount).nn))
+    else None
+
+  /** `target` formatted relative to `cwd` when inside it, otherwise as [[display]] shows it
+    * (with `~/` shortening). Falls back to comparing against canonical `cwd` when `target` is
+    * already canonical beneath a symlinked working directory. */
+  def displayRelative(cwd: Path, target: Path): String =
+    val base = cwd.toAbsolutePath.nn.normalize.nn
+    val abs = target.toAbsolutePath.nn.normalize.nn
+    relativeTo(base, abs)
+      .orElse(relativeTo(canonical(base), abs))
+      .getOrElse(display(abs))
+
   /** Whether `path` equals `root` or lies underneath it, using the host filesystem's case semantics. */
   def within(path: Path, root: Path): Boolean =
     if !Platform.caseInsensitivePaths then path == root || path.startsWith(root)
@@ -35,13 +58,7 @@ private[atc] object PlatformPath:
   def samePath(a: Path, b: Path): Boolean =
     val left = canonical(a)
     val right = canonical(b)
-    if !Platform.caseInsensitivePaths then left == right
-    else
-      sameRoot(left, right) &&
-      left.getNameCount == right.getNameCount &&
-      (0 until left.getNameCount).forall(i =>
-        Platform.samePathName(left.getName(i).toString, right.getName(i).toString)
-      )
+    left.getNameCount == right.getNameCount && within(left, right)
 
   /** Whether two paths share the same root/UNC share (case-insensitively on Windows/macOS). */
   def sameRoot(left: Path, right: Path): Boolean =
@@ -77,14 +94,19 @@ private[atc] object PlatformPath:
     char == '/' || (Platform.isWindows && char == '\\')
 
   /** Resolve `~` and `~/...` using the process home directory. Both slash
-    * spellings are accepted after `~`, on every platform. Implemented with pure
+    * spellings are accepted after `~`, on every platform; literal backslashes
+    * under `~/` are preserved on POSIX filesystems. Implemented with pure
     * string operations so globs and unvalidated inputs never touch `java.nio` here
     * and leading extra slashes cannot escape the home directory. */
   def expandHome(value: String): String =
     if value == "~" then userHome.toString
     else if value.startsWith("~/") || value.startsWith("~\\") then
-      val suffix = value.drop(2).dropWhile(c => c == '/' || c == '\\')
-        .map(c => if c == '/' || c == '\\' then Platform.fileSeparator else c)
+      val windowsSpelling = Platform.isWindows || value.startsWith("~\\")
+      val trimmed = value.drop(2).dropWhile(c => c == '/' || (windowsSpelling && c == '\\'))
+      val suffix =
+        if Platform.isWindows then trimmed.replace('/', Platform.fileSeparator)
+        else if windowsSpelling then trimmed.replace('\\', Platform.fileSeparator)
+        else trimmed
       if suffix.isEmpty then userHome.toString
       else
         val base = stripTrailingSeparators(userHome.toString)
@@ -128,7 +150,10 @@ private[atc] object PlatformPath:
           else if component.endsWith(".") || component.endsWith(" ") then
             Some("path components ending in a dot or space are not allowed")
           else
-            val stem = component.takeWhile(_ != '.').reverse.dropWhile(_ == ' ').reverse.toUpperCase(Locale.ROOT)
+            val dot = component.indexOf('.')
+            var stemEnd = if dot < 0 then component.length else dot
+            while stemEnd > 0 && component.charAt(stemEnd - 1) == ' ' do stemEnd -= 1
+            val stem = component.substring(0, stemEnd).toUpperCase(Locale.ROOT)
             val reserved =
               ReservedWindowsNames.contains(stem) || WindowsComRe.matches(stem) || WindowsLptRe.matches(stem)
             Option.when(reserved)(s"'$component' is a reserved Windows device name")
@@ -193,7 +218,7 @@ private[atc] object PlatformPath:
         case "." => ()
         case ".." => current = Option(current.getParent).getOrElse(current)
         case _ =>
-          val candidate = current.resolve(name).nn
+          val candidate = current / name
           try current = candidate.toRealPath().nn
           catch
             case _: IOException if Files.isSymbolicLink(candidate) =>
@@ -208,7 +233,8 @@ private[atc] object PlatformPath:
                 if target.getRoot != null then candidate.resolveSibling(target).nn
                 else if Platform.isWindows then candidate.resolveSibling(target).nn.normalize.nn
                 else target
-              if names.getRoot != null then current = names.getRoot.nn
+              val namesRoot = names.getRoot
+              if namesRoot != null then current = namesRoot
               for i <- names.getNameCount - 1 to 0 by -1 do pending.push(names.getName(i))
             case _: IOException if isLink(candidate) =>
               throw FileSystemException(path.toString, null, "Unresolvable link or reparse point")
