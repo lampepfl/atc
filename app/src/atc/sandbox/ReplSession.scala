@@ -7,6 +7,8 @@ import atc.perms.Mode
 import atc.platform.Platform
 
 import dotty.tools.repl.*
+import dotty.tools.dotc.core.Contexts.{Context, ContextBase}
+import dotty.tools.dotc.plugins.Plugin
 import dotty.tools.dotc.reporting.Diagnostic
 
 import java.io.{ByteArrayOutputStream, OutputStream, PrintStream}
@@ -72,12 +74,36 @@ object ReplSession:
 
     def snapshot(): (String, Boolean) = synchronized((buffer.toString(StandardCharsets.UTF_8), isTruncated))
 
+  private object OpenReplDriver:
+    private val pendingPlugin = ThreadLocal[SandboxPlugin | Null]()
+
+    private final class PluginContextBase(plugin: SandboxPlugin | Null) extends ContextBase(ReplSettings):
+      override protected def loadRoughPluginsList(using Context): List[Plugin] =
+        val base = super.loadRoughPluginsList
+        if plugin != null then plugin :: base else base
+
+    def createInitCtx(): Context =
+      PluginContextBase(pendingPlugin.get()).initialCtx
+
+    def apply(
+      settings: Array[String],
+      out: PrintStream,
+      cl: Option[ClassLoader],
+      maxEchoChars: Int,
+      plugin: SandboxPlugin,
+    ): OpenReplDriver =
+      pendingPlugin.set(plugin)
+      try new OpenReplDriver(settings, out, cl, maxEchoChars)
+      finally pendingPlugin.remove()
+
   private final class OpenReplDriver(
     settings: Array[String],
     out: PrintStream,
     cl: Option[ClassLoader],
-    maxEchoChars: Int
+    maxEchoChars: Int,
   ) extends ReplDriver(settings, out, cl):
+    override protected def initCtx: Context = OpenReplDriver.createInitCtx()
+
     // Replace the stock renderer before the first evaluation (it creates the REPL class loader lazily).
     private val capped = CappedRendering(cl, maxEchoChars)
     rendering = capped
@@ -260,9 +286,11 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
   val printStream: PrintStream = PrintStream(outputCapture, true, StandardCharsets.UTF_8)
   val clock: ExecutionClock = ExecutionClock()
 
+  @volatile private var validating: Boolean = false
+  private val sandboxPlugin = SandboxPlugin(config.safeMode, () => validating)
   private val classpath = Sandbox.libraryClasspath.map(_.toString).mkString(Platform.pathListSeparator)
   private val driver =
-    OpenReplDriver(compilerArgs(classpath), printStream, Some(Sandbox.newLoader()), config.maxEchoChars)
+    OpenReplDriver(compilerArgs(classpath), printStream, Some(Sandbox.newLoader()), config.maxEchoChars, sandboxPlugin)
   private var state: State = driver.initialState
   @volatile private var evalThread: Thread | Null = null
   /** Set while a stop (interrupt or timeout) is in flight for the current run. */
@@ -279,6 +307,7 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
     val chunks = preambleOverride.map(List(_)).getOrElse(preambleChunks(config.mode))
     chunks.foreach(setUp("Sandbox preamble", _))
     if config.safeMode then setUp("Safe mode import", SafeModeImport)
+    validating = true
     this
 
   /** Evaluate one set-up round, failing loudly: nothing the agent writes has run yet. */
@@ -328,10 +357,6 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
   def run(code: String, texts: Map[String, String], cancelled: () => Boolean): ExecutionResult =
     host.withTexts(texts)(run(code, cancelled))
 
-  /** Abstract type member names declared in prior rounds of this session, so a later
-    * snippet cannot catch a path-dependent abstract type (`case _: h.X =>`). */
-  @volatile private var sessionAbstractTypes: Set[String] = Set.empty
-
   /** [[run]] for a caller with a stop flag of its own, `cancelled`: raised before this call,
     * when an `interrupt()` it caused may already have been cleared, it keeps the code from
     * running. */
@@ -339,28 +364,27 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
     if closed then ExecutionResult.failed("The sandbox session is closed; start a new one.")
     else
       clock.reset() // per run, whichever way it ends (callers read `clock.paused` afterwards)
-      // Cleared before validation, so that a stop arriving while the code is checked or parsed
+      // Cleared before parsing, so that a stop arriving while the code is parsed
       // still prevents it from running; one that arrived earlier shows in `cancelled`.
       stopRequested = false
       if cancelled() || closed then stopRequested = true
-      // The validator's scan and the parser run here, on the caller's thread, and both recurse
-      // with the nesting of the code. Code nested thousands deep must fail like any other
-      // code the compiler cannot take, not end the program with a stack overflow.
+      // The parser runs here, on the caller's thread, and recurses with the nesting of the code.
+      // Code nested thousands deep must fail like any other code the compiler cannot take, not
+      // end the program with a stack overflow.
       val parsed =
-        try
-          CodeValidator.validateAndCollectAbstractTypes(code, config.safeMode, sessionAbstractTypes) match
-            case (Nil, declared) =>
-              if declared.size > sessionAbstractTypes.size then sessionAbstractTypes = declared
-              Right(ParseResult(code.stripTrailing() + "\n")(using state))
-            case (violations, _) => Left(ExecutionResult.failed(CodeValidator.formatErrors(violations)))
+        try Right(ParseResult(code.stripTrailing() + "\n")(using state))
         catch case _: StackOverflowError => Left(ExecutionResult.failed(TooDeeplyNestedMessage))
       parsed.fold(identity, runParsed)
 
   private def runParsed(result: ParseResult): ExecutionResult =
     result match
-      case p: Parsed => dispatch(p)
+      case p: Parsed =>
+        SandboxPreCheck.check(p)(using state.context) match
+          case Some(denial) => ExecutionResult.failed(denial.formatted)
+          case None => dispatch(p)
       case cmd @ (_: TypeOf | _: DocOf | Imports) => dispatch(cmd)
       case _: Command => ExecutionResult.failed("Only :type, :doc, and :imports REPL commands are allowed.")
+      case MixedCommandsAndDirectives => ExecutionResult.failed("[directive-using] //> using directives are forbidden")
       case Newline => ExecutionResult(true, "")
       case SyntaxErrors(_, errors, _) =>
         ExecutionResult.failed("Syntax error:\n" + formatDiagnostics(errors))
@@ -428,6 +452,7 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
         case None =>
           val compileFailed = res match
             case p: Parsed => p.reporter.hasErrors
+            case TypeOf(expr) if expr.nonEmpty => newState.context.reporter.hasErrors
             case _ => false
           ExecutionResult(!compileFailed && !failed, output, None, images)
 

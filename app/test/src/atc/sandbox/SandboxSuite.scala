@@ -274,10 +274,10 @@ class SandboxSuite extends munit.FunSuite, ReplAssertions:
   test("agent code cannot start work that outlives the snippet"):
     // parallel waits for its tasks; nothing else may run code on another thread.
     for (code, why) <- List(
-        "import scala.concurrent.ExecutionContext.Implicits.global; scala.concurrent.Future { 1 }" -> "safe code",
-        "java.util.concurrent.CompletableFuture.runAsync(() => ())" -> "safe code",
-        "java.util.concurrent.Executors.newSingleThreadExecutor()" -> "safe code",
-        "new Thread(() => ()).start()" -> "Creating threads is forbidden",
+        "import scala.concurrent.ExecutionContext.Implicits.global; scala.concurrent.Future { 1 }" -> "concurrency",
+        "java.util.concurrent.CompletableFuture.runAsync(() => ())" -> "concurrency",
+        "java.util.concurrent.Executors.newSingleThreadExecutor()" -> "concurrency",
+        "new Thread(() => ()).start()" -> "sys-thread",
       )
     do assertFails(run(code), why)
 
@@ -315,8 +315,8 @@ class SandboxSuite extends munit.FunSuite, ReplAssertions:
     )
 
   test("a type alias cannot smuggle a fatal catch past the validator"):
-    assertFails(run("type T = Throwable\ntry println(1) catch case _: T => 2"), "catch-fatal-alias")
-    assertFails(run("type E = StackOverflowError\ntry println(1) catch case _: E => 2"), "catch-fatal-alias")
+    assertFails(run("type T = Throwable\ntry println(1) catch case _: T => 2"), "catch-fatal")
+    assertFails(run("type E = StackOverflowError\ntry println(1) catch case _: E => 2"), "catch-fatal")
 
   test("a catch of an erased type cannot swallow a StackOverflowError"):
     // A type parameter and an abstract type member both erase to their bound, so
@@ -335,9 +335,10 @@ class SandboxSuite extends munit.FunSuite, ReplAssertions:
         |def deep3(n: Int): Int = deep3(n + 1) + 1
         |println(holder.run(deep3(0)))""".stripMargin,
     )
+    env.clearOutput()
     for attack <- attacks do
-      val r = assertFails(run(attack), "catch-type-param")
-      assert(!r.output.contains("SWALLOWED"), r.output)
+      assertFails(run(attack), "catch-type-param")
+      assert(!env.agentOut.toString.contains("SWALLOWED"), env.agentOut.toString)
 
   test("scala.runtime.coverage is hidden from the sandbox classloader"):
     assert(!Sandbox.isShared("scala.runtime.coverage.Invoker"))

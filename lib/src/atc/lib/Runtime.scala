@@ -24,8 +24,8 @@ trait Derivations:
   * bundled into the system prompt. The host installs its [[Interface]] implementation
   * here before the REPL preamble runs; the preamble reads it back with `current`
   * and takes the root capability `rootIO`. Everything here is `@rejectSafe`, so
-  * agent code (compiled under safe mode) cannot name it; the code validator
-  * rejects the names too, and `install` is `private[atc]`. */
+  * agent code (compiled under safe mode) cannot name it; the sandbox compiler
+  * plugin rejects it in both safe and non-safe modes, and `install` is `private[atc]`. */
 @rejectSafe("it is internal to the sandbox")
 object Runtime:
   @volatile private var installed: (Interface & Derivations) | Null = null
