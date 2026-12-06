@@ -2,6 +2,7 @@ package atc
 
 import atc.agent.{Agent, AgentEnvironment, AgentUI, InputPredictor}
 import atc.commands.SlashCommand
+import atc.concurrent.Locks.withLock
 import atc.config.{
   Config,
   ConfigEdits,
@@ -24,6 +25,7 @@ import atc.platform.PlatformPath./
 import atc.skills.{Skill, SkillWritePreview}
 
 import java.nio.file.{Files, Path}
+import java.util.concurrent.locks.ReentrantLock
 import scala.util.Try
 import scala.util.control.NonFatal
 
@@ -141,7 +143,7 @@ private[atc] object SessionCore:
     frontend: Frontend,
   ):
     private val config: Config = configuration.settings
-    private val printLock = Object()
+    private val printLock = ReentrantLock()
 
     val sandbox: SandboxRepl = SandboxRepl(
       config,
@@ -172,7 +174,7 @@ private[atc] object SessionCore:
 
     private val output: HostOutput = new HostOutput:
       override def fileChanged(change: FileChange): Unit = frontend.onFileChanged(change)
-      def print(agentText: String, userText: String): Unit = printLock.synchronized:
+      def print(agentText: String, userText: String): Unit = printLock.withLock:
         sandbox.session.foreach(_.recordAgentPrint(agentText))
         frontend.onAgentPrint(agentText, userText)
       override def commandRunning(commandLine: String): Unit = frontend.onCommandRunning(commandLine)
@@ -242,7 +244,7 @@ private[atc] object SessionCore:
       initialModel,
       initialClassified,
       config.instructions,
-      () => (host.currentTaskNotes, host.currentTodos),
+      () => host.currentTaskState,
       projectConventions = conventions,
       skills = () => frontend.skills(),
       memories = () => memoryStore.promptIndex(policy),

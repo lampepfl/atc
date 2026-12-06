@@ -1,6 +1,7 @@
 package atc.memory
 
 import atc.{Debug, TextFiles}
+import atc.concurrent.Locks.withLock
 import atc.lib.{MemoryKind, MemoryMeta, MemoryOptions, MemoryRecord}
 import atc.perms.{MemoryKey, MemoryScope, Policy}
 import atc.platform.{OwnerOnlyFiles, PlatformPath}
@@ -15,6 +16,7 @@ import java.time.temporal.ChronoUnit
 import java.util.{HexFormat, Locale}
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
 import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
@@ -51,7 +53,7 @@ final case class StoredMemory(
 final class MemoryStore(val globalDir: Path, projectRoot: Path):
   import MemoryStore.*
 
-  private val lock = Object()
+  private val lock = ReentrantLock()
   private val rev = AtomicLong(0L)
   private var cachedPlainEntries: Option[(PlainSignature, List[StoredMemory])] = None
   private var cachedPromptIndex: Option[PromptIndexCache] = None
@@ -78,17 +80,17 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
     cachedPromptIndex = None
 
   /** True if an entry exists in either the classified or plain partition. */
-  def exists(normalizedKey: String): Boolean = lock.synchronized:
+  def exists(normalizedKey: String): Boolean = lock.withLock:
     isReadableRegularFile(entryFile(normalizedKey, classified = true)) ||
     isReadableRegularFile(entryFile(normalizedKey, classified = false))
 
   /** True if `normalizedKey` is stored in the classified partition. */
-  def isEntryClassified(normalizedKey: String): Boolean = lock.synchronized:
+  def isEntryClassified(normalizedKey: String): Boolean = lock.withLock:
     isReadableRegularFile(entryFile(normalizedKey, classified = true))
 
   /** Read `normalizedKey`, checking the classified partition first so a classified entry
     * can never be shadowed by a plain file. */
-  def get(normalizedKey: String): Option[StoredMemory] = lock.synchronized:
+  def get(normalizedKey: String): Option[StoredMemory] = lock.withLock:
     readEntry(entryFile(normalizedKey, classified = true), forceClassified = true)
       .filter(_.key == normalizedKey)
       .orElse(
@@ -103,7 +105,7 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
     content: String,
     options: MemoryOptions = MemoryOptions(),
     now: Instant = Instant.now().nn,
-  ): StoredMemory = lock.synchronized:
+  ): StoredMemory = lock.withLock:
     val validOpts = validateOptions(options)
     val cleanContent = validatePlainContent(content)
     val classifiedPath = entryFile(normalizedKey, classified = true)
@@ -138,7 +140,7 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
     normalizedKey: String,
     options: MemoryOptions = MemoryOptions(),
     now: Instant = Instant.now().nn,
-  ): ValidatedOptions = lock.synchronized:
+  ): ValidatedOptions = lock.withLock:
     val validOpts = validateOptions(options)
     val classifiedPath = entryFile(normalizedKey, classified = true)
     val plainPath = entryFile(normalizedKey, classified = false)
@@ -171,7 +173,7 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
     content: String,
     validOpts: ValidatedOptions,
     now: Instant = Instant.now().nn,
-  ): Unit = lock.synchronized:
+  ): Unit = lock.withLock:
     val cleanContent = validateClassifiedContent(content)
     val record = StoredMemory(
       key = normalizedKey,
@@ -186,7 +188,7 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
     bumpRevision()
 
   /** Delete any plain or classified entry stored at `normalizedKey`. */
-  def delete(normalizedKey: String): Boolean = lock.synchronized:
+  def delete(normalizedKey: String): Boolean = lock.withLock:
     val plainPath = entryFile(normalizedKey, classified = false)
     val classifiedPath = entryFile(normalizedKey, classified = true)
     var removed = false
@@ -201,7 +203,7 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
     * is false, entries stored in the `classified/` partition are omitted entirely without reading
     * or parsing classified files (including any plain file with a colliding filename). */
   def list(scopeOpt: Option[MemoryScope] = None, includeClassified: Boolean = false): List[StoredMemory] =
-    lock.synchronized:
+    lock.withLock:
       val scopes = scopeOpt.map(List(_)).getOrElse(List(MemoryScope.Project, MemoryScope.Global))
       val out = mutable.LinkedHashMap[String, StoredMemory]()
       scopes.foreach: scope =>
@@ -224,7 +226,7 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
     list(scopeOpt, includeClassified = true)
 
   /** Delete every memory entry (plain and classified) in `scope` and return the number deleted. */
-  def clearScope(scope: MemoryScope): Int = lock.synchronized:
+  def clearScope(scope: MemoryScope): Int = lock.withLock:
     var deleted = 0
     for classified <- List(false, true) do
       val dir = partitionDir(scope, classified)
@@ -244,7 +246,7 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
     * Uses `Policy.configMemoryPerm` (configured rules only, independent of session grants)
     * so the system prompt prefix stays cache-stable. Classified memories (whether stored in
     * the classified partition OR matched by a classified policy rule) are NEVER included. */
-  def promptIndex(policy: Policy): List[MemoryMeta] = lock.synchronized:
+  def promptIndex(policy: Policy): List[MemoryMeta] = lock.withLock:
     val sig = plainSignature()
     cachedPromptIndex match
       case Some(cached) if (cached.policy eq policy) && cached.signature == sig => cached.index

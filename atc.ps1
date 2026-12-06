@@ -1301,14 +1301,14 @@ function Test-Java {
   try {
     $java = Find-Java
   } catch {
-    Write-Warn 'ATC needs Java 17 or newer, and java.exe was not found in JAVA_HOME or on PATH. Install a JDK before running atc.'
+    Write-Warn 'ATC needs Java 21 or newer, and java.exe was not found in JAVA_HOME or on PATH. Install a JDK before running atc.'
     Set-TowerState @{ java = 'none'; java_bad = 1 }
     return
   }
   $major = 0
   try { $major = Get-JavaMajor $java } catch { }
-  if ($major -gt 0 -and $major -lt 17) {
-    Write-Warn "ATC needs Java 17 or newer, and '$java' reports major version $major. Install a newer JDK before running atc."
+  if ($major -gt 0 -and $major -lt 21) {
+    Write-Warn "ATC needs Java 21 or newer, and '$java' reports major version $major. Install a newer JDK before running atc."
     Set-TowerState @{ java = "$major"; java_bad = 1 }
     return
   }
@@ -1353,7 +1353,7 @@ function Find-Java {
     if (Test-Path -LiteralPath $java -PathType Leaf) { return $java }
   }
   $found = @(Get-Command java.exe -CommandType Application -ErrorAction SilentlyContinue)
-  if ($found.Count -eq 0) { throw 'Java 17 or newer is required, but java.exe was not found in JAVA_HOME or PATH.' }
+  if ($found.Count -eq 0) { throw 'Java 21 or newer is required, but java.exe was not found in JAVA_HOME or PATH.' }
   $found[0].Source
 }
 
@@ -1379,7 +1379,7 @@ function Get-JavaMajor([string]$Java) {
     $probe.Dispose()
   }
   if (-not ($text -match '(?im)^\S+\s+version\s+"(?<major>\d+)(?:\.(?<minor>\d+))?')) {
-    throw "Unable to determine the Java version from '$Java'. Java 17 or newer is required."
+    throw "Unable to determine the Java version from '$Java'. Java 21 or newer is required."
   }
   $major = [int]$Matches.major
   if ($major -eq 1 -and $Matches.minor) { $major = [int]$Matches.minor }
@@ -1407,7 +1407,7 @@ function Start-Atc([string]$Dir, [string[]]$Arguments) {
   $split = Split-HeapOptions $Arguments
   $java = Find-Java
   $major = Get-JavaMajor $java
-  if ($major -lt 17) { throw "Java 17 or newer is required; '$java' reports major version $major." }
+  if ($major -lt 21) { throw "Java 21 or newer is required; '$java' reports major version $major." }
   $javaArgs = @(Get-JvmOptions $major $split.Heap) + @('-Dfile.encoding=UTF-8', '-jar', 'atc.jar')
   $atcArgs = $split.Atc
   $names = @('ATC_INTERNAL_LAUNCH_CWD', 'ATC_INTERNAL_LIB_CLASSPATH', 'ATC_INTERNAL_ARG_COUNT')

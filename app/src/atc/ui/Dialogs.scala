@@ -294,6 +294,6 @@ private[ui] final class Dialogs(
   /** Read typed text with the field's keys in the footer. */
   private def answerField(read: => Option[String]): Option[String] =
     status.withHint(s"Enter send ${g.dot} Ctrl-C cancel"):
-      screen.synchronized(screen.flush())
+      screen.withLock(screen.flush())
       try read
       finally screen.markNewline()

@@ -1,6 +1,7 @@
 package atc.ide
 
 import atc.{Cli, Debug, Main, Models, SessionCore, Threads}
+import atc.concurrent.StateRef
 import atc.config.{
   Config,
   Configuration,
@@ -26,7 +27,7 @@ import upickle.default.writeJs
 import java.net.{URI, URISyntaxException}
 import java.nio.file.{Files, LinkOption, Path}
 import java.util.Locale
-import java.util.concurrent.{ConcurrentHashMap, Executors, ExecutorService}
+import java.util.concurrent.{ConcurrentHashMap, ExecutorService}
 import java.util.concurrent.atomic.AtomicLong
 import scala.util.control.NonFatal
 
@@ -47,12 +48,11 @@ private[ide] final class IdeOnboarding(
   private val probedModels = ConcurrentHashMap[ProbeKey, (ModelSpec, List[ModelSpec])]()
   private val probeGeneration = ConcurrentHashMap[String, Long]()
   private val probeSeq = AtomicLong(0L)
-  private val probeExecutor: ExecutorService = Executors.newFixedThreadPool(4, Threads.daemon("atc-ide-probe")(_))
-  private val chatGptLock = Object()
+  private val probeExecutor: ExecutorService = Threads.virtualExecutor("atc-ide-probe")
   private val warnedKeyMessages = ConcurrentHashMap.newKeySet[String]().nn
 
-  @volatile private var activeChatGptLogin: Option[ChatGPTAuth#Login] = None
-  @volatile private var trustDeclinedRoots: Set[Path] = Set.empty
+  private val activeChatGptLogin = StateRef[Option[ChatGPTAuth#Login]](None)
+  private val trustDeclinedRoots = StateRef(Set.empty[Path])
 
   private def nonEmpty(raw: String): Option[String] =
     val t = raw.trim
@@ -191,7 +191,7 @@ private[ide] final class IdeOnboarding(
     val configuration =
       ProjectTrust.pending(cwd, globalDir)
         .filterNot(_ => args.approveAll)
-        .filterNot(p => trustDeclinedRoots.contains(PlatformPath.canonical(p.root))) match
+        .filterNot(p => trustDeclinedRoots.get.contains(PlatformPath.canonical(p.root))) match
         case None => initial
         case Some(pending) =>
           val summary = ProjectTrust.promptSummary(pending)
@@ -212,7 +212,7 @@ private[ide] final class IdeOnboarding(
             case Some("quit") =>
               throw SessionCore.Exit(0)
             case _ =>
-              trustDeclinedRoots += PlatformPath.canonical(pending.root)
+              trustDeclinedRoots.update(_ + PlatformPath.canonical(pending.root))
               transport.emit(
                 IdeProtocol.info("Running without untrusted project grants; the agent asks for commands and hosts.")
               )
@@ -632,11 +632,17 @@ private[ide] final class IdeOnboarding(
 
   // ── ChatGPT browser OAuth ─────────────────────────────────────────
 
-  def closeChatGptLogin(): Unit = chatGptLock.synchronized:
-    activeChatGptLogin.foreach: login =>
-      try login.close()
-      catch case NonFatal(_) => ()
-    activeChatGptLogin = None
+  private def closeLoginQuietly(login: ChatGPTAuth#Login): Unit =
+    try login.close()
+    catch case NonFatal(_) => ()
+
+  private def claimChatGptLogin(login: ChatGPTAuth#Login): Boolean =
+    activeChatGptLogin.modify:
+      case Some(current) if current eq login => (None, true)
+      case other => (other, false)
+
+  def closeChatGptLogin(): Unit =
+    activeChatGptLogin.getAndSet(None).foreach(closeLoginQuietly)
 
   def startChatGptLogin(again: Boolean): Unit =
     val existing = Option.when(!again)(chatGptAuth.load()).flatten
@@ -647,16 +653,11 @@ private[ide] final class IdeOnboarding(
         closeChatGptLogin()
         try
           val login = chatGptAuth.begin()
-          chatGptLock.synchronized:
-            activeChatGptLogin = Some(login)
+          activeChatGptLogin.getAndSet(Some(login)).foreach(closeLoginQuietly)
           transport.emit(IdeProtocol.chatGptLoginStarted(login.url))
           val _ = login.completion.whenComplete: (signIn, err) =>
-            val claimed = chatGptLock.synchronized:
-              val same = activeChatGptLogin.exists(_ eq login)
-              if same then activeChatGptLogin = None
-              same
-            try login.close()
-            catch case NonFatal(_) => ()
+            val claimed = claimChatGptLogin(login)
+            closeLoginQuietly(login)
             if claimed && !transport.isClosing then
               if err != null then
                 val cause = Option(err.getCause).getOrElse(err)
@@ -670,7 +671,7 @@ private[ide] final class IdeOnboarding(
             transport.emit(IdeProtocol.chatGptLoginResult(ok = false, error = Some(Debug.message(e))))
 
   def pasteChatGptLogin(url: String): Unit =
-    chatGptLock.synchronized(activeChatGptLogin) match
+    activeChatGptLogin.get match
       case None =>
         transport.emit(
           IdeProtocol.chatGptLoginResult(ok = false, error = Some("No ChatGPT sign-in is currently in progress."))
@@ -678,12 +679,8 @@ private[ide] final class IdeOnboarding(
       case Some(login) =>
         login.paste(url) match
           case Right(signIn) =>
-            val claimed = chatGptLock.synchronized:
-              val same = activeChatGptLogin.exists(_ eq login)
-              if same then activeChatGptLogin = None
-              same
-            try login.close()
-            catch case NonFatal(_) => ()
+            val claimed = claimChatGptLogin(login)
+            closeLoginQuietly(login)
             if claimed then
               transport.offerAction(IdeAction.ChatGptLoginCompleted(ok = true, email = signIn.email, error = None))
           case Left(why) =>

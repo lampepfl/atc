@@ -1,6 +1,7 @@
 package atc.llm
 
 import atc.{Debug, Main}
+import atc.concurrent.Locks.withLock
 import atc.config.{ConfigValidation, ModelSpec, ProviderConfig}
 
 import com.openai.core.{RequestOptions, Timeout}
@@ -9,6 +10,7 @@ import com.openai.core.http.{HttpClient, HttpRequest}
 import java.io.IOException
 import java.time.Duration
 import java.util.{Locale, UUID}
+import java.util.concurrent.locks.ReentrantLock
 
 /** Settings and client construction shared by the provider adapters. */
 private[atc] object Providers:
@@ -124,10 +126,11 @@ private[atc] object Providers:
   /** Lazy, thread-safe holder for a provider client or HTTP pool that is created
     * on first use and released idempotently on [[close]]. */
   private[llm] final class LazyClient[A](open: () => A, shutdown: A => Unit) extends AutoCloseable:
+    private val lock = ReentrantLock()
     private var opened: Option[A] = None
     private var closed = false
 
-    def get(): A = synchronized:
+    def get(): A = lock.withLock:
       if closed then throw IllegalStateException("Client has been closed")
       opened.getOrElse:
         val created = open()
@@ -135,7 +138,7 @@ private[atc] object Providers:
         created
 
     def close(): Unit =
-      val current = synchronized:
+      val current = lock.withLock:
         closed = true
         val existing = opened
         opened = None

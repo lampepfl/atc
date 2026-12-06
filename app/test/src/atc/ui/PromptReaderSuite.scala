@@ -97,8 +97,7 @@ class PromptReaderSuite extends munit.FunSuite:
     try
       assertEquals(prompt.read("> ", ""), s"see $pastedLines and this")
       assertEquals(prompt.reader.getHistory.asScala.map(_.line).toList, List(s"see $pastedLines and this"))
-      // What the prompt drew: before it, the test terminal echoes the input as it arrives.
-      val drawn = out.toString(UTF_8).split("> see ", 2).last
+      val drawn = out.toString(UTF_8)
       assert(drawn.contains("[Pasted text #1: 12 lines]"), drawn.replace("\u001b", "ESC"))
       assert(!drawn.contains("pasted line 1"), drawn.replace("\u001b", "ESC"))
     finally terminal.close()

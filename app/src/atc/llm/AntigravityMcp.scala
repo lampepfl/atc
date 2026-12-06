@@ -8,13 +8,7 @@ import java.net.{InetAddress, InetSocketAddress}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.{MessageDigest, SecureRandom}
 import java.util.Base64
-import java.util.concurrent.{
-  CompletableFuture,
-  ExecutorService,
-  LinkedBlockingQueue,
-  ThreadPoolExecutor,
-  TimeUnit
-}
+import java.util.concurrent.{CompletableFuture, ExecutorService}
 import java.util.concurrent.atomic.AtomicLong
 import scala.util.control.NonFatal
 
@@ -52,15 +46,7 @@ private[atc] object AntigravityMcp:
     val toolNames = tools.map(_.name).toSet
     val ipv4Loopback = InetAddress.getByAddress(Array[Byte](127, 0, 0, 1)).nn
     val server = HttpServer.create(InetSocketAddress(ipv4Loopback, 0), 0).nn
-    val executor = ThreadPoolExecutor(
-      16,
-      16,
-      60L,
-      TimeUnit.SECONDS,
-      LinkedBlockingQueue[Runnable](64),
-      Threads.daemon("atc-antigravity-mcp")(_),
-    )
-    executor.allowCoreThreadTimeOut(true)
+    val executor = Threads.virtualExecutor("atc-antigravity-mcp")
     server.setExecutor(executor)
     val port = server.getAddress.nn.getPort
     val expectedHost = s"127.0.0.1:$port"

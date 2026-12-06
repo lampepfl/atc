@@ -1,6 +1,7 @@
 package atc.commands
 
 import atc.{App, Debug}
+import atc.concurrent.StateRef
 import atc.config.ConfigEdits
 import atc.llm.{ImageInput, Images}
 import atc.perms.ScopeId
@@ -9,7 +10,6 @@ import atc.ui.Format
 
 import java.nio.file.Path
 import java.util.Locale
-import scala.collection.mutable.ListBuffer
 import scala.util.control.NonFatal
 
 /** Manages staged images for the next interactive turn (`/image`, `/attach`), OS clipboard paste
@@ -18,27 +18,21 @@ import scala.util.control.NonFatal
 final class ImageCommands(app: App):
   import app.{cwd, policy, tui}
 
-  private val stagedImages = ListBuffer[ImageInput]()
+  private val stagedImages = StateRef(Vector.empty[ImageInput])
 
   /** Remaining image slots for the next message, counting both staged and inline prompt images. */
   def remainingImageSlots(): Int = (Images.MaxImagesPerMessage - stagedCount - tui.pastedImageCount).max(0)
 
   /** Currently staged images waiting for the next prompt. */
-  def staged: List[ImageInput] = stagedImages.synchronized(stagedImages.toList)
+  def staged: List[ImageInput] = stagedImages.get.toList
 
-  def stagedCount: Int = stagedImages.synchronized(stagedImages.size)
+  def stagedCount: Int = stagedImages.get.size
 
   /** Consume and return all staged images (called when a turn begins). */
-  def takeStaged(): List[ImageInput] = stagedImages.synchronized:
-    val out = stagedImages.toList
-    stagedImages.clear()
-    out
+  def takeStaged(): List[ImageInput] = stagedImages.getAndSet(Vector.empty).toList
 
   /** Clear all staged images atomically and return the number removed. */
-  def clearStaged(): Int = stagedImages.synchronized:
-    val count = stagedImages.size
-    stagedImages.clear()
-    count
+  def clearStaged(): Int = stagedImages.getAndSet(Vector.empty).size
 
   /** Completion targets for `/image ...`. */
   def targetsFor(sub: String): List[String] =
@@ -80,9 +74,11 @@ final class ImageCommands(app: App):
     else
       target.toIntOption match
         case Some(n) if n >= 1 =>
-          val (removed, remaining) = stagedImages.synchronized:
-            if n <= stagedImages.size then (Some(stagedImages.remove(n - 1)), stagedImages.size)
-            else (None, stagedImages.size)
+          val (removed, remaining) = stagedImages.modify: imgs =>
+            if n <= imgs.size then
+              val next = imgs.patch(n - 1, Nil, 1)
+              (next, (Some(imgs(n - 1)), next.size))
+            else (imgs, (None, imgs.size))
           removed match
             case Some(img) => tui.info(s"Removed image #$n: ${img.label}")
             case None => tui.error(s"No staged image #$n (staged: $remaining).")
@@ -100,12 +96,12 @@ final class ImageCommands(app: App):
       case Right(img) => stage(img)
 
   private def stage(img: ImageInput): Unit =
-    val added = stagedImages.synchronized:
-      if stagedImages.size >= Images.MaxImagesPerMessage then
-        Left(s"At most ${Images.MaxImagesPerMessage} images can be attached to one message.")
+    val added = stagedImages.modify: imgs =>
+      if imgs.size >= Images.MaxImagesPerMessage then
+        (imgs, Left(s"At most ${Images.MaxImagesPerMessage} images can be attached to one message."))
       else
-        stagedImages += img
-        Right(stagedImages.size)
+        val next = imgs :+ img
+        (next, Right(next.size))
     added match
       case Left(err) => tui.error(err)
       case Right(index) =>

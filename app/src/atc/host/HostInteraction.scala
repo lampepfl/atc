@@ -1,7 +1,10 @@
 package atc.host
 
+import atc.concurrent.Locks.withLock
+import atc.concurrent.StateRef
 import atc.lib.*
 
+import java.util.concurrent.locks.ReentrantLock
 import scala.util.{Failure, Success, Try}
 
 /** User-visible output, questions, TODO state, and model interaction supplied
@@ -9,24 +12,28 @@ import scala.util.{Failure, Success, Try}
 private[host] trait HostInteraction:
   self: Host =>
 
-  @volatile private var todoList: List[Todo] = Nil
-  @volatile private var notes = TaskNotes()
-  /** Serializes the TODO updates, which `parallel` tasks can make at once. */
-  private val todoLock = Object()
+  private val taskStateRef = StateRef(HostInteraction.TaskState())
+  private val todoPublishLock = ReentrantLock()
+
+  /** Serialize UI publication while reading the newest committed `taskStateRef` snapshot,
+    * so concurrent `parallel` updates cannot display an older list over a newer commit. */
+  private def publishTodos(): Unit = todoPublishLock.withLock:
+    ui.showTodos(taskStateRef.get.todos)
 
   def setTaskNotes(value: TaskNotes)(using UserIO): Unit =
     if HostInteraction.length(value) > HostInteraction.MaxTaskNotesChars then
       throw IllegalArgumentException(
         s"Task notes exceed ${HostInteraction.MaxTaskNotesChars} characters; summarize completed work."
       )
-    todoLock.synchronized:
-      notes = value
+    taskStateRef.update(_.copy(notes = value))
 
-  def taskNotes(using UserIO): TaskNotes = notes
-  private[atc] def currentTaskNotes: TaskNotes = notes
-  private[atc] def restoreTaskState(value: TaskNotes, todos: List[Todo]): Unit = todoLock.synchronized:
-    notes = value
-    todoList = todos
+  def taskNotes(using UserIO): TaskNotes = taskStateRef.get.notes
+  private[atc] def currentTaskNotes: TaskNotes = taskStateRef.get.notes
+  private[atc] def currentTaskState: (TaskNotes, List[Todo]) =
+    val s = taskStateRef.get
+    (s.notes, s.todos)
+  private[atc] def restoreTaskState(value: TaskNotes, todos: List[Todo]): Unit =
+    taskStateRef.set(HostInteraction.TaskState(value, todos))
 
   /** Report a classified computation failure only through the user channel;
     * exposing the failure bit to the agent could reveal classified data. */
@@ -96,24 +103,26 @@ private[host] trait HostInteraction:
   def ask(question: String, options: List[String], multiple: Boolean)(using UserIO): Option[String] =
     ui.askUser(question, options, multiple)
 
-  def setTodos(items: List[Todo])(using UserIO): Unit = todoLock.synchronized:
-    todoList = items
-    ui.showTodos(items)
+  def setTodos(items: List[Todo])(using UserIO): Unit =
+    taskStateRef.update(_.copy(todos = items))
+    publishTodos()
 
-  def todos(using UserIO): List[Todo] = todoList
+  def todos(using UserIO): List[Todo] = taskStateRef.get.todos
 
-  def markTodo(text: String, status: TodoStatus)(using UserIO): Unit = todoLock.synchronized:
-    if !todoList.exists(_.text == text) then
-      throw IllegalArgumentException(s"No TODO item with text '$text'. Current: ${todoList.map(_.text).mkString(", ")}")
-    setTodos(todoList.map(todo => if todo.text == text then todo.copy(status = status) else todo))
+  def markTodo(text: String, status: TodoStatus)(using UserIO): Unit =
+    taskStateRef.update: current =>
+      if !current.todos.exists(_.text == text) then
+        throw IllegalArgumentException(
+          s"No TODO item with text '$text'. Current: ${current.todos.map(_.text).mkString(", ")}"
+        )
+      current.copy(todos = current.todos.map(todo => if todo.text == text then todo.copy(status = status) else todo))
+    publishTodos()
 
-  private[atc] def currentTodos: List[Todo] = todoList
+  private[atc] def currentTodos: List[Todo] = taskStateRef.get.todos
 
   def setTitle(title: String)(using UserIO): Unit = ui.setTitle(title)
 
-  private[atc] def clearTodos(): Unit = todoLock.synchronized:
-    todoList = Nil
-    notes = TaskNotes()
+  private[atc] def clearTodos(): Unit = taskStateRef.set(HostInteraction.TaskState())
 
   def classify[T](value: T): Classified[T] = ClassifiedImpl.wrap(value)
 
@@ -122,6 +131,8 @@ private[host] trait HostInteraction:
   def classifiedChat(message: Classified[String]): Classified[String] = message.map(classifiedChat)
 
 private[atc] object HostInteraction:
+  private[host] final case class TaskState(notes: TaskNotes = TaskNotes(), todos: List[Todo] = Nil)
+
   /** The most characters task notes may hold, counted over all their entries. */
   val MaxTaskNotesChars = 16000
 

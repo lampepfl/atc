@@ -51,7 +51,7 @@ enum Notifier:
             case NonFatal(e) =>
               Debug.log(s"notification command ${command.head} failed: $e")
               emit(Bel)
-        Threads.daemon("atc-notify")(show).start()
+        Threads.startVirtual("atc-notify")(show)
 
 object Notifier:
   /** The notification escape sequences terminals understand. */

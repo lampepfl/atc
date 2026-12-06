@@ -107,3 +107,13 @@ class ScreenSuite extends munit.FunSuite:
     assertEquals(Format.duration(59.6), "1 min 0 s")
     assertEquals(Format.plural(1, "process", "processes"), "1 process")
     assertEquals(Format.plural(2, "process", "processes"), "2 processes")
+
+  test("spinner renders frames and stops writing after stopSpinner"):
+    val out = ByteArrayOutputStream()
+    val screen = TestTerminal.screen(output = out)
+    screen.spin("", "working")
+    atc.TestHelpers.eventually("spinner frame")(out.toString(UTF_8).contains("working"))
+    screen.stopSpinner()
+    val afterStop = out.size()
+    Thread.sleep(200)
+    assertEquals(out.size(), afterStop)

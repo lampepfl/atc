@@ -1,11 +1,13 @@
 package atc.ui
 
 import atc.Threads
+import atc.concurrent.Locks.withLock
 
 import org.jline.terminal.{Attributes, Terminal}
 import org.jline.utils.NonBlockingReader
 
 import java.io.IOException
+import java.util.concurrent.locks.ReentrantLock
 import scala.util.control.NonFatal
 
 /** During turns, read corrections and Ctrl-O in raw mode on a thread of its own.
@@ -30,13 +32,15 @@ private[ui] final class KeyReader(
   private var thread: Option[Thread] = None
   private var saved: Option[Attributes] = None
   @volatile private var running = false
-  /** The pop-up handshake, with `pauseDepth` and `reading` guarded by pauseLock. A pop-up
+  /** The pop-up handshake, with `pauseDepth` and `reading` guarded by `pauseLock`. A pop-up
     * may not read while the key thread is inside `read`, and the key thread may not start
     * a read once a pop-up asked for the pause. Every change of `reading`, `pauseDepth` and
-    * `running` notifies, so the waits below have no timeout. */
-  private val pauseLock = Object()
+    * `running` signals `pauseChanged`, so the waits below have no timeout. */
+  private val pauseLock = ReentrantLock()
+  private val pauseChanged = pauseLock.newCondition().nn
   private var pauseDepth = 0
   private var reading = false
+  private val typeAheadLock = ReentrantLock()
   private val typeAhead = StringBuilder()
   /** Inside a bracketed paste. The key thread reads it; a pause clears it under pauseLock. */
   private var pasting = false
@@ -47,15 +51,13 @@ private[ui] final class KeyReader(
     writeControl(Ansi.PasteOn)
     pasting = false
     running = true
-    val t = Threads.daemon("atc-keys")(() => loop())
-    thread = Some(t)
-    t.start()
+    thread = Some(Threads.startVirtual("atc-keys")(() => loop()))
 
   /** Stop the thread and restore the terminal. Call without the screen's lock:
     * the key thread may be waiting for it. */
   def stop(): Unit =
     running = false
-    pauseLock.synchronized(pauseLock.notifyAll())
+    pauseLock.withLock(pauseChanged.signalAll())
     try
       thread.foreach: t =>
         try t.join(2500)
@@ -75,18 +77,18 @@ private[ui] final class KeyReader(
 
   /** Run `body` with the key thread idle (a pop-up is about to read the terminal). */
   def withPaused[T](body: => T): T =
-    pauseLock.synchronized(pauseDepth += 1)
+    pauseLock.withLock(pauseDepth += 1)
     try
-      pauseLock.synchronized:
-        while reading do pauseLock.wait()
+      pauseLock.withLock:
+        while reading do pauseChanged.await()
       body
     finally
-      val resume = pauseLock.synchronized:
+      val resume = pauseLock.withLock:
         pauseDepth -= 1
         // The pop-up read what followed, including the end of a paste the key thread was in.
         pasting = false
         val active = pauseDepth == 0 && running
-        pauseLock.notifyAll()
+        pauseChanged.signalAll()
         active
       if resume then
         alerts.reportFocus(true) // an answer read by the line reader turned it off
@@ -97,7 +99,7 @@ private[ui] final class KeyReader(
     if end >= 2 && Character.isSurrogatePair(sb.charAt(end - 2), sb.charAt(end - 1)) then 2 else 1
 
   /** Remove trailing spaces/tabs and the preceding word from the unsent draft. */
-  private def deleteLastWord(): Unit = typeAhead.synchronized:
+  private def deleteLastWord(): Unit = typeAheadLock.withLock:
     var end = typeAhead.length
     while end > 0 && (typeAhead.charAt(end - 1) == ' ' || typeAhead.charAt(end - 1) == '\t') do end -= 1
     while end > 0 && !typeAhead.charAt(end - 1).isWhitespace do
@@ -105,7 +107,7 @@ private[ui] final class KeyReader(
     typeAhead.setLength(end)
 
   /** Hand the type-ahead to the next prompt. */
-  def takeTypeAhead(): String = typeAhead.synchronized:
+  def takeTypeAhead(): String = typeAheadLock.withLock:
     val text = typeAhead.toString
     typeAhead.clear()
     text
@@ -116,7 +118,7 @@ private[ui] final class KeyReader(
     var lastReportedDraft = ""
     /** Enter, typed: a `\` right before it continues the line, as at the prompt. A terminal
       * that cannot report Shift-Enter is set up to send that pair. Returns submitted text if any. */
-    def enter(): Option[String] = typeAhead.synchronized:
+    def enter(): Option[String] = typeAheadLock.withLock:
       val last = typeAhead.length - 1
       if last >= 0 && typeAhead.charAt(last) == '\\' then
         typeAhead.setCharAt(last, '\n')
@@ -128,8 +130,8 @@ private[ui] final class KeyReader(
           Some(text)
         else None
     while running do
-      val mayRead = pauseLock.synchronized:
-        while pauseDepth > 0 && running do pauseLock.wait()
+      val mayRead = pauseLock.withLock:
+        while pauseDepth > 0 && running do pauseChanged.await()
         reading = running
         reading
       if mayRead then
@@ -146,20 +148,20 @@ private[ui] final class KeyReader(
             case NonBlockingReader.READ_EXPIRED => tick = true // no key read: leave skipLf pending
             case -1 => running = false
             case '\r' =>
-              if pasting then typeAhead.synchronized(typeAhead.append('\n'))
+              if pasting then typeAheadLock.withLock(typeAhead.append('\n'))
               else submitted = enter()
               skipLf = true
             // Only an LF right after a CR completes a CRLF; any other key clears `skipLf`.
             case '\n' =>
               if !skipLf then
-                if pasting then typeAhead.synchronized(typeAhead.append('\n'))
+                if pasting then typeAheadLock.withLock(typeAhead.append('\n'))
                 else submitted = enter()
               skipLf = false
             case other =>
               skipLf = false
               other match
                 case 15 if !pasting => toggle = true // Ctrl-O
-                case 21 if !pasting => typeAhead.synchronized(typeAhead.clear()) // Ctrl-U
+                case 21 if !pasting => typeAheadLock.withLock(typeAhead.clear()) // Ctrl-U
                 case 23 if !pasting => deleteLastWord() // Ctrl-W
                 // Swallow escape sequences (arrow and function keys) so their bytes do not
                 // enter the type-ahead buffer; a lone Esc discards the unsent draft.
@@ -168,33 +170,33 @@ private[ui] final class KeyReader(
                     case "[O" => alerts.focusChanged(false)
                     case "" if !pasting =>
                       alerts.touch()
-                      typeAhead.synchronized(typeAhead.clear())
+                      typeAheadLock.withLock(typeAhead.clear())
                     case sequence =>
                       alerts.touch()
                       if sequence == "[200~" then pasting = true
                       else if sequence == "[201~" then pasting = false
                 case (127 | 8) if !pasting =>
-                  typeAhead.synchronized:
+                  typeAheadLock.withLock:
                     if typeAhead.nonEmpty then
                       val end = typeAhead.length
                       typeAhead.setLength(end - charStepBack(typeAhead, end))
                 // ch.toChar alone would truncate a non-BMP code point; UTF-16 units
                 // (a reader that delivers surrogates) pass through reassembled.
-                case ch if ch > 0xffff => typeAhead.synchronized(typeAhead.append(String(Character.toChars(ch))))
+                case ch if ch > 0xffff => typeAheadLock.withLock(typeAhead.append(String(Character.toChars(ch))))
                 case ch if (ch >= 32 && ch != 127 && (ch < 0x80 || ch > 0x9f)) || ch == '\t' =>
-                  typeAhead.synchronized(typeAhead.append(ch.toChar))
+                  typeAheadLock.withLock(typeAhead.append(ch.toChar))
                 case _ => ()
           // A paste reports its text once, at its end, not with every byte; a pause
           // in the input still reports it, while idle ticks use `onTick`.
           if !pasting || tick then
-            val current = typeAhead.synchronized(typeAhead.toString)
+            val current = typeAheadLock.withLock(typeAhead.toString)
             if current != lastReportedDraft then
               lastReportedDraft = current
               draftUpdate = Some(current)
         finally
-          pauseLock.synchronized:
+          pauseLock.withLock:
             reading = false
-            pauseLock.notifyAll()
+            pauseChanged.signalAll()
         // Dispatch UI callbacks after releasing `reading` so a pop-up waiting on `withPaused` never stalls.
         if toggle then onToggle()
         submitted.foreach(onSubmit)

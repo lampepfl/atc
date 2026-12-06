@@ -1,9 +1,13 @@
 package atc.llm
 
+import atc.concurrent.StateRef
+
+import ox.channels.{Channel, ChannelClosed}
+
 import java.io.IOException
 import java.util.UUID
-import java.util.concurrent.{CompletableFuture, LinkedBlockingQueue}
-import scala.collection.mutable
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.locks.ReentrantLock
 import scala.util.control.NonFatal
 
 /** Active `claude -p` subprocess speaking the Claude Agent SDK stream-json protocol.
@@ -12,29 +16,26 @@ import scala.util.control.NonFatal
   * block; the invocation completes once both the MCP call and [[answer]] have arrived. */
 private[atc] final class ClaudeCli private (process: CliProcess.Handle, tools: List[ToolSpec])
     extends CliSessionModel.SessionHandle:
-  private enum Event:
-    case Message(value: ujson.Value)
-    case Closed
+  private final case class State(
+    calls: Map[String, (String, ujson.Value)] = Map.empty,
+    results: Map[String, ToolResult] = Map.empty,
+    replies: Map[String, CompletableFuture[ujson.Value]] = Map.empty,
+    gone: Boolean = false,
+    desynced: Boolean = false,
+    ended: Boolean = false,
+  ):
+    def isHealthy: Boolean = !ended && !gone && !desynced
 
-  private val events = LinkedBlockingQueue[Event]()
-  /** Pending MCP tool invocations awaiting results: `tool_use` ID -> (control request ID, JSON-RPC ID). */
-  private val calls = mutable.Map[String, (String, ujson.Value)]()
-  /** Tool results delivered via [[answer]] before the CLI's matching MCP invocation arrived. */
-  private val results = mutable.Map[String, ToolResult]()
-  /** Outbound control requests awaiting `control_response`, keyed by request ID. */
-  private val replies = mutable.Map[String, CompletableFuture[ujson.Value]]()
-  /** Set under `replies` monitor once stdout ends so later control requests fail immediately
-    * instead of waiting for the request timeout. */
-  private var gone = false
-  private var desynced = false
-  @volatile private var ended = false
+  private val events = Channel.unlimited[ujson.Value]
+  private val state = StateRef(State())
+  private val sendLock = ReentrantLock()
 
   private def begin(): Unit =
     NdjsonTransport.startReader(
       threadName = "atc-claude-code",
       logTag = "claude-code",
       in = process.output,
-      isEnded = () => ended,
+      isEnded = () => state.get.ended,
       onMessage = receive,
       onFinish = () => finish(),
     )
@@ -78,43 +79,36 @@ private[atc] final class ClaudeCli private (process: CliProcess.Handle, tools: L
 
   /** The result of a tool call the CLI made or will make. */
   def answer(result: ToolResult): Unit =
-    val pending = synchronized:
-      calls.remove(result.callId) match
-        case found @ Some(_) => found
-        case None =>
-          results(result.callId) = result
-          None
+    val pending = state.modify: s =>
+      s.calls.get(result.callId) match
+        case found @ Some(_) => (s.copy(calls = s.calls - result.callId), found)
+        case None => (s.copy(results = s.results.updated(result.callId, result)), None)
     pending.foreach((request, id) => reply(request, id, McpJson.toolResult(result)))
 
   /** The next message from the CLI, waiting for it. Throws `IOException` once the CLI has exited. */
-  def next(): ujson.Value =
-    events.take() match
-      case Event.Message(message) => message
-      case Event.Closed =>
-        events.put(Event.Closed)
-        throw exited()
+  def next(): ujson.Value = events.receiveOrClosed() match
+    case _: ChannelClosed => throw exited()
+    case message: ujson.Value => message
 
   /** The CLI is gone; the last line it wrote to its standard error says why, as an option
     * this version does not know. */
   private def exited(): IOException = NdjsonTransport.exited("Claude Code", process.diagnostics)
 
-  def isHealthy: Boolean = synchronized(!ended && !gone && !desynced)
+  def isHealthy: Boolean = state.get.isHealthy
 
   def close(): Unit =
-    ended = true
+    state.update(_.copy(ended = true))
     finish()
     process.stop()
     try process.input.close()
     catch case NonFatal(_) => ()
 
   private def finish(): Unit =
-    val (alreadyGone, waiting) = synchronized:
-      if gone then (true, Nil)
-      else
-        gone = true
-        (false, replies.values.toList)
+    val (alreadyGone, waiting) = state.modify: s =>
+      if s.gone then (s, (true, Nil))
+      else (s.copy(gone = true, replies = Map.empty), (false, s.replies.values.toList))
     if !alreadyGone then
-      events.put(Event.Closed)
+      val _ = events.doneOrClosed()
       if waiting.nonEmpty then
         val err = exited()
         waiting.foreach(_.completeExceptionally(err))
@@ -122,9 +116,10 @@ private[atc] final class ClaudeCli private (process: CliProcess.Handle, tools: L
   private def request(body: ujson.Obj): ujson.Value =
     val id = UUID.randomUUID().toString
     val done = CompletableFuture[ujson.Value]()
-    synchronized:
-      if gone then throw exited()
-      replies(id) = done
+    val rejected = state.modify: s =>
+      if s.gone then (s, true)
+      else (s.copy(replies = s.replies.updated(id, done)), false)
+    if rejected then throw exited()
     try
       send(ujson.Obj("type" -> "control_request", "request_id" -> id, "request" -> body))
       val subtype = SdkJson.strField(body, "subtype").getOrElse("control")
@@ -133,9 +128,10 @@ private[atc] final class ClaudeCli private (process: CliProcess.Handle, tools: L
         ClaudeCli.RequestTimeoutSeconds,
         IOException(s"Claude Code did not answer its $subtype request"),
       )
-    finally synchronized(replies.remove(id))
+    finally state.update(s => s.copy(replies = s.replies - id))
 
-  private def send(message: ujson.Value): Unit = NdjsonTransport.send(process.input, message, () => exited())
+  private def send(message: ujson.Value): Unit =
+    NdjsonTransport.send(process.input, sendLock, message, () => exited())
 
   private def receive(message: ujson.Value): Unit =
     SdkJson.strField(message, "type") match
@@ -159,7 +155,7 @@ private[atc] final class ClaudeCli private (process: CliProcess.Handle, tools: L
         for
           response <- SdkJson.field(message, "response")
           requestId <- SdkJson.strField(response, "request_id")
-          done <- synchronized(replies.get(requestId))
+          done <- state.get.replies.get(requestId)
         do
           if SdkJson.strField(response, "subtype").contains("success") then
             done.complete(SdkJson.field(response, "response").getOrElse(ujson.Obj()))
@@ -169,17 +165,16 @@ private[atc] final class ClaudeCli private (process: CliProcess.Handle, tools: L
             )
       case Some("control_cancel_request") =>
         val requestId = SdkJson.strField(message, "request_id")
-        synchronized:
-          desynced = true
-          requestId.foreach(reqId => calls.filterInPlace((_, pending) => pending._1 != reqId))
+        state.update: s =>
+          val filtered = requestId.fold(s.calls)(reqId => s.calls.filterNot((_, pending) => pending._1 == reqId))
+          s.copy(desynced = true, calls = filtered)
       case other =>
         if other.contains("result") then
-          synchronized:
-            if calls.nonEmpty || results.nonEmpty then
-              desynced = true
-              calls.clear()
-              results.clear()
-        events.put(Event.Message(message))
+          state.update: s =>
+            if s.calls.nonEmpty || s.results.nonEmpty then
+              s.copy(desynced = true, calls = Map.empty, results = Map.empty)
+            else s
+        val _ = events.sendOrClosed(message)
 
   /** One JSON-RPC message for ATC's MCP server. Every message, notifications included, gets a response. */
   private def mcp(request: String, message: ujson.Value): Unit =
@@ -199,12 +194,10 @@ private[atc] final class ClaudeCli private (process: CliProcess.Handle, tools: L
         toolUse match
           case None => reply(request, id, McpJson.toolError("ATC runs its tools only within a model turn."))
           case Some(use) =>
-            val ready = synchronized:
-              results.remove(use) match
-                case found @ Some(_) => found
-                case None =>
-                  calls(use) = (request, id)
-                  None
+            val ready = state.modify: s =>
+              s.results.get(use) match
+                case found @ Some(_) => (s.copy(results = s.results - use), found)
+                case None => (s.copy(calls = s.calls.updated(use, (request, id))), None)
             ready.foreach(result => reply(request, id, McpJson.toolResult(result)))
       case _ => reply(request, id, ujson.Obj())
 

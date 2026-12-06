@@ -1,6 +1,7 @@
 package atc.llm
 
 import atc.Threads
+import atc.concurrent.StateRef
 
 import java.util.concurrent.{CompletableFuture, ExecutionException}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
@@ -11,14 +12,14 @@ import scala.util.control.NonFatal
   * `recheck()` finds the request cancelled; cancellation wakes the caller, interrupts the
   * worker and closes its stream. */
 private[atc] final class ModelRequest:
-  /** A request whose worker was started; guarded by `this`. */
+  /** A request whose worker was started. */
   private final class Pending(
     val cancelled: () => Boolean,
     val thread: Thread,
     val scope: ModelRequest.Scope,
     val done: CompletableFuture[Any],
   )
-  private var pending: Option[Pending] = None
+  private val pending = StateRef[Option[Pending]](None)
 
   /** `cancelled` is evaluated before the worker starts, once it is registered (so a
     * `recheck()` that raced the start is not lost), on every `recheck()` and after the
@@ -41,14 +42,18 @@ private[atc] final class ModelRequest:
       finally
         ModelRequest.current.remove()
         Option(activeRef.get()).foreach(release)
+    // Platform daemon thread (at most one per agent): interrupting a JDK 21+ virtual thread
+    // blocked in `NioSocketImpl` closes the underlying socket, which can disrupt a shared HTTP/2
+    // OkHttp connection. `scope.cancel()` cleanly cancels only this request's HTTP call.
     val thread = Threads.daemon("atc-model-request")(work)
     val active = Pending(cancelled, thread, scope, done)
-    synchronized:
-      if pending.exists(_.thread.isAlive) then
-        throw IllegalStateException("The previous model request is still stopping; try again shortly.")
-      activeRef.set(active)
-      pending = Some(active)
-      thread.start()
+    val busy = pending.modify:
+      case some @ Some(existing) if existing.thread.isAlive => (some, true)
+      case _ => (Some(active), false)
+    if busy then
+      throw IllegalStateException("The previous model request is still stopping; try again shortly.")
+    activeRef.set(active)
+    thread.start()
     def stopped(e: CancelledException): Nothing =
       stop(active)
       try thread.join(250)
@@ -79,7 +84,7 @@ private[atc] final class ModelRequest:
   /** Wait up to `millis` for a previously cancelled worker to finish tearing down before
     * starting the next round (e.g., mid-turn steering). */
   def awaitIdle(millis: Long): Unit =
-    val cancelled = synchronized(pending.filter(_.done.isDone).map(_.thread))
+    val cancelled = pending.get.filter(_.done.isDone).map(_.thread)
     cancelled.foreach: t =>
       if t.isAlive then
         try t.join(millis)
@@ -89,16 +94,16 @@ private[atc] final class ModelRequest:
     * it now, and if it holds wake the caller (which throws `CancelledException`) and stop
     * the worker. Called from the threads that record an interrupt or queue input. */
   def recheck(): Unit =
-    val active = synchronized(pending)
-    active.foreach(p => if p.cancelled() then stop(p))
+    pending.get.foreach(p => if p.cancelled() then stop(p))
 
-  private def release(active: Pending): Unit = synchronized:
-    if pending.exists(_ eq active) then pending = None
+  private def release(active: Pending): Unit = pending.update:
+    case Some(current) if current eq active => None
+    case other => other
 
   private def stop(active: Pending): Unit =
     active.done.completeExceptionally(CancelledException())
-    active.thread.interrupt()
     active.scope.cancel()
+    active.thread.interrupt()
 
 private[atc] object ModelRequest:
   private val current = ThreadLocal[Scope]()

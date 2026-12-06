@@ -1045,6 +1045,10 @@ class IdeServerSuite extends munit.FunSuite:
       // Spawn a long-lived background child process.
       harness.send(ujson.Obj("type" -> "run_scala", "code" -> s"spawn($sleepCmdScala).id"))
       val spawnDone = harness.collectUntil(e => e("type").str == "state" && !e("busy").bool)
+      assert(
+        spawnDone.exists(_("type").str == "turn_end"),
+        s"Expected turn_end before idle state: ${spawnDone.map(_("type").str)}",
+      )
       val spawnEnd = spawnDone.find(_("type").str == "tool_end").get
       assert(spawnEnd("success").bool, s"Expected spawn to succeed: $spawnEnd")
       assertEquals(spawnDone.last("processes")("count").num.toInt, 1)
@@ -1117,10 +1121,15 @@ class IdeServerSuite extends munit.FunSuite:
           "code" -> """createSkill(Skill("auto-skill", "Created automatically", "Run $ARGUMENTS"))""",
         )
       )
-      val stateAfterCreate =
+      val createEvents =
         harness.collectUntil(e =>
           e("type").str == "state" && !e("busy").bool && e("skills").arr.exists(_("name").str == "auto-skill")
-        ).last
+        )
+      assert(
+        createEvents.exists(_("type").str == "turn_end"),
+        s"Expected turn_end before idle state: ${createEvents.map(_("type").str)}",
+      )
+      val stateAfterCreate = createEvents.last
       assert(stateAfterCreate("commands").arr.exists(_("name").str == "/auto-skill"))
 
       harness.send(ujson.Obj("type" -> "run_scala", "code" -> """readSkill("auto-skill").map(_.name)"""))

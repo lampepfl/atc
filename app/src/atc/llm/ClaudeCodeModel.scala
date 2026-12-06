@@ -176,12 +176,11 @@ final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => CliProcess.
   private def signedIn(): Unit =
     val process = launch(List("auth", "status"))
     val output = AtomicReference[String]("")
-    val reader = Threads.daemon("atc-claude-auth-status"): () =>
+    val reader = Threads.startVirtual("atc-claude-auth-status"): () =>
       try
         Using.resource(process.output): in =>
           output.set(String(in.readNBytes(MaxAuthStatusBytes).nn, UTF_8))
       catch case NonFatal(_) => ()
-    reader.start()
     try reader.join(Providers.ListTimeout.toMillis)
     finally process.stop()
     val loggedIn =

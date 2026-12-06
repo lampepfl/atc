@@ -1,6 +1,8 @@
 package atc.host
 
 import atc.{LauncherEnvironment, ScalaSource, TextFiles}
+import atc.concurrent.Locks.withLock
+import atc.concurrent.StateRef
 import atc.lib.*
 import atc.perms.{GlobMatcher, ScopeId}
 import atc.platform.{Platform, WindowsExecutable}
@@ -9,7 +11,8 @@ import java.lang.ProcessBuilder.Redirect
 import java.nio.file.Path
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
-import scala.collection.mutable
+import java.util.concurrent.locks.ReentrantLock
+import scala.collection.immutable.VectorMap
 import scala.jdk.CollectionConverters.*
 import scala.util.control.NonFatal
 
@@ -273,14 +276,19 @@ private[host] trait HostProcesses:
     )
 
   // The registry is per host; ids are never reused within a session.
-  private val spawned = mutable.LinkedHashMap[Int, ProcessImpl]()
-  private var nextProcessId = 0
+  // `spawnLock` serializes process startup against scope closure and `/kill` so a newly
+  // started process can never escape teardown; reads and reaping run lock-free on `registry`.
+  private val spawnLock = ReentrantLock()
+  private val registry = StateRef(HostProcesses.Registry())
 
-  private def checkProcessRoom(): Unit = spawned.synchronized:
-    reapProcesses()
-    if spawned.size >= Host.MaxProcesses then
+  private def reapRegistry(): HostProcesses.Registry =
+    registry.updateAndGet(_.reaped)
+
+  private def checkProcessRoom(): Unit =
+    val current = reapRegistry()
+    if current.processes.size >= Host.MaxProcesses then
       throw IllegalStateException(
-        s"spawn: ${Host.MaxProcesses} processes are already running (${spawned.keys.map(id => s"p$id").mkString(", ")}); kill() one first"
+        s"spawn: ${Host.MaxProcesses} processes are already running (${current.processes.keys.map(id => s"p$id").mkString(", ")}); kill() one first"
       )
 
   def spawn(command: String)(using Exec, FileSystem): Process = spawn(command, ExecOptions())
@@ -290,10 +298,10 @@ private[host] trait HostProcesses:
     val prepared = prepare(command, Nil, options, "spawn")
     val announced = CountDownLatch(1)
     val port = output
-    val started = spawned.synchronized:
+    val started = spawnLock.withLock:
       policy.requireScopeOpen(scopeOf(ex))
       checkProcessRoom() // a parallel task may have spawned one while `prepare` ran
-      val id = nextProcessId + 1
+      val id = registry.get.nextId + 1
       val managed = Processes.ManagedProcess.start(
         prepared.pbs,
         prepared.stageLines,
@@ -308,9 +316,8 @@ private[host] trait HostProcesses:
           port.processExited(id, code)
           reportBackground(),
       )
-      nextProcessId = id
       val handle = ProcessImpl(id, managed, port, scopeOf(ex), policy)
-      spawned(id) = handle
+      registry.update(r => r.copy(processes = r.processes.updated(id, handle), nextId = id))
       handle
     try port.processStarted(started.id, prepared.line)
     finally announced.countDown()
@@ -318,12 +325,9 @@ private[host] trait HostProcesses:
     started
 
   /** Return the live processes visible from the caller's scope. */
-  def runningProcesses(using ex: Exec): List[Process] = spawned.synchronized:
-    reapProcesses()
+  def runningProcesses(using ex: Exec): List[Process] =
     val caller = scopeOf(ex)
-    spawned.values.toList.filter(process => policy.scopeVisibleFrom(caller, process.scope))
-
-  private def reapProcesses(): Unit = spawned.filterInPlace((_, process) => process.managed.isAlive)
+    reapRegistry().processes.values.toList.filter(process => policy.scopeVisibleFrom(caller, process.scope))
 
   private def killQuietly(processes: List[ProcessImpl]): Unit =
     if processes.nonEmpty then
@@ -332,10 +336,10 @@ private[host] trait HostProcesses:
 
   /** Kill the processes owned by a closing `request*` scope. */
   private[host] def killProcessesInScope(id: ScopeId): Unit =
-    val owned = spawned.synchronized:
-      val matching = spawned.values.toList.filter(_.scope == id)
-      matching.foreach(p => spawned.remove(p.id))
-      matching
+    val owned = spawnLock.withLock:
+      registry.modify: r =>
+        val (matching, kept) = r.processes.partition((_, p) => p.scope == id)
+        (r.copy(processes = kept), matching.values.toList)
     if owned.nonEmpty then
       killQuietly(owned)
       reportBackground()
@@ -346,14 +350,10 @@ private[host] trait HostProcesses:
     killQuietly(all)
     if all.nonEmpty then reportBackground()
 
-  private def takeAllSpawned(): List[ProcessImpl] = spawned.synchronized:
-    val all = spawned.values.toList
-    spawned.clear()
-    all
+  private def takeAllSpawned(): List[ProcessImpl] = spawnLock.withLock:
+    registry.modify(r => (r.copy(processes = VectorMap.empty), r.processes.values.toList))
 
-  private[host] def processCount: Int = spawned.synchronized:
-    reapProcesses()
-    spawned.size
+  private[host] def processCount: Int = reapRegistry().processes.size
 
   /** `/kill`: `p3`, `3`, or `all`. A user-facing report: `Right` when processes were killed,
     * `Left` when there was none to kill. */
@@ -368,19 +368,21 @@ private[host] trait HostProcesses:
       // fills in for `/k`, must not end a server the user meant to keep.
       case "" => Left("/kill p<number> stops one process (see /ps); /kill all stops every one")
       case "all" =>
-        val all = spawned.synchronized:
-          reapProcesses()
-          val live = spawned.values.toList
-          spawned.clear()
-          live
+        val all = spawnLock.withLock:
+          registry.modify: r =>
+            val live = r.reaped
+            (live.copy(processes = VectorMap.empty), live.processes.values.toList)
         if all.isEmpty then Left("no process is running")
         else
           killQuietly(all)
           Right(s"killed ${all.size} process${if all.size == 1 then "" else "es"}")
       case value =>
-        val target = spawned.synchronized:
-          reapProcesses()
-          value.stripPrefix("p").toIntOption.flatMap(spawned.remove)
+        val target = spawnLock.withLock:
+          registry.modify: r =>
+            val live = r.reaped
+            value.stripPrefix("p").toIntOption.flatMap(id => live.processes.get(id).map(id -> _)) match
+              case Some((id, process)) => (live.copy(processes = live.processes.removed(id)), Some(process))
+              case None => (live, None)
         target match
           case Some(process) =>
             killQuietly(List(process))
@@ -388,20 +390,18 @@ private[host] trait HostProcesses:
           case None => Left(s"no running process '$ref' (see /ps)")
 
   /** `/ps`: one line per live process. */
-  private[atc] def processSummary: String = spawned.synchronized:
-    reapProcesses()
-    if spawned.isEmpty then "no process is running"
-    else spawned.values.map(process => s"p${process.id}  ${process.commandLine}").mkString("\n")
+  private[atc] def processSummary: String =
+    val live = reapRegistry().processes
+    if live.isEmpty then "no process is running"
+    else live.values.map(process => s"p${process.id}  ${process.commandLine}").mkString("\n")
 
   /** Live process IDs (`p1`, `p2`, ...), for `/kill` Tab completion. */
-  private[atc] def runningProcessIds: List[String] = spawned.synchronized:
-    reapProcesses()
-    spawned.keys.map(id => s"p$id").toList
+  private[atc] def runningProcessIds: List[String] =
+    reapRegistry().processes.keys.map(id => s"p$id").toList
 
   /** Live processes as `(id, commandLine)` pairs for structured UI inspection. */
-  private[atc] def runningProcessDetails: List[(Int, String)] = spawned.synchronized:
-    reapProcesses()
-    spawned.values.map(p => p.id -> p.commandLine).toList
+  private[atc] def runningProcessDetails: List[(Int, String)] =
+    reapRegistry().processes.values.map(p => p.id -> p.commandLine).toList
 
   def execOutput(command: String)(using Exec, FileSystem): String = execOutput(command, Nil, ExecOptions())
 
@@ -423,6 +423,14 @@ private[host] trait HostProcesses:
     result.stdout
 
 private[host] object HostProcesses:
+  private final case class Registry(
+    processes: VectorMap[Int, ProcessImpl] = VectorMap.empty,
+    nextId: Int = 0,
+  ):
+    def reaped: Registry =
+      val live = processes.filter((_, p) => p.managed.isAlive)
+      if live.size == processes.size then this else copy(processes = live)
+
   private def hasBalancedGitQuotes(s: String): Boolean =
     var inSingle = false
     var inDouble = false

@@ -3,8 +3,10 @@ package atc.ui
 import atc.{Debug, Threads}
 import atc.platform.{Platform, PlatformPath, WindowsExecutable}
 
+import ox.channels.{Channel, ChannelClosed}
+
 import java.nio.charset.StandardCharsets.UTF_8
-import java.util.concurrent.{Executor, LinkedBlockingQueue, ThreadPoolExecutor, TimeUnit}
+import java.util.concurrent.{Executor, TimeUnit}
 import scala.util.Using
 import scala.util.control.NonFatal
 
@@ -71,22 +73,26 @@ private[ui] object TmuxWindow:
       _ <- env("TMUX").filter(_.nonEmpty)
       pane <- env("TMUX_PANE").filter(_.nonEmpty)
     yield
-      // One thread, and a name that comes after shutdown is dropped.
-      val commands = ThreadPoolExecutor(
-        1,
-        1,
-        0L,
-        TimeUnit.MILLISECONDS,
-        LinkedBlockingQueue[Runnable](),
-        Threads.daemon("atc-tmux")(_),
-        ThreadPoolExecutor.DiscardPolicy(),
-      )
+      // One virtual worker; commands submitted after shutdown are dropped.
+      val queue = Channel.unlimited[Runnable]
+      val worker = Threads.startVirtual("atc-tmux"): () =>
+        var running = true
+        while running do
+          try
+            queue.receiveOrClosed() match
+              case _: ChannelClosed => running = false
+              case cmd: Runnable =>
+                try cmd.run()
+                catch case NonFatal(e) => Debug.trace(e)
+          catch case _: InterruptedException => running = false
+      val commands: Executor = cmd =>
+        val _ = queue.sendOrClosed(cmd)
       var hook: Thread | Null = null
       def shutdownExecutor(): Unit =
-        commands.shutdown()
-        try commands.awaitTermination(TimeoutMillis, TimeUnit.MILLISECONDS)
+        val _ = queue.doneOrClosed()
+        try worker.join(TimeoutMillis)
         catch case _: InterruptedException => Thread.currentThread().interrupt()
-        ()
+        if worker.isAlive then worker.interrupt()
       val window = TmuxWindow(
         pane,
         tmux,

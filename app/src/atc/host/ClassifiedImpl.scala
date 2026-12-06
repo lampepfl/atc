@@ -1,5 +1,6 @@
 package atc.host
 
+import atc.Threads
 import atc.lib.Classified
 
 import scala.util.{Failure, Success, Try}
@@ -27,7 +28,7 @@ object ClassifiedImpl:
     withRunning(true):
       try Success(op)
       catch
-        case stop @ (_: ThreadDeath | _: InterruptedException) => throw stop
+        case stop if Threads.isStopSignal(stop) => throw stop
         case other: Throwable => Failure(other)
 
   /** Propagate the caller's classified-execution state onto a worker thread (such as

@@ -80,3 +80,28 @@ class AlertsSuite extends munit.FunSuite:
       a.turnEnded(Tui.TurnStats(1.0, 0, 0, 0, None, TurnOutcome.Finished))
       assertNothingSent(sent, QuestionDelay * 2)
       awaitAlert(sent, "turn-ended alert")
+
+  test("an exception in emit does not break subsequent alerts"):
+    val terminal = TerminalBuilder.builder().nn.system(false).nn.`type`("xterm-256color").nn
+      .streams(ByteArrayInputStream(Array.emptyByteArray), ByteArrayOutputStream()).nn.build().nn
+    val sent = ConcurrentLinkedQueue[String]()
+    val attempts = java.util.concurrent.atomic.AtomicInteger(0)
+    val a = Alerts(
+      terminal,
+      plain = false,
+      text =>
+        if attempts.incrementAndGet() == 1 then throw IllegalStateException("emit failed")
+        else sent.add(text),
+      QuestionDelay,
+      TurnDelay,
+    )
+    a.notifier = Notifier.Bell
+    try
+      a.focusChanged(false)
+      a.alert("first")
+      TestHelpers.eventually("first emit attempted", timeoutMs = TurnDelay * 6, pollMs = 10L)(attempts.get() >= 1)
+      a.alert("second")
+      awaitAlert(sent, "second alert after failure")
+    finally
+      a.close()
+      terminal.close()

@@ -1,15 +1,18 @@
 package atc.llm
 
 import atc.Main
+import atc.concurrent.StateRef
 import atc.platform.PlatformPath./
+
+import ox.channels.{Channel, ChannelClosed}
 
 import java.io.IOException
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
 import java.util.Locale
-import java.util.concurrent.{CompletableFuture, LinkedBlockingQueue}
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
-import scala.collection.mutable
+import java.util.concurrent.locks.ReentrantLock
 
 /** One running `agy acp` speaking the Agent Client Protocol (ACP) v1 over stdio JSON-RPC.
   *
@@ -26,30 +29,28 @@ private[atc] final class AntigravityCli private (
 ):
   import AntigravityCli.*
 
-  private enum QueueItem:
-    case Item(event: Event)
-    case Ended
+  private final case class State(
+    replies: Map[Int, CompletableFuture[ujson.Value]] = Map.empty,
+    promptRequest: Option[Int] = None,
+    pendingCalls: Map[String, CompletableFuture[ToolResult]] = Map.empty,
+    gone: Boolean = false,
+    desynced: Boolean = false,
+    ended: Boolean = false,
+  ):
+    def isHealthy: Boolean = !ended && !gone && !desynced
 
-  private val events = LinkedBlockingQueue[QueueItem]()
+  private val events = Channel.unlimited[Event]
   private val nextId = AtomicInteger(0)
-  /** Pending synchronous JSON-RPC requests sent to the CLI, by request id. */
-  private val replies = mutable.Map[Int, CompletableFuture[ujson.Value]]()
-  /** Request id of the `session/prompt` currently in flight, if any. */
-  private var promptRequest: Option[Int] = None
-  /** Pending tool calls from the loopback MCP server (or scripted tests), by call id. */
-  private val pendingCalls = mutable.Map[String, CompletableFuture[ToolResult]]()
-  /** The reader has ended or the client was closed, so no reply will come. Guarded by `this`. */
-  private var gone = false
-  /** The CLI ended a turn while ATC still had unanswered MCP tool calls. Guarded by `this`. */
-  private var desynced = false
-  @volatile private var ended = false
+  private val state = StateRef(State())
+  private val sendLock = ReentrantLock()
 
   /** Whether this session is still alive and synchronized with ATC's agent loop. */
-  def isHealthy: Boolean = synchronized(!ended && !gone && !desynced)
+  def isHealthy: Boolean = state.get.isHealthy
 
   /** Whether every tool call id in `callIds` is still waiting on this session's MCP server. */
   def canAnswer(callIds: List[String]): Boolean =
-    synchronized(!ended && !gone && !desynced && callIds.forall(pendingCalls.contains))
+    val s = state.get
+    s.isHealthy && callIds.forall(s.pendingCalls.contains)
 
   /** The loopback MCP server endpoint passed to `session/new`, when tools are offered. */
   def mcpEndpoint: Option[AntigravityMcp.Endpoint] = mcp.map(_.endpoint)
@@ -62,7 +63,7 @@ private[atc] final class AntigravityCli private (
       threadName = "atc-antigravity",
       logTag = "antigravity",
       in = process.output,
-      isEnded = () => ended,
+      isEnded = () => state.get.ended,
       onMessage = receive,
       onFinish = () => finish(err => Option(err.getOrElse(exited()).getMessage).getOrElse("Antigravity exited")),
     )
@@ -111,9 +112,10 @@ private[atc] final class AntigravityCli private (
   /** Start a model turn (`session/prompt`). Its updates and final result arrive via [[next]]. */
   def prompt(sessionId: String, text: String, images: List[ImageInput] = Nil): Unit =
     val id = nextId.incrementAndGet()
-    synchronized:
-      if ended || gone then throw exited()
-      promptRequest = Some(id)
+    val rejected = state.modify: s =>
+      if s.ended || s.gone then (s, true)
+      else (s.copy(promptRequest = Some(id)), false)
+    if rejected then throw exited()
     val blocks =
       if images.isEmpty then ujson.Arr(ujson.Obj("type" -> "text", "text" -> text))
       else
@@ -134,58 +136,54 @@ private[atc] final class AntigravityCli private (
     try send(message)
     catch
       case _: IOException =>
-        synchronized(if promptRequest.contains(id) then promptRequest = None)
+        state.update(s => if s.promptRequest.contains(id) then s.copy(promptRequest = None) else s)
         throw exited()
 
   /** Deliver the result of a pending MCP tool call. */
   def answer(result: ToolResult): Unit =
-    val waiting = synchronized(pendingCalls.remove(result.callId))
+    val waiting = state.modify: s =>
+      s.pendingCalls.get(result.callId) match
+        case some @ Some(_) => (s.copy(pendingCalls = s.pendingCalls - result.callId), some)
+        case None => (s, None)
     waiting.foreach(_.complete(result))
 
   /** Register an incoming tool call (called by [[AntigravityMcp]] or tests) and return the future
     * that completes once [[answer]] supplies its result. */
   private[atc] def enqueueToolCall(call: ToolCall): CompletableFuture[ToolResult] =
     val future = CompletableFuture[ToolResult]()
-    val rejected = synchronized:
-      if ended || gone then Some("Session closed before tool could run.")
-      else if promptRequest.isEmpty then Some("ATC runs its tools only within a model turn.")
-      else
-        pendingCalls(call.id) = future
-        None
+    val rejected = state.modify: s =>
+      if s.ended || s.gone then (s, Some("Session closed before tool could run."))
+      else if s.promptRequest.isEmpty then (s, Some("ATC runs its tools only within a model turn."))
+      else (s.copy(pendingCalls = s.pendingCalls.updated(call.id, future)), None)
     rejected match
       case Some(reason) => future.complete(ToolResult(call.id, reason, isError = true))
-      case None => events.put(QueueItem.Item(Event.ToolCallEvent(call)))
+      case None =>
+        val _ = events.sendOrClosed(Event.ToolCallEvent(call))
     future
 
   /** The next event from the CLI or MCP server, waiting for it. Throws `IOException` once the CLI has exited. */
-  def next(): Event =
-    events.take() match
-      case QueueItem.Ended =>
-        events.put(QueueItem.Ended)
-        throw exited()
-      case QueueItem.Item(event) => event
+  def next(): Event = events.receiveOrClosed() match
+    case _: ChannelClosed => throw exited()
+    case event: Event => event
 
   private def exited(): IOException = NdjsonTransport.exited("Antigravity", process.diagnostics)
 
   def close(): Unit =
-    ended = true
+    state.update(_.copy(ended = true))
     finish(_ => "Cancelled.")
     process.stop()
     mcp.foreach(_.close())
 
   private def finish(callReason: Option[IOException] => String): Unit =
-    val (alreadyGone, waitingReplies, waitingCalls) = synchronized:
-      if gone then (true, Nil, Nil)
+    val (alreadyGone, waitingReplies, waitingCalls) = state.modify: s =>
+      if s.gone then (s, (true, Nil, Nil))
       else
-        gone = true
-        promptRequest = None
-        val rs = replies.values.toList
-        replies.clear()
-        val cs = pendingCalls.toList
-        pendingCalls.clear()
-        (false, rs, cs)
+        (
+          s.copy(gone = true, promptRequest = None, replies = Map.empty, pendingCalls = Map.empty),
+          (false, s.replies.values.toList, s.pendingCalls.toList),
+        )
     if !alreadyGone then
-      events.put(QueueItem.Ended)
+      val _ = events.doneOrClosed()
       if waitingReplies.nonEmpty then
         val err = exited()
         waitingReplies.foreach(_.completeExceptionally(err))
@@ -199,9 +197,10 @@ private[atc] final class AntigravityCli private (
   private def request(method: String, params: ujson.Obj): ujson.Value =
     val id = nextId.incrementAndGet()
     val done = CompletableFuture[ujson.Value]()
-    synchronized:
-      if ended || gone then throw exited()
-      replies(id) = done
+    val rejected = state.modify: s =>
+      if s.ended || s.gone then (s, true)
+      else (s.copy(replies = s.replies.updated(id, done)), false)
+    if rejected then throw exited()
     try
       val message = ujson.Obj("jsonrpc" -> "2.0", "id" -> id, "method" -> method, "params" -> params)
       send(message)
@@ -210,9 +209,10 @@ private[atc] final class AntigravityCli private (
         RequestTimeoutSeconds,
         IOException(s"Antigravity did not answer its $method request"),
       )
-    finally synchronized(replies.remove(id))
+    finally state.update(s => s.copy(replies = s.replies - id))
 
-  private def send(message: ujson.Value): Unit = NdjsonTransport.send(process.input, message, () => exited())
+  private def send(message: ujson.Value): Unit =
+    NdjsonTransport.send(process.input, sendLock, message, () => exited())
 
   private def receive(message: ujson.Value): Unit = message.objOpt.foreach: obj =>
     val method = obj.get("method").flatMap(_.strOpt)
@@ -223,7 +223,8 @@ private[atc] final class AntigravityCli private (
         for
           params <- obj.get("params").flatMap(_.objOpt)
           update <- params.get("update")
-        do events.put(QueueItem.Item(Event.Update(update)))
+        do
+          val _ = events.sendOrClosed(Event.Update(update))
       case (None, Some(respId)) =>
         respId.numOpt
           .filter(n => n.isWhole && n >= Int.MinValue && n <= Int.MaxValue)
@@ -232,18 +233,12 @@ private[atc] final class AntigravityCli private (
       case _ => ()
 
   private def handleResponse(id: Int, obj: collection.Map[String, ujson.Value]): Unit =
-    val (isPrompt, orphanedCalls) = synchronized:
-      if promptRequest.contains(id) then
-        promptRequest = None
-        val orphaned =
-          if pendingCalls.nonEmpty then
-            desynced = true
-            val calls = pendingCalls.toList
-            pendingCalls.clear()
-            calls
-          else Nil
-        (true, orphaned)
-      else (false, Nil)
+    val (isPrompt, orphanedCalls) = state.modify: s =>
+      if s.promptRequest.contains(id) then
+        if s.pendingCalls.nonEmpty then
+          (s.copy(promptRequest = None, desynced = true, pendingCalls = Map.empty), (true, s.pendingCalls.toList))
+        else (s.copy(promptRequest = None), (true, Nil))
+      else (s, (false, Nil))
     if orphanedCalls.nonEmpty then
       orphanedCalls.foreach: (callId, future) =>
         future.complete(ToolResult(
@@ -254,13 +249,14 @@ private[atc] final class AntigravityCli private (
     val result = obj.get("result").filterNot(_.isNull).getOrElse(ujson.Obj())
     if isPrompt then
       parseError(obj, "the request failed") match
-        case Some((code, msg)) => events.put(QueueItem.Item(Event.TurnError(code, msg)))
+        case Some((code, msg)) =>
+          val _ = events.sendOrClosed(Event.TurnError(code, msg))
         case None =>
           val stop = SdkJson.strField(result, "stopReason").getOrElse("end_turn")
           val usage = SdkJson.field(result, "usage").map(usageOf).getOrElse(TokenUsage())
-          events.put(QueueItem.Item(Event.TurnFinished(stop, usage)))
+          val _ = events.sendOrClosed(Event.TurnFinished(stop, usage))
     else
-      synchronized(replies.get(id)).foreach: done =>
+      state.get.replies.get(id).foreach: done =>
         parseError(obj, "request failed") match
           case Some((code, msg)) => done.completeExceptionally(RpcError(code, msg))
           case None => done.complete(result)
@@ -277,7 +273,7 @@ private[atc] final class AntigravityCli private (
     case "session/request_permission" =>
       val toolName = SdkJson.field(params, "toolCall").flatMap(SdkJson.strField(_, "name")).getOrElse("")
       val options = SdkJson.arrField(params, "options").getOrElse(Nil)
-      val inTurn = synchronized(promptRequest.isDefined)
+      val inTurn = state.get.promptRequest.isDefined
       val permitted = inTurn && (allowedTools.contains(toolName) || (allowWebSearch && toolName == WebSearchTool))
       val chosen =
         if permitted then findOption(options, "allow_once", None)

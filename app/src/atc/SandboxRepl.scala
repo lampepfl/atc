@@ -1,5 +1,6 @@
 package atc
 
+import atc.concurrent.StateRef
 import atc.config.Config
 import atc.host.Host
 import atc.llm.CancelledException
@@ -29,7 +30,7 @@ final class SandboxRepl(
   interrupted: () => Boolean,
   onError: String => Unit,
 ):
-  private val lock = Object()
+  // Platform daemon thread (not virtual) because Dotty compilation relies on `-Xss4m` stack depth.
   private val warmupPool =
     val exec = ThreadPoolExecutor(
       1,
@@ -42,32 +43,32 @@ final class SandboxRepl(
     exec.allowCoreThreadTimeOut(true)
     exec
 
-  @volatile private var live: Option[ReplSession] = None
-  @volatile private var generation: Long = 0L
-  private var warming: Option[(Long, CompletableFuture[ReplSession])] = None
-  private var activeFuture: Option[CompletableFuture[ReplSession]] = None
+  private val state = StateRef(SandboxRepl.State(0L, SandboxRepl.Phase.Idle))
 
   /** Active REPL session, if initialized. */
-  def session: Option[ReplSession] = live
+  def session: Option[ReplSession] = state.get.phase match
+    case SandboxRepl.Phase.Live(s) => Some(s)
+    case _ => None
 
   /** Pause the evaluation timeout clock around blocking user prompts and nested operations
     * that manage their own timeouts. Monitor ticks run independently and do not pause it. */
   def withClockPaused[T](body: => T): T =
     if Host.inMonitor then body
     else
-      val current = live
+      val current = session
       current.foreach(_.clock.pause())
       try body
       finally current.foreach(_.clock.resume())
 
   def interrupt(): Unit =
-    val (active, currentLive) = lock.synchronized:
-      val currentActive = activeFuture
-      activeFuture = None
-      if currentActive.isDefined then generation += 1
-      (currentActive, live)
-    active.foreach(discardFuture)
-    currentLive.foreach(_.interrupt())
+    import SandboxRepl.{Phase, State}
+    val action: Option[Either[CompletableFuture[ReplSession], ReplSession]] = state.modify:
+      case State(gen, Phase.Starting(future)) => (State(gen + 1L, Phase.Idle), Some(Left(future)))
+      case s @ State(_, Phase.Live(current)) => (s, Some(Right(current)))
+      case other => (other, None)
+    action.foreach:
+      case Left(future) => discardFuture(future)
+      case Right(current) => current.interrupt()
 
   private def start(cancelled: () => Boolean): ReplSession =
     ReplSession(SandboxConfig(config.safeMode, policy.mode, config.executionTimeoutMs), host).init(cancelled)
@@ -81,27 +82,30 @@ final class SandboxRepl(
     future.whenComplete: (session, _) =>
       if session != null then closeQuietly(session)
 
-  private def submitWarmup(gen: Long): CompletableFuture[ReplSession] =
-    val future = CompletableFuture[ReplSession]()
+  private def launchWarmup(gen: Long, future: CompletableFuture[ReplSession]): Unit =
     warmupPool.execute: () =>
-      if generation != gen || future.isDone then future.completeExceptionally(CancelledException())
+      def stale: Boolean = state.get.generation != gen || future.isDone
+      if stale then future.completeExceptionally(CancelledException())
       else
         try
-          val created = start(() => generation != gen || future.isDone)
-          if generation != gen || !future.complete(created) then closeQuietly(created)
+          val created = start(() => stale)
+          if stale || !future.complete(created) then closeQuietly(created)
         catch
           case _: InterruptedException => future.completeExceptionally(CancelledException())
           case NonFatal(e) => future.completeExceptionally(e)
           case e: Error =>
             future.completeExceptionally(e)
             throw e
-    future
 
   /** Start a session in the background; nothing happens when one exists or is already starting. */
-  def warm(): Unit = lock.synchronized:
-    if live.isEmpty && warming.isEmpty then
-      val gen = generation
-      warming = Some((gen, submitWarmup(gen)))
+  def warm(): Unit =
+    import SandboxRepl.{Phase, State}
+    val toLaunch = state.modify:
+      case State(gen, Phase.Idle) =>
+        val future = CompletableFuture[ReplSession]()
+        (State(gen, Phase.Warming(future)), Some((gen, future)))
+      case other => (other, None)
+    toLaunch.foreach((gen, future) => launchWarmup(gen, future))
 
   private def await(future: CompletableFuture[ReplSession]): ReplSession =
     try future.get().nn
@@ -115,44 +119,39 @@ final class SandboxRepl(
 
   /** The live session: the one warming in the background once it is ready (the status
     * line says so only if the wait is real), else one started now. */
-  def ensure(): ReplSession = live.getOrElse:
+  def ensure(): ReplSession = session.getOrElse:
+    import SandboxRepl.{Phase, State}
     if interrupted() then throw CancelledException()
-    val adopted = lock.synchronized:
-      live match
-        case Some(existing) => Right(existing)
-        case None =>
-          val (gen, future) = warming match
-            case Some((g, f)) if g == generation =>
-              warming = None
-              (g, f)
-            case _ =>
-              val g = generation
-              (g, submitWarmup(g))
-          activeFuture = Some(future)
-          Left((gen, future))
+    val adopted: Either[(Long, CompletableFuture[ReplSession], Boolean), ReplSession] = state.modify:
+      case s @ State(_, Phase.Live(existing)) => (s, Right(existing))
+      case State(gen, Phase.Warming(future)) => (State(gen, Phase.Starting(future)), Left((gen, future, false)))
+      case s @ State(gen, Phase.Starting(future)) => (s, Left((gen, future, false)))
+      case State(gen, Phase.Idle) =>
+        val future = CompletableFuture[ReplSession]()
+        (State(gen, Phase.Starting(future)), Left((gen, future, true)))
     adopted match
       case Right(existing) => existing
-      case Left((gen, future)) =>
+      case Left((gen, future, shouldLaunch)) =>
+        if shouldLaunch then launchWarmup(gen, future)
         if !future.isDone then onStatus(s"starting sandbox (${policy.mode.label} mode)")
         val created =
           try await(future)
           catch
             case e @ (_: Exception | _: Error) =>
-              lock.synchronized:
-                if activeFuture.contains(future) then
-                  activeFuture = None
-                  if generation == gen then generation += 1
+              state.update:
+                case State(g, Phase.Starting(f)) if (f eq future) && g == gen => State(g + 1L, Phase.Idle)
+                case State(g, Phase.Starting(f)) if f eq future => State(g, Phase.Idle)
+                case other => other
               discardFuture(future)
               throw e
-        val result = lock.synchronized:
-          if activeFuture.contains(future) then activeFuture = None
-          live match
-            case Some(existing) => Right(Some(existing))
-            case None if generation == gen && !interrupted() =>
-              live = Some(created)
-              Left(created)
-            case None => Right(None)
-        result match
+        val installed: Either[ReplSession, Option[ReplSession]] = state.modify:
+          case s @ State(_, Phase.Live(existing)) => (s, Right(Some(existing)))
+          case State(g, Phase.Starting(f)) if (f eq future) && g == gen && !interrupted() =>
+            (State(g, Phase.Live(created)), Left(created))
+          case State(g, Phase.Starting(f)) if f eq future =>
+            (State(g, Phase.Idle), Right(None))
+          case other => (other, Right(None))
+        installed match
           case Left(stored) => stored
           case Right(Some(existing)) =>
             closeQuietly(created)
@@ -178,15 +177,21 @@ final class SandboxRepl(
         false
 
   def close(): Unit =
-    val (oldWarming, oldActive, oldLive) = lock.synchronized:
-      generation += 1
-      val w = warming
-      warming = None
-      val a = activeFuture
-      activeFuture = None
-      val l = live
-      live = None
-      (w, a, l)
-    oldWarming.foreach((_, f) => discardFuture(f))
-    oldActive.foreach(discardFuture)
-    oldLive.foreach(closeQuietly)
+    import SandboxRepl.{Phase, State}
+    val toDispose: Option[Either[CompletableFuture[ReplSession], ReplSession]] = state.modify:
+      case State(gen, Phase.Warming(future)) => (State(gen + 1L, Phase.Idle), Some(Left(future)))
+      case State(gen, Phase.Starting(future)) => (State(gen + 1L, Phase.Idle), Some(Left(future)))
+      case State(gen, Phase.Live(current)) => (State(gen + 1L, Phase.Idle), Some(Right(current)))
+      case State(gen, Phase.Idle) => (State(gen + 1L, Phase.Idle), None)
+    toDispose.foreach:
+      case Left(future) => discardFuture(future)
+      case Right(current) => closeQuietly(current)
+
+private[atc] object SandboxRepl:
+  private[atc] enum Phase:
+    case Idle
+    case Warming(future: CompletableFuture[ReplSession])
+    case Starting(future: CompletableFuture[ReplSession])
+    case Live(session: ReplSession)
+
+  private[atc] final case class State(generation: Long, phase: Phase)

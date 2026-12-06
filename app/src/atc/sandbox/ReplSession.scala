@@ -1,6 +1,7 @@
 package atc.sandbox
 
 import atc.Threads
+import atc.concurrent.Locks.withLock
 import atc.host.{ClassifiedImpl, Host, MonitorRepl}
 import atc.llm.ImageInput
 import atc.perms.Mode
@@ -44,35 +45,36 @@ object ReplSession:
     * model-visible, and `System.out` and `System.err` point here during an evaluation. It
     * drops what a monitor's run writes too, which is no part of the evaluation. */
   final class BoundedOutputStream(limit: Int) extends OutputStream:
+    private val lock = ReentrantLock()
     private val buffer = ByteArrayOutputStream(math.min(limit, 8192))
     private var isTruncated: Boolean = false
 
-    def truncated: Boolean = synchronized(isTruncated)
+    def truncated: Boolean = lock.withLock(isTruncated)
 
     override def write(b: Int): Unit =
       if ClassifiedImpl.running || Host.inMonitor then ()
       else
-        synchronized:
+        lock.withLock:
           if buffer.size() < limit then buffer.write(b)
           else isTruncated = true
 
     override def write(b: Array[Byte], off: Int, len: Int): Unit =
       if len <= 0 || ClassifiedImpl.running || Host.inMonitor then ()
       else
-        synchronized:
+        lock.withLock:
           val room = limit - buffer.size()
           if room <= 0 then isTruncated = true
           else
             if len > room then isTruncated = true
             buffer.write(b, off, math.min(len, room))
 
-    def resetCapture(): Unit = synchronized:
+    def resetCapture(): Unit = lock.withLock:
       buffer.reset()
       isTruncated = false
 
-    def capturedString: String = synchronized(buffer.toString(StandardCharsets.UTF_8))
+    def capturedString: String = lock.withLock(buffer.toString(StandardCharsets.UTF_8))
 
-    def snapshot(): (String, Boolean) = synchronized((buffer.toString(StandardCharsets.UTF_8), isTruncated))
+    def snapshot(): (String, Boolean) = lock.withLock((buffer.toString(StandardCharsets.UTF_8), isTruncated))
 
   private object OpenReplDriver:
     private val pendingPlugin = ThreadLocal[SandboxPlugin | Null]()
@@ -526,7 +528,7 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
       val worker = Threads.daemon("atc-repl-eval")(() => resultRef.set(evaluate(res, started)))
       // Keep fatal errors (including `ThreadDeath`) off the terminal's stderr, which JLine owns.
       worker.setUncaughtExceptionHandler((_, error) =>
-        if !error.isInstanceOf[ThreadDeath] then atc.Debug.trace(error)
+        if !Threads.isThreadDeath(error) then atc.Debug.trace(error)
       )
       evalThread = worker
       worker.start()

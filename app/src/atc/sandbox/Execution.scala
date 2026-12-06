@@ -1,5 +1,6 @@
 package atc.sandbox
 
+import atc.concurrent.StateRef
 import atc.llm.ImageInput
 import atc.perms.Mode
 
@@ -49,27 +50,30 @@ object ExecutionResult:
   * user (permission prompts, questions) or for a command the agent runs does not
   * count. Pauses nest: the clock runs again when the outermost one ends. */
 final class ExecutionClock:
-  private var pausedNanos: Long = 0L
-  /** Timestamp when the outermost active pause began (valid only while `depth > 0`). */
-  private var pauseStart: Long = 0L
-  private var depth: Int = 0
+  private val state = StateRef(ExecutionClock.State())
 
-  def pause(): Unit = synchronized:
-    if depth == 0 then pauseStart = System.nanoTime()
-    depth += 1
+  def pause(): Unit =
+    val now = System.nanoTime()
+    state.update: s =>
+      if s.depth == 0 then s.copy(pauseStart = now, depth = 1)
+      else s.copy(depth = s.depth + 1)
 
-  def resume(): Unit = synchronized:
-    if depth > 0 then
-      depth -= 1
-      if depth == 0 then pausedNanos += System.nanoTime() - pauseStart
+  def resume(): Unit =
+    val now = System.nanoTime()
+    state.update: s =>
+      if s.depth <= 0 then s
+      else if s.depth == 1 then s.copy(pausedNanos = s.pausedNanos + (now - s.pauseStart), depth = 0)
+      else s.copy(depth = s.depth - 1)
 
   /** Nanoseconds spent paused since the last `reset()`, including an open pause. */
-  def paused: Long = synchronized(pausedNanos + (if depth > 0 then System.nanoTime() - pauseStart else 0L))
+  def paused: Long =
+    val s = state.get
+    s.pausedNanos + (if s.depth > 0 then System.nanoTime() - s.pauseStart else 0L)
 
-  def reset(): Unit = synchronized:
-    pausedNanos = 0L
-    pauseStart = 0L
-    depth = 0
+  def reset(): Unit = state.set(ExecutionClock.State())
+
+object ExecutionClock:
+  private final case class State(pausedNanos: Long = 0L, pauseStart: Long = 0L, depth: Int = 0)
 
 final case class SandboxConfig(
   safeMode: Boolean = true,

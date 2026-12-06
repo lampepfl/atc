@@ -21,7 +21,7 @@ INSTALL_PATH="${INSTALL_DIR}/atc"
 # and -Xmx/-Xms on the command line come later and win. The same defaults are kept in
 # `atc`, `atc.ps1` (Get-JvmOptions), and `vscode/src/launcher.ts`: update all three together.
 DEFAULT_JVM_OPTS="-Xms256m -Xmx2g -Xss4m -XX:-UsePerfData"
-# Startup cache (AOT cache on Java 25+, CDS archive on 19-24): halves the cold start, but a
+# Startup cache (AOT cache on Java 25+, CDS archive on 21-24): halves the cold start, but a
 # stale one makes the JVM print errors, so key.txt records the JDK, the release and the JVM
 # options it was built with, and is dated against the jars; a mismatch rebuilds it with one
 # silent echo-model run.
@@ -50,7 +50,7 @@ Usage:
   atc [atc-args...]        Run ATC with the downloaded release jars (same as 'atc run').
   atc run [atc-args...]    Run ATC; every argument but -Xmx/-Xms is passed to it ('atc run --help').
   atc setup                Install this wrapper into ~/.local/bin, put ~/.local/bin on
-                           PATH, check for Java 17+ and download the latest release.
+                           PATH, check for Java 21+ and download the latest release.
   atc update               Download the latest release jars when they are missing or
                            out of date.
   atc self update          Replace this wrapper with the latest one from GitHub (an
@@ -75,7 +75,7 @@ JVM options (taken by the wrapper, passed to java, not to ATC):
 Environment:
   ATC_JAVA_OPTS        extra JVM flags for 'atc run'
   ATC_STARTUP_CACHE=0  run without the JVM startup cache (AOT cache on Java 25+,
-                       class-data-sharing archive on Java 19-24)
+                       class-data-sharing archive on Java 21-24)
   ATC_CHECK_UPDATES=0  skip the release and wrapper checks on interactive startup
   ATC_NO_ANIMATION=1   print plain progress lines in setup and update instead of the tower
   GITHUB_TOKEN        raises the GitHub API rate limit for release checks and the
@@ -150,11 +150,11 @@ java_major_from_line() {
 # JAVA_VERSION instead. The version line is looked up because JAVA_TOOL_OPTIONS and similar
 # variables make the JVM print a "Picked up ..." line before it.
 ensure_java() {
-  command -v java >/dev/null 2>&1 || fail "Java 17+ is required. Install Java and try again."
+  command -v java >/dev/null 2>&1 || fail "Java 21+ is required. Install Java and try again."
   JAVA_VERSION="$(java -version 2>&1 || true)"
   JAVA_MAJOR="$(java_major_from_line "$(printf '%s\n' "$JAVA_VERSION" | grep -m1 ' version "')")" \
-    || fail "Unable to detect the installed Java version. Install Java 17+ and try again."
-  (( JAVA_MAJOR >= 17 )) || fail "Java 17+ is required. Found Java ${JAVA_MAJOR}. Install a newer Java version and try again."
+    || fail "Unable to detect the installed Java version. Install Java 21+ and try again."
+  (( JAVA_MAJOR >= 21 )) || fail "Java 21+ is required. Found Java ${JAVA_MAJOR}. Install a newer Java version and try again."
   VERSIONED_JVM_OPTS=()
   # Scala's LazyVals still use sun.misc.Unsafe; Java 23+ warns about it on every run (JEP 471).
   (( JAVA_MAJOR < 23 )) || VERSIONED_JVM_OPTS+=("--sun-misc-unsafe-memory-access=allow")
@@ -1907,13 +1907,13 @@ extract_jvm_options() {
   done
 }
 
-# The startup cache file and the flags that create and use it, for JAVA_MAJOR; false below 19.
+# The startup cache file and the flags that create and use it, for JAVA_MAJOR (Java 21+).
 startup_cache_flags() {
   if (( JAVA_MAJOR >= 25 )); then
     STARTUP_CACHE_FILE="${STARTUP_CACHE_DIR}/atc.aot"
     STARTUP_CACHE_CREATE="-XX:AOTCacheOutput=${STARTUP_CACHE_FILE}"
     STARTUP_CACHE_USE="-XX:AOTCache=${STARTUP_CACHE_FILE}"
-  elif (( JAVA_MAJOR >= 19 )); then
+  elif (( JAVA_MAJOR >= 21 )); then
     STARTUP_CACHE_FILE="${STARTUP_CACHE_DIR}/atc.jsa"
     STARTUP_CACHE_CREATE="-XX:ArchiveClassesAtExit=${STARTUP_CACHE_FILE}"
     STARTUP_CACHE_USE="-XX:SharedArchiveFile=${STARTUP_CACHE_FILE}"
@@ -1959,7 +1959,7 @@ build_startup_cache() {
   # shellcheck disable=SC2086
   java ${DEFAULT_JVM_OPTS} ${VERSIONED_JVM_OPTS[@]+"${VERSIONED_JVM_OPTS[@]}"} "$STARTUP_CACHE_CREATE" \
     ${ATC_JAVA_OPTS:-} ${JVM_OPTS[@]+"${JVM_OPTS[@]}"} -Dfile.encoding=UTF-8 -Datc.lib.classpath="$LIB_JAR" \
-    -jar "$APP_JAR" -c "${tmp}/train.json" -C "$tmp" -p 'run: 1 + 1' >/dev/null 2>&1 || true
+    -jar "$APP_JAR" -c "${tmp}/train.json" -C "$tmp" -p 'run: 1 + 1' </dev/null >/dev/null 2>&1 || true
   set +f
   rm -rf -- "$tmp"
   trap - INT TERM HUP

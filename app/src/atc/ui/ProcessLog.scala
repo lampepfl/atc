@@ -7,7 +7,7 @@ import Ansi.Cyan
 /** Queues and routes background process/monitor notifications to the active TUI surface
   * (above an idle prompt, inside an open tool block, or held until a pop-up or streaming
   * prose block finishes). Maintains lock ordering by calling `prompt.printAbove` outside
-  * `screen`'s monitor. */
+  * `screen`'s lock. */
 private[ui] final class ProcessLog(
   screen: Screen,
   prompt: PromptReader,
@@ -27,7 +27,7 @@ private[ui] final class ProcessLog(
   /** Enqueue and immediately route a process/monitor notification when safe to display. */
   def enqueue(text: String): Unit =
     if !isClosed() then
-      val above = screen.synchronized:
+      val above = screen.withLock:
         pushBounded(text.take(2000))
         if canPrintNow then
           val items = pending.toList

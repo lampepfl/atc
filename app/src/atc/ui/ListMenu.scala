@@ -170,7 +170,7 @@ private[ui] final class ListMenu(
     else
       val state = MenuState(labels.toIndexedSeq, multi, initial, checked)
       val keys = ListMenu.hint(state, escape, screen.g.dot)
-      val region = screen.synchronized:
+      val region = screen.withLock:
         screen.stopSpinner()
         screen.ensureNewline()
         screen.LiveRegion()

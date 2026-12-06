@@ -1,6 +1,7 @@
 package atc.config
 
 import atc.{Debug, ProcessEnvironment, TextFiles}
+import atc.concurrent.Locks.withLock
 import atc.platform.{OwnerOnlyFiles, PlatformPath}
 import atc.ui.Ansi
 
@@ -8,6 +9,7 @@ import java.io.StringReader
 import java.nio.file.{Files, Path}
 import java.nio.file.attribute.PosixFilePermission
 import java.util.{Locale, Properties}
+import java.util.concurrent.locks.ReentrantLock
 import java.util.regex.Pattern
 import scala.jdk.CollectionConverters.*
 import scala.util.control.NonFatal
@@ -93,6 +95,7 @@ object KeyBindings:
     (named ++ sdkDefaults).toSet
 
   private val BindingName = """[A-Za-z_][A-Za-z0-9_]*""".r
+  private val fileLock = ReentrantLock()
 
   /** Allocate a fresh `NAME_API_KEY` variable name (numbered `_2`, `_3`, ... if already bound). */
   def allocateKeyVariable(name: String, keys: KeyBindings): String =
@@ -104,7 +107,7 @@ object KeyBindings:
     * `name` (including any backslash-continued lines) is replaced and every other
     * line is kept. The file is replaced atomically and is readable by its owner
     * only afterwards. */
-  def bind(path: Path, name: String, value: String): Unit = synchronized:
+  def bind(path: Path, name: String, value: String): Unit = fileLock.withLock:
     require(BindingName.matches(name), s"invalid key variable name '$name'")
     require(!value.exists(c => c == '\n' || c == '\r'), "a key must be a single line")
     val line = s"$name=${value.replace("\\", "\\\\")}"
@@ -116,7 +119,7 @@ object KeyBindings:
       rewrite(path, name)((kept, eol) => (kept :+ line).mkString("", eol, eol))
 
   /** Remove any binding of `name` from `path` while preserving all other bindings and comments. */
-  def unbind(path: Path, name: String): Unit = synchronized:
+  def unbind(path: Path, name: String): Unit = fileLock.withLock:
     require(BindingName.matches(name), s"invalid key variable name '$name'")
     if Files.exists(path) then
       rewrite(path, name)((kept, eol) => if kept.isEmpty then "" else kept.mkString("", eol, eol))

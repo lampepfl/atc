@@ -1,9 +1,11 @@
 package atc.host
 
+import atc.concurrent.Locks.withLock as acquireLock
 import atc.platform.Interruptible
 
 import java.util.ArrayDeque
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 import java.util.regex.Pattern
 
 /** A bounded text buffer fed by a drain thread and read by the agent. A
@@ -13,16 +15,23 @@ import java.util.regex.Pattern
   * process whose recent output matters. Reads may consume, so an interactive
   * session sees each chunk once. */
 private[atc] sealed trait OutputBuffer:
+  private val lock = ReentrantLock()
+  private val changed = lock.newCondition().nn
+
+  protected final inline def withLock[A](inline body: => A): A = lock.acquireLock(body)
+
+  protected final def signalChanged(): Unit = changed.signalAll()
+
   def append(text: String): Unit
 
   /** The unread text, left in place. */
-  final def peek: String = synchronized(peekUnlocked())
+  final def peek: String = withLock(peekUnlocked())
 
   /** The unread text, consumed. */
   def take(): String
 
   /** The first `n` unread characters, consumed. */
-  final def consume(n: Int): String = synchronized(consumeUnlocked(n))
+  final def consume(n: Int): String = withLock(consumeUnlocked(n))
 
   protected def peekUnlocked(): String
   protected def consumeUnlocked(n: Int): String
@@ -38,7 +47,7 @@ private[atc] sealed trait OutputBuffer:
   /** The unread text up to and including the first match of `pattern`, consumed; `None`
     * (nothing consumed) when it does not match. One critical section: a tail buffer
     * dropping its front between a peek and a consume would shift the offsets. */
-  def consumeThrough(pattern: Pattern): Option[String] = synchronized:
+  def consumeThrough(pattern: Pattern): Option[String] = withLock:
     val matcher = pattern.matcher(Interruptible(peekUnlocked()))
     if matcher.find() then Some(consumeUnlocked(matcher.end())) else None
 
@@ -55,13 +64,13 @@ private[atc] sealed trait OutputBuffer:
     var matched: Option[String] = None
     var done = false
     while !done && matched.isEmpty do
-      val (ver, text, isEnded) = synchronized((version, peekUnlocked(), ended))
+      val (ver, text, isEnded) = withLock((version, peekUnlocked(), ended))
       if ver != lastScanned then
         lastScanned = ver
         val matcher = pattern.matcher(Interruptible(text))
         if matcher.find() then
           val end = matcher.end()
-          val consumed = synchronized:
+          val consumed = withLock:
             if version == ver then Some(consumeUnlocked(end)) else None
           consumed match
             case some @ Some(_) => matched = some
@@ -72,25 +81,23 @@ private[atc] sealed trait OutputBuffer:
                 retries = 0
       if matched.isEmpty then
         if isEnded then
-          val verNow = synchronized(version)
+          val verNow = withLock(version)
           if verNow == lastScanned then done = true
         else if System.nanoTime() - deadline >= 0L then done = true
         else
-          synchronized:
+          withLock:
             var timedOut = false
             while version == lastScanned && !ended && !timedOut do
               val remainingNanos = deadline - System.nanoTime()
               if remainingNanos <= 0L then timedOut = true
               else
-                val millis = remainingNanos / 1_000_000L
-                val nanos = (remainingNanos % 1_000_000L).toInt
-                wait(millis, nanos)
+                val _ = changed.awaitNanos(remainingNanos)
             if timedOut then done = true
     matched
 
-  def end(): Unit = synchronized:
+  def end(): Unit = withLock:
     ended = true
-    notifyAll()
+    signalChanged()
 
 private[atc] object OutputBuffer:
   def apply(cap: Int, keepHead: Boolean): OutputBuffer = if keepHead then Head(cap) else Tail(cap)
@@ -100,17 +107,17 @@ private[atc] object OutputBuffer:
     private val retained = java.lang.StringBuilder()
     private var truncated = false
 
-    def append(text: String): Unit = synchronized:
+    def append(text: String): Unit = withLock:
       val room = cap - retained.length
       if text.length > room then truncated = true
       if room > 0 && text.nonEmpty then
         retained.append(text, 0, math.min(room, text.length))
         bumpVersion()
-        notifyAll()
+        signalChanged()
 
     protected def peekUnlocked(): String = retained.toString
 
-    def take(): String = synchronized:
+    def take(): String = withLock:
       val all = retained.toString
       if retained.length > 0 then
         retained.setLength(0)
@@ -126,7 +133,7 @@ private[atc] object OutputBuffer:
         bumpVersion()
         taken
 
-    def marker: String = synchronized(if truncated then s"\n...[truncated: output exceeded $cap characters]..." else "")
+    def marker: String = withLock(if truncated then s"\n...[truncated: output exceeded $cap characters]..." else "")
 
   /** Keeps the last `cap` characters in bounded-size chunks, so dropping the
     * front is a constant-time list removal rather than a full-buffer shift.
@@ -142,7 +149,7 @@ private[atc] object OutputBuffer:
     private var length = 0
     private var truncated = false
 
-    def append(text: String): Unit = synchronized:
+    def append(text: String): Unit = withLock:
       if text.nonEmpty then
         var offset = 0
         while offset < text.length do
@@ -170,7 +177,7 @@ private[atc] object OutputBuffer:
               headSkip += excess
               length -= excess
         bumpVersion()
-        notifyAll()
+        signalChanged()
 
     protected def peekUnlocked(): String =
       val out = java.lang.StringBuilder(length)
@@ -182,7 +189,7 @@ private[atc] object OutputBuffer:
         else out.append(chunk)
       out.toString
 
-    def take(): String = synchronized:
+    def take(): String = withLock:
       val all = peekUnlocked()
       if length > 0 then
         chunks.clear()
@@ -214,8 +221,8 @@ private[atc] object OutputBuffer:
         out.toString
 
     def marker: String =
-      synchronized(if truncated then s"\n...[older output dropped: exceeded $cap characters]...\n" else "")
+      withLock(if truncated then s"\n...[older output dropped: exceeded $cap characters]...\n" else "")
 
     /** Exposed only for a focused invariant test: retained storage must be
       * bounded by chunks, not by the number of append calls. */
-    private[atc] def retainedChunkCount: Int = synchronized(chunks.size)
+    private[atc] def retainedChunkCount: Int = withLock(chunks.size)

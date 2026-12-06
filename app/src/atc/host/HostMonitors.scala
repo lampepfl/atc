@@ -1,10 +1,14 @@
 package atc.host
 
-import atc.TextFiles
+import atc.{TextFiles, Threads}
+import atc.concurrent.StateRef
 import atc.lib.*
 
+import ox.sleep
+
 import java.util.Locale
-import java.util.concurrent.{Executors, ScheduledExecutorService, TimeUnit}
+import scala.collection.immutable.VectorMap
+import scala.concurrent.duration.*
 import scala.util.control.NonFatal
 
 /** Monitors: agent code that runs in the background on a schedule and reports to the agent.
@@ -16,8 +20,7 @@ private[host] trait HostMonitors:
   self: Host =>
 
   /** The live monitors by id; ids are never reused within a host. */
-  private val monitorsById = scala.collection.mutable.LinkedHashMap[Int, HostMonitors.Scheduled]()
-  private var nextMonitorId = 0
+  private val registry = StateRef(HostMonitors.Registry())
 
   /** The REPL evaluating agent code now, which a monitor added by that code keeps. */
   @volatile private[atc] var repl: MonitorRepl = MonitorRepl.Unattached
@@ -29,54 +32,50 @@ private[host] trait HostMonitors:
       )
     if schedule.delayMs < 0 then throw IllegalArgumentException(s"addMonitor: delayMs must not be negative")
     if schedule.maxRuns < 0 then throw IllegalArgumentException(s"addMonitor: maxRuns must not be negative")
-    def checkRoom(): Unit = monitorsById.synchronized:
-      if monitorsById.size >= Host.MaxMonitors then
+    def checkRoom(reg: HostMonitors.Registry): Unit =
+      if reg.monitors.size >= Host.MaxMonitors then
         throw IllegalStateException(
-          s"addMonitor: ${Host.MaxMonitors} monitors are already running (${monitorsById.keys.map(id => s"m$id").mkString(", ")}); stopMonitor one first"
+          s"addMonitor: ${Host.MaxMonitors} monitors are already running (${reg.monitors.keys.map(id => s"m$id").mkString(", ")}); stopMonitor one first"
         )
-    checkRoom()
+    checkRoom(registry.get)
     // Agent code, run in the snippet that adds the monitor: what it throws reaches that snippet.
     val made = create()
-    val added = monitorsById.synchronized:
-      checkRoom() // a `parallel` task may have added one meanwhile
+    val added = registry.modify: reg =>
+      checkRoom(reg) // a `parallel` task may have added one meanwhile
       val currentRepl = repl
       if !currentRepl.readyForMonitor() then
         throw IllegalStateException("addMonitor: the sandbox session is closed")
-      nextMonitorId += 1
-      val monitor = HostMonitors.Scheduled(nextMonitorId, name, schedule.maxRuns, made, currentRepl)
-      monitorsById(monitor.id) = monitor
-      monitor.executor.scheduleWithFixedDelay(
-        () => run(monitor),
-        schedule.delayMs,
-        schedule.everyMs,
-        TimeUnit.MILLISECONDS
-      )
-      monitor
+      val id = reg.nextId + 1
+      val monitor = HostMonitors.Scheduled(id, name, schedule.maxRuns, made, currentRepl)
+      (HostMonitors.Registry(reg.monitors.updated(id, monitor), id), monitor)
+    val thread = Threads.startVirtual(s"atc-monitor-m${added.id}")(() =>
+      monitorLoop(added, schedule.delayMs, schedule.everyMs)
+    )
+    added.attachThread(thread)
     reportBackground()
     added.id
 
   def monitors(using UserIO): List[MonitorInfo] = runningMonitors
 
-  private[host] def monitorCount: Int = monitorsById.synchronized(monitorsById.size)
+  private[host] def monitorCount: Int = registry.get.monitors.size
 
   /** Live monitor IDs (`m1`, `m2`, ...), for `/monitors stop` Tab completion. */
-  private[atc] def runningMonitorIds: List[String] = monitorsById.synchronized:
-    monitorsById.keys.map(id => s"m$id").toList
+  private[atc] def runningMonitorIds: List[String] =
+    registry.get.monitors.keys.map(id => s"m$id").toList
 
   /** Live monitor snapshots for structured UI inspection. */
-  private[atc] def runningMonitors: List[MonitorInfo] = monitorsById.synchronized:
-    monitorsById.values.toList.map(_.info)
+  private[atc] def runningMonitors: List[MonitorInfo] =
+    registry.get.monitors.values.toList.map(_.info)
 
   def stopMonitor(id: Int)(using UserIO): Unit =
-    val (monitor, added) = monitorsById.synchronized((monitorsById.get(id), id >= 1 && id <= nextMonitorId))
-    monitor match
+    val reg = registry.get
+    reg.monitors.get(id) match
       case Some(m) => end(m)
-      case None => if !added then throw IllegalArgumentException(s"stopMonitor: there is no monitor m$id")
+      case None =>
+        if !(id >= 1 && id <= reg.nextId) then throw IllegalArgumentException(s"stopMonitor: there is no monitor m$id")
 
-  private def takeAllMonitors(): List[HostMonitors.Scheduled] = monitorsById.synchronized:
-    val snapshot = monitorsById.values.toList
-    monitorsById.clear()
-    snapshot
+  private def takeAllMonitors(): List[HostMonitors.Scheduled] =
+    registry.modify(reg => (reg.copy(monitors = VectorMap.empty), reg.monitors.values.toList))
 
   /** Stop every monitor: the REPL that compiled them is going away, or ATC is. */
   private[atc] def stopMonitors(): Unit =
@@ -85,10 +84,11 @@ private[host] trait HostMonitors:
     if all.nonEmpty then reportBackground()
 
   /** `/monitors`: one line per monitor. */
-  private[atc] def monitorSummary: String = monitorsById.synchronized:
-    if monitorsById.isEmpty then "no monitor is running"
+  private[atc] def monitorSummary: String =
+    val live = registry.get.monitors
+    if live.isEmpty then "no monitor is running"
     else
-      monitorsById.values
+      live.values
         .map: m =>
           val info = m.info
           val failed = info.lastError.fold("")(error => s"  last run failed: $error")
@@ -107,34 +107,43 @@ private[host] trait HostMonitors:
           reportBackground()
           Right(s"stopped ${all.map(m => s"m${m.id}").mkString(", ")}")
       case value =>
-        value.stripPrefix("m").toIntOption.flatMap(id => monitorsById.synchronized(monitorsById.get(id))) match
+        value.stripPrefix("m").toIntOption.flatMap(registry.get.monitors.get) match
           case Some(m) =>
             end(m)
             Right(s"stopped m${m.id} (${m.name})")
           case None => Left(s"no running monitor '$ref' (see /monitors)")
 
   private def shutdownMonitor(m: HostMonitors.Scheduled): Unit =
-    m.stopped = true
-    // Interrupts a run in progress; a loop in agent code ends only with the REPL's stop flag.
-    m.executor.shutdownNow()
+    // Interrupts a run or sleep in progress; a loop in agent code ends only with the REPL's stop flag.
+    m.stop()
 
   private def end(m: HostMonitors.Scheduled): Unit =
-    val removed = monitorsById.synchronized(monitorsById.remove(m.id)).isDefined
+    val removed = registry.modify: reg =>
+      if reg.monitors.contains(m.id) then (reg.copy(monitors = reg.monitors - m.id), true)
+      else (reg, false)
     shutdownMonitor(m)
     if removed then reportBackground()
 
-  /** One run. Nothing may escape: the executor would cancel the schedule without a word. */
+  private def monitorLoop(m: HostMonitors.Scheduled, delayMs: Long, everyMs: Long): Unit =
+    try
+      if delayMs > 0L then sleep(delayMs.millis)
+      while !m.isStopped do
+        run(m)
+        if !m.isStopped then sleep(everyMs.millis)
+    catch case _: InterruptedException => ()
+
+  /** One run. Nothing may escape: an unhandled error would exit the monitor loop silently. */
   private def run(m: HostMonitors.Scheduled): Unit =
-    if !m.stopped then
+    if !m.isStopped then
       if !m.repl.readyForMonitor() then end(m)
       else
         HostMonitors.current.set(m.id)
         val outcome =
           try
-            m.monitor.run(text => if !m.stopped then output.monitorMessage(m.id, m.name, HostMonitors.capped(text)))
+            m.monitor.run(text => if !m.isStopped then output.monitorMessage(m.id, m.name, HostMonitors.capped(text)))
             HostMonitors.RunOutcome.Succeeded
           catch
-            case _: ThreadDeath | _: InterruptedException => HostMonitors.RunOutcome.Stopped
+            case stop if Threads.isStopSignal(stop) => HostMonitors.RunOutcome.Stopped
             case other: Throwable =>
               // Describe the error while `HostMonitors.current` is still set so a custom
               // `getMessage` writing to `System.err` stays silenced.
@@ -144,30 +153,35 @@ private[host] trait HostMonitors:
             Thread.interrupted()
         outcome match
           case HostMonitors.RunOutcome.Stopped => ()
-          case result if !m.stopped =>
+          case result if !m.isStopped =>
             try settle(m, result)
             catch case NonFatal(e) => atc.Debug.trace(e)
           case _ => ()
 
   private def settle(m: HostMonitors.Scheduled, outcome: HostMonitors.RunOutcome): Unit =
-    m.runs += 1
-    outcome match
+    val runs = outcome match
       case HostMonitors.RunOutcome.Succeeded =>
         m.failures = 0
-        m.lastError = None
+        m.recordSuccess()
       case HostMonitors.RunOutcome.Failed(error) =>
         m.failures += 1
-        m.lastError = Some(error)
+        val count = m.recordFailure(error)
         if m.failures >= Host.MaxMonitorFailures then
           output.monitorMessage(m.id, m.name, s"[stopped after ${m.failures} failed runs in a row] $error")
           end(m)
-        else if m.failures == 1 then output.monitorMessage(m.id, m.name, s"[run ${m.runs} failed] $error")
-      case HostMonitors.RunOutcome.Stopped => ()
-    if !m.stopped && m.maxRuns > 0 && m.runs >= m.maxRuns then
-      output.monitorEvent(m.id, s"finished after ${m.runs} run${if m.runs == 1 then "" else "s"}")
+        else if m.failures == 1 then output.monitorMessage(m.id, m.name, s"[run $count failed] $error")
+        count
+      case HostMonitors.RunOutcome.Stopped => m.info.runs
+    if !m.isStopped && m.maxRuns > 0 && runs >= m.maxRuns then
+      output.monitorEvent(m.id, s"finished after $runs run${if runs == 1 then "" else "s"}")
       end(m)
 
 private[atc] object HostMonitors:
+  private[host] final case class Registry(
+    monitors: VectorMap[Int, Scheduled] = VectorMap.empty,
+    nextId: Int = 0,
+  )
+
   private[host] enum RunOutcome:
     case Stopped, Succeeded
     case Failed(error: String)
@@ -175,7 +189,14 @@ private[atc] object HostMonitors:
   /** The monitor whose run the current thread serves, 0 for none. `parallel` hands it to its workers. */
   private[host] val current: ThreadLocal[Int] = ThreadLocal.withInitial(() => 0).nn
 
-  /** An added monitor: the agent's `Monitor`, its thread and what its runs came to. */
+  private final case class MonitorState(
+    stopped: Boolean = false,
+    runs: Int = 0,
+    lastError: Option[String] = None,
+    thread: Option[Thread] = None,
+  )
+
+  /** An added monitor: the agent's `Monitor`, its virtual thread and what its runs came to. */
   private[host] final class Scheduled(
     val id: Int,
     val name: String,
@@ -183,18 +204,29 @@ private[atc] object HostMonitors:
     val monitor: Monitor,
     val repl: MonitorRepl,
   ):
-    val executor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor: runnable =>
-      val thread = Thread(runnable, s"atc-monitor-m$id")
-      thread.setDaemon(true)
-      thread
-    .nn
-    @volatile var stopped = false
-    @volatile var runs = 0
-    @volatile var lastError: Option[String] = None
-    /** Failed runs in a row; touched by the monitor's own thread only. */
+    private val state = StateRef(MonitorState())
+    /** Failed runs in a row; touched by the monitor's own virtual thread only. */
     var failures = 0
 
-    def info: MonitorInfo = MonitorInfo(id, name, runs, lastError)
+    def isStopped: Boolean = state.get.stopped
+
+    def attachThread(thread: Thread): Unit =
+      val alreadyStopped = state.modify(s => (s.copy(thread = Some(thread)), s.stopped))
+      if alreadyStopped then thread.interrupt()
+
+    def stop(): Unit =
+      val thread = state.modify(s => (s.copy(stopped = true), s.thread))
+      thread.foreach(_.interrupt())
+
+    def recordSuccess(): Int =
+      state.updateAndGet(s => s.copy(runs = s.runs + 1, lastError = None)).runs
+
+    def recordFailure(error: String): Int =
+      state.updateAndGet(s => s.copy(runs = s.runs + 1, lastError = Some(error))).runs
+
+    def info: MonitorInfo =
+      val s = state.get
+      MonitorInfo(id, name, s.runs, s.lastError)
 
   /** A message longer than this is cut, with a marker. */
   val MaxMessageChars: Int = 4000
@@ -210,7 +242,7 @@ private[atc] object HostMonitors:
     val message =
       try Option(e.getMessage).filter(_.nonEmpty)
       catch
-        case _: ThreadDeath | _: InterruptedException => None
+        case stop if Threads.isStopSignal(stop) => None
         case _: Throwable => None
     capped(e.getClass.getName.nn + message.fold("")(": " + _))
 

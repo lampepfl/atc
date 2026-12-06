@@ -2,6 +2,7 @@ package atc.ui
 
 import atc.TextFiles
 import atc.agent.TurnOutcome
+import atc.concurrent.StateRef
 
 import org.jline.terminal.{Size, Terminal}
 import org.jline.utils.{AttributedString, InfoCmp, Status}
@@ -21,7 +22,7 @@ import scala.jdk.CollectionConverters.*
   * shows. The program status (OSC 7501) says the same to terminals that track it:
   * `working`, `blocked` on a pop-up, then `done`, `error` or `idle` when the turn ends.
   *
-  * Updates run under `screen`'s monitor and redraw only what changed. */
+  * Updates run under `screen`'s lock and redraw only what changed. */
 private[ui] final class StatusLine(
   screen: Screen,
   busy: () => Boolean,
@@ -40,38 +41,34 @@ private[ui] final class StatusLine(
     val validSize = size != null && size.getRows > 0 && size.getRows < 1000 &&
       size.getColumns > 0 && size.getColumns < 1000
     if plain || !capable || !validSize then None else Option(Status.getStatus(terminal))
+  // Physical terminal diff cache, owned strictly by `screen`'s lock.
   private var footerSize = (0, 0)
   private var lastFooter = ""
-  private var context = ""
-  private var contextFields: Option[(mode: String, model: String, directory: String)] = None
-  /** Whether atc names the terminal tab and tmux window (config `terminalTitle`). */
-  @volatile private var showTerminalTitle = true
-  /** The tab's name unless `/title` or the agent gave it one: `atc · <directory>`. */
-  private var directoryTitle = "atc"
-  private var givenTitle: Option[String] = None
-  /** The tab's name; `None` leaves the title alone (config `terminalTitle`, and before it is read). */
-  private var titleBase: Option[String] = None
   private var titlePushed = false
   private var lastTitle = ""
-  /** The program status between turns: `idle` until a turn ends. */
-  private var resting: StatusLine.Program = ("idle", "", "")
   private var lastStatus: StatusLine.Program = ("", "", "")
-  @volatile private var closed = false
-  @volatile private var turnStarted = 0L
-  /** What the turn is doing ("reasoning", "running Scala"). */
-  @volatile var operation = "ready"
-  /** A correction typed during the turn and not sent yet. */
-  @volatile var draft = ""
-  /** The keys the open menu or answer field takes; shown instead of everything else. */
-  @volatile private var hint = ""
-  /** How many spawned processes and monitors are live. */
-  @volatile var background: (processes: Int, monitors: Int) = (0, 0)
-  /** Current conversation context usage, right-aligned in the footer once non-zero. */
-  @volatile var contextUsage: Option[(tokens: Long, window: Option[Int])] = None
-  /** Whether expanded view (`Ctrl-O`) is active. */
-  @volatile var expandedView: Boolean = false
-  /** What the open pop-up waits for, as the program status `kind` and message. */
-  @volatile var waitingFor: (kind: String, message: String) = ("question", "")
+
+  // Coherent immutable status model updated atomically; readers see one snapshot.
+  private val state = StateRef(StatusLine.ViewState())
+
+  def operation: String = state.get.operation
+  def operation_=(value: String): Unit = state.update(_.copy(operation = value))
+
+  def draft: String = state.get.draft
+  def draft_=(value: String): Unit = state.update(_.copy(draft = value))
+
+  def background: (processes: Int, monitors: Int) = state.get.background
+  def background_=(value: (processes: Int, monitors: Int)): Unit = state.update(_.copy(background = value))
+
+  def contextUsage: Option[(tokens: Long, window: Option[Int])] = state.get.contextUsage
+  def contextUsage_=(value: Option[(tokens: Long, window: Option[Int])]): Unit =
+    state.update(_.copy(contextUsage = value))
+
+  def expandedView: Boolean = state.get.expandedView
+  def expandedView_=(value: Boolean): Unit = state.update(_.copy(expandedView = value))
+
+  def waitingFor: (kind: String, message: String) = state.get.waitingFor
+  def waitingFor_=(value: (kind: String, message: String)): Unit = state.update(_.copy(waitingFor = value))
 
   footer.foreach: status =>
     status.setBorder(false)
@@ -81,80 +78,84 @@ private[ui] final class StatusLine(
   /** Whether there is a footer to show progress in (otherwise a spinner line shows it). */
   def shown: Boolean = footer.isDefined
 
-  def terminalTitle: Boolean = showTerminalTitle
-  def terminalTitle_=(on: Boolean): Unit = screen.synchronized:
-    showTerminalTitle = on
-    syncTabTitle()
+  def terminalTitle: Boolean = state.get.showTerminalTitle
+  def terminalTitle_=(on: Boolean): Unit = screen.withLock:
+    state.update(_.copy(showTerminalTitle = on).withSyncedTitle)
     refresh()
 
-  def currentDirectoryTitle: String = screen.synchronized(directoryTitle)
+  def currentDirectoryTitle: String = state.get.directoryTitle
 
   /** `/title` and the agent's `setTitle`: name the terminal tab `name` until the session ends,
     * or give it its own name back (empty). Returns the active title, or `None` when disabled. */
-  def nameTab(name: String): Option[String] = screen.synchronized:
-    givenTitle = Some(Notifier.clean(name)).filter(_.nonEmpty)
-    syncTabTitle()
+  def nameTab(name: String): Option[String] = screen.withLock:
+    val next = state.updateAndGet(_.copy(givenTitle = Some(Notifier.clean(name)).filter(_.nonEmpty)).withSyncedTitle)
     refresh()
-    Option.when(showTerminalTitle && !plain)(givenTitle.getOrElse(directoryTitle))
-
-  private def syncTabTitle(): Unit =
-    titleBase = Option.when(showTerminalTitle)(givenTitle.getOrElse(directoryTitle))
+    Option.when(next.showTerminalTitle && !plain)(next.givenTitle.getOrElse(next.directoryTitle))
 
   /** What the footer shows between turns: a plain label. */
-  def setContext(label: String): Unit = screen.synchronized:
-    context = label
-    contextFields = None
+  def setContext(label: String): Unit = screen.withLock:
+    state.update(_.copy(context = label, contextFields = None))
     refresh()
 
   /** What the footer shows between turns: the mode, model and directory, styled individually. */
-  def setContext(mode: String, model: String, directory: String): Unit = screen.synchronized:
-    context = s"$mode ${g.dot} $model ${g.dot} $directory"
-    contextFields = Some((mode, model, directory))
-    directoryTitle = s"atc ${g.dot} $directory"
-    syncTabTitle()
+  def setContext(mode: String, model: String, directory: String): Unit = screen.withLock:
+    state.update: s =>
+      s.copy(
+        context = s"$mode ${g.dot} $model ${g.dot} $directory",
+        contextFields = Some((mode, model, directory)),
+        directoryTitle = s"atc ${g.dot} $directory",
+      ).withSyncedTitle
     refresh()
 
   /** Name the tab `title`; `None` leaves the terminal's title and the tmux window's name alone. */
-  def setTitle(title: Option[String]): Unit = screen.synchronized:
-    titleBase = title
+  def setTitle(title: Option[String]): Unit = screen.withLock:
+    state.update(_.copy(titleBase = title))
     refresh()
 
   /** A turn starts: the elapsed time counts from now. */
-  def beginTurn(): Unit = screen.synchronized:
-    turnStarted = System.nanoTime()
-    operation = "starting turn"
+  def beginTurn(): Unit = screen.withLock:
+    state.update(_.copy(turnStarted = System.nanoTime(), operation = "starting turn"))
     refresh()
 
-  def setOperation(label: String): Unit = screen.synchronized:
-    if operation != label then
-      operation = label
-      refresh()
+  def setOperation(label: String): Unit = screen.withLock:
+    val changed = state.modify: s =>
+      if s.operation == label then (s, false) else (s.copy(operation = label), true)
+    if changed then refresh()
 
-  def withOperation[A](label: String)(body: => A): A = showing(operation, operation = _, label)(body)
+  def withOperation[A](label: String)(body: => A): A =
+    showing(_.operation, (s, v) => s.copy(operation = v), label)(body)
 
-  def withHint[A](keys: String)(body: => A): A = showing(hint, hint = _, keys)(body)
+  def withHint[A](keys: String)(body: => A): A =
+    showing(_.hint, (s, v) => s.copy(hint = v), keys)(body)
 
   /** Run `body` with the footer field that `set` changes showing `value`, then what it held before. */
-  private def showing[A](current: String, set: String => Unit, value: String)(body: => A): A =
-    def show(text: String): Unit = screen.synchronized:
-      set(text)
+  private def showing[A](
+    get: StatusLine.ViewState => String,
+    set: (StatusLine.ViewState, String) => StatusLine.ViewState,
+    value: String,
+  )(body: => A): A =
+    val previous = screen.withLock:
+      val old = state.modify(s => (set(s, value), get(s)))
       refresh()
-    show(value)
+      old
     try body
-    finally show(current)
+    finally screen.withLock:
+        state.update(set(_, previous))
+        refresh()
 
   /** Redraw the window title and send the program status where they changed. */
-  def refreshTitle(): Unit = screen.synchronized:
-    if !plain && !closed then
+  def refreshTitle(): Unit = screen.withLock:
+    val s = state.get
+    if !plain && !s.closed then
       val waiting = busy() && popupOpen()
       val marker = if waiting then "? " else if busy() then s"${g.bullet} " else ""
-      val title = titleBase
+      val title = s.titleBase
         .map(base => Ansi.sanitizeInline(marker + base))
         .filter(_ != lastTitle)
       val status: StatusLine.Program =
-        if waiting then ("blocked", waitingFor.kind, waitingFor.message)
-        else if busy() then ("working", "", operation)
-        else resting
+        if waiting then ("blocked", s.waitingFor.kind, s.waitingFor.message)
+        else if busy() then ("working", "", s.operation)
+        else s.resting
       if title.isDefined || status != lastStatus then
         title.foreach: name =>
           if !titlePushed then
@@ -171,17 +172,18 @@ private[ui] final class StatusLine(
   /** Report how a turn ended until the next one starts: `done` with `summary` when it
     * finished, `error` when it stopped otherwise, `idle` after an interruption or for
     * work that is not a turn (`None`). */
-  def turnEnded(result: Option[(TurnOutcome, String)]): Unit = screen.synchronized:
-    resting = result match
+  def turnEnded(result: Option[(TurnOutcome, String)]): Unit = screen.withLock:
+    val nextResting: StatusLine.Program = result match
       case Some((TurnOutcome.Finished, summary)) => ("done", "", summary)
       case Some((TurnOutcome.Interrupted, _)) | None => ("idle", "", "")
       case Some((_, summary)) => ("error", "", summary)
+    state.update(_.copy(resting = nextResting))
 
   /** Redraw the title and the footer where they changed; the footer also after a resize,
     * at the size the screen measured when the terminal said it changed. */
-  def refresh(): Unit = screen.synchronized:
+  def refresh(): Unit = screen.withLock:
     refreshTitle()
-    if !closed then
+    if !state.get.closed then
       footer.foreach: status =>
         val dimensions = (width, screen.height)
         val resized = dimensions != footerSize
@@ -195,7 +197,7 @@ private[ui] final class StatusLine(
           lastFooter = text
 
   /** Draw the footer again from nothing, after the screen was cleared under it. */
-  def redraw(): Unit = screen.synchronized:
+  def redraw(): Unit = screen.withLock:
     footer.foreach(_.reset())
     footerSize = (0, 0)
     lastFooter = ""
@@ -203,8 +205,8 @@ private[ui] final class StatusLine(
 
   private def sep: String = screen.styled(s" ${g.dot} ", Ansi.Dim)
 
-  private def formatContext: String =
-    contextFields match
+  private def formatContext(s: StatusLine.ViewState): String =
+    s.contextFields match
       case Some((mode, model, directory)) =>
         val cleanMode = Ansi.sanitizeInline(mode)
         val cleanModel = Ansi.sanitizeInline(model)
@@ -213,10 +215,10 @@ private[ui] final class StatusLine(
         val styledModel = screen.styled(cleanModel, Ansi.Cyan)
         val styledDir = screen.styled(cleanDir, Ansi.Dim)
         s"$styledMode$sep$styledModel$sep$styledDir"
-      case None => Ansi.sanitizeInline(context)
+      case None => Ansi.sanitizeInline(s.context)
 
-  private def contextBadge: String =
-    contextUsage match
+  private def contextBadge(s: StatusLine.ViewState): String =
+    s.contextUsage match
       case Some((tokens, Some(w))) if tokens > 0 && w > 0 =>
         val pct = Format.percent(tokens, w)
         val text = s"$pct% ctx"
@@ -227,8 +229,8 @@ private[ui] final class StatusLine(
         screen.styled(s"~${Format.count(tokens)} ctx", Ansi.Dim)
       case _ => ""
 
-  private def expandedBadge: String =
-    if expandedView then s"$sep${screen.styled("expanded", Ansi.Dim)}" else ""
+  private def expandedBadge(s: StatusLine.ViewState): String =
+    if s.expandedView then s"$sep${screen.styled("expanded", Ansi.Dim)}" else ""
 
   /** Place `right` flush at the right edge of the footer (`width - 1` cells), truncating
     * `left` first when needed so the right badge stays visible whenever room permits. */
@@ -247,43 +249,44 @@ private[ui] final class StatusLine(
 
   private[ui] def label: String = Ansi.Sgr.replaceAllIn(renderedLabel, "")
 
-  private[ui] def renderedLabel: String = screen.synchronized:
-    if hint.nonEmpty then Ansi.sanitizeInline(hint)
+  private[ui] def renderedLabel: String = screen.withLock:
+    val s = state.get
+    if s.hint.nonEmpty then Ansi.sanitizeInline(s.hint)
     else
       def waitingText: String =
         val queued = queuedInputs()
         if queued <= 0 then ""
         else s"$sep${screen.styled(s"${Format.plural(queued, "message")} queued", Ansi.Yellow)}"
-      if draft.nonEmpty then
-        val snippet = TextFiles.takeRightChars(Ansi.sanitizeInline(draft), (width - 38).max(10))
+      if s.draft.nonEmpty then
+        val snippet = TextFiles.takeRightChars(Ansi.sanitizeInline(s.draft), (width - 38).max(10))
         s"${screen.styled("Update:", Ansi.Cyan, Ansi.Bold)} $snippet$sep" +
           s"${screen.styled("Enter", Ansi.Cyan)} ${screen.styled("send", Ansi.Dim)}$sep" +
           s"${screen.styled("Esc", Ansi.Cyan)} ${screen.styled("clear", Ansi.Dim)}$waitingText"
       else
-        val (processes, monitors) = background
+        val (processes, monitors) = s.background
         val live = List(
           Option.when(processes > 0)(Format.plural(processes, "process", "processes")),
           Option.when(monitors > 0)(Format.plural(monitors, "monitor")),
         ).flatten.map(count => s"$sep${screen.styled(count, Ansi.Magenta)}").mkString
-        val ctx = contextBadge
-        val exp = expandedBadge
-        val ctxText = formatContext
+        val ctx = contextBadge(s)
+        val exp = expandedBadge(s)
+        val ctxText = formatContext(s)
         if busy() then
           val now = System.nanoTime()
-          val elapsed = s" ${screen.styled(Format.duration((now - turnStarted) / 1e9), Ansi.Dim)}"
-          val step = Math.floorMod((now - turnStarted) / 100_000_000L, g.spinner.length.toLong).toInt
+          val elapsed = s" ${screen.styled(Format.duration((now - s.turnStarted) / 1e9), Ansi.Dim)}"
+          val step = Math.floorMod((now - s.turnStarted) / 100_000_000L, g.spinner.length.toLong).toInt
           val frame = screen.styled(g.spinner(step), Ansi.Cyan, Ansi.Bold)
           val left =
-            s"$frame ${TextFiles.takeChars(Ansi.sanitizeInline(operation), (width / 2).max(20))}$elapsed$waitingText$sep$ctxText$live$exp"
+            s"$frame ${TextFiles.takeChars(Ansi.sanitizeInline(s.operation), (width / 2).max(20))}$elapsed$waitingText$sep$ctxText$live$exp"
           placeRight(left, ctx)
         else placeRight(s"$ctxText$live$exp", ctx)
 
   /** Restore the terminal's title and the tmux window's name, clear the program status and
     * take the footer down; later updates draw nothing. */
   def close(): Unit =
-    closed = true
+    state.update(_.copy(closed = true))
     window.foreach(_.close())
-    screen.synchronized:
+    screen.withLock:
       if !plain then
         if titlePushed then
           screen.writeStyle(s"${Ansi.Esc}[23;0t")
@@ -306,6 +309,28 @@ private[ui] object StatusLine:
 
   /** A Program Status Protocol report's fields. */
   private type Program = (state: String, kind: String, message: String)
+
+  /** Immutable snapshot of all status-line view state. */
+  private final case class ViewState(
+    context: String = "",
+    contextFields: Option[(mode: String, model: String, directory: String)] = None,
+    showTerminalTitle: Boolean = true,
+    directoryTitle: String = "atc",
+    givenTitle: Option[String] = None,
+    titleBase: Option[String] = None,
+    resting: Program = ("idle", "", ""),
+    closed: Boolean = false,
+    turnStarted: Long = 0L,
+    operation: String = "ready",
+    draft: String = "",
+    hint: String = "",
+    background: (processes: Int, monitors: Int) = (0, 0),
+    contextUsage: Option[(tokens: Long, window: Option[Int])] = None,
+    expandedView: Boolean = false,
+    waitingFor: (kind: String, message: String) = ("question", ""),
+  ):
+    def withSyncedTitle: ViewState =
+      copy(titleBase = Option.when(showTerminalTitle)(givenTitle.getOrElse(directoryTitle)))
 
   /** A Program Status Protocol report (OSC 7501): `key=value` pairs, the message on one
     * line and Base64-encoded. Terminals without the protocol ignore it. */

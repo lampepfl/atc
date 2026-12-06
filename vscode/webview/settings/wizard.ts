@@ -49,7 +49,7 @@ export function renderLaunchErrorHtml(launchError: string): string {
           </svg>
         </div>
         <div class="onboard-title">Set up ATC runtime</div>
-        <p class="onboard-desc">Install the ATC CLI (JDK 17+) or point this extension to an existing <code class="inline-code">atc</code> binary or <code class="inline-code">atc.jar</code>.</p>
+        <p class="onboard-desc">Install the ATC CLI (JDK 21+) or point this extension to an existing <code class="inline-code">atc</code> binary or <code class="inline-code">atc.jar</code>.</p>
       </div>
       <div class="onboard-error-box">${escapeHtml(launchError)}</div>
       <div class="onboard-cmd-box">
