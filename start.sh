@@ -19,10 +19,27 @@ ENV_FILE=${ATC_ENV_FILE:-$ROOT/.env}
 load_env() {
   [ -f "$ENV_FILE" ] || return 0
   cr=$(printf '\r')
+  tab=$(printf '\t')
   while IFS= read -r line || [ -n "$line" ]; do
     line=${line%"$cr"}
+    while :; do
+      case "$line" in
+        ' '*|"$tab"*) line=${line#?} ;;
+        *) break ;;
+      esac
+    done
     case "$line" in ''|'#'*) continue ;; esac
-    line=${line#export }
+    case "$line" in
+      'export '*|"export${tab}"*)
+        line=${line#export}
+        while :; do
+          case "$line" in
+            ' '*|"$tab"*) line=${line#?} ;;
+            *) break ;;
+          esac
+        done
+        ;;
+    esac
     case "$line" in *=*) ;; *) continue ;; esac
     key=${line%%=*}
     value=${line#*=}

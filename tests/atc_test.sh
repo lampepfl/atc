@@ -97,6 +97,40 @@ LIB_URL="https://github.com/lampepfl/atc/releases/download/v0.2.0/atc-lib.jar"
 APP_DIGEST="sha256:abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
 LIB_DIGEST="sha256:fedcba0987654321fedcba0987654321fedcba0987654321fedcba0987654321"
 
+# Builds release metadata from the fixture (or a custom base JSON) with the given id, tag,
+# and SHA-256 hex digests for atc.jar and atc-lib.jar.
+make_release_json() { # $1 = id, $2 = tag, $3 = app digest hex, $4 = lib digest hex, [$5 = base json]
+  local base="${5:-$FIXTURE_JSON}"
+  printf '%s' "$base" \
+    | sed -e "s/${APP_DIGEST#sha256:}/$3/" \
+          -e "s/${LIB_DIGEST#sha256:}/$4/" \
+          -e "s/\"id\": 12345678,/\"id\": $1,/" -e "s/v0\.2\.0/$2/g"
+}
+
+# Writes a parameterized mock `java` executable at $1.
+# On `-version`, logs to $JAVA_VERSION_CALLS (if set) and prints $2 to stderr.
+# Otherwise logs argv to $JAVA_CALLS (if set), runs optional extra body $3 (which may exit
+# early for custom output), and prints argv one per line.
+write_mock_java() { # $1 = path, $2 = version output, [$3 = extra body]
+  local target="$1" version_output="$2" extra_body="${3:-}"
+  mkdir -p "$(dirname "$target")"
+  cat > "$target" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "-version" ]]; then
+  [[ -z "\${JAVA_VERSION_CALLS:-}" ]] || echo version >> "\$JAVA_VERSION_CALLS"
+  printf '%s\n' $(printf '%q' "$version_output") >&2
+  exit 0
+fi
+if [[ -n "\${JAVA_CALLS:-}" ]]; then
+  printf '%s\n' "\$@" >> "\$JAVA_CALLS"
+  echo '---' >> "\$JAVA_CALLS"
+fi
+${extra_body}
+printf '%s\n' "\$@"
+EOF
+  chmod +x "$target"
+}
+
 # ---------------------------------------------------------------------------
 echo "--- release metadata ---"
 
@@ -164,17 +198,26 @@ assert_fails "startup skips an incomplete --output" interactive_update_check --o
 echo "--- checkout launcher ---"
 
 start_dir="$TEST_TMP/start"
-mkdir -p "$start_dir"
-cat > "$start_dir/java" <<'JAVA'
-#!/bin/sh
-if [ "$1" = -version ]; then echo 'openjdk version "21.0.1" 2023-10-17' >&2; exit 0; fi
-printf 'arg=<%s>\n' "$@"
-printf 'loaded=<%s> kept=<%s> malformed=<%s> literal=<%s>\n' \
-  "${ATC_TEST_LOADED-}" "${ATC_TEST_KEPT-}" "${ATC_TEST_MALFORMED-}" "${ATC_TEST_LITERAL-}"
-JAVA
-chmod +x "$start_dir/java"
-printf '%s\r\n' 'ATC_TEST_LOADED="from file"' 'ATC_TEST_KEPT=file' \
-  'ATC_TEST_MALFORMED' 'ATC_TEST_LITERAL=$(must_stay_literal)' > "$start_dir/test.env"
+checkout_tmp="$TEST_TMP/checkout-tmp"
+mkdir -p "$start_dir" "$checkout_tmp"
+write_mock_java "$start_dir/java" 'openjdk version "21.0.1" 2023-10-17' '
+printf "arg=<%s>\n" "$@"
+printf "loaded=<%s> kept=<%s> malformed=<%s> literal=<%s> commented=<%s> indented=<%s> exported=<%s> spaces=<%s> quoted=<%s> squoted=<%s>\n" \
+  "${ATC_TEST_LOADED-}" "${ATC_TEST_KEPT-}" "${ATC_TEST_MALFORMED-}" "${ATC_TEST_LITERAL-}" \
+  "${ATC_TEST_COMMENTED-}" "${ATC_TEST_INDENTED-}" "${ATC_TEST_EXPORTED-}" \
+  "${ATC_TEST_SPACES-}" "${ATC_TEST_QUOTED-}" "${ATC_TEST_SQUOTED-}"
+exit 0'
+printf '%s\r\n' \
+  '  # ATC_TEST_COMMENTED=nope' \
+  'ATC_TEST_LOADED="from file"' \
+  'ATC_TEST_KEPT=file' \
+  'ATC_TEST_MALFORMED' \
+  'ATC_TEST_LITERAL=$(must_stay_literal)' \
+  '   ATC_TEST_INDENTED=yes' \
+  '  export   ATC_TEST_EXPORTED=ok' \
+  'ATC_TEST_SPACES=foo  bar  ' \
+  'ATC_TEST_QUOTED="  keep  "' \
+  "ATC_TEST_SQUOTED='  single  '" > "$start_dir/test.env"
 # A checkout with a built distribution; start.sh runs it through the checkout's atc wrapper.
 built_checkout="$TEST_TMP/built-checkout"
 mkdir -p "$built_checkout/out/dist.dest"
@@ -185,18 +228,24 @@ start_output="$(env -i HOME="$TEST_TMP" PATH="$start_dir:/usr/bin:/bin" ATC_ENV_
   ATC_SKIP_BUILD=1 ATC_STARTUP_CACHE=0 ATC_TEST_KEPT=exported /bin/sh "$built_checkout/start.sh" -p 'quoted "prompt"')"
 assert_contains "start.sh reads CRLF and preserves exported values" \
   'loaded=<from file> kept=<exported> malformed=<> literal=<$(must_stay_literal)>' "$start_output"
+assert_contains "start.sh handles leading-whitespace comments, indented exports, and preserves unquoted trailing spaces" \
+  'commented=<> indented=<yes> exported=<ok> spaces=<foo  bar  > quoted=<  keep  > squoted=<  single  >' "$start_output"
 assert_contains "start.sh preserves argument boundaries" 'arg=<quoted "prompt">' "$start_output"
 
+# ATC_SKIP_BUILD=1 with missing jars fails with a clear message.
+missing_jar_checkout="$TEST_TMP/missing-jar-checkout"
+mkdir -p "$missing_jar_checkout"
+cp "$REPO_ROOT/start.sh" "$REPO_ROOT/atc" "$missing_jar_checkout/"
+rc=0
+missing_err="$(env -i HOME="$TEST_TMP" PATH="$start_dir:/usr/bin:/bin" ATC_SKIP_BUILD=1 \
+  /bin/sh "$missing_jar_checkout/start.sh" 2>&1 >/dev/null)" || rc=$?
+assert_eq "start.sh exits non-zero when ATC_SKIP_BUILD=1 and jars are missing" "1" "$rc"
+assert_contains "start.sh reports missing distribution clearly" "no distribution" "$missing_err"
+
 # JAVA_TOOL_OPTIONS makes java print a "Picked up" line before its version.
-mkdir -p "$start_dir/picked-up"
-cat > "$start_dir/picked-up/java" <<'JAVA'
-#!/bin/sh
-if [ "$1" = -version ]; then
-  echo 'Picked up JAVA_TOOL_OPTIONS: -Dfoo=bar' >&2; echo 'openjdk version "24.0.1" 2025-04-15' >&2; exit 0
-fi
-printf 'arg=<%s>\n' "$@"
-JAVA
-chmod +x "$start_dir/picked-up/java"
+write_mock_java "$start_dir/picked-up/java" \
+  $'Picked up JAVA_TOOL_OPTIONS: -Dfoo=bar\nopenjdk version "24.0.1" 2025-04-15' \
+  'printf "arg=<%s>\n" "$@"; exit 0'
 start_output="$(env -i HOME="$TEST_TMP" PATH="$start_dir/picked-up:/usr/bin:/bin" ATC_SKIP_BUILD=1 \
   ATC_STARTUP_CACHE=0 /bin/sh "$built_checkout/start.sh")"
 assert_contains "start.sh finds the version after a 'Picked up' line" 'arg=<--enable-native-access=ALL-UNNAMED>' "$start_output"
@@ -238,18 +287,14 @@ assert_eq "ATC_SKIP_BUILD from the environment file skips the build" "2" "$(buil
 
 # The checkout's startup cache is keyed and trained with ATC_JAVA_OPTS and -Xmx, and left out
 # when its directory cannot be written.
-mkdir -p "$start_dir/java25"
-cat > "$start_dir/java25/java" <<'JAVA'
-#!/bin/sh
-if [ "$1" = -version ]; then echo 'openjdk version "25.0.4" 2026-07-21 LTS' >&2; exit 0; fi
+write_mock_java "$start_dir/java25/java" 'openjdk version "25.0.4" 2026-07-21 LTS' '
 for a in "$@"; do
-  case "$a" in -XX:AOTCacheOutput=*) printf 'train=<%s>\n' "$*" >> "$TRAIN_LOG"; echo cache > "${a#*=}" ;; esac
+  case "$a" in -XX:AOTCacheOutput=*) printf "train=<%s>\n" "$*" >> "$TRAIN_LOG"; echo cache > "${a#*=}" ;; esac
 done
-printf 'arg=<%s>\n' "$@"
-JAVA
-chmod +x "$start_dir/java25/java"
+printf "arg=<%s>\n" "$@"
+exit 0'
 fake_cache_start() {
-  env -i HOME="$TEST_TMP" PATH="$start_dir/java25:/usr/bin:/bin" ATC_ENV_FILE="$start_dir/skip.env" \
+  env -i HOME="$TEST_TMP" TMPDIR="$checkout_tmp" PATH="$start_dir/java25:/usr/bin:/bin" ATC_ENV_FILE="$start_dir/skip.env" \
     TRAIN_LOG="$TEST_TMP/train.log" ATC_JAVA_OPTS=-Dfoo=bar /bin/sh "$fake_checkout/start.sh" -Xmx4g 2>/dev/null
 }
 fake_startup="$fake_checkout/out/dist.dest/startup"
@@ -273,7 +318,7 @@ spaced_checkout="$TEST_TMP/spaced checkout"
 mkdir -p "$spaced_checkout/out/dist.dest"
 cp "$REPO_ROOT/start.sh" "$REPO_ROOT/atc" "$spaced_checkout/"
 cp "$fake_checkout/out/dist.dest/atc.jar" "$fake_checkout/out/dist.dest/atc-lib.jar" "$spaced_checkout/out/dist.dest/"
-start_output="$(env -i HOME="$TEST_TMP" PATH="$start_dir/java25:/usr/bin:/bin" ATC_ENV_FILE="$start_dir/skip.env" \
+start_output="$(env -i HOME="$TEST_TMP" TMPDIR="$checkout_tmp" PATH="$start_dir/java25:/usr/bin:/bin" ATC_ENV_FILE="$start_dir/skip.env" \
   TRAIN_LOG="$TEST_TMP/train.log" /bin/sh "$spaced_checkout/start.sh" 2>/dev/null)"
 assert_contains "start.sh passes a cache path with a space as one argument" \
   "arg=<-XX:AOTCache=$spaced_checkout/out/dist.dest/startup/atc.aot>" "$start_output"
@@ -425,6 +470,47 @@ fi
 chmod 644 "$HOME/.zshrc"
 rm -f "$HOME/.zshrc" "$HOME/.zprofile"
 
+# Atomic rc updates preserve symlinks (updating through the target), keep permissions, and
+# leave no temp files behind.
+dotfiles_dir="$TEST_TMP/dotfiles"
+mkdir -p "$dotfiles_dir" "$HOME/dots"
+printf '# linked zshrc\n' > "$dotfiles_dir/zshrc"
+chmod 640 "$dotfiles_dir/zshrc"
+ln -s "$dotfiles_dir/zshrc" "$HOME/.zshrc"
+(SHELL=/bin/zsh update_profile_path >/dev/null)
+assert_succeeds "atomic update preserves rc symlink" test -L "$HOME/.zshrc"
+assert_eq "atomic update keeps symlink target path" "$dotfiles_dir/zshrc" "$(readlink "$HOME/.zshrc")"
+assert_contains "atomic update writes through to symlink target" "$PATH_MARKER_BEGIN" "$(cat "$dotfiles_dir/zshrc")"
+rc_perms="$(stat -c %a "$dotfiles_dir/zshrc" 2>/dev/null || stat -f %Lp "$dotfiles_dir/zshrc")"
+assert_eq "atomic update preserves rc file permissions" "640" "$rc_perms"
+assert_eq "atomic update leaves no temp files in target dir" "" "$(ls -a "$dotfiles_dir" | grep '^\.atc\.' || true)"
+(SHELL=/bin/zsh remove_profile_path >/dev/null)
+assert_succeeds "atomic remove preserves rc symlink" test -L "$HOME/.zshrc"
+assert_eq "atomic remove restores symlink target content" "# linked zshrc" "$(cat "$dotfiles_dir/zshrc")"
+rc_perms="$(stat -c %a "$dotfiles_dir/zshrc" 2>/dev/null || stat -f %Lp "$dotfiles_dir/zshrc")"
+assert_eq "atomic remove preserves rc file permissions" "640" "$rc_perms"
+assert_eq "atomic remove leaves no temp files in target dir" "" "$(ls -a "$dotfiles_dir" | grep '^\.atc\.' || true)"
+rm -f "$HOME/.zshrc"
+
+# Relative symlinks are resolved against the symlink's directory.
+printf '# relative bashrc\n' > "$HOME/dots/bashrc"
+ln -s "dots/bashrc" "$HOME/.bashrc"
+(SHELL=/bin/bash update_profile_path >/dev/null)
+assert_succeeds "atomic update preserves relative rc symlink" test -L "$HOME/.bashrc"
+assert_contains "atomic update writes through relative symlink" "$PATH_MARKER_BEGIN" "$(cat "$HOME/dots/bashrc")"
+(SHELL=/bin/bash remove_profile_path >/dev/null)
+assert_succeeds "atomic remove preserves relative rc symlink" test -L "$HOME/.bashrc"
+assert_eq "atomic remove restores relative symlink target" "# relative bashrc" "$(cat "$HOME/dots/bashrc")"
+if [[ "$(id -u)" != 0 ]]; then
+  printf '# readonly target\n\n%s\n' "$(path_snippet)" > "$HOME/dots/bashrc"
+  chmod 444 "$HOME/dots/bashrc"
+  out="$(env SHELL=/bin/bash bash -c "source '$WRAPPER'; remove_profile_path" 2>&1)"
+  assert_contains "atomic remove refuses read-only symlink target" "cannot write $HOME/.bashrc" "$out"
+  assert_succeeds "refused symlink target leaves symlink intact" test -L "$HOME/.bashrc"
+  chmod 644 "$HOME/dots/bashrc"
+fi
+rm -rf "$HOME/.bashrc" "$HOME/dots" "$dotfiles_dir"
+
 # ---------------------------------------------------------------------------
 echo "--- locations ---"
 
@@ -474,54 +560,50 @@ assert_fails "flags without jars fail" main -C "$TEST_TMP"
 assert_contains "run hint mentions setup" "Run 'atc setup'" "$(stderr_of main -C "$TEST_TMP")"
 
 # With jars cached, `atc <args>` execs java with the lib classpath and the args.
-mkdir -p "$CACHE_DIR" "$TEST_TMP/mockbin"
+dispatch_bin="$TEST_TMP/dispatch-bin"
+mkdir -p "$CACHE_DIR"
 printf 'app\n' > "$APP_JAR"
 printf 'lib\n' > "$LIB_JAR"
-cat > "$TEST_TMP/mockbin/java" <<'EOF'
-#!/usr/bin/env bash
-if [[ "${1:-}" == "-version" ]]; then echo 'openjdk version "17.0.2" 2022-01-18' >&2; exit 0; fi
-printf '%s\n' "$@"
-EOF
-chmod +x "$TEST_TMP/mockbin/java"
-run_out="$(PATH="$TEST_TMP/mockbin:$PATH" main -C /work -p 'hi there')"
+write_mock_java "$dispatch_bin/java" 'openjdk version "17.0.2" 2022-01-18'
+run_out="$(PATH="$dispatch_bin:$PATH" main -C /work -p 'hi there')"
 assert_contains "run passes the lib classpath" "-Datc.lib.classpath=$LIB_JAR" "$run_out"
 assert_contains "run uses the app jar" "$APP_JAR" "$run_out"
 assert_contains "run forwards flags" $'-C\n/work\n-p\nhi there' "$run_out"
-run_out="$(PATH="$TEST_TMP/mockbin:$PATH" main run --version)"
+run_out="$(PATH="$dispatch_bin:$PATH" main run --version)"
 assert_contains "run subcommand forwards flags" "--version" "$run_out"
 DEFAULT_FLAGS=$'-Xms256m\n-Xmx2g\n-Xss4m\n-XX:-UsePerfData'
-run_out="$(PATH="$TEST_TMP/mockbin:$PATH" ATC_JAVA_OPTS="-Xmx3g -Dfoo=bar" main)"
+run_out="$(PATH="$dispatch_bin:$PATH" ATC_JAVA_OPTS="-Xmx3g -Dfoo=bar" main)"
 assert_contains "ATC_JAVA_OPTS is applied after the JVM defaults" "$DEFAULT_FLAGS"$'\n-Xmx3g\n-Dfoo=bar' "$run_out"
 # The options are words, not patterns: a file of the directory atc starts in is not one of them.
 glob_dir="$TEST_TMP/glob-dir"
 mkdir -p "$glob_dir"
 : > "$glob_dir/-Xlog:gc:file=planted.log"
-run_out="$(cd "$glob_dir" && PATH="$TEST_TMP/mockbin:$PATH" ATC_JAVA_OPTS="-Xlog:gc*" main)"
+run_out="$(cd "$glob_dir" && PATH="$dispatch_bin:$PATH" ATC_JAVA_OPTS="-Xlog:gc*" main)"
 assert_contains "ATC_JAVA_OPTS is not matched against file names" $'\n-Xlog:gc*\n' "$run_out"
 case "$run_out" in *planted.log*) fail_now=1 ;; *) fail_now=0 ;; esac
 assert_eq "a file named like an option is not passed to java" "0" "$fail_now"
 
 # -Xmx/-Xms among the arguments go to java, in order, and are not forwarded to ATC.
-run_out="$(PATH="$TEST_TMP/mockbin:$PATH" main -Xmx4g -C /work -Xms512m)"
+run_out="$(PATH="$dispatch_bin:$PATH" main -Xmx4g -C /work -Xms512m)"
 assert_contains "-Xmx/-Xms go to java after the defaults, before the app flags" \
   "$DEFAULT_FLAGS"$'\n-Xmx4g\n-Xms512m\n-Dfile.encoding=UTF-8' "$run_out"
 assert_contains "-Xmx/-Xms keep the other flags" $'-jar\n'"$APP_JAR"$'\n-C\n/work' "$run_out"
-run_out="$(PATH="$TEST_TMP/mockbin:$PATH" main run --version -Xmx512m)"
+run_out="$(PATH="$dispatch_bin:$PATH" main run --version -Xmx512m)"
 assert_contains "run subcommand takes -Xmx after other flags" $'-Xmx512m\n-Dfile.encoding=UTF-8' "$run_out"
 assert_contains "run subcommand keeps the other flags" "--version" "$run_out"
-run_out="$(PATH="$TEST_TMP/mockbin:$PATH" ATC_JAVA_OPTS="-Xmx3g" main -Xmx4g)"
+run_out="$(PATH="$dispatch_bin:$PATH" ATC_JAVA_OPTS="-Xmx3g" main -Xmx4g)"
 assert_contains "-Xmx comes after the defaults and ATC_JAVA_OPTS" "$DEFAULT_FLAGS"$'\n-Xmx3g\n-Xmx4g' "$run_out"
-run_out="$(PATH="$TEST_TMP/mockbin:$PATH" main)"
+run_out="$(PATH="$dispatch_bin:$PATH" main)"
 assert_eq "no heap flag leaves only the defaults" $'-Xms256m\n-Xmx2g\n-Xss4m' "$(printf '%s\n' "$run_out" | grep -- '-X[ms]' || true)"
 # The value of an ATC option is never taken for a heap flag, however it starts.
-run_out="$(PATH="$TEST_TMP/mockbin:$PATH" main -p '-Xmx is not a flag here' -C -Xms512m --mode -Xmx)"
+run_out="$(PATH="$dispatch_bin:$PATH" main -p '-Xmx is not a flag here' -C -Xms512m --mode -Xmx)"
 assert_contains "option values starting with -Xm are forwarded to ATC" \
   $'-p\n-Xmx is not a flag here\n-C\n-Xms512m\n--mode\n-Xmx' "$run_out"
 assert_contains "option values starting with -Xm do not reach java" "$DEFAULT_FLAGS"$'\n-Dfile.encoding=UTF-8' "$run_out"
 for bad in -Xmx -Xmxlots -Xms4gg -Xmx=4g; do
-  assert_fails "$bad is refused" env PATH="$TEST_TMP/mockbin:$PATH" bash -c "source '$WRAPPER'; main $bad -C /work"
+  assert_fails "$bad is refused" env PATH="$dispatch_bin:$PATH" bash -c "source '$WRAPPER'; main $bad -C /work"
   assert_contains "$bad message" "Invalid JVM heap size '$bad'" \
-    "$(env PATH="$TEST_TMP/mockbin:$PATH" bash -c "source '$WRAPPER'; main $bad -C /work" 2>&1 >/dev/null || true)"
+    "$(env PATH="$dispatch_bin:$PATH" bash -c "source '$WRAPPER'; main $bad -C /work" 2>&1 >/dev/null || true)"
 done
 
 # ---------------------------------------------------------------------------
@@ -530,30 +612,29 @@ echo "--- startup cache: AOT cache (Java 25+) / CDS archive (Java 19-24), keyed 
 # A java mock that reports the given version, logs every invocation to $JAVA_CALLS (and
 # every `-version` probe to $JAVA_VERSION_CALLS), and creates the cache file named by the
 # creating flag (unless told not to).
+cache_bin="$TEST_TMP/startup-cache-bin"
+STARTUP_TMP="$TEST_TMP/startup-tmp"
+mkdir -p "$STARTUP_TMP"
 mock_java() { # $1 = version line, $2 = creates|fails
-cat > "$TEST_TMP/mockbin/java" <<EOF
-#!/usr/bin/env bash
-if [[ "\${1:-}" == "-version" ]]; then
-  echo version >> "\$JAVA_VERSION_CALLS"
-  echo '$1' >&2; echo 'OpenJDK Runtime Environment (build test)' >&2; exit 0
-fi
-printf '%s\n' "\$@" >> "\$JAVA_CALLS"; echo '---' >> "\$JAVA_CALLS"
-for a in "\$@"; do
-  case "\$a" in -XX:AOTCacheOutput=*|-XX:ArchiveClassesAtExit=*) [[ '$2' == creates ]] && echo cache > "\${a#*=}" ;; esac
-done
-printf '%s\n' "\$@"
-EOF
-chmod +x "$TEST_TMP/mockbin/java"
+  local create_body=""
+  if [[ "$2" == creates ]]; then
+    create_body='for a in "$@"; do
+  case "$a" in -XX:AOTCacheOutput=*|-XX:ArchiveClassesAtExit=*) echo cache > "${a#*=}" ;; esac
+done'
+  fi
+  write_mock_java "$cache_bin/java" "$1"$'\nOpenJDK Runtime Environment (build test)' "$create_body"
 }
 export JAVA_CALLS="$TEST_TMP/java-calls.log"
 export JAVA_VERSION_CALLS="$TEST_TMP/java-version-calls.log"
 java_calls() { grep -c '^---$' "$JAVA_CALLS" 2>/dev/null || echo 0; }
 version_probes() { grep -c '^version$' "$JAVA_VERSION_CALLS" 2>/dev/null || echo 0; }
+reset_java_calls() { : > "$JAVA_CALLS"; : > "$JAVA_VERSION_CALLS"; }
 STARTUP_DIR="$CACHE_DIR/startup"
-rm -rf "$STARTUP_DIR"; : > "$JAVA_CALLS"
+rm -rf "$STARTUP_DIR"
 
+reset_java_calls
 mock_java 'openjdk version "25.0.4" 2026-07-21 LTS' creates
-run_err="$(PATH="$TEST_TMP/mockbin:$PATH" bash -c "source '$WRAPPER'; main -C /work" 2>&1 >/dev/null)"
+run_err="$(TMPDIR="$STARTUP_TMP" PATH="$cache_bin:$PATH" bash -c "source '$WRAPPER'; main -C /work" 2>&1 >/dev/null)"
 assert_contains "first run announces the cache build" "preparing the JVM startup cache" "$run_err"
 assert_eq "first run = training run + real run" "2" "$(java_calls)"
 training="$(awk 'BEGIN{RS="---\n"} NR==1' "$JAVA_CALLS")"
@@ -565,74 +646,89 @@ real="$(awk 'BEGIN{RS="---\n"} NR==2' "$JAVA_CALLS")"
 assert_contains "real run uses the AOT cache after the defaults" \
   "$DEFAULT_FLAGS"$'\n--sun-misc-unsafe-memory-access=allow\n--enable-native-access=ALL-UNNAMED\n-XX:AOTCache='"$STARTUP_DIR/atc.aot"$'\n-Dfile.encoding' "$real"
 assert_contains "real run keeps the app flags" $'-C\n/work' "$real"
-assert_eq "training left no throwaway config behind" "" "$(ls "${TMPDIR:-/tmp}" | grep 'atc-startup-cache' || true)"
+assert_eq "training left no throwaway config behind" "" "$(ls "$STARTUP_TMP" | grep 'atc-startup-cache' || true)"
 assert_contains "key records the JDK" 'openjdk version "25.0.4"' "$(cat "$STARTUP_DIR/key.txt")"
 assert_contains "key records the JVM options" '--sun-misc-unsafe-memory-access=allow --enable-native-access=ALL-UNNAMED' "$(cat "$STARTUP_DIR/key.txt")"
 
-: > "$JAVA_VERSION_CALLS"
-(PATH="$TEST_TMP/mockbin:$PATH" main) >/dev/null 2>&1
-assert_eq "second run reuses the cache" "3" "$(java_calls)"
+reset_java_calls
+(TMPDIR="$STARTUP_TMP" PATH="$cache_bin:$PATH" main) >/dev/null 2>&1
+assert_eq "second run reuses the cache" "1" "$(java_calls)"
 # Reading the Java version starts a JVM, which is most of what the cache saves: read it once.
 assert_eq "a cached run probes the Java version once" "1" "$(version_probes)"
-run_out="$(PATH="$TEST_TMP/mockbin:$PATH" ATC_JAVA_OPTS="-Dfoo=bar" main -Xmx4g 2>/dev/null)"
+
+reset_java_calls
+run_out="$(TMPDIR="$STARTUP_TMP" PATH="$cache_bin:$PATH" ATC_JAVA_OPTS="-Dfoo=bar" main -Xmx4g 2>/dev/null)"
 # The JVM prints errors for a cache built with another GC or heap size, so other options rebuild it.
-assert_eq "other JVM options rebuild the cache" "5" "$(java_calls)"
-training="$(awk 'BEGIN{RS="---\n"} NR==4' "$JAVA_CALLS")"
+assert_eq "other JVM options rebuild the cache" "2" "$(java_calls)"
+training="$(awk 'BEGIN{RS="---\n"} NR==1' "$JAVA_CALLS")"
 assert_contains "training run uses ATC_JAVA_OPTS and -Xmx after the creating flag" \
   "-XX:AOTCacheOutput=$STARTUP_DIR/atc.aot"$'\n-Dfoo=bar\n-Xmx4g\n-Dfile.encoding' "$training"
 assert_contains "key records ATC_JAVA_OPTS and -Xmx" $'-Dfoo=bar\n-Xmx4g' "$(cat "$STARTUP_DIR/key.txt")"
 # The options may hold a proxy password or a token.
 assert_eq "the key file is readable by its owner only" "-rw-------" "$(ls -l "$STARTUP_DIR/key.txt" | cut -c1-10)"
 assert_contains "cache flag precedes ATC_JAVA_OPTS and the command line" $'-XX:AOTCache='"$STARTUP_DIR/atc.aot"$'\n-Dfoo=bar\n-Xmx4g' "$run_out"
-(PATH="$TEST_TMP/mockbin:$PATH" ATC_JAVA_OPTS="-Dfoo=bar" main -Xmx4g) >/dev/null 2>&1
-assert_eq "the same options reuse the cache" "6" "$(java_calls)"
 
+reset_java_calls
+(TMPDIR="$STARTUP_TMP" PATH="$cache_bin:$PATH" ATC_JAVA_OPTS="-Dfoo=bar" main -Xmx4g) >/dev/null 2>&1
+assert_eq "the same options reuse the cache" "1" "$(java_calls)"
+
+reset_java_calls
 touch -t 203501010000 "$APP_JAR"
-(PATH="$TEST_TMP/mockbin:$PATH" main) >/dev/null 2>&1
-assert_eq "a newer jar rebuilds the cache" "8" "$(java_calls)"
-(PATH="$TEST_TMP/mockbin:$PATH" main) >/dev/null 2>&1
-assert_eq "a future-dated jar does not rebuild it again" "9" "$(java_calls)"
+(TMPDIR="$STARTUP_TMP" PATH="$cache_bin:$PATH" main) >/dev/null 2>&1
+assert_eq "a newer jar rebuilds the cache" "2" "$(java_calls)"
 
+reset_java_calls
+(TMPDIR="$STARTUP_TMP" PATH="$cache_bin:$PATH" main) >/dev/null 2>&1
+assert_eq "a future-dated jar does not rebuild it again" "1" "$(java_calls)"
+
+reset_java_calls
 mock_java 'openjdk version "25.0.5" 2026-10-21 LTS' creates
-(PATH="$TEST_TMP/mockbin:$PATH" main) >/dev/null 2>&1
-assert_eq "a different JDK rebuilds the cache" "11" "$(java_calls)"
+(TMPDIR="$STARTUP_TMP" PATH="$cache_bin:$PATH" main) >/dev/null 2>&1
+assert_eq "a different JDK rebuilds the cache" "2" "$(java_calls)"
 
-run_out="$(PATH="$TEST_TMP/mockbin:$PATH" ATC_STARTUP_CACHE=0 main)"
+reset_java_calls
+run_out="$(TMPDIR="$STARTUP_TMP" PATH="$cache_bin:$PATH" ATC_STARTUP_CACHE=0 main)"
 assert_eq "ATC_STARTUP_CACHE=0 runs without the cache" "" "$(printf '%s\n' "$run_out" | grep -- 'AOTCache' || true)"
-assert_eq "ATC_STARTUP_CACHE=0 does not train" "12" "$(java_calls)"
+assert_eq "ATC_STARTUP_CACHE=0 does not train" "1" "$(java_calls)"
 
+reset_java_calls
 rm -rf "$STARTUP_DIR"
 mock_java 'openjdk version "21.0.4" 2024-07-16 LTS' creates
-run_out="$(PATH="$TEST_TMP/mockbin:$PATH" main)"
-assert_contains "Java 21 trains a CDS archive" "-XX:ArchiveClassesAtExit=$STARTUP_DIR/atc.jsa" "$(awk 'BEGIN{RS="---\n"} NR==13' "$JAVA_CALLS")"
+run_out="$(TMPDIR="$STARTUP_TMP" PATH="$cache_bin:$PATH" main)"
+assert_contains "Java 21 trains a CDS archive" "-XX:ArchiveClassesAtExit=$STARTUP_DIR/atc.jsa" "$(awk 'BEGIN{RS="---\n"} NR==1' "$JAVA_CALLS")"
 assert_contains "Java 21 runs with the CDS archive" "-XX:SharedArchiveFile=$STARTUP_DIR/atc.jsa" "$run_out"
 assert_eq "Java 21 gets no Unsafe opt-in (Java 23+ only)" "" "$(printf '%s\n' "$run_out" | grep -- 'sun-misc-unsafe' || true)"
 assert_eq "Java 21 gets no native-access opt-in (Java 24+ only)" "" "$(printf '%s\n' "$run_out" | grep -- 'enable-native-access' || true)"
 
+reset_java_calls
 rm -rf "$STARTUP_DIR"
 mock_java 'openjdk version "17.0.2" 2022-01-18' creates
-run_out="$(PATH="$TEST_TMP/mockbin:$PATH" main)"
+run_out="$(TMPDIR="$STARTUP_TMP" PATH="$cache_bin:$PATH" main)"
 assert_eq "Java 17 has no startup cache" "" "$(printf '%s\n' "$run_out" | grep -- 'AOTCache\|SharedArchiveFile' || true)"
-assert_eq "Java 17 does not train" "15" "$(java_calls)"
+assert_eq "Java 17 does not train" "1" "$(java_calls)"
 assert_eq "Java 17 gets no Unsafe opt-in" "" "$(printf '%s\n' "$run_out" | grep -- 'sun-misc-unsafe' || true)"
 
+reset_java_calls
 rm -rf "$STARTUP_DIR"
 mock_java 'openjdk version "25.0.4" 2026-07-21 LTS' fails
-run_err="$(PATH="$TEST_TMP/mockbin:$PATH" bash -c "source '$WRAPPER'; main" 2>&1 >/dev/null)"
+run_err="$(TMPDIR="$STARTUP_TMP" PATH="$cache_bin:$PATH" bash -c "source '$WRAPPER'; main" 2>&1 >/dev/null)"
 assert_contains "a failed build is reported" "could not build the startup cache" "$run_err"
-run_out="$(PATH="$TEST_TMP/mockbin:$PATH" main)"
+assert_eq "a failed build ran training + real run" "2" "$(java_calls)"
+reset_java_calls
+run_out="$(TMPDIR="$STARTUP_TMP" PATH="$cache_bin:$PATH" main)"
 assert_eq "a failed build runs without the cache" "" "$(printf '%s\n' "$run_out" | grep -- 'AOTCache' || true)"
-assert_eq "a failed build is not retried until the key changes" "18" "$(java_calls)"
+assert_eq "a failed build is not retried until the key changes" "1" "$(java_calls)"
 rm -rf "$STARTUP_DIR"
 
 # The cache is an optimisation: a cache directory that cannot be written leaves it out.
+reset_java_calls
 mock_java 'openjdk version "25.0.4" 2026-07-21 LTS' creates
 chmod 555 "$CACHE_DIR"
 if [[ ! -w "$CACHE_DIR" ]]; then
   rc=0
-  run_out="$(PATH="$TEST_TMP/mockbin:$PATH" bash -c "source '$WRAPPER'; main" 2>&1)" || rc=$?
+  run_out="$(TMPDIR="$STARTUP_TMP" PATH="$cache_bin:$PATH" bash -c "source '$WRAPPER'; main" 2>&1)" || rc=$?
   assert_eq "an unwritable cache directory does not stop the start" "0" "$rc"
-  assert_eq "an unwritable cache directory means no training run" "19" "$(java_calls)"
+  assert_eq "an unwritable cache directory means no training run" "1" "$(java_calls)"
   assert_eq "an unwritable cache directory runs without the cache, quietly" "" \
     "$(printf '%s\n' "$run_out" | grep -- 'AOTCache\|startup cache\|ermission' || true)"
 else
@@ -641,37 +737,28 @@ fi
 chmod 755 "$CACHE_DIR"
 
 # An interrupted training run removes its throwaway directory.
-cat > "$TEST_TMP/mockbin/java" <<'EOF'
-#!/usr/bin/env bash
-if [[ "${1:-}" == "-version" ]]; then echo 'openjdk version "25.0.4" 2026-07-21 LTS' >&2; exit 0; fi
-for a in "$@"; do [[ "$a" != -XX:AOTCacheOutput=* ]] || kill -TERM "$PPID"; done
-EOF
+interrupt_bin="$TEST_TMP/interrupt-bin"
+write_mock_java "$interrupt_bin/java" 'openjdk version "25.0.4" 2026-07-21 LTS' \
+  'for a in "$@"; do [[ "$a" != -XX:AOTCacheOutput=* ]] || kill -TERM "$PPID"; done; exit 0'
 mkdir -p "$TEST_TMP/train-tmp"
 rc=0
-env PATH="$TEST_TMP/mockbin:$PATH" TMPDIR="$TEST_TMP/train-tmp" bash -c "source '$WRAPPER'; main" >/dev/null 2>&1 || rc=$?
+env PATH="$interrupt_bin:$PATH" TMPDIR="$TEST_TMP/train-tmp" bash -c "source '$WRAPPER'; main" >/dev/null 2>&1 || rc=$?
 assert_eq "an interrupted training run stops the start" "130" "$rc"
 assert_eq "an interrupted training run leaves no throwaway directory" "" "$(ls "$TEST_TMP/train-tmp")"
 rm -rf "$STARTUP_DIR"
 
-cat > "$TEST_TMP/mockbin/java" <<'EOF'
-#!/usr/bin/env bash
-echo 'openjdk version "11.0.2" 2019-01-15' >&2
-EOF
-assert_fails "old Java is refused" env PATH="$TEST_TMP/mockbin:$PATH" bash -c "source '$WRAPPER'; main"
+java11_bin="$TEST_TMP/java11-bin"
+write_mock_java "$java11_bin/java" 'openjdk version "11.0.2" 2019-01-15'
+assert_fails "old Java is refused" env PATH="$java11_bin:$PATH" bash -c "source '$WRAPPER'; main"
 assert_contains "old Java message" "Java 17+ is required. Found Java 11" \
-  "$(env PATH="$TEST_TMP/mockbin:$PATH" bash -c "source '$WRAPPER'; main" 2>&1 >/dev/null || true)"
+  "$(env PATH="$java11_bin:$PATH" bash -c "source '$WRAPPER'; main" 2>&1 >/dev/null || true)"
+unset JAVA_CALLS JAVA_VERSION_CALLS
 
 # ---------------------------------------------------------------------------
 echo "--- dev: a checkout's local build in place of the release ---"
 
-# Java 17 again (the section above left the old-Java mock in place).
-cat > "$TEST_TMP/mockbin/java" <<'EOF'
-#!/usr/bin/env bash
-if [[ "${1:-}" == "-version" ]]; then echo 'openjdk version "17.0.2" 2022-01-18' >&2; exit 0; fi
-printf '%s\n' "$@"
-EOF
-chmod +x "$TEST_TMP/mockbin/java"
-export PATH="$TEST_TMP/mockbin:$PATH"
+dev_bin="$TEST_TMP/dev-bin"
+write_mock_java "$dev_bin/java" 'openjdk version "17.0.2" 2022-01-18'
 
 CHECKOUT="$TEST_TMP/checkout"
 DIST="$CHECKOUT/out/dist.dest"
@@ -699,9 +786,9 @@ assert_eq "dev_source reads the marker" "$CHECKOUT" "$(dev_source)"
 (cd "$CHECKOUT" && main dev . >/dev/null)
 assert_eq "a relative path is stored absolute" "dev|$CHECKOUT" "$(cat "$RELEASE_MARKER")"
 
-run_out="$(main -C /work 2>/dev/null)"
+run_out="$(PATH="$dev_bin:$PATH" main -C /work 2>/dev/null)"
 assert_contains "atc runs the copied jars" $'-jar\n'"$APP_JAR" "$run_out"
-assert_contains "atc says it runs a local build" "running the local build from $CHECKOUT" "$(stderr_of main -C /work)"
+assert_contains "atc says it runs a local build" "running the local build from $CHECKOUT" "$(PATH="$dev_bin:$PATH" stderr_of main -C /work)"
 
 # A build older than the sources is noted, not refused.
 touch -t 202001010000 "$DIST/atc.jar" "$DIST/atc-lib.jar"
@@ -719,9 +806,7 @@ if have_sha256_tool; then
   mkdir -p "$ASSETS_DIR"
   printf 'released app\n' > "$ASSETS_DIR/atc.jar"
   printf 'released lib\n' > "$ASSETS_DIR/atc-lib.jar"
-  RELEASE_JSON_OVERRIDE="$(printf '%s' "$FIXTURE_JSON" \
-    | sed -e "s/abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890/$(sha256_of "$ASSETS_DIR/atc.jar")/" \
-          -e "s/fedcba0987654321fedcba0987654321fedcba0987654321fedcba0987654321/$(sha256_of "$ASSETS_DIR/atc-lib.jar")/")"
+  RELEASE_JSON_OVERRIDE="$(make_release_json 12345678 v0.2.0 "$(sha256_of "$ASSETS_DIR/atc.jar")" "$(sha256_of "$ASSETS_DIR/atc-lib.jar")")"
   release_json() { printf '%s\n' "$RELEASE_JSON_OVERRIDE"; }
   curl() { fake_asset_curl "$@"; }
   out="$(main update)"
@@ -729,7 +814,7 @@ if have_sha256_tool; then
   assert_eq "update restores the released app jar" "released app" "$(cat "$APP_JAR")"
   assert_eq "update restores the release marker" "12345678|v0.2.0" "$(cat "$RELEASE_MARKER")"
   assert_eq "no dev source after update" "" "$(dev_source)"
-  assert_eq "no local-build notice after update" "" "$(stderr_of main -C /work | grep 'local build' || true)"
+  assert_eq "no local-build notice after update" "" "$(PATH="$dev_bin:$PATH" stderr_of main -C /work | grep 'local build' || true)"
   unset -f release_json curl
 fi
 rm -rf "$CACHE_DIR" "$CHECKOUT"
@@ -745,12 +830,6 @@ if have_sha256_tool; then
   mkdir -p "$ASSETS_DIR"
   printf 'the app jar\n' > "$ASSETS_DIR/atc.jar"
   printf 'the lib jar\n' > "$ASSETS_DIR/atc-lib.jar"
-  make_release_json() { # $1 = id, $2 = tag, $3 = app digest hex, $4 = lib digest hex
-    printf '%s' "$FIXTURE_JSON" \
-      | sed -e "s/abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890/$3/" \
-            -e "s/fedcba0987654321fedcba0987654321fedcba0987654321fedcba0987654321/$4/" \
-            -e "s/\"id\": 12345678,/\"id\": $1,/" -e "s/v0\.2\.0/$2/g"
-  }
   RELEASE_JSON_OVERRIDE="$(make_release_json 1001 v1.0.0 "$(sha256_of "$ASSETS_DIR/atc.jar")" "$(sha256_of "$ASSETS_DIR/atc-lib.jar")")"
   release_json() { printf '%s\n' "$RELEASE_JSON_OVERRIDE"; }
   curl() { fake_asset_curl "$@"; }
@@ -802,30 +881,8 @@ fi
 
 # 'atc update' with a matching cache but NO sha256 tool must KEEP the working
 # install, not delete it and then fail the re-download's own verification.
-no_tool_keeps_matching_cache() {
-  (
-    export ATC_CACHE_DIR="$TEST_TMP/notool-cache"
-    export ATC_INSTALL_DIR="$TEST_TMP/notool-bin"
-    source "$WRAPPER"
-    mkdir -p "$CACHE_DIR"
-    release_json() { printf '%s\n' "$FIXTURE_JSON"; }
-    have_sha256_tool() { return 1; } # pretend no sha256sum/shasum on PATH
-    local key
-    key="$(release_key_from_json "$FIXTURE_JSON")"
-    printf 'app\n' > "$APP_JAR"
-    printf 'lib\n' > "$LIB_JAR"
-    printf '%s\n' "$key" > "$RELEASE_MARKER" # the cache matches the latest release
-    local out
-    out="$(download_latest_release 2>&1)"
-    [[ -f "$APP_JAR" && -f "$LIB_JAR" ]] || { echo "jars were deleted: $out"; return 1; }
-    printf '%s' "$out" | grep -q "keeping the existing install" || { echo "no keep message: $out"; return 1; }
-  )
-}
-assert_succeeds "update without a sha256 tool keeps a matching install" no_tool_keeps_matching_cache
-
-# Exercise the same status-2 branch in a fresh `bash -e`: calling a function
-# from assert_succeeds's `||` context suppresses errexit inside that function
-# and would otherwise hide an unsafe bare status capture.
+# Run in a fresh `bash -e` so errexit is active (assert_succeeds's `||` would
+# otherwise suppress errexit inside a direct shell function call).
 errexit_script="$TEST_TMP/errexit-update.sh"
 cat > "$errexit_script" <<'EOF'
 set -euo pipefail
@@ -842,9 +899,10 @@ printf 'app\n' > "$APP_JAR"
 printf 'lib\n' > "$LIB_JAR"
 printf '%s\n' "$key" > "$RELEASE_MARKER"
 download_latest_release > "$ERREXIT_TMP/output" 2>&1
+[[ -f "$APP_JAR" && -f "$LIB_JAR" ]]
 grep -q 'keeping the existing install' "$ERREXIT_TMP/output"
 EOF
-assert_succeeds "matching-cache status handling works under bash -e" \
+assert_succeeds "update without a sha256 tool keeps a matching install under bash -e" \
   env ERREXIT_TMP="$TEST_TMP/errexit" WRAPPER_UNDER_TEST="$WRAPPER" FIXTURE_PATH="$SCRIPT_DIR/fixtures/release.json" \
   bash -e "$errexit_script"
 
@@ -951,6 +1009,48 @@ assert_contains "narrow: the download as a one-row shaft" "|:| atc v0.2.0 75.0/1
 
 unicode_roof="$(TOWER_MODE=full; LANG=en_US.UTF-8; LC_ALL=""; LC_CTYPE=""; _tw_glyphs; printf '%s' "$TW_ROOF_LIT")"
 assert_contains "UTF-8 locales get the banner's heavy box drawing" $'\xe2\x94\x8f\xe2\x94\x81' "$unicode_roof"
+
+# Wall-clock finale cap prevents a 33-second stall when `sleep 0.05` falls back to `sleep 1`.
+tower_finale_cap_check() (
+  local mode="$1" elapsed="$2"
+  shift 2
+  TOWER_MODE="$mode"
+  TOWER_DIR="$(mktemp -d "$TEST_TMP/tower-cap.XXXXXX")"
+  printf '%s\n' "$@" > "$TOWER_DIR/state"
+  LC_ALL=C LC_CTYPE=C LANG=C NO_COLOR=""
+  set +eu
+  _tw_glyphs
+  _tw_reset
+  SECONDS=10
+  local frame=0
+  _tw_frame
+  SECONDS=$(( 10 + elapsed ))
+  frame=1
+  _tw_frame
+  _tw_finished
+)
+assert_fails "finale stays active before frames or wall-clock cap" \
+  tower_finale_cap_check full 0 "${setup_state[@]}" have=1 verify=1 verify_done=1 ready=1
+assert_succeeds "finale ends once wall-clock cap elapses (full ready)" \
+  tower_finale_cap_check full 1 "${setup_state[@]}" have=1 verify=1 verify_done=1 ready=1
+assert_succeeds "finale ends once wall-clock cap elapses (full fail)" \
+  tower_finale_cap_check full 1 "${setup_state[@]}" dl_base=60000000 fail=1
+assert_succeeds "finale ends once wall-clock cap elapses (narrow cached)" \
+  tower_finale_cap_check narrow 1 "${setup_state[@]}" have=1 verify=1 verify_done=1 ready=1
+tower_render_cap_out="$(
+  TOWER_MODE=full
+  TOWER_DIR="$(mktemp -d "$TEST_TMP/tower-render.XXXXXX")"
+  TOWER_OWNER=$$
+  printf '%s\n' "${setup_state[@]}" have=1 verify=1 verify_done=1 ready=1 > "$TOWER_DIR/state"
+  LC_ALL=C LC_CTYPE=C LANG=C NO_COLOR=""
+  sleep() { SECONDS=$(( SECONDS + 1 )); }
+  tower_render 3>&1
+  printf '\nDONE=%d\n' "$([[ -e "$TOWER_DIR/done" ]] && echo 1 || echo 0)"
+)"
+tower_render_cap_plain="$(printf '%s' "$tower_render_cap_out" | sed $'s/\033\\[[0-9;]*[A-Za-z]//g')"
+assert_contains "tower_render snaps to resting banner tower when wall-clock cap hits" \
+  "+ atc v0.2.0 is already up to date" "$tower_render_cap_plain"
+assert_contains "tower_render marks completion when wall-clock cap hits" "DONE=1" "$tower_render_cap_plain"
 
 # ---------------------------------------------------------------------------
 echo "--- hardening: hostile JSON, quoting, guards, self update ---"
@@ -1073,6 +1173,33 @@ uninstall_removes_custom_cache() {
 }
 assert_succeeds "uninstall removes a custom cache that holds the ATC marker" uninstall_removes_custom_cache
 
+# An interrupted update leaves release.txt='incomplete' (and possibly partial jars);
+# `atc self uninstall` must still recognize and remove the cache cleanly.
+uninstall_removes_incomplete_cache() {
+  (
+    export ATC_CACHE_DIR="$TEST_TMP/incomplete-cache"
+    export ATC_INSTALL_DIR="$TEST_TMP/guard-bin-inc"
+    source "$WRAPPER"
+    mkdir -p "$CACHE_DIR"
+    printf 'incomplete\n' > "$RELEASE_MARKER"
+    printf 'partial app\n' > "$APP_JAR"
+    cmd_uninstall >/dev/null 2>&1
+    [[ ! -d "$CACHE_DIR" ]]
+  )
+}
+assert_succeeds "uninstall removes a custom cache marked incomplete after an interrupted update" uninstall_removes_incomplete_cache
+uninstall_refuses_incomplete_home() {
+  (
+    export ATC_CACHE_DIR="$HOME"
+    export ATC_INSTALL_DIR="$TEST_TMP/guard-bin-inc-home"
+    source "$WRAPPER"
+    printf 'incomplete\n' > "$RELEASE_MARKER"
+    ( cmd_uninstall ) >/dev/null 2>&1 && { rm -f "$RELEASE_MARKER"; exit 1; }
+    rm -f "$RELEASE_MARKER"
+  )
+}
+assert_succeeds "an incomplete marker still cannot authorize deleting HOME" uninstall_refuses_incomplete_home
+
 # Even a valid custom cache marker owns only ATC's artifacts, not arbitrary
 # neighbours that happen to share the override directory.
 uninstall_keeps_unrelated_custom_files() {
@@ -1122,19 +1249,17 @@ assert_eq "no temp file left after replacement" "" "$(ls "$TEST_TMP/selfbin"/atc
 echo "--- startup update flow (stubbed GitHub and Java) ---"
 
 startup_bin="$TEST_TMP/startup-bin"
-mkdir -p "$startup_bin"
-cat > "$startup_bin/java" <<'EOF'
-#!/usr/bin/env bash
-if [[ "${1:-}" == "-version" ]]; then echo 'openjdk version "17.0.2"' >&2; exit 0; fi
-printf 'app:%s\n' "$(cat "$ATC_CACHE_DIR/atc.jar")"
-printf 'arg:%s\n' "$@"
+write_mock_java "$startup_bin/java" 'openjdk version "17.0.2"' '
+printf "app:%s\n" "$(cat "$ATC_CACHE_DIR/atc.jar")"
+printf "arg:%s\n" "$@"
 next_input=""
 read -r next_input || true
-printf 'stdin:%s\n' "$next_input"
-EOF
-chmod +x "$startup_bin/java"
+printf "stdin:%s\n" "$next_input"
+exit 0'
 startup_driver="$TEST_TMP/startup-driver.sh"
-cat > "$startup_driver" <<'EOF'
+{
+  declare -f fake_asset_curl
+  cat <<'EOF'
 set -euo pipefail
 source "$WRAPPER_UNDER_TEST"
 update_terminal_available() { [[ "$STARTUP_SCENARIO" != "redirected" ]]; }
@@ -1147,18 +1272,11 @@ curl() {
   [[ "$STARTUP_SCENARIO" != "download-failure" ]] || return 1
   # $$ is the wrapper's shell even in a subshell: a Ctrl-C during the download.
   [[ "$STARTUP_SCENARIO" != "interrupted" ]] || kill -TERM $$
-  local url="" output=""
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      -o) output="$2"; shift 2 ;;
-      https://*) url="$1"; shift ;;
-      *) shift ;;
-    esac
-  done
-  cp "$STARTUP_CASE_DIR/assets/${url##*/}" "$output"
+  ASSETS_DIR="$STARTUP_CASE_DIR/assets" fake_asset_curl "$@"
 }
 main "$@"
 EOF
+} > "$startup_driver"
 
 startup_case() {
   local scenario="$1" input="request" marker="1|v0.1.0" check_updates=1 json="$FIXTURE_JSON"
@@ -1183,9 +1301,7 @@ startup_case() {
     accept|bad-digest|download-failure) input=$'yes\nrequest' ;;
   esac
   if have_sha256_tool && [[ "$scenario" != "bad-digest" ]]; then
-    json="$(printf '%s' "$json" | sed \
-      -e "s/abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890/$(sha256_of "$STARTUP_CASE_DIR/assets/atc.jar")/" \
-      -e "s/fedcba0987654321fedcba0987654321fedcba0987654321fedcba0987654321/$(sha256_of "$STARTUP_CASE_DIR/assets/atc-lib.jar")/")"
+    json="$(make_release_json 12345678 v0.2.0 "$(sha256_of "$STARTUP_CASE_DIR/assets/atc.jar")" "$(sha256_of "$STARTUP_CASE_DIR/assets/atc-lib.jar")" "$json")"
   fi
   printf '%s\n' "$marker" > "$STARTUP_CASE_DIR/cache/release.txt"
   if [[ "$scenario" == "missing-marker" ]]; then rm "$STARTUP_CASE_DIR/cache/release.txt"; fi

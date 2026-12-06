@@ -18,8 +18,8 @@ CACHE_DIR="${ATC_CACHE_DIR:-${DEFAULT_CACHE_DIR}}"
 INSTALL_DIR="${ATC_INSTALL_DIR:-${HOME}/.local/bin}"
 INSTALL_PATH="${INSTALL_DIR}/atc"
 # JVM defaults for 'atc run' (measured; doc/development.md "JVM settings"). ATC_JAVA_OPTS
-# and -Xmx/-Xms on the command line come later and win. The same list is repeated in
-# Get-JvmOptions in atc.ps1: change both.
+# and -Xmx/-Xms on the command line come later and win. The same defaults are kept in
+# `atc`, `atc.ps1` (Get-JvmOptions), and `vscode/src/launcher.ts`: update all three together.
 DEFAULT_JVM_OPTS="-Xms256m -Xmx2g -Xss4m -XX:-UsePerfData"
 # Startup cache (AOT cache on Java 25+, CDS archive on 19-24): halves the cold start, but a
 # stale one makes the JVM print errors, so key.txt records the JDK, the release and the JVM
@@ -559,12 +559,12 @@ tower_set() {
 }
 
 # Waits for the renderer to draw its last frame. The tower may have been started by another
-# shell, so this polls rather than calling wait.
+# shell, so this polls rather than calling wait. Bounded by wall-clock seconds so a `sleep 1`
+# fallback cannot stretch the wait to 100 seconds.
 tower_wait() {
-  local i=0
-  while (( i < 100 )) && [[ ! -e "${TOWER_DIR}/done" ]] && kill -0 "$TOWER_PID" 2>/dev/null; do
+  local start=$SECONDS
+  while (( SECONDS - start < 5 )) && [[ ! -e "${TOWER_DIR}/done" ]] && kill -0 "$TOWER_PID" 2>/dev/null; do
     sleep 0.05 2>/dev/null || sleep 1
-    i=$((i + 1))
   done
   kill "$TOWER_PID" 2>/dev/null || true
 }
@@ -617,7 +617,7 @@ tower_interrupt() {
 
 tower_render() {
   set +eu
-  local frame=0
+  local frame=0 final_frame
   _tw_glyphs
   TW_STAT=""
   if stat -c %s "${TOWER_DIR}/state" >/dev/null 2>&1; then TW_STAT=gnu
@@ -628,7 +628,21 @@ tower_render() {
     _tw_frame
     _tw_flush
     [[ -z "$TW_FROZEN" ]] || break
-    ! _tw_finished || break
+    if _tw_finished; then
+      # If the wall-clock cap ended the finale early, draw the resting final frame before exiting.
+      final_frame="$frame"
+      if [[ -n "$TW_READY_F" ]]; then
+        if [[ "$TOWER_MODE" == full ]]; then final_frame=$(( TW_READY_F + 20 )); else final_frame="$TW_READY_F"; fi
+      elif [[ -n "$TF_fail" ]]; then
+        if [[ "$TOWER_MODE" == full ]]; then final_frame=$(( TF_fail + 18 )); else final_frame="$TF_fail"; fi
+      fi
+      if (( frame < final_frame )); then
+        frame="$final_frame"
+        _tw_frame
+        _tw_flush
+      fi
+      break
+    fi
     sleep 0.05 2>/dev/null || sleep 1
     frame=$((frame + 1))
   done
@@ -640,7 +654,7 @@ tower_render() {
 _tw_reset() {
   TW_PREV=() TW_ROWS=()
   TW_TICK=$SECONDS TW_TICK_BYTES=0 TW_TICKS=0 TW_RATE=""
-  TW_FROZEN="" TW_FAILSTAGE="" TW_FAIL_E=0 TW_GONE=""
+  TW_FROZEN="" TW_FAILSTAGE="" TW_FAIL_E=0 TW_GONE="" TW_END_SEC=""
 }
 
 # Draws frame $frame into TW_ROWS from the state file.
@@ -721,6 +735,11 @@ _tw_events() {
       printf -v "$f" '%s' ""
     fi
   done
+  if [[ -n "$TS_ready" || -n "$TS_fail" ]]; then
+    [[ -n "$TW_END_SEC" ]] || TW_END_SEC=$SECONDS
+  else
+    TW_END_SEC=""
+  fi
 }
 
 _tw_measure() {
@@ -791,12 +810,17 @@ _tw_stages() {
   fi
 }
 
+# Wall-clock cap keeps fast cached runs snappy and avoids a 33-second stall when
+# `sleep 0.05` falls back to `sleep 1`.
 _tw_finished() {
+  local timed_out=0
+  [[ -n "$TW_END_SEC" ]] && (( SECONDS - TW_END_SEC >= 1 )) && timed_out=1
   if [[ "$TOWER_MODE" == full ]]; then
-    [[ -n "$TW_READY_F" ]] && (( frame >= TW_READY_F + 20 )) && return 0
-    [[ -n "$TF_fail" ]] && (( frame >= TF_fail + 18 )) && return 0
+    [[ -n "$TW_READY_F" ]] && (( frame >= TW_READY_F + 20 || timed_out )) && return 0
+    [[ -n "$TF_fail" ]] && (( frame >= TF_fail + 18 || timed_out )) && return 0
   else
     [[ -n "$TW_READY" || -n "$TF_fail" ]] && return 0
+    [[ -n "$TW_READY_F" ]] && (( timed_out )) && return 0
   fi
   return 1
 }
@@ -1427,6 +1451,58 @@ ${PATH_MARKER_END}
 EOF
 }
 
+# Follows symlinks to the target file path so atomic replacement updates the target
+# through the symlink instead of replacing the symlink itself. Portable without `readlink -f`.
+resolve_file_target() {
+  local target="$1" dir link hop=0
+  while [[ -L "$target" ]]; do
+    (( hop < 40 )) || return 1
+    dir="$(CDPATH='' cd -- "$(dirname -- "$target")" 2>/dev/null && pwd -P)" || return 1
+    link="$(readlink "$target" 2>/dev/null)" || return 1
+    case "$link" in
+      /*) target="$link" ;;
+      *)  target="${dir}/${link}" ;;
+    esac
+    hop=$(( hop + 1 ))
+  done
+  dir="$(CDPATH='' cd -- "$(dirname -- "$target")" 2>/dev/null && pwd -P)" || return 1
+  if [[ "$dir" == "/" ]]; then
+    printf '/%s\n' "$(basename -- "$target")"
+  else
+    printf '%s/%s\n' "$dir" "$(basename -- "$target")"
+  fi
+}
+
+# Atomically writes $2 (plus trailing newline) to $1, or when $3 == append, preserves any
+# existing content and appends "\n$2\n". Stages via a temp file in the resolved target's
+# directory so an interrupted write never truncates the rc file in place.
+atomic_write_file() (
+  local file="$1" text="$2" action="${3:-replace}" target target_dir tmp="" mode=""
+  target="$(resolve_file_target "$file")" || return 1
+  if [[ -e "$target" && ! -w "$target" ]]; then
+    return 1
+  fi
+  target_dir="$(dirname -- "$target")"
+  tmp="$(mktemp "${target_dir}/.atc.XXXXXX" 2>/dev/null)" || return 1
+  trap '[[ -z "$tmp" ]] || rm -f -- "$tmp"' EXIT
+  if [[ -e "$target" ]]; then
+    mode="$(stat -c %a "$target" 2>/dev/null || stat -f %Lp "$target" 2>/dev/null)" || mode=""
+  else
+    mode="$(printf '%o' $(( 0666 & ~8#$(umask) )) 2>/dev/null)" || mode=""
+  fi
+  if [[ "$action" == append ]]; then
+    if [[ -f "$target" ]]; then
+      cat "$target" > "$tmp" || return 1
+    fi
+    printf '\n%s\n' "$text" >> "$tmp" || return 1
+  else
+    printf '%s\n' "$text" > "$tmp" || return 1
+  fi
+  [[ -z "$mode" ]] || chmod "$mode" "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$target" 2>/dev/null || return 1
+  tmp=""
+)
+
 # Appends the snippet to each existing rc file of the user's shell that does not name
 # INSTALL_DIR yet. A file that cannot be written gets a warning, so setup still downloads the
 # release. fish reads none of these files, so for fish the command to run is printed instead.
@@ -1454,7 +1530,7 @@ update_profile_path() {
     if [[ "$content" == *"$PATH_MARKER_BEGIN"* || "$content" == *"$INSTALL_DIR"* ||
           "$content" == *"\$HOME/${INSTALL_DIR#"${HOME}/"}"* ]]; then
       configured=true
-    elif printf '\n%s\n' "$snippet" 2>/dev/null >> "$file"; then
+    elif atomic_write_file "$file" "$snippet" append 2>/dev/null; then
       info "Updated ${file} to put ${INSTALL_DIR} on PATH."
       updated=true
     else
@@ -1479,7 +1555,10 @@ remove_profile_path() {
 
   while IFS= read -r file; do
     [[ -n "$file" && -f "$file" ]] || continue
-    content="$(cat "$file")"
+    content="$(cat "$file" 2>/dev/null)" || {
+      echo "Warning: cannot write ${file}; remove the lines between the atc path markers yourself." >&2
+      continue
+    }
     [[ "$content" == *"$PATH_MARKER_BEGIN"* ]] || continue
     if [[ "$content" != *"$PATH_MARKER_END"* ]]; then
       echo "Warning: ${file} contains the atc begin marker but no end marker; leaving it untouched." >&2
@@ -1500,7 +1579,7 @@ remove_profile_path() {
       }
     ')"
     # A file uninstall cannot write must not stop it half way: say what is left to do.
-    if ! { printf '%s\n' "$cleaned" > "$file"; } 2>/dev/null; then
+    if ! atomic_write_file "$file" "$cleaned" 2>/dev/null; then
       echo "Warning: cannot write ${file}; remove the lines between the atc path markers yourself." >&2
       continue
     fi
@@ -1766,7 +1845,7 @@ validate_cache_removal() {
   fi
 
   local marked=false
-  if [[ -f "$RELEASE_MARKER" ]] && grep -Eq '^([0-9]+\|[^|[:cntrl:]]+|dev\|.+)$' "$RELEASE_MARKER"; then
+  if [[ -f "$RELEASE_MARKER" ]] && grep -Eq "^([0-9]+\|[^|[:cntrl:]]+|dev\|.+|${INCOMPLETE_MARKER})$" "$RELEASE_MARKER"; then
     marked=true
   fi
   if [[ "$marked" != true && ! ( -f "$APP_JAR" && -f "$LIB_JAR" ) && "$(basename "$cache_real")" != "jars" ]]; then

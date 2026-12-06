@@ -6,18 +6,16 @@
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $wrapper = Join-Path $repoRoot 'atc.ps1'
+$startScript = Join-Path $repoRoot 'start.ps1'
 $testTmp = Join-Path ([IO.Path]::GetTempPath()) ('atc-test-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $testTmp | Out-Null
 
-# Point every location the wrapper touches at the temp dir before sourcing it.
-$env:USERPROFILE = Join-Path $testTmp 'home'
-$env:ATC_CACHE_DIR = Join-Path $testTmp 'cache'
-$env:ATC_INSTALL_DIR = Join-Path $testTmp 'bin'
-$env:ATC_CHECK_UPDATES = $null
-$env:GITHUB_TOKEN = $null
-# The tower has tests of its own; the rest read the plain lines, even run from a terminal.
-$env:ATC_NO_ANIMATION = '1'
-. $wrapper # the guarded main does not run
+# Snapshot the caller's environment so mutated variables never leak out of this test run.
+$envComparer = if ([Environment]::OSVersion.Platform -eq 'Win32NT') { [StringComparer]::OrdinalIgnoreCase } else { [StringComparer]::Ordinal }
+$savedEnv = [Collections.Generic.Dictionary[string, string]]::new($envComparer)
+foreach ($entry in [Environment]::GetEnvironmentVariables('Process').GetEnumerator()) {
+  $savedEnv[[string]$entry.Key] = [string]$entry.Value
+}
 
 $script:passed = 0
 $script:failed = 0
@@ -41,36 +39,51 @@ function Reset-Cache {
   Remove-Item -LiteralPath $CacheDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-# A release whose files are served from memory: Save-Url copies the bytes a URL names and
-# records the download.
-$script:served = @{}
-$script:downloads = [Collections.Generic.List[string]]::new()
-function Save-Url([string]$Url, [string]$Path) {
-  $script:downloads.Add($Url)
-  if (-not $script:served.ContainsKey($Url)) { throw "404 for $Url" }
-  [IO.File]::WriteAllBytes($Path, $script:served[$Url])
-}
-
 function Get-Sha256Hex([byte[]]$Bytes) {
   $sha = [Security.Cryptography.SHA256]::Create()
   try { -join ($sha.ComputeHash($Bytes) | ForEach-Object { $_.ToString('x2') }) } finally { $sha.Dispose() }
 }
 
-# Release metadata as GitHub returns it. $Digests overrides a file's digest, $Urls its URL.
-function New-Release([int]$Id, [string]$Tag, [hashtable]$Digests = @{}, [hashtable]$Urls = @{}) {
-  $assets = foreach ($name in $ReleaseFiles) {
-    $bytes = [Text.Encoding]::UTF8.GetBytes("$name of $Tag")
-    $url = if ($Urls.ContainsKey($name)) { $Urls[$name] } else { "https://github.com/$OwnerRepo/releases/download/$Tag/$name" }
-    $script:served[$url] = $bytes
-    $digest = if ($Digests.ContainsKey($name)) { $Digests[$name] } else { 'sha256:' + (Get-Sha256Hex $bytes).ToUpperInvariant() }
-    [pscustomobject]@{ name = $name; browser_download_url = $url; digest = $digest }
-  }
-  [pscustomobject]@{ id = $Id; tag_name = $Tag; assets = @($assets) }
-}
-
 function Get-CachedText([string]$Name) { [IO.File]::ReadAllText((Join-Path $CacheDir $Name)) }
 
 try {
+  # Point every location the wrapper touches at the temp dir before sourcing it.
+  $env:USERPROFILE = Join-Path $testTmp 'home'
+  $env:ATC_CACHE_DIR = Join-Path $testTmp 'cache'
+  $env:ATC_INSTALL_DIR = Join-Path $testTmp 'bin'
+  $env:ATC_CHECK_UPDATES = $null
+  $env:GITHUB_TOKEN = $null
+  # The tower has tests of its own; the rest read the plain lines, even run from a terminal.
+  $env:ATC_NO_ANIMATION = '1'
+  . $wrapper # the guarded main does not run
+
+  # Keep the real implementations before installing in-memory stubs for release tests.
+  $origSaveUrl = (Get-Item Function:\Save-Url).ScriptBlock
+  $origNewDownloadRequest = (Get-Item Function:\New-DownloadRequest).ScriptBlock
+  $origTestTowerTerminal = (Get-Item Function:\Test-TowerTerminal).ScriptBlock
+  $origGetTowerColumns = (Get-Item Function:\Get-TowerColumns).ScriptBlock
+
+  # A release whose files are served from memory: Save-Url copies the bytes a URL names and
+  # records the download.
+  $script:served = @{}
+  $script:downloads = [Collections.Generic.List[string]]::new()
+  function Save-Url([string]$Url, [string]$Path) {
+    $script:downloads.Add($Url)
+    if (-not $script:served.ContainsKey($Url)) { throw "404 for $Url" }
+    [IO.File]::WriteAllBytes($Path, $script:served[$Url])
+  }
+
+  # Release metadata as GitHub returns it. $Digests overrides a file's digest, $Urls its URL.
+  function New-Release([int]$Id, [string]$Tag, [hashtable]$Digests = @{}, [hashtable]$Urls = @{}) {
+    $assets = foreach ($name in $ReleaseFiles) {
+      $bytes = [Text.Encoding]::UTF8.GetBytes("$name of $Tag")
+      $url = if ($Urls.ContainsKey($name)) { $Urls[$name] } else { "https://github.com/$OwnerRepo/releases/download/$Tag/$name" }
+      $script:served[$url] = $bytes
+      $digest = if ($Digests.ContainsKey($name)) { $Digests[$name] } else { 'sha256:' + (Get-Sha256Hex $bytes).ToUpperInvariant() }
+      [pscustomobject]@{ name = $name; browser_download_url = $url; digest = $digest }
+    }
+    [pscustomobject]@{ id = $Id; tag_name = $Tag; assets = @($assets) }
+  }
   Write-Host 'Release metadata'
   $release = New-Release 7 '0.2.0'
   $assets = Get-ReleaseAssets $release
@@ -119,8 +132,137 @@ try {
     $open.Dispose()
   }
   Check 'closed jars are replaceable' (Test-Replaceable)
+  Set-ReleaseMarker "incomplete`n"
+  Check 'an incomplete marker is not ready' (-not (Test-Ready))
+  Set-ReleaseMarker "7|0.2.0`n"
+  Check 'Set-ReleaseMarker updates release.txt atomically' ((Test-Ready) -and (Read-Marker) -ceq '7|0.2.0')
+  Check 'Set-ReleaseMarker leaves no sibling temp files' (@(Get-ChildItem -LiteralPath $CacheDir -Filter 'release.txt.*.tmp').Count -eq 0)
+  function Move-Item { throw 'simulated move failure' }
+  try {
+    Check 'failed marker move throws' ((Get-Failure { Set-ReleaseMarker "9|0.9.0`n" }) -like '*simulated move failure*')
+  } finally {
+    Remove-Item Function:\Move-Item
+  }
+  Check 'failed marker staging preserves previous release.txt' ((Read-Marker) -ceq '7|0.2.0')
+  Check 'failed marker staging cleans up its temp file' (@(Get-ChildItem -LiteralPath $CacheDir -Filter 'release.txt.*.tmp').Count -eq 0)
   Remove-Item -LiteralPath $ReleaseMarker
   Check 'files without a marker are not ready' (-not (Test-Ready))
+
+  Write-Host 'Save-Url redirects'
+  $mockSaveUrl = (Get-Item Function:\Save-Url).ScriptBlock
+  function New-MockResponse([int]$StatusCode, [string]$Uri, [hashtable]$Headers = @{}, [byte[]]$Body = $null) {
+    $bytes = if ($null -ne $Body) { $Body } else { [byte[]]@() }
+    $resp = [pscustomobject]@{
+      StatusCode = $StatusCode
+      ResponseUri = [Uri]$Uri
+      Headers = $Headers
+      Disposed = $false
+      Body = $bytes
+    }
+    $resp | Add-Member -MemberType ScriptMethod -Name GetResponseStream -Value {
+      [IO.MemoryStream]::new([byte[]]$this.Body)
+    }
+    $resp | Add-Member -MemberType ScriptMethod -Name Dispose -Value {
+      $this.Disposed = $true
+    }
+    $resp
+  }
+  function New-MockRequest([Uri]$Uri, $Response) {
+    $req = [pscustomobject]@{
+      RequestUri = $Uri
+      AllowAutoRedirect = $true
+      Response = $Response
+    }
+    $req | Add-Member -MemberType ScriptMethod -Name GetResponseAsync -Value {
+      $tcs = [Threading.Tasks.TaskCompletionSource[object]]::new()
+      $tcs.SetResult($this.Response)
+      $tcs.Task
+    }
+    $req
+  }
+  Set-Item Function:\Save-Url -Value $origSaveUrl
+  try {
+    $script:mockRequests = [Collections.Generic.List[object]]::new()
+    $script:mockResponses = [Collections.Generic.List[object]]::new()
+    $script:mockHandler = { param($u) throw "unexpected request to $u" }
+    function New-DownloadRequest([Uri]$Uri) {
+      $resp = & $script:mockHandler $Uri
+      $req = New-MockRequest $Uri $resp
+      $script:mockRequests.Add($req)
+      $script:mockResponses.Add($resp)
+      $req
+    }
+
+    $dlOut = Join-Path $testTmp 'save-url-out.bin'
+    $script:mockRequests.Clear()
+    $script:mockResponses.Clear()
+    Check 'Save-Url rejects a non-https URL before connecting' (
+      ((Get-Failure { Save-Url 'http://example.com/atc.jar' $dlOut }) -like '*non-https*') -and $script:mockRequests.Count -eq 0)
+
+    $script:mockRequests.Clear()
+    $script:mockResponses.Clear()
+    $script:mockHandler = {
+      param([Uri]$u)
+      switch ($u.AbsoluteUri) {
+        'https://github.com/a/atc.jar' {
+          New-MockResponse 302 $u.AbsoluteUri @{ Location = '/download/atc.jar' }
+        }
+        'https://github.com/download/atc.jar' {
+          New-MockResponse 308 $u.AbsoluteUri @{ Location = 'https://cdn.example/atc.jar' }
+        }
+        'https://cdn.example/atc.jar' {
+          New-MockResponse 200 $u.AbsoluteUri @{} ([Text.Encoding]::UTF8.GetBytes('downloaded-ok'))
+        }
+        default { throw "unexpected URI $u" }
+      }
+    }
+    Save-Url 'https://github.com/a/atc.jar' $dlOut
+    $visitedUris = ($script:mockRequests | ForEach-Object { $_.RequestUri.AbsoluteUri }) -join '|'
+    $allNoAuto = @($script:mockRequests | Where-Object { $_.AllowAutoRedirect -ne $false }).Count -eq 0
+    $allDisposed = @($script:mockResponses | Where-Object { -not $_.Disposed }).Count -eq 0
+    Check 'Save-Url follows valid relative and absolute https redirects' (
+      ([IO.File]::ReadAllText($dlOut) -ceq 'downloaded-ok') -and
+      ($visitedUris -ceq 'https://github.com/a/atc.jar|https://github.com/download/atc.jar|https://cdn.example/atc.jar')) $visitedUris
+    Check 'Save-Url disables AllowAutoRedirect on every hop' $allNoAuto
+    Check 'Save-Url disposes every intermediate and final response' $allDisposed
+
+    $script:mockRequests.Clear()
+    $script:mockResponses.Clear()
+    $script:mockHandler = {
+      param([Uri]$u)
+      if ($u.AbsoluteUri -eq 'https://github.com/a/atc.jar') {
+        New-MockResponse 302 $u.AbsoluteUri @{ Location = 'http://downgrade.example/atc.jar' }
+      } else {
+        throw "must not connect to downgraded hop $u"
+      }
+    }
+    $downgradeErr = Get-Failure { Save-Url 'https://github.com/a/atc.jar' $dlOut }
+    Check 'Save-Url refuses an https-to-http redirect before connecting to http' (
+      ($downgradeErr -like '*Refusing a redirect to a non-https URL*') -and $script:mockRequests.Count -eq 1 -and $script:mockResponses[0].Disposed) $downgradeErr
+
+    $script:mockRequests.Clear()
+    $script:mockResponses.Clear()
+    $script:mockHandler = {
+      param([Uri]$u)
+      New-MockResponse 302 $u.AbsoluteUri @{}
+    }
+    $noLocErr = Get-Failure { Save-Url 'https://github.com/a/atc.jar' $dlOut }
+    Check 'Save-Url rejects a redirect without Location header' (($noLocErr -like '*no Location header*') -and $script:mockResponses[0].Disposed) $noLocErr
+
+    $script:mockRequests.Clear()
+    $script:mockResponses.Clear()
+    $script:mockHandler = {
+      param([Uri]$u)
+      New-MockResponse 302 $u.AbsoluteUri @{ Location = 'https://github.com/loop' }
+    }
+    $loopErr = Get-Failure { Save-Url 'https://github.com/loop' $dlOut }
+    $loopDisposed = @($script:mockResponses | Where-Object { -not $_.Disposed }).Count -eq 0
+    Check 'Save-Url stops after the redirect hop limit' (
+      ($loopErr -like '*Too many redirects*') -and $script:mockRequests.Count -eq 11 -and $loopDisposed) $loopErr
+  } finally {
+    Set-Item Function:\Save-Url -Value $mockSaveUrl
+    Set-Item Function:\New-DownloadRequest -Value $origNewDownloadRequest
+  }
 
   Write-Host 'Setup tower'
   $sized = New-Release 7 '0.2.0'
@@ -130,10 +272,35 @@ try {
   Check 'the asset sizes are read' ($sizedAssets['atc.jar'].Size -eq 140000000 -and (Get-ReleaseSize $sizedAssets) -eq 150000000)
   Check 'the total is 0 when a size is missing' ((Get-ReleaseSize (Get-ReleaseAssets $release)) -eq 0)
   Check 'megabytes, one decimal' ("$(Format-TwMb 196141622) $(Format-TwMb 10259407) $(Format-TwMb 0)" -ceq '196.1 10.3 0.0')
-  Check 'ATC_NO_ANIMATION=1 gets the plain lines' ((Get-TowerMode) -ceq 'plain')
-  $env:ATC_NO_ANIMATION = $null
-  Check 'no terminal, no tower' ([Console]::IsOutputRedirected -eq $false -or (Get-TowerMode) -ceq 'plain')
-  $env:ATC_NO_ANIMATION = '1'
+  try {
+    $env:TERM = $null
+    $env:CI = $null
+    function Test-TowerTerminal { $true }
+    function Get-TowerColumns { 80 }
+    $env:ATC_NO_ANIMATION = '1'
+    Check 'ATC_NO_ANIMATION=1 gets the plain lines' ((Get-TowerMode) -ceq 'plain')
+    $env:ATC_NO_ANIMATION = $null
+    Check 'capable wide terminal gets full tower' ((Get-TowerMode) -ceq 'full')
+    $env:TERM = 'dumb'
+    Check 'TERM=dumb gets plain lines' ((Get-TowerMode) -ceq 'plain')
+    $env:TERM = $null
+    $env:CI = '1'
+    Check 'CI gets plain lines' ((Get-TowerMode) -ceq 'plain')
+    $env:CI = $null
+    function Get-TowerColumns { 40 }
+    Check 'narrow terminal gets narrow mode' ((Get-TowerMode) -ceq 'narrow')
+    function Get-TowerColumns { 20 }
+    Check 'very narrow terminal gets plain lines' ((Get-TowerMode) -ceq 'plain')
+    function Get-TowerColumns { 80 }
+    function Test-TowerTerminal { $false }
+    Check 'no terminal, no tower' ((Get-TowerMode) -ceq 'plain')
+  } finally {
+    $env:ATC_NO_ANIMATION = '1'
+    $env:TERM = $null
+    $env:CI = $null
+    Set-Item Function:\Test-TowerTerminal -Value $origTestTowerTerminal
+    Set-Item Function:\Get-TowerColumns -Value $origGetTowerColumns
+  }
   Check 'a path in the profile is shortened' ((Get-TowerHomePath (Join-Path $env:USERPROFILE '.atc')) -ceq ('~' + [IO.Path]::DirectorySeparatorChar + '.atc'))
 
   # The renderer, frame by frame: the rows of frame $Frames of $State, without their colours.
@@ -202,6 +369,32 @@ try {
   Check 'narrow: the download as a one-row shaft' ((Get-TowerFrames narrow 5 (Join-State $setupState @{ bytes = 75000000 })) -clike '*|:| atc v0.2.0 75.0/150.0 MB*')
   $unicode = Get-TowerFrames full 60 (Join-State $setupState @{ bytes = 150000000; dl_done = 1; verify = 1; verify_done = 1; ready = 1 }) $true
   Check 'UTF-8 consoles get the banner''s heavy box drawing' ($unicode.Contains([string][char]0x250F + [char]0x2501))
+  $capped = New-TwRenderer 'full' (Join-State $setupState @{ bytes = 150000000; dl_done = 1; verify = 1; verify_done = 1; ready = 1 }) $false $false
+  $capped.Frame = 0
+  $capped.Ms = 100L
+  Update-TwFrame $capped
+  Check 'finale does not end before frames or wall-clock cap' (-not (Test-TwFinished $capped))
+  $capped.Frame = 3
+  $capped.Ms = 800L
+  Update-TwFrame $capped
+  Check 'finale ends once wall-clock cap elapses' (Test-TwFinished $capped)
+  $cappedCached = New-TwRenderer 'full' (Join-State $setupState @{ have = 1; verify = 1; verify_done = 1; ready = 1 }) $false $false
+  $cappedCached.Frame = 0
+  $cappedCached.Ms = 100L
+  Update-TwFrame $cappedCached
+  Check 'cached finale does not end immediately at 0ms elapsed' (-not (Test-TwFinished $cappedCached))
+  $cappedCached.Frame = 2
+  $cappedCached.Ms = 600L
+  Update-TwFrame $cappedCached
+  Check 'cached finale ends once its shorter wall-clock cap elapses' (Test-TwFinished $cappedCached)
+  $cappedFail = New-TwRenderer 'full' (Join-State $setupState @{ bytes = 60000000; fail = 1 }) $false $false
+  $cappedFail.Frame = 0
+  $cappedFail.Ms = 100L
+  Update-TwFrame $cappedFail
+  $cappedFail.Frame = 2
+  $cappedFail.Ms = 800L
+  Update-TwFrame $cappedFail
+  Check 'failure finale ends once wall-clock cap elapses' (Test-TwFinished $cappedFail)
   # Every renderer function is defined again in the renderer's runspace, so none may use the
   # script's variables.
   $leaks = foreach ($f in @(Get-ChildItem function: | Where-Object { $_.Name -like '*-Tw*' })) {
@@ -343,6 +536,154 @@ exit /b 7
     $env:ATC_INTERNAL_ARG_COUNT = $null
   }
 
+  Write-Host 'Get-JavaMajor'
+  $javaProbeDir = Join-Path $testTmp 'java-probes'
+  New-Item -ItemType Directory -Path $javaProbeDir | Out-Null
+  if ($OnWindows) {
+    $noisyJava = Join-Path $javaProbeDir 'noisy.cmd'
+    $noisyBody = @'
+@echo off
+for /L %%i in (1,1,200) do (
+  echo stderr-padding-01234567890123456789012345678901234567890123456789012345678901234567890123456789 1>&2
+  echo stdout-padding-01234567890123456789012345678901234567890123456789012345678901234567890123456789
+)
+echo openjdk version "21.0.2" 2024-01-16 1>&2
+exit /b 0
+'@
+    [IO.File]::WriteAllText($noisyJava, (($noisyBody -split "\r?\n") -join "`r`n"))
+    $legacyJava = Join-Path $javaProbeDir 'legacy.cmd'
+    [IO.File]::WriteAllText($legacyJava, "@echo off`r`necho java version `"1.8.0_292`" 1>&2`r`nexit /b 0`r`n")
+    $badJava = Join-Path $javaProbeDir 'bad.cmd'
+    [IO.File]::WriteAllText($badJava, "@echo off`r`necho not a version 1>&2`r`nexit /b 0`r`n")
+  } else {
+    $noisyJava = Join-Path $javaProbeDir 'noisy.sh'
+    $noisyBody = @'
+#!/bin/sh
+i=0
+while [ "$i" -lt 800 ]; do
+  echo 'stderr-padding-01234567890123456789012345678901234567890123456789012345678901234567890123456789' >&2
+  echo 'stdout-padding-01234567890123456789012345678901234567890123456789012345678901234567890123456789'
+  i=$((i + 1))
+done
+echo 'openjdk version "21.0.2" 2024-01-16' >&2
+'@
+    [IO.File]::WriteAllText($noisyJava, (($noisyBody -split "\r?\n") -join "`n"))
+    $legacyJava = Join-Path $javaProbeDir 'legacy.sh'
+    [IO.File]::WriteAllText($legacyJava, "#!/bin/sh`necho 'java version `"1.8.0_292`"' >&2`n")
+    $badJava = Join-Path $javaProbeDir 'bad.sh'
+    [IO.File]::WriteAllText($badJava, "#!/bin/sh`necho 'not a version' >&2`n")
+    & chmod +x $noisyJava $legacyJava $badJava
+  }
+  Check 'Get-JavaMajor drains large stdout and stderr without pipe deadlock' ((Get-JavaMajor $noisyJava) -eq 21)
+  Check 'Get-JavaMajor parses legacy 1.8 version' ((Get-JavaMajor $legacyJava) -eq 8)
+  Check 'Get-JavaMajor fails on unparseable output' ((Get-Failure { Get-JavaMajor $badJava }) -like '*Unable to determine the Java version*')
+
+  Write-Host 'start.ps1 checkout launcher'
+  function Invoke-StartPs1([string]$ScriptPath, [string[]]$ScriptArgs = @(), [hashtable]$EnvOverrides = @{}) {
+    $psExe = (Get-Process -Id $PID).Path
+    $argTokens = [Collections.Generic.List[string]]::new()
+    $argTokens.Add('-NoProfile')
+    if ($OnWindows) {
+      $argTokens.Add('-ExecutionPolicy')
+      $argTokens.Add('Bypass')
+    }
+    $argTokens.Add('-File')
+    $argTokens.Add('"' + $ScriptPath + '"')
+    foreach ($a in $ScriptArgs) {
+      if ($a -match '\s') { $argTokens.Add('"' + $a + '"') } else { $argTokens.Add($a) }
+    }
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo.FileName = $psExe
+    $proc.StartInfo.Arguments = $argTokens -join ' '
+    $proc.StartInfo.UseShellExecute = $false
+    $proc.StartInfo.CreateNoWindow = $true
+    $proc.StartInfo.RedirectStandardOutput = $true
+    $proc.StartInfo.RedirectStandardError = $true
+    foreach ($k in 'ATC_ENV_FILE', 'ATC_SKIP_BUILD', 'ATC_CWD', 'ATC_CONFIG', 'ATC_MODEL',
+                   'ATC_TEST_LOADED', 'ATC_TEST_KEPT', 'ATC_TEST_COMMENTED', 'ATC_TEST_INDENTED',
+                   'ATC_TEST_EXPORTED', 'ATC_TEST_SPACES', 'ATC_TEST_QUOTED', 'ATC_TEST_SQUOTED',
+                   'ATC_TEST_LITERAL', 'ATC_TEST_EMPTY', 'ATC_TEST_MALFORMED') {
+      $proc.StartInfo.EnvironmentVariables.Remove($k)
+    }
+    foreach ($k in $EnvOverrides.Keys) {
+      $proc.StartInfo.EnvironmentVariables[$k] = [string]$EnvOverrides[$k]
+    }
+    try {
+      if (-not $proc.Start()) { throw "Could not start $psExe" }
+      $outTask = $proc.StandardOutput.ReadToEndAsync()
+      $errTask = $proc.StandardError.ReadToEndAsync()
+      $proc.WaitForExit()
+      @{ ExitCode = $proc.ExitCode; Stdout = $outTask.GetAwaiter().GetResult(); Stderr = $errTask.GetAwaiter().GetResult() }
+    } finally {
+      $proc.Dispose()
+    }
+  }
+  $startCheckout = Join-Path $testTmp 'start-checkout'
+  New-Item -ItemType Directory -Path $startCheckout | Out-Null
+  $startCopy = Join-Path $startCheckout 'start.ps1'
+  Copy-Item -LiteralPath $startScript -Destination $startCopy
+  $stubAtcPs1 = @'
+function Start-Atc([string]$Dir, [string[]]$Arguments) {
+  Write-Output "DIR=$Dir"
+  Write-Output "ARGS=$($Arguments -join '|')"
+  foreach ($k in 'ATC_TEST_LOADED', 'ATC_TEST_KEPT', 'ATC_TEST_COMMENTED', 'ATC_TEST_INDENTED',
+                 'ATC_TEST_EXPORTED', 'ATC_TEST_SPACES', 'ATC_TEST_QUOTED', 'ATC_TEST_SQUOTED',
+                 'ATC_TEST_LITERAL', 'ATC_TEST_EMPTY', 'ATC_TEST_MALFORMED') {
+    Write-Output "$k=<$([Environment]::GetEnvironmentVariable($k, 'Process'))>"
+  }
+  $global:LASTEXITCODE = 0
+}
+'@
+  [IO.File]::WriteAllText((Join-Path $startCheckout 'atc.ps1'), $stubAtcPs1)
+  $missingBoth = Invoke-StartPs1 $startCopy @() @{ ATC_SKIP_BUILD = '1' }
+  Check 'start.ps1 exits non-zero when ATC_SKIP_BUILD=1 and jars are missing' ($missingBoth.ExitCode -eq 1) "(exit $($missingBoth.ExitCode))"
+  Check 'start.ps1 reports missing distribution clearly' ($missingBoth.Stderr -like '*no distribution*ATC_SKIP_BUILD=1*') $missingBoth.Stderr
+  $startDist = Join-Path (Join-Path $startCheckout 'out') 'dist.dest'
+  New-Item -ItemType Directory -Force -Path $startDist | Out-Null
+  [IO.File]::WriteAllText((Join-Path $startDist 'atc.jar'), 'app')
+  $missingLib = Invoke-StartPs1 $startCopy @() @{ ATC_SKIP_BUILD = '1' }
+  Check 'start.ps1 also fails when only atc-lib.jar is missing' ($missingLib.ExitCode -eq 1 -and $missingLib.Stderr -like '*no distribution*') $missingLib.Stderr
+  [IO.File]::WriteAllText((Join-Path $startDist 'atc-lib.jar'), 'lib')
+  $startEnvFile = Join-Path $startCheckout 'test.env'
+  $envLines = @(
+    '# top comment'
+    '   # ATC_TEST_COMMENTED=nope'
+    'ATC_TEST_LOADED="from file"'
+    'ATC_TEST_KEPT=from-file'
+    '   ATC_TEST_INDENTED=yes'
+    '  export   ATC_TEST_EXPORTED=ok'
+    'ATC_TEST_SPACES=foo  bar  '
+    'ATC_TEST_QUOTED="  keep  "'
+    "ATC_TEST_SQUOTED='  single  '"
+    'ATC_TEST_LITERAL=$(must_stay_literal)'
+    'ATC_TEST_EMPTY='
+    'ATC_TEST_MALFORMED'
+    'ATC_MODEL=test-model'
+  ) -join "`r`n"
+  [IO.File]::WriteAllText($startEnvFile, $envLines + "`r`n")
+  $startRun = Invoke-StartPs1 $startCopy @('-p', 'hello') @{
+    ATC_ENV_FILE = $startEnvFile
+    ATC_SKIP_BUILD = '1'
+    ATC_TEST_KEPT = 'exported'
+  }
+  Check 'start.ps1 runs cleanly with built jars and .env' ($startRun.ExitCode -eq 0) $startRun.Stderr
+  Check 'start.ps1 loads .env and preserves exported values' (
+    $startRun.Stdout.Contains('ATC_TEST_LOADED=<from file>') -and
+    $startRun.Stdout.Contains('ATC_TEST_KEPT=<exported>') -and
+    $startRun.Stdout.Contains('ATC_TEST_LITERAL=<$(must_stay_literal)>') -and
+    $startRun.Stdout.Contains('ATC_TEST_EMPTY=<>') -and
+    $startRun.Stdout.Contains('ATC_TEST_MALFORMED=<>')) $startRun.Stdout
+  Check 'start.ps1 skips leading-whitespace comments and loads indented/export lines' (
+    $startRun.Stdout.Contains('ATC_TEST_COMMENTED=<>') -and
+    $startRun.Stdout.Contains('ATC_TEST_INDENTED=<yes>') -and
+    $startRun.Stdout.Contains('ATC_TEST_EXPORTED=<ok>')) $startRun.Stdout
+  Check 'start.ps1 preserves unquoted internal/trailing spaces and quoted spaces' (
+    $startRun.Stdout.Contains('ATC_TEST_SPACES=<foo  bar  >') -and
+    $startRun.Stdout.Contains('ATC_TEST_QUOTED=<  keep  >') -and
+    $startRun.Stdout.Contains('ATC_TEST_SQUOTED=<  single  >')) $startRun.Stdout
+  Check 'start.ps1 forwards ATC_MODEL and caller arguments' (
+    $startRun.Stdout.Contains('ARGS=-m|test-model|-p|hello')) $startRun.Stdout
+
   Write-Host 'Dispatch'
   function Invoke-Run([string[]]$Arguments) { $script:ran = $Arguments -join '|' }
   Invoke-Main ([string[]]@('-C', 'dir with space', '-Xmx4g'))
@@ -353,7 +694,20 @@ exit /b 7
   Check 'unknown self subcommand fails' ((Get-Failure { Invoke-Main ([string[]]@('self', 'bogus')) }) -like '*Unknown self command: bogus*')
   $help = & $wrapper help 6>&1 | Out-String
   Check 'atc help lists the commands' ($help -like '*atc self uninstall*')
+  Check 'atc help accurately describes -Xmx/-Xms handling' (
+    $help -like '*except -Xmx/-Xms*' -and $help -like '*-Xmx<size>*' -and $help -like '*override the defaults*')
 } finally {
+  $currentKeys = @([Environment]::GetEnvironmentVariables('Process').Keys)
+  foreach ($key in $currentKeys) {
+    if (-not $savedEnv.ContainsKey([string]$key)) {
+      [Environment]::SetEnvironmentVariable([string]$key, $null, 'Process')
+    }
+  }
+  foreach ($pair in $savedEnv.GetEnumerator()) {
+    if ([Environment]::GetEnvironmentVariable($pair.Key, 'Process') -cne $pair.Value) {
+      [Environment]::SetEnvironmentVariable($pair.Key, $pair.Value, 'Process')
+    }
+  }
   Remove-Item -LiteralPath $testTmp -Recurse -Force -ErrorAction SilentlyContinue
 }
 
