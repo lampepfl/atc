@@ -4,12 +4,13 @@ import atc.Debug
 import atc.config.{ModelSpec, Tokens}
 
 import com.anthropic.backends.AnthropicBackend
-import com.anthropic.client.{AnthropicClient, AnthropicClientImpl}
 import com.anthropic.core.{ClientOptions, JsonValue, RequestOptions, Timeout}
 import com.anthropic.core.http.{HttpClient, HttpRequest}
 import com.anthropic.helpers.MessageAccumulator
 import com.anthropic.models.messages.*
 import com.anthropic.models.models.ModelListParams
+import com.anthropic.services.async.{MessageServiceAsync, MessageServiceAsyncImpl}
+import com.anthropic.services.blocking.{MessageService, MessageServiceImpl, ModelService, ModelServiceImpl}
 
 import java.io.IOException
 import java.util.Locale
@@ -32,8 +33,10 @@ final class AnthropicModel private[llm] (
   /** What the request asks for: the context fitter reserves exactly this. */
   override val maxOutputTokens: Option[Int] = Some(maxTokens)
 
-  private final case class Connection(client: AnthropicClient, transport: HttpClient)
-  private val connections = Providers.LazyClient(openConnection, _.client.close())
+  // Build official SDK services directly from `ClientOptions` rather than `AnthropicClientImpl`
+  // so ProGuard can prune unused SDK endpoint trees (`beta`, `organization`, `skills`, ...).
+  private final case class Connection(options: ClientOptions, transport: HttpClient)
+  private val connections = Providers.LazyClient(openConnection, _.options.close())
 
   private def openConnection(): Connection =
     val backendBuilder = AnthropicBackend.builder()
@@ -56,14 +59,15 @@ final class AnthropicModel private[llm] (
     val options = ClientOptions.builder().httpClient(transport)
       .baseUrl(backend.baseUrl()).timeout(Providers.RequestTimeout)
     backend.applyCredentials(transport, options)
-    Connection(AnthropicClientImpl(options.build()), transport)
+    Connection(options.build(), transport)
 
-  private def client: AnthropicClient = connections.get().client
-  private def streamingClient: AnthropicClient =
+  private def clientOptions: ClientOptions = connections.get().options
+  private def streamingClientOptions: ClientOptions =
     val current = connections.get()
-    current.client.withOptions(
-      _.httpClient(ModelRequest.scopedTransport(current.transport)).timeout(AnthropicModel.StreamTimeout)
-    )
+    current.options.toBuilder()
+      .httpClient(ModelRequest.scopedTransport(current.transport))
+      .timeout(AnthropicModel.StreamTimeout)
+      .build()
 
   override def close(): Unit = connections.close()
 
@@ -222,7 +226,8 @@ final class AnthropicModel private[llm] (
       val acc = MessageAccumulator.create()
       val streamed = StringBuilder()
       var newBlock = true
-      val stream = streamingClient.async().messages().createStreaming(params(system, history, tools))
+      val messages: MessageServiceAsync = MessageServiceAsyncImpl(streamingClientOptions)
+      val stream = messages.createStreaming(params(system, history, tools))
       ModelRequest.awaitStream(() => stream.close()):
         val subscribed = stream.subscribe: ev =>
           if cancelled() then throw CancelledException()
@@ -275,7 +280,8 @@ final class AnthropicModel private[llm] (
     system.foreach(b.system)
     if thinking then configuredThinking(b)
     else if settings.thinking.getOrElse(true) then b.thinking(ThinkingConfigDisabled.builder().build())
-    val m = client.messages().create(b.build())
+    val messages: MessageService = MessageServiceImpl(clientOptions)
+    val m = messages.create(b.build())
     Reply(Providers.joinBlocks(m.content().asScala.flatMap(_.text().toScala).map(_.text())), usageOf(m))
 
   /** `GET /v1/models`, with the display name, input limit, effort levels and
@@ -285,7 +291,8 @@ final class AnthropicModel private[llm] (
     val options = RequestOptions.builder().timeout(Providers.ListTimeout).build()
     val params = ModelListParams.builder().limit(1000L).build()
     def optional[T](read: => T): Option[T] = Try(read).toOption
-    client.models().list(params, options).autoPager().asScala.toList.map: info =>
+    val models: ModelService = ModelServiceImpl(clientOptions)
+    models.list(params, options).autoPager().asScala.toList.map: info =>
       val capabilities = optional(info.capabilities().toScala).flatten
       val efforts = capabilities.flatMap: c =>
         optional(c.effort()).map: e =>

@@ -43,7 +43,15 @@ and provider suites start local HTTP servers and need permission to bind a loopb
 
 `dist` writes `atc.jar` and `atc-lib.jar` to `out/dist.dest/`, the files a release carries.
 The Unix `atc` wrapper and the Windows `atc.ps1` wrapper download them and start Java
-themselves. The version comes from `atc/version.txt` in the application JAR.
+themselves. The version comes from `atc/version.txt` in the application JAR. To keep `atc.jar`
+compact while staying on the official `openai-java` and `anthropic-java` SDKs, `app` excludes
+build-only/unused assembly entries (`.tasty`, Maven/Kotlin/native-image metadata, and
+`scala3-repl`'s unused `io.get-coursier:interface` dependency) and runs build-time shrink-only
+ProGuard (`-dontoptimize -dontobfuscate`, keeping `atc.**`, core SDK plumbing, and all members
+of reachable SDK models) over the SDK JARs (`app.shrunkSdkJar`); `atc-lib.jar` keeps all
+`.tasty` files intact for REPL compilation, and provider adapters construct the specific SDK
+service implementations (`ResponseServiceImpl`, `ChatCompletionServiceImpl`, `MessageServiceImpl`,
+`ModelServiceImpl`) directly from `ClientOptions` so unused endpoint trees stay unreachable.
 
 `./start.sh` and `.\start.ps1` rebuild stale distributions, load `.env`, and launch ATC
 through the wrapper: `start.sh` invokes `atc run` with `ATC_CACHE_DIR` pointing at the
