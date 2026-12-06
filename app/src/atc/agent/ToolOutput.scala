@@ -18,7 +18,10 @@ object ToolOutput:
       "safe mode rejects top-level `var`s; put the `var` inside a `def` or a lambda, or a block that is not the whole snippet (`val total = { var n = 0; ...; n }`), and return the immutable result."
     ),
     Hint(
-      out => out.contains("Cannot refer to") && out.contains("from safe code"),
+      out =>
+        (out.contains("Cannot refer to") && out.contains("from safe code")) ||
+          out.contains("[mutable-collection]") || out.contains("[mutable-builder]") ||
+          out.contains("[mutable-state]") || out.contains("[sandbox-disallowed]"),
       "that API is not available in safe mode (only the sandbox API, immutable collections and plain JDK utilities are); e.g. `throw RuntimeException(...)` instead of sys.error, and a local `var` over an immutable `List`/`Vector`/`Map` instead of `ListBuffer`/`mutable.Map`."
     ),
     Hint(
