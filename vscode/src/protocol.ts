@@ -123,10 +123,12 @@ export interface ClassifiedModelInfo {
   description: string;
 }
 
+export type SessionGrantKind = 'file' | 'memory' | 'command' | 'host';
+
 export interface SessionGrantInfo {
   index: number;
   description: string;
-  kind?: 'file' | 'command' | 'host';
+  kind?: SessionGrantKind;
   target?: string;
   access?: string;
 }
@@ -139,9 +141,19 @@ export interface PolicyFileRuleInfo {
   projectScoped?: string;
 }
 
+export interface PolicyMemoryRuleInfo {
+  pattern: string;
+  access?: string;
+  classified: boolean;
+  locked: boolean;
+  projectScoped?: boolean;
+}
+
 export interface PolicyInfo {
   fileRules: PolicyFileRuleInfo[];
   classifiedPatterns: string[];
+  memoryRules?: PolicyMemoryRuleInfo[];
+  classifiedMemoryPatterns?: string[];
   commands: string[];
   denyCommands: string[];
   hosts: string[];
@@ -149,6 +161,20 @@ export interface PolicyInfo {
   environment?: string;
   denyEnvironment: string[];
   openScopes: number;
+}
+
+export interface SettingSpecInfo {
+  key: string;
+  label?: string;
+  help: string;
+  kind: 'toggle' | 'select';
+  choices?: string[];
+}
+
+export interface ImageLimitsInfo {
+  maxImagesPerMessage: number;
+  maxRawBytesPerImage: number;
+  maxTotalRawBytes?: number;
 }
 
 export interface SkillInfo {
@@ -186,6 +212,10 @@ export interface MonitorItemInfo {
 
 export interface StateEvent {
   type: 'state';
+  revision?: number;
+  settingSpecs?: SettingSpecInfo[];
+  reasoningEfforts?: string[];
+  imageLimits?: ImageLimitsInfo;
   mode: SandboxMode;
   modeDescription: string;
   model: ActiveModelInfo;
@@ -240,6 +270,15 @@ export interface ReadyEvent {
   version: string;
   cwd: string;
   state: StateEvent;
+  settingSpecs?: SettingSpecInfo[];
+  reasoningEfforts?: string[];
+  imageLimits?: ImageLimitsInfo;
+}
+
+export interface ConfigWrittenEvent {
+  type: 'config_written';
+  path?: string;
+  scope?: string;
 }
 
 export interface SetupRequiredEvent {
@@ -294,7 +333,7 @@ export interface OpenPanelEvent {
 export interface PermissionRequestEvent {
   type: 'permission_request';
   id: string;
-  kind: 'file' | 'exec' | 'network';
+  kind: 'file' | 'memory' | 'exec' | 'network';
   title: string;
   reason: string;
   details: string[];
@@ -304,6 +343,12 @@ export interface PermissionRequestEvent {
     access: string;
     current: string;
     alsoChanges: string[];
+  };
+  memory?: {
+    namespace: string;
+    access: string;
+    current?: string;
+    alsoChanges?: string[];
   };
   commands?: string[];
   stages?: string[];
@@ -412,6 +457,9 @@ export interface ImageAttachmentInfo {
 export interface RestoredMessage {
   role: 'user' | 'continuation' | 'monitor' | 'assistant' | 'tools';
   text?: string;
+  images?: ImageAttachmentInfo[];
+  imageLabels?: string[];
+  imageCount?: number;
   calls?: Array<{ id: string; name: string; code: string }>;
   results?: Array<{ callId: string; output: string; isError: boolean }>;
 }
@@ -420,6 +468,7 @@ export type ServerEvent =
   | ReadyEvent
   | SetupRequiredEvent
   | StateEvent
+  | ConfigWrittenEvent
   | ProviderModelsEvent
   | ProviderSavedEvent
   | ChatGptLoginStartedEvent
@@ -476,7 +525,7 @@ export type ServerEvent =
   | { type: 'output_block'; title: string; content: string; language: 'text' | 'scala' | 'markdown' }
   | { type: 'session_cleared' }
   | { type: 'history_restored'; model: string; messages: RestoredMessage[] }
-  | { type: 'sessions_list'; sessions: SavedSessionSummary[] }
+  | { type: 'sessions_list'; requestId?: string; sessions: SavedSessionSummary[] }
   | PermissionRequestEvent
   | AskRequestEvent
   | SkillRequestEvent
@@ -553,10 +602,10 @@ export type ClientMessage =
   | { type: 'compact'; instructions?: string }
   | { type: 'save_session'; path?: string }
   | { type: 'resume_session'; path?: string }
-  | { type: 'list_sessions' }
+  | { type: 'list_sessions'; requestId?: string }
   | {
       type: 'revoke_grant';
-      kind?: 'file' | 'command' | 'host';
+      kind?: SessionGrantKind;
       target?: string;
       access?: string;
       index?: number;

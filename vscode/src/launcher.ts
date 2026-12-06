@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -13,6 +14,8 @@ export interface LaunchOptions {
   extraArgs?: string[];
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
+  /** Optional Java major version override (primarily for tests); auto-detected when omitted. */
+  javaMajorVersion?: number;
 }
 
 /** True when `extraArgs` passes `--approve-all`, which bypasses ATC's trust and permission prompts. */
@@ -29,9 +32,82 @@ export interface LaunchSpec {
   cwd: string;
   env: NodeJS.ProcessEnv;
   description: string;
+  windowsVerbatimArguments?: boolean;
 }
 
 const DEFAULT_JVM_OPTS = ['-Xms256m', '-Xmx2g', '-Xss4m', '-XX:-UsePerfData'];
+const SHELL_META_RE = /[&|<>^%\r\n"\0]/;
+const JVM_HEAP_SIZE_RE = /^\d+[kmgKMG]?$/;
+
+const javaMajorCache = new Map<string, number | undefined>();
+
+function parseJavaMajorVersion(output: string): number | undefined {
+  const match = output.match(/version "(\d+)(?:\.(\d+))?/);
+  if (!match || !match[1]) {
+    return undefined;
+  }
+  const first = Number.parseInt(match[1], 10);
+  if (first === 1 && match[2]) {
+    const minor = Number.parseInt(match[2], 10);
+    return Number.isFinite(minor) ? minor : undefined;
+  }
+  return Number.isFinite(first) ? first : undefined;
+}
+
+function detectJavaMajorVersion(env: NodeJS.ProcessEnv): number | undefined {
+  const key = `${env.JAVA_HOME ?? ''}\0${env.PATH ?? env.Path ?? ''}`;
+  if (javaMajorCache.has(key)) {
+    return javaMajorCache.get(key);
+  }
+  let major: number | undefined;
+  try {
+    const res = spawnSync('java', ['-version'], {
+      encoding: 'utf8',
+      env,
+      timeout: 3000,
+      windowsHide: true,
+    });
+    if (!res.error) {
+      major = parseJavaMajorVersion(`${res.stderr ?? ''}\n${res.stdout ?? ''}`);
+    }
+  } catch {
+    major = undefined;
+  }
+  javaMajorCache.set(key, major);
+  return major;
+}
+
+function validateSafeLaunchOption(settingName: string, value: string): void {
+  if (SHELL_META_RE.test(value)) {
+    throw new Error(
+      `Invalid ${settingName} value: contains disallowed shell metacharacters (&, |, <, >, ^, %, quotes, or control newlines).`
+    );
+  }
+}
+
+function parseJvmMaxHeapFlag(raw?: string): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  const size = trimmed.startsWith('-Xmx') ? trimmed.slice(4) : trimmed;
+  if (!JVM_HEAP_SIZE_RE.test(size)) {
+    throw new Error(`Invalid atc.jvmMaxHeap value "${trimmed}": expected a JVM heap size such as 2g or 4096m.`);
+  }
+  return `-Xmx${size}`;
+}
+
+function quoteCmdArg(arg: string): string {
+  if (SHELL_META_RE.test(arg)) {
+    throw new Error(
+      'Refusing to pass shell metacharacters to a Windows .cmd/.bat launcher; use atc.ps1 or atc.jar instead.'
+    );
+  }
+  if (arg.length === 0 || /[\s()!]/.test(arg)) {
+    return `"${arg}"`;
+  }
+  return arg;
+}
 
 function isExecutableFile(filePath: string, platform: NodeJS.Platform): boolean {
   try {
@@ -174,10 +250,12 @@ export function buildLaunchSpec(options: LaunchOptions, ideMode = true): LaunchS
 
   const model = options.model?.trim();
   if (model) {
+    validateSafeLaunchOption('atc.model', model);
     atcArgs.push('-m', model);
   }
   const mode = options.mode?.trim();
   if (mode) {
+    validateSafeLaunchOption('atc.mode', mode);
     atcArgs.push('--mode', mode);
   }
   const configPath = options.configPath?.trim();
@@ -191,14 +269,30 @@ export function buildLaunchSpec(options: LaunchOptions, ideMode = true): LaunchS
     atcArgs.push(...options.extraArgs);
   }
 
-  const maxHeap = options.jvmMaxHeap?.trim();
-  const heapFlag = maxHeap ? (maxHeap.startsWith('-Xmx') ? maxHeap : `-Xmx${maxHeap}`) : undefined;
+  const heapFlag = parseJvmMaxHeapFlag(options.jvmMaxHeap);
 
   const lower = executable.toLowerCase();
   if (lower.endsWith('.jar')) {
     const libJar = path.join(path.dirname(executable), 'atc-lib.jar');
+    const baseJvmOpts = heapFlag
+      ? DEFAULT_JVM_OPTS.filter((opt) => !opt.startsWith('-Xmx'))
+      : [...DEFAULT_JVM_OPTS];
+    const javaMajor = options.javaMajorVersion ?? detectJavaMajorVersion(env);
+    const versionedJvmOpts: string[] = [];
+    if (javaMajor !== undefined && javaMajor >= 23) {
+      versionedJvmOpts.push('--sun-misc-unsafe-memory-access=allow');
+    }
+    if (javaMajor !== undefined && javaMajor >= 24) {
+      versionedJvmOpts.push('--enable-native-access=ALL-UNNAMED');
+    }
+    const extraJavaOpts = (env.ATC_JAVA_OPTS ?? '')
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
     const jvmArgs = [
-      ...DEFAULT_JVM_OPTS,
+      ...baseJvmOpts,
+      ...versionedJvmOpts,
+      ...extraJavaOpts,
       ...(heapFlag ? [heapFlag] : []),
       '-Dfile.encoding=UTF-8',
       ...(fs.existsSync(libJar) ? [`-Datc.lib.classpath=${libJar}`] : []),
@@ -245,13 +339,37 @@ export function buildLaunchSpec(options: LaunchOptions, ideMode = true): LaunchS
   }
 
   if (platform === 'win32' && (lower.endsWith('.cmd') || lower.endsWith('.bat'))) {
-    // Node's shell-free `spawn` rejects `.cmd`/`.bat` directly (CVE-2024-27980); invoke via cmd.exe.
+    // Prefer a sibling PowerShell wrapper when present so arguments bypass cmd.exe completely.
+    const siblingPs1 = executable.replace(/\.(cmd|bat)$/i, '.ps1');
+    if (siblingPs1 !== executable && isExecutableFile(siblingPs1, platform)) {
+      return {
+        command: 'powershell.exe',
+        args: [
+          '-NoProfile',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          siblingPs1,
+          ...(heapFlag ? [heapFlag] : []),
+          ...atcArgs,
+        ],
+        cwd: options.workspaceRoot,
+        env,
+        description: siblingPs1,
+      };
+    }
+
+    // Node's shell-free `spawn` rejects `.cmd`/`.bat` directly (CVE-2024-27980); validate and quote
+    // every argument cleanly for `cmd.exe /d /s /c`.
+    const cmdArgs = [executable, ...(heapFlag ? [heapFlag] : []), ...atcArgs];
+    const cmdLine = `"${cmdArgs.map(quoteCmdArg).join(' ')}"`;
     return {
       command: env.ComSpec || 'cmd.exe',
-      args: ['/d', '/s', '/c', executable, ...(heapFlag ? [heapFlag] : []), ...atcArgs],
+      args: ['/d', '/s', '/c', cmdLine],
       cwd: options.workspaceRoot,
       env,
       description: executable,
+      windowsVerbatimArguments: true,
     };
   }
 

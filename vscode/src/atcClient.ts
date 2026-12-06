@@ -1,10 +1,19 @@
 import { ChildProcess, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { buildLaunchSpec, LaunchOptions, LaunchSpec } from './launcher';
-import { ClientMessage, ConnectionStatus, ReadyEvent, ServerEvent, SetupRequiredEvent, StateEvent } from './protocol';
+import {
+  ClientMessage,
+  ConnectionStatus,
+  ImageLimitsInfo,
+  ReadyEvent,
+  ServerEvent,
+  SettingSpecInfo,
+  SetupRequiredEvent,
+  StateEvent,
+} from './protocol';
 
 export const EXPECTED_PROTOCOL_VERSION = 1;
-const DEFAULT_MAX_LINE_CHARS = 8 * 1024 * 1024;
+export const DEFAULT_MAX_LINE_CHARS = 64 * 1024 * 1024;
 
 export interface AtcClientEvents {
   status: [ConnectionStatus, string | undefined];
@@ -13,6 +22,12 @@ export interface AtcClientEvents {
   state: [StateEvent];
   stderr: [string];
   exit: [number | null, NodeJS.Signals | null];
+}
+
+export interface ReadyCapabilities {
+  settingSpecs?: SettingSpecInfo[];
+  reasoningEfforts?: string[];
+  imageLimits?: ImageLimitsInfo;
 }
 
 /**
@@ -120,6 +135,13 @@ function killProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
     } catch {
       // fall through to direct kill
     }
+  } else if (process.platform !== 'win32' && child.pid) {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch {
+      // fall through to direct child.kill if process group already exited
+    }
   }
   try {
     child.kill(signal);
@@ -129,15 +151,18 @@ function killProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
 }
 
 /** Manages a persistent `atc --ide` child process over UTF-8 JSONL stdin/stdout. */
-export class AtcClient extends EventEmitter {
+export class AtcClient extends EventEmitter<AtcClientEvents> {
   private child: ChildProcess | undefined;
   private stopPromise: Promise<void> | undefined;
   private _status: ConnectionStatus = 'stopped';
   private _state: StateEvent | undefined;
   private _setupState: SetupRequiredEvent | undefined;
+  private _readyCaps: ReadyCapabilities | undefined;
   private _launchSpec: LaunchSpec | undefined;
   private _version: string | undefined;
+  private lastStateRevision = -1;
   private stopping = false;
+  private preserveErrorOnStop = false;
 
   get status(): ConnectionStatus {
     return this._status;
@@ -149,6 +174,10 @@ export class AtcClient extends EventEmitter {
 
   get setupState(): SetupRequiredEvent | undefined {
     return this._setupState;
+  }
+
+  get readyCapabilities(): ReadyCapabilities | undefined {
+    return this._readyCaps;
   }
 
   get version(): string | undefined {
@@ -168,6 +197,8 @@ export class AtcClient extends EventEmitter {
       return this._launchSpec!;
     }
     this.stopping = false;
+    this.preserveErrorOnStop = false;
+    this.lastStateRevision = -1;
 
     let spec: LaunchSpec;
     try {
@@ -186,6 +217,8 @@ export class AtcClient extends EventEmitter {
       env: spec.env,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      detached: process.platform !== 'win32',
+      windowsVerbatimArguments: spec.windowsVerbatimArguments,
     });
     this.child = child;
 
@@ -225,6 +258,8 @@ export class AtcClient extends EventEmitter {
         this.child = undefined;
         this._state = undefined;
         this._setupState = undefined;
+        this._readyCaps = undefined;
+        this.lastStateRevision = -1;
         this.setStatus('error', `Failed to launch ATC: ${err.message}`);
       }
     });
@@ -237,8 +272,12 @@ export class AtcClient extends EventEmitter {
         this.child = undefined;
         this._state = undefined;
         this._setupState = undefined;
+        this._readyCaps = undefined;
+        this.lastStateRevision = -1;
         if (this.stopping) {
-          this.setStatus('stopped');
+          if (!this.preserveErrorOnStop) {
+            this.setStatus('stopped');
+          }
         } else if (code !== 0) {
           this.setStatus('error', `ATC exited unexpectedly (code=${code ?? 'null'}, signal=${signal ?? 'none'})`);
         } else {
@@ -286,10 +325,15 @@ export class AtcClient extends EventEmitter {
 
   private async stopInternal(timeoutMs: number): Promise<void> {
     const child = this.child;
+    const preserveError = this.preserveErrorOnStop;
     if (!child) {
       this._state = undefined;
       this._setupState = undefined;
-      this.setStatus('stopped');
+      this._readyCaps = undefined;
+      this.lastStateRevision = -1;
+      if (!preserveError) {
+        this.setStatus('stopped');
+      }
       return;
     }
     this.stopping = true;
@@ -347,7 +391,11 @@ export class AtcClient extends EventEmitter {
     }
     this._state = undefined;
     this._setupState = undefined;
-    this.setStatus('stopped');
+    this._readyCaps = undefined;
+    this.lastStateRevision = -1;
+    if (!preserveError) {
+      this.setStatus('stopped');
+    }
   }
 
   private setStatus(status: ConnectionStatus, message?: string): void {
@@ -363,7 +411,9 @@ export class AtcClient extends EventEmitter {
     const cliText = typeof appVersion === 'string' && appVersion ? ` (${appVersion})` : '';
     const msg = `ATC CLI${cliText} uses IDE protocol v${verText}, but this extension expects v${EXPECTED_PROTOCOL_VERSION}. Update ATC and the VS Code extension together.`;
     this.emit('stderr', `[atcClient] ${msg}\n`);
+    this.preserveErrorOnStop = true;
     this.setStatus('error', msg);
+    void this.stop(1000);
     return false;
   }
 
@@ -389,6 +439,14 @@ export class AtcClient extends EventEmitter {
         return;
       }
       this._version = event.version;
+      this._readyCaps = {
+        settingSpecs: event.settingSpecs ?? event.state.settingSpecs,
+        reasoningEfforts: event.reasoningEfforts ?? event.state.reasoningEfforts,
+        imageLimits: event.imageLimits ?? event.state.imageLimits,
+      };
+      if (event.state.revision !== undefined) {
+        this.lastStateRevision = event.state.revision;
+      }
       this._state = event.state;
       this._setupState = undefined;
       this.setStatus('ready', `ATC ${event.version}`);
@@ -406,6 +464,19 @@ export class AtcClient extends EventEmitter {
       if (!isObjectRecord(parsed.model)) {
         this.emit('stderr', `[atc stdout malformed state] ${line}\n`);
         return;
+      }
+      if (event.revision !== undefined) {
+        if (event.revision < this.lastStateRevision) {
+          return;
+        }
+        this.lastStateRevision = event.revision;
+      }
+      if (event.settingSpecs || event.reasoningEfforts || event.imageLimits) {
+        this._readyCaps = {
+          settingSpecs: event.settingSpecs ?? this._readyCaps?.settingSpecs,
+          reasoningEfforts: event.reasoningEfforts ?? this._readyCaps?.reasoningEfforts,
+          imageLimits: event.imageLimits ?? this._readyCaps?.imageLimits,
+        };
       }
       this._state = event;
       this.emit('state', event);

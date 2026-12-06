@@ -1,0 +1,299 @@
+.app {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 100%;
+  height: 100vh;
+  overflow: hidden;
+  background: var(--atc-canvas);
+}
+
+/* ── Top Alert Strips (Only when disconnected / error / missing config) ── */
+
+.alert-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 11px;
+  border-bottom: 1px solid var(--atc-border);
+  background: color-mix(in srgb, var(--atc-yellow) 9%, var(--atc-surface));
+  font-size: 11.5px;
+  line-height: 1.4;
+  flex-shrink: 0;
+}
+
+.alert-strip.is-error {
+  background: color-mix(in srgb, var(--atc-red) 10%, var(--atc-surface));
+}
+
+.alert-strip-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.alert-strip-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+/* ── Main Conversation Timeline ──────────────────────────────────── */
+
+.timeline {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 12px 13px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  scrollbar-width: thin;
+}
+
+.timeline > * {
+  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* ── Empty State ─────────────────────────────────────────────────── */
+
+.empty-state {
+  margin: auto 0;
+  padding: 20px 6px 28px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+}
+
+.empty-emblem {
+  width: 42px;
+  height: 42px;
+  border-radius: 11px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--atc-inset);
+  border: 1px solid var(--atc-border);
+  color: var(--atc-accent);
+  margin-bottom: 2px;
+}
+
+.empty-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.empty-desc {
+  margin: 0;
+  max-width: 280px;
+  color: var(--atc-muted);
+  font-size: 11.5px;
+  line-height: 1.48;
+}
+
+.quick-prompts {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+  max-width: 310px;
+  margin-top: 8px;
+}
+
+.quick-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  background: var(--atc-surface-raised);
+  border: 1px solid var(--atc-border);
+  border-radius: var(--atc-radius);
+  padding: 8px 11px;
+  color: var(--atc-fg);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 110ms ease, background 110ms ease;
+}
+
+.quick-card:hover {
+  border-color: var(--atc-border-strong);
+  background: var(--atc-hover);
+}
+
+.quick-card-accent {
+  border-color: color-mix(in srgb, var(--atc-accent) 45%, var(--atc-border));
+  background: color-mix(in srgb, var(--atc-accent) 8%, var(--atc-surface-raised));
+}
+
+.quick-card-accent:hover {
+  border-color: var(--atc-accent);
+}
+
+.quick-card-label {
+  font-weight: 500;
+}
+
+.quick-card-meta,
+.quick-card-arrow {
+  font-family: var(--atc-mono);
+  font-size: 11px;
+  color: var(--atc-muted);
+}
+
+/* ── Bottom Floating Dock (Overlay Sheets + Live Tray + Composer) ── */
+
+.dock-wrap {
+  position: relative;
+  flex-shrink: 0;
+  padding: 6px 10px 10px;
+  background: var(--atc-canvas);
+}
+
+/* Soft vertical fade mask above composer so scrolled timeline content glides smoothly under it */
+.dock-wrap::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 100%;
+  height: 18px;
+  background: linear-gradient(to bottom, transparent, var(--atc-canvas));
+  pointer-events: none;
+}
+
+/* ── Ephemeral Live Tray (Slim 1-row chips above composer) ───────── */
+
+.live-tray {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.live-tray::-webkit-scrollbar {
+  display: none;
+}
+
+.tray-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--atc-border);
+  background: var(--atc-surface-raised);
+  color: var(--atc-muted);
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 100ms ease, border-color 100ms ease, background 100ms ease;
+}
+
+button.tray-chip:hover {
+  color: var(--atc-fg);
+  border-color: var(--atc-border-strong);
+  background: var(--atc-hover);
+}
+
+button.tray-chip.active {
+  color: var(--atc-accent);
+  border-color: color-mix(in srgb, var(--atc-accent) 48%, transparent);
+  background: color-mix(in srgb, var(--atc-accent) 11%, var(--atc-surface-raised));
+}
+
+.tray-chip.tray-status,
+.tray-chip.tray-static {
+  cursor: default;
+  color: var(--atc-muted);
+}
+
+.tray-chip.tray-status {
+  border-color: transparent;
+  background: transparent;
+  padding-left: 2px;
+}
+
+.tray-chip.tray-bg {
+  color: var(--atc-fg);
+}
+
+#todos-chip {
+  flex: 0 1 auto;
+  min-width: 58px;
+  max-width: 210px;
+}
+
+.tray-chip-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1;
+}
+
+.spinner {
+  width: 10px;
+  height: 10px;
+  border: 1.5px solid var(--atc-border-strong);
+  border-top-color: var(--atc-accent);
+  border-radius: 50%;
+  animation: spin 0.75s linear infinite;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+/* ── Smart Floating Hover Tooltip ────────────────────────────────── */
+
+.atc-tooltip {
+  position: fixed;
+  z-index: 100;
+  max-width: 245px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: var(--vscode-editorHoverWidget-background, var(--vscode-menu-background, #252526));
+  color: var(--vscode-editorHoverWidget-foreground, var(--atc-fg));
+  border: 1px solid var(--vscode-editorHoverWidget-border, var(--atc-border-strong));
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.32);
+  pointer-events: none;
+  font-size: 11.5px;
+  line-height: 1.38;
+  opacity: 0;
+  transition: opacity 90ms ease;
+}
+
+.atc-tooltip.visible {
+  opacity: 1;
+}
+
+.atc-tooltip-title {
+  font-weight: 600;
+  color: var(--atc-fg);
+}
+
+.atc-tooltip-sub {
+  margin-top: 2px;
+  font-size: 10.5px;
+  color: var(--atc-muted);
+}

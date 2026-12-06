@@ -47,12 +47,14 @@ export function canonicalizePath(targetPath: string): string {
   }
 }
 
+function isCanonicalWithinRoot(canonCandidate: string, canonRoot: string): boolean {
+  const rel = path.relative(canonRoot, canonCandidate);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
 /** True when `candidate` is equal to or strictly inside `root` after canonical path resolution. */
 export function isWithinDirectory(candidate: string, root: string): boolean {
-  const canonCandidate = canonicalizePath(candidate);
-  const canonRoot = canonicalizePath(root);
-  const rel = path.relative(canonRoot, canonCandidate);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  return isCanonicalWithinRoot(canonicalizePath(candidate), canonicalizePath(root));
 }
 
 /**
@@ -68,7 +70,7 @@ export function isPathAllowedForOpen(
   if (allowedExactCanonicalPaths?.has(canonical)) {
     return true;
   }
-  return workspaceRoots.some((root) => isWithinDirectory(canonical, root));
+  return workspaceRoots.some((root) => isCanonicalWithinRoot(canonical, canonicalizePath(root)));
 }
 
 /** Strip ASCII controls, bidi overrides, and zero-width format characters from native UI strings. */

@@ -136,11 +136,14 @@ export function activate(context: vscode.ExtensionContext): void {
     restart: () => lifecycle.restart(),
   };
 
-  let resumeCommandAwaitingList = false;
+  const pendingResumeRequests = new Set<string>();
 
   const chatView = new AtcChatViewProvider(context.extensionUri, client, starter, {
-    onSessionsList: (sessions: SavedSessionSummary[]) => {
-      if (resumeCommandAwaitingList) {
+    onSessionsList: (sessions: SavedSessionSummary[], requestId?: string) => {
+      if (requestId && pendingResumeRequests.has(requestId)) {
+        return;
+      }
+      if (!requestId && pendingResumeRequests.size > 0) {
         return;
       }
       void showSavedSessionsQuickPick(sessions, client, chatView);
@@ -178,9 +181,7 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       return opts;
     },
-    setResumeCommandAwaiting: (waiting: boolean) => {
-      resumeCommandAwaitingList = waiting;
-    },
+    pendingResumeRequests,
   });
 }
 

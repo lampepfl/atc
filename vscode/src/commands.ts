@@ -14,7 +14,7 @@ export interface CommandDeps {
   starter: BackendStarter;
   outputChannel: vscode.OutputChannel;
   getLaunchOptions: () => Promise<LaunchOptions | undefined>;
-  setResumeCommandAwaiting?: (waiting: boolean) => void;
+  pendingResumeRequests?: Set<string>;
 }
 
 /** Shared QuickPick flow for both `ATC: Resume Saved Session` and `/resume` typed in chat. */
@@ -47,9 +47,11 @@ export async function showSavedSessionsQuickPick(
   }
 }
 
+let listSessionsSeq = 0;
+
 /** Register all native VS Code commands contributed by the ATC extension. */
 export function registerCommands(context: vscode.ExtensionContext, deps: CommandDeps): void {
-  const { client, chatView, starter, outputChannel, getLaunchOptions, setResumeCommandAwaiting } = deps;
+  const { client, chatView, starter, outputChannel, getLaunchOptions, pendingResumeRequests } = deps;
 
   const ensureReady = async (): Promise<boolean> => {
     if (!client.isRunning) {
@@ -145,6 +147,19 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
         void vscode.window.showInformationMessage('No errors or warnings in the active file.');
         return;
       }
+      await chatView.reveal();
+      if (!(await ensureReady())) {
+        return;
+      }
+      const allowed = await confirmEditorContentAccess(
+        client,
+        starter.getWorkspaceRoot(),
+        editor.document.uri,
+        'Fix Diagnostics in File'
+      );
+      if (!allowed) {
+        return;
+      }
       const root = starter.getWorkspaceRoot();
       const rel = root
         ? path.relative(root, editor.document.uri.fsPath).replace(/\\/g, '/')
@@ -157,13 +172,10 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
           return `- ${sev} at line ${line}: ${d.message}`;
         })
         .join('\n');
-      await chatView.reveal();
-      if (await ensureReady()) {
-        client.send({
-          type: 'prompt',
-          text: `Investigate and fix these diagnostics in \`${rel}\`:\n${formatted}`,
-        });
-      }
+      client.send({
+        type: 'prompt',
+        text: `Investigate and fix these diagnostics in \`${rel}\`:\n${formatted}`,
+      });
     }),
 
     vscode.commands.registerCommand('atc.runSelectionInRepl', async () => {
@@ -177,9 +189,19 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
         return;
       }
       await chatView.reveal();
-      if (await ensureReady()) {
-        client.send({ type: 'run_scala', code });
+      if (!(await ensureReady())) {
+        return;
       }
+      const allowed = await confirmEditorContentAccess(
+        client,
+        starter.getWorkspaceRoot(),
+        editor.document.uri,
+        'Run Selection in ATC Scala REPL'
+      );
+      if (!allowed) {
+        return;
+      }
+      client.send({ type: 'run_scala', code });
     }),
 
     vscode.commands.registerCommand('atc.switchMode', async () => {
@@ -319,14 +341,22 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
         return;
       }
       const current = client.state?.settings ?? {};
-      const defs = [
-        { key: 'predictInput', help: 'Suggest the next request after each turn', choices: ['true', 'false'] },
-        { key: 'webSearch', help: 'Provider web search unless model overrides', choices: ['true', 'false'] },
-        { key: 'apiReference', help: 'API docs verbosity in system prompt', choices: ['compact', 'full'] },
-        { key: 'autoCompactThreshold', help: 'Context ratio that triggers compaction (0 = off)', choices: ['0', '0.5', '0.7', '0.8', '0.9'] },
-        { key: 'compactKeepRatio', help: 'Context share kept verbatim during compaction', choices: ['0', '0.1', '0.2', '0.3', '0.5'] },
-        { key: 'notifications', help: 'Turn-end / input-wait notifications', choices: ['auto', 'system', 'terminal', 'bell', 'off'] },
-      ];
+      const serverSpecs = client.state?.settingSpecs ?? client.readyCapabilities?.settingSpecs;
+      const defs =
+        serverSpecs && serverSpecs.length > 0
+          ? serverSpecs.map((spec) => ({
+              key: spec.key,
+              help: spec.help,
+              choices: spec.kind === 'toggle' ? ['true', 'false'] : (spec.choices ?? []),
+            }))
+          : [
+              { key: 'predictInput', help: 'Suggest the next request after each turn', choices: ['true', 'false'] },
+              { key: 'webSearch', help: 'Provider web search unless model overrides', choices: ['true', 'false'] },
+              { key: 'apiReference', help: 'API docs verbosity in system prompt', choices: ['compact', 'full'] },
+              { key: 'autoCompactThreshold', help: 'Context ratio that triggers compaction (0 = off)', choices: ['0', '0.5', '0.7', '0.8', '0.9'] },
+              { key: 'compactKeepRatio', help: 'Context share kept verbatim during compaction', choices: ['0', '0.1', '0.2', '0.3', '0.5'] },
+              { key: 'notifications', help: 'Turn-end / input-wait notifications', choices: ['auto', 'system', 'terminal', 'bell', 'off'] },
+            ];
       const setting = await vscode.window.showQuickPick(
         defs.map((d) => ({
           label: d.key,
@@ -406,7 +436,8 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
       if (!(await ensureReady())) {
         return;
       }
-      setResumeCommandAwaiting?.(true);
+      const requestId = `ls-${++listSessionsSeq}-${Date.now()}`;
+      pendingResumeRequests?.add(requestId);
       let sessions: SavedSessionSummary[] | undefined;
       try {
         sessions = await new Promise<SavedSessionSummary[] | undefined>((resolve) => {
@@ -415,21 +446,26 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
             resolve(undefined);
           }, 5000);
           const listener = (ev: ServerEvent) => {
-            if (ev.type === 'sessions_list') {
-              clearTimeout(timeout);
-              client.off('event', listener);
-              resolve(ev.sessions);
+            if (ev.type !== 'sessions_list') {
+              return;
             }
+            // Match exact requestId when echoed by the backend, or accept an untagged legacy reply.
+            if (ev.requestId !== undefined && ev.requestId !== requestId) {
+              return;
+            }
+            clearTimeout(timeout);
+            client.off('event', listener);
+            resolve(ev.sessions);
           };
           client.on('event', listener);
-          if (!client.send({ type: 'list_sessions' })) {
+          if (!client.send({ type: 'list_sessions', requestId })) {
             clearTimeout(timeout);
             client.off('event', listener);
             resolve(undefined);
           }
         });
       } finally {
-        setResumeCommandAwaiting?.(false);
+        pendingResumeRequests?.delete(requestId);
       }
 
       if (sessions === undefined) {
