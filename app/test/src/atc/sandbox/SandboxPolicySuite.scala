@@ -18,6 +18,10 @@ class SandboxPolicySuite extends munit.FunSuite, ReplAssertions:
     safe
     nosafe
 
+  override def afterAll(): Unit =
+    safe.close()
+    nosafe.close()
+
   private def assertRejected(code: String, ruleId: String, session: ReplSession = safe)(using munit.Location): Unit =
     assertFails(session.run(code), s"[$ruleId]")
 
@@ -57,6 +61,8 @@ class SandboxPolicySuite extends munit.FunSuite, ReplAssertions:
     assertRejectedBoth("""java.nio.charset.Charset.forName("UTF-8").newEncoder()""", "file-io-nio")
     assertRejectedBoth("""java.nio.charset.Charset.forName("UTF-8").newDecoder()""", "file-io-nio")
     assertRejectedBoth("""java.nio.charset.Charset.forName("UTF-8").encode("hi")""", "file-io-nio")
+    assertRejectedBoth("""java.util.Base64.getEncoder.wrap(null)""", "file-io-java")
+    assertRejectedBoth("""java.util.Base64.getDecoder.wrap(null)""", "file-io-java")
     assertRejected("""java.nio.charset.Charset.availableCharsets()""", "mutable-state", safe)
 
   // ── Untracked mutable leaks closed in safeMode, open in non-safeMode ──
@@ -162,6 +168,8 @@ class SandboxPolicySuite extends munit.FunSuite, ReplAssertions:
     assertRejectedBoth("""new Thread(() => ()).start()""", "sys-thread")
     assertRejectedBoth("""Thread(() => ()).start()""", "sys-thread")
     assertRejectedBoth("""Thread.sleep(1)""", "sys-thread")
+    assertRejected("""import java.lang.Thread.*""", "sys-thread", safe)
+    assertRejected("""import java.lang.Thread.*""", "sandbox-disallowed", nosafe)
     assertRejectedBoth("""java.util.concurrent.Executors.newSingleThreadExecutor()""", "concurrency")
     assertRejectedBoth(
       """import scala.concurrent.ExecutionContext.Implicits.global; scala.concurrent.Future(1)""",
@@ -392,3 +400,13 @@ class SandboxPolicySuite extends munit.FunSuite, ReplAssertions:
     assertRejected("""val sb = new StringBuilder; s.map(v => { sb.append(v); 0 })""", "mutable-builder")
     assertRejected("""val ll = LazyList(1); s.map(_ => ll.head)""", "mutable-state")
     assertRejected("""val r = new scala.util.Random(1); s.map(_ => r.nextInt())""", "mutable-state")
+
+  test("explainDenied conditions safe-mode messaging on safeMode"):
+    val path = SandboxPolicy.SymPath(
+      "java.util.random",
+      "java.util.random.RandomGenerator",
+      "java.util.random.RandomGenerator",
+      "RandomGenerator",
+    )
+    assert(SandboxPolicy.explainDenied(path, safeMode = true).message.contains("safe mode"))
+    assert(!SandboxPolicy.explainDenied(path, safeMode = false).message.contains("safe mode"))

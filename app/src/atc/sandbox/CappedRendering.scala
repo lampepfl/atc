@@ -27,6 +27,9 @@ final class CappedRendering(parent: Option[ClassLoader], maxChars: Int) extends 
     val diag = super.renderError(thr, d)
     Diagnostic(NoExplanation(atc.sandbox.ExecutionResult.trimStackFrames(diag.message)), diag.pos, diag.level)
 
+  private def truncated(kept: String, omitted: Int): fansi.Str =
+    fansi.Str(s"$kept… [$omitted more characters not shown; println the value to see all]")
+
   override def replStringOf(value: Object, prefixLength: Int)(using Context): fansi.Str =
     // Avoid materializing a huge `fansi.Str` (which allocates a parallel Long array) for large Strings.
     value match
@@ -35,11 +38,11 @@ final class CappedRendering(parent: Option[ClassLoader], maxChars: Int) extends 
         val rendered = super.replStringOf(slice, prefixLength).plainText
         val kept = atc.TextFiles.takeChars(rendered, maxChars)
         val omitted = (rendered.length - kept.length) + (s.length - slice.length)
-        fansi.Str(kept + s"… [$omitted more characters not shown; println the value to see all]")
+        truncated(kept, omitted)
       case _ =>
         val full = super.replStringOf(value, prefixLength)
         if full.length <= maxChars then full
         else
           val text = full.plainText // same length as `full`
           val kept = atc.TextFiles.takeChars(text, maxChars)
-          fansi.Str(kept + s"… [${text.length - kept.length} more characters not shown; println the value to see all]")
+          truncated(kept, text.length - kept.length)

@@ -23,6 +23,8 @@ class SandboxSuite extends munit.FunSuite, ReplAssertions:
     env.file("secrets/s.txt", "secret")
     session
 
+  override def afterAll(): Unit = session.close()
+
   // ── The session works end to end ────────────────────────────────
 
   test("the preamble loads and the agent's println reaches the host"):
@@ -51,7 +53,9 @@ class SandboxSuite extends munit.FunSuite, ReplAssertions:
       assertOk(warmed.run("warm * 2"))
       assert(!discarded.run("1").success)
       assertOk(run("1 + 1"))
-    finally warmed.close()
+    finally
+      discarded.close()
+      warmed.close()
 
   test("help returns an API name's whole documentation without requiring capabilities"):
     env.clearOutput()
@@ -345,11 +349,8 @@ class SandboxSuite extends munit.FunSuite, ReplAssertions:
     intercept[ClassNotFoundException](Sandbox.newLoader().loadClass("scala.runtime.coverage.Invoker"))
 
   test("an abstract type defined in an earlier REPL snippet cannot be caught in a later one"):
-    val session = env.newSession()
-    try
-      assertOk(session.run("trait Holder { type E }"))
-      assertFails(
-        session.run("val h: Holder = new Holder { type E = RuntimeException }\ntry println(1) catch case _: h.E => ()"),
-        "catch-type-param",
-      )
-    finally session.close()
+    assertOk(run("trait Holder { type E }"))
+    assertFails(
+      run("val h: Holder = new Holder { type E = RuntimeException }\ntry println(1) catch case _: h.E => ()"),
+      "catch-type-param",
+    )

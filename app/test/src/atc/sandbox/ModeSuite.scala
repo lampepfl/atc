@@ -1,6 +1,6 @@
 package atc.sandbox
 
-import atc.{Cli, ProcessFixture, ReplAssertions, TestEnv}
+import atc.{Cli, ProcessFixture, ReplAssertions, ScalaSource, TestEnv}
 import atc.perms.*
 
 /** The three sandbox modes. A mode decides which capabilities the REPL preamble
@@ -28,20 +28,27 @@ class ModeSuite extends munit.FunSuite, ReplAssertions:
     val env: TestEnv =
       TestEnv(commands = List(echoPattern), hosts = List("example.com"), prefix = s"atc-mode-${mode.label}")
     env.file("a.txt", "hello")
-    env.decisions = List.fill(20)(Decision.AllowOnce)
-    lazy val session: ReplSession = env.newSession(mode = mode)
+    env.defaultDecision = Decision.AllowOnce
+    @volatile private var opened: Option[ReplSession] = None
+    lazy val session: ReplSession =
+      val s = env.newSession(mode = mode)
+      opened = Some(s)
+      s
     def run(code: String): ExecutionResult =
       env.policy.mode = mode
       session.run(code)
+    def close(): Unit = opened.foreach(_.close())
 
-  private lazy val readOnly = ModeEnv(Mode.ReadOnly)
-  private lazy val local = ModeEnv(Mode.Local)
-  private lazy val full = ModeEnv(Mode.Full)
+  private val readOnly = ModeEnv(Mode.ReadOnly)
+  private val local = ModeEnv(Mode.Local)
+  private val full = ModeEnv(Mode.Full)
   private def of(m: Mode): ModeEnv = m match
     case Mode.ReadOnly => readOnly
     case Mode.Local => local
     case Mode.Full => full
   private val allModes = List(Mode.ReadOnly, Mode.Local, Mode.Full)
+
+  override def afterAll(): Unit = allModes.foreach(of(_).close())
 
   /** Assert `code` compiles+runs in exactly the modes in `allowed`. */
   private def onlyIn(allowed: Set[Mode], code: String)(using munit.Location): Unit =
@@ -153,10 +160,10 @@ class ModeSuite extends munit.FunSuite, ReplAssertions:
 
   test("running commands compiles only in local and full mode"):
     val canExec = Set(Mode.Local, Mode.Full)
-    val echo = ujson.write(echoCommand)
-    val echoLine = ujson.write(ProcessFixture.command("echo", "hi", "there"))
-    val spawned = ujson.write(ProcessFixture.command("echo", "spawned"))
-    val pattern = ujson.write(echoPattern)
+    val echo = ScalaSource.stringLiteral(echoCommand)
+    val echoLine = ScalaSource.stringLiteral(ProcessFixture.command("echo", "hi", "there"))
+    val spawned = ScalaSource.stringLiteral(ProcessFixture.command("echo", "spawned"))
+    val pattern = ScalaSource.stringLiteral(echoPattern)
     onlyIn(canExec, s"""exec($echo, List("hi")).exitCode""")
     onlyIn(canExec, s"""execOutput($echo).length""")
     onlyIn(canExec, s"""exec($echoLine).stdout""") // split like a shell line

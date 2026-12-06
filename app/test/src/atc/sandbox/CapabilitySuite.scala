@@ -33,8 +33,10 @@ class CapabilitySuite extends munit.FunSuite, ReplAssertions:
 
   override def beforeAll(): Unit =
     env.file("a.txt", "content")
-    env.decisions = List.fill(20)(Decision.AllowOnce)
+    env.defaultDecision = Decision.AllowOnce
     session // force the session before the first test
+
+  override def afterAll(): Unit = session.close()
 
   // ── Read-only vs full views ─────────────────────────────────────
 
@@ -88,7 +90,7 @@ class CapabilitySuite extends munit.FunSuite, ReplAssertions:
     assertFails(run("""val rofs: FileSystem^{fs.rd} = fs; access("a.txt")(using rofs).write("x")"""), "read-only")
 
   test("every exec, execOutput and spawn overload requires a full file system as well as a full Exec"):
-    val echo = ujson.write(echoCommand)
+    val echo = env.scalaString(echoCommand)
     val calls = List(
       "ExecCommand" -> s"exec($echo)",
       "ExecArgs" -> s"exec($echo, Nil)",
@@ -111,7 +113,7 @@ class CapabilitySuite extends munit.FunSuite, ReplAssertions:
     val target = env.root.resolve("read-only-redirection.txt").nn
     val command = s"${ProcessFixture.command("echo", "blocked")} > ${ProcessFixture.line(target.toString)}"
     assertFails(
-      run(s"""val rofs: FileSystem^{fs.rd} = fs; exec(${ujson.write(command)})(using ex, rofs)"""),
+      run(s"""val rofs: FileSystem^{fs.rd} = fs; exec(${env.scalaString(command)})(using ex, rofs)"""),
       "read-only",
     )
     assert(!java.nio.file.Files.exists(target))
@@ -171,7 +173,7 @@ class CapabilitySuite extends munit.FunSuite, ReplAssertions:
     // meaningful "observe without acting" for running a command or a request.
     assertFails(run("""val e2: Exec^{ex.rd} = ex"""))
     assertFails(run("""val n2: Network^{net.rd} = net"""))
-    val echo = ujson.write(echoCommand)
+    val echo = env.scalaString(echoCommand)
     assertOk(run(
       s"""def f(using x: Exec, fullFs: FileSystem^) = exec($echo, List("hi"))(using x, fullFs).exitCode; f(using ex, fs)"""
     ))
@@ -280,7 +282,7 @@ class CapabilitySuite extends munit.FunSuite, ReplAssertions:
     // user, or the normal model) can run on confidential data.
     assertOk(
       run(
-        s"""val spawned: Process^{ex} = spawn(${ujson.write(echoCommand)}); spawned.waitFor(5000).isDefined"""
+        s"""val spawned: Process^{ex} = spawn(${env.scalaString(echoCommand)}); spawned.waitFor(5000).isDefined"""
       )
     ) // a handle to try to smuggle
     val channels = List(
@@ -352,7 +354,7 @@ class CapabilitySuite extends munit.FunSuite, ReplAssertions:
     // with, and no capability of a `request*` block, whose scope ends with the block. Its
     // state is what `create` made: the monitor's type admits that and nothing from outside.
     val later = "Schedule(everyMs = 60000, delayMs = 60000)"
-    val echo = ujson.write(echoCommand)
+    val echo = env.scalaString(echoCommand)
     try
       assertOk(run(s"""addMonitor("files", $later) { () => send => if exists("a.txt") then send(read("a.txt")) }"""))
       assertOk(run(s"""addMonitor("commands", $later) { () => send => send(execOutput($echo)) }"""))

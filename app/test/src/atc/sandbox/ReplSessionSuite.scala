@@ -1,7 +1,9 @@
 package atc.sandbox
 
-import atc.{ProcessFixture, ReplAssertions, TestEnv}
+import atc.{ProcessFixture, ReplAssertions, TestEnv, TestHelpers, TestImages}
 import atc.perms.Decision
+
+import scala.util.Using
 
 /** The sandbox REPL executor: language coverage, state, error reporting, REPL
   * command allow-list, validator integration, timeouts, output capture,
@@ -13,22 +15,32 @@ class ReplSessionSuite extends munit.FunSuite, ReplAssertions:
   val envSafe = TestEnv(prefix = "atc-repl-safe")
   val envNoSafe = TestEnv(prefix = "atc-repl-nosafe")
   val envQuick = TestEnv(prefix = "atc-repl-quick")
-  lazy val safe: ReplSession = envSafe.newSession()
-  lazy val nosafe: ReplSession = envNoSafe.newSession(safeMode = false)
-  lazy val quick: ReplSession = envQuick.newSession(timeoutMs = Some(1000L))
+  private val openedSessions = scala.collection.mutable.ListBuffer[ReplSession]()
+  private def track(session: ReplSession): ReplSession =
+    openedSessions.synchronized(openedSessions += session)
+    session
+  lazy val safe: ReplSession = track(envSafe.newSession())
+  lazy val nosafe: ReplSession = track(envNoSafe.newSession(safeMode = false))
+  lazy val quick: ReplSession = track(envQuick.newSession(timeoutMs = Some(1000L)))
+
+  override def afterAll(): Unit =
+    openedSessions.synchronized(openedSessions.toList).foreach(_.close())
 
   private def run(code: String): ExecutionResult = safe.run(code)
 
-  /** Run `code` on another thread, `stop` the session once the evaluation is under way,
-    * and return the result; the evaluation must end within ten seconds. */
-  private def stopped(session: ReplSession, code: String)(stop: ReplSession => Unit)(using
+  /** Run `code` on another thread, wait until execution enters the snippet (past compilation),
+    * `stop` the session, and return the result; the evaluation must end within ten seconds. */
+  private def stopped(env: TestEnv, session: ReplSession, code: String)(stop: ReplSession => Unit)(using
     munit.Location
   ): ExecutionResult =
+    val marker = s"__atc_started_${System.nanoTime()}__"
     @volatile var result: Option[ExecutionResult] = None
-    val thread = Thread(() => result = Some(session.run(code)))
+    val thread = Thread(() => result = Some(session.run(s"println(${env.scalaString(marker)}); $code")))
     thread.setDaemon(true)
     thread.start()
-    Thread.sleep(700)
+    TestHelpers.eventually("evaluation to start", timeoutMs = 30_000L)(
+      env.agentOut.synchronized(env.agentOut.toString.contains(marker))
+    )
     stop(session)
     thread.join(10000)
     assert(!thread.isAlive, "the evaluation did not stop")
@@ -36,7 +48,8 @@ class ReplSessionSuite extends munit.FunSuite, ReplAssertions:
 
   // ── Basic execution ─────────────────────────────────────────────
 
-  test("simple expression") { assert(assertOk(run("1 + 1")).output.contains("2")) }
+  test("simple expression"):
+    assert(assertOk(run("1 + 1")).output.contains("2"))
   test("a value whose toString throws fails its own line, and the next lines still work"):
     assertOk(run("class Bad { override def toString: String = throw IllegalStateException(\"boom in toString\") }"))
     assertFails(run("val bad = Bad()"), "boom in toString")
@@ -71,13 +84,13 @@ class ReplSessionSuite extends munit.FunSuite, ReplAssertions:
     assert(r.output.contains("val marker: String = \"^{}\""), r.output)
   test("function definition and call"):
     assert(assertOk(run("def add(a: Int, b: Int): Int = a + b\nadd(2, 3)")).output.contains("5"))
-  test("List map") { assert(assertOk(run("List(1, 2, 3).map(_ * 2)")).output.contains("List(2, 4, 6)")) }
+  test("List map"):
+    assert(assertOk(run("List(1, 2, 3).map(_ * 2)")).output.contains("List(2, 4, 6)"))
   test("foreach println on a List of String"):
     val r = assertOk(run("""List("hello", "world").foreach(println)"""))
     assert(r.output.contains("hello") && r.output.contains("world"), r.output)
-  test("Map") {
+  test("Map"):
     assert(assertOk(run("""Map("a" -> 1, "b" -> 2).values.toList.sorted""")).output.contains("List(1, 2)"))
-  }
   test("java.time is available"):
     assert(assertOk(run("import java.time.LocalDate\nLocalDate.of(2025, 1, 1).getYear")).output.contains("2025"))
   test("scala.util.Try is available"):
@@ -142,38 +155,44 @@ class ReplSessionSuite extends munit.FunSuite, ReplAssertions:
     // and capabilities rather than writing through B's file system.
     val a = TestEnv(prefix = "atc-lazy-host-a")
     val b = TestEnv(prefix = "atc-lazy-host-b")
-    val sa = a.newSession()
-    val sb = b.newSession()
-    assertOk(sa.run("""write("owner.txt", "a")"""))
-    assertOk(sb.run("""write("owner.txt", "b")"""))
-    assertEquals(a.contents("owner.txt"), "a")
-    assertEquals(b.contents("owner.txt"), "b")
+    Using.resources(a.newSession(), b.newSession()): (sa, sb) =>
+      assertOk(sa.run("""write("owner.txt", "a")"""))
+      assertOk(sb.run("""write("owner.txt", "b")"""))
+      assertEquals(a.contents("owner.txt"), "a")
+      assertEquals(b.contents("owner.txt"), "b")
 
   test("initializing a session does not replace the host of a session that is evaluating"):
     // The host slot is process-global, so only a holder of the evaluation lock may set it.
     val a = TestEnv(prefix = "atc-init-host-a")
     val b = TestEnv(prefix = "atc-init-host-b")
-    val sa = a.newSession()
     val outside = TestEnv.outsideDir("init-host")
     @volatile var hostKept: Option[Boolean] = None
-    val initB = Thread(() => { b.newSession(); () })
+    @volatile var sessionB: Option[ReplSession] = None
+    val initB = Thread(() => sessionB = Some(b.newSession()))
     initB.setDaemon(true)
-    a.onRequest = _ =>
-      initB.start()
-      Thread.sleep(1000)
-      hostKept = Some(atc.lib.Runtime.current eq a.host)
-    a.decisions = List(Decision.AllowOnce)
-    assertOk(sa.run(s"requestFiles(${a.scalaString(outside)}, Access.Read, \"x\") { 1 }"))
-    initB.join(240000)
-    assertEquals(hostKept, Some(true))
+    try
+      Using.resource(a.newSession()): sa =>
+        a.onRequest = _ =>
+          initB.start()
+          TestHelpers.eventually("second session init to block on evaluation lock", timeoutMs = 15_000L)(
+            initB.getState == Thread.State.TIMED_WAITING
+          )
+          hostKept = Some(atc.lib.Runtime.current eq a.host)
+        a.decisions = List(Decision.AllowOnce)
+        assertOk(sa.run(s"requestFiles(${a.scalaString(outside)}, Access.Read, \"x\") { 1 }"))
+      initB.join(240000)
+      assertEquals(hostKept, Some(true))
+    finally sessionB.foreach(_.close())
 
   // ── Errors ──────────────────────────────────────────────────────
 
   test("syntax error"):
     val r = assertFails(run("val x = def"), "syntax error")
     assert(r.error.exists(_.contains("Line 1")), r.error.toString)
-  test("type error") { assertFails(run("""val x: Int = "hello""""), "type mismatch") }
-  test("unknown identifier") { assertFails(run("nonexistentThing + 1"), "not found") }
+  test("type error"):
+    assertFails(run("""val x: Int = "hello""""), "type mismatch")
+  test("unknown identifier"):
+    assertFails(run("nonexistentThing + 1"), "not found")
   test("uncaught exception is reported as failure with the message"):
     val r = assertFails(run("""throw new RuntimeException("boom")"""), "boom")
     assert(r.output.contains("RuntimeException"))
@@ -206,14 +225,16 @@ class ReplSessionSuite extends munit.FunSuite, ReplAssertions:
   test("empty and whitespace-only code do not crash"):
     assertOk(run(""))
     assertOk(run("   \n\n  "))
-  test("comment-only code is fine") { assertOk(run("// nothing to see\n/* here */")) }
+  test("comment-only code is fine"):
+    assertOk(run("// nothing to see\n/* here */"))
 
   // ── Validator integration ───────────────────────────────────────
 
   test("validator rejects java.io before execution"):
     val r = assertFails(run("import java.io.File\nval f = new File(\"/tmp\")\nf.isDirectory"), "file-io-java")
     assert(r.output.contains("Direct java.io access"), r.output)
-  test("validator rejects scala.io.Source") { assertFails(run("import scala.io.Source"), "file-io-scala") }
+  test("validator rejects scala.io.Source"):
+    assertFails(run("import scala.io.Source"), "file-io-scala")
   test("validator allows a forbidden token in a string literal"):
     assert(assertOk(run("""println("java.io is just a string")""")).output.contains("java.io is just a string"))
   test("validator: interpolation is not executed"):
@@ -226,15 +247,24 @@ class ReplSessionSuite extends munit.FunSuite, ReplAssertions:
     val r = run(cmd)
     assert(!r.success, s"'$cmd' should be rejected")
     assert(r.error.exists(_.contains("Only :type, :doc, and :imports")), s"'$cmd' → ${r.error}")
-  test("rejects :quit") { assertCommandRejected(":quit") }
-  test("rejects :q") { assertCommandRejected(":q") }
-  test("rejects :settings") { assertCommandRejected(":settings") }
-  test("rejects :dep") { assertCommandRejected(":dep com.example::lib:1.0") }
-  test("rejects :sh") { assertCommandRejected(":sh echo hello") }
-  test("rejects :load") { assertCommandRejected(":load /tmp/evil.scala") }
-  test("rejects :reset") { assertCommandRejected(":reset") }
-  test("rejects :help") { assertCommandRejected(":help") }
-  test("rejects :jar") { assertCommandRejected(":jar /tmp/x.jar") }
+  test("rejects :quit"):
+    assertCommandRejected(":quit")
+  test("rejects :q"):
+    assertCommandRejected(":q")
+  test("rejects :settings"):
+    assertCommandRejected(":settings")
+  test("rejects :dep"):
+    assertCommandRejected(":dep com.example::lib:1.0")
+  test("rejects :sh"):
+    assertCommandRejected(":sh echo hello")
+  test("rejects :load"):
+    assertCommandRejected(":load /tmp/evil.scala")
+  test("rejects :reset"):
+    assertCommandRejected(":reset")
+  test("rejects :help"):
+    assertCommandRejected(":help")
+  test("rejects :jar"):
+    assertCommandRejected(":jar /tmp/x.jar")
   test(":type works"):
     assertOk(run("val typed = 42"))
     assert(assertOk(run(":type typed")).output.contains("Int"))
@@ -243,11 +273,13 @@ class ReplSessionSuite extends munit.FunSuite, ReplAssertions:
     assert(out.contains("import atc.lib.*"), out)
     assert(out.contains("import api.*"), out)
     assert(out.contains("import language.experimental.safe"), out)
-  test(":doc is allowed") { assertOk(run(":doc List")) }
+  test(":doc is allowed"):
+    assertOk(run(":doc List"))
 
   // ── Safe mode ───────────────────────────────────────────────────
 
-  test("safe mode: top-level var is rejected") { assertFails(run("var counter = 0"), "mutable variable") }
+  test("safe mode: top-level var is rejected"):
+    assertFails(run("var counter = 0"), "mutable variable")
   test("safe mode: harmless import aliases remain available"):
     val result = assertOk(run("import java.time.{Duration as JDuration}\nJDuration.ofSeconds(90).toMinutes"))
     assert(result.output.contains("1"), result.output)
@@ -332,13 +364,11 @@ class ReplSessionSuite extends munit.FunSuite, ReplAssertions:
       assert(r.output.contains("slow-user"), r.output)
     finally envQuick.onRequest = _ => ()
   test("interrupt() aborts a running evaluation"):
-    val env = TestEnv(prefix = "atc-repl-interrupt")
-    val s = env.newSession(timeoutMs = Some(60000L))
-    assertOk(s.run("val beforeInterrupt = 40"))
-    assertFails(stopped(s, "while true do ()")(_.interrupt()))
-    assert(assertOk(s.run("2 + 2")).output.contains("4"))
-    assertOk(s.run("val afterInterrupt = beforeInterrupt + 2"))
-    assert(assertOk(s.run("afterInterrupt")).output.contains("42"))
+    assertOk(safe.run("val beforeInterrupt = 40"))
+    assertFails(stopped(envSafe, safe, "while true do ()")(_.interrupt()))
+    assert(assertOk(safe.run("2 + 2")).output.contains("4"))
+    assertOk(safe.run("val afterInterrupt = beforeInterrupt + 2"))
+    assert(assertOk(safe.run("afterInterrupt")).output.contains("42"))
 
   test("a stop the caller raised before the run keeps the code from running"):
     // Ctrl-C between the agent's last check and the run is cleared with the run's own stop flag.
@@ -349,20 +379,16 @@ class ReplSessionSuite extends munit.FunSuite, ReplAssertions:
 
   test("a session without a time limit evaluates and stops like one with a limit"):
     val env = TestEnv(prefix = "atc-repl-unlimited")
-    val unlimited = env.newSession(timeoutMs = None)
-    try
+    Using.resource(env.newSession(timeoutMs = None)): unlimited =>
       assert(assertOk(unlimited.run("1 + 1")).output.contains("2"))
-      val r = stopped(unlimited, "while true do ()")(_.interrupt())
+      val r = stopped(env, unlimited, "while true do ()")(_.interrupt())
       assert(!r.success && r.render.contains("interrupted"), r.render)
       assert(assertOk(unlimited.run("2 + 2")).output.contains("4"))
-    finally unlimited.close()
 
   test("interrupt() and the timeout stop tasks running in parallel"):
     val busy = "parallel(List(1, 2).map(i => () => { var n = 0L; while true do n += i; n }))"
-    val env = TestEnv(prefix = "atc-repl-parallel")
-    val s = env.newSession(timeoutMs = Some(60000L))
-    assertFails(stopped(s, busy)(_.interrupt()))
-    assert(assertOk(s.run("2 + 2")).output.contains("4"))
+    assertFails(stopped(envSafe, safe, busy)(_.interrupt()))
+    assert(assertOk(safe.run("2 + 2")).output.contains("4"))
     val timedOut = quick.run(busy)
     assert(timedOut.error.exists(_.contains("timed out")), timedOut.toString)
     assert(assertOk(quick.run("3 + 3")).output.contains("6"))
@@ -370,7 +396,7 @@ class ReplSessionSuite extends munit.FunSuite, ReplAssertions:
   test("interrupt() and the timeout stop a loop inside Classified.map"):
     // `map` keeps what its callback throws, except the stop signal.
     val loop = "classify(1L).map(n => { var i = 0L; while true do i += n; i })"
-    val interrupted = stopped(safe, loop)(_.interrupt())
+    val interrupted = stopped(envSafe, safe, loop)(_.interrupt())
     assert(interrupted.error.exists(_.contains("interrupted")), interrupted.toString)
     assert(assertOk(run("2 + 2")).output.contains("4"))
     val timedOut = quick.run(loop)
@@ -379,21 +405,21 @@ class ReplSessionSuite extends munit.FunSuite, ReplAssertions:
 
   test("close() interrupts a running evaluation and refuses later runs"):
     val env = TestEnv(prefix = "atc-repl-close")
-    val s = env.newSession(timeoutMs = Some(60000L))
-    assertFails(stopped(s, "while true do ()")(_.close()))
-    val after = s.run("1 + 1")
-    assert(!after.success)
-    assert(after.error.exists(_.contains("closed")), after.error.toString)
+    Using.resource(env.newSession(timeoutMs = Some(60000L))): s =>
+      assertFails(stopped(env, s, "while true do ()")(_.close()))
+      val after = s.run("1 + 1")
+      assert(!after.success)
+      assert(after.error.exists(_.contains("closed")), after.error.toString)
 
   test("time a command runs is not counted against the snippet's timeout"):
     // `exec` runs inside `whileCommandRuns`, which pauses the execution clock:
     // a 2 s command must fit a 1 s snippet budget.
     val sleep = ProcessFixture.command("sleep")
     val env = TestEnv(commands = List(ProcessFixture.pattern("sleep")), prefix = "atc-repl-cmdpause")
-    val s = env.newSession(timeoutMs = Some(1000L))
-    val r = assertOk(s.run(s"""exec(${ujson.write(sleep)}, List("2000")); println("woke")"""))
-    assert(r.output.contains("woke"), r.output)
-    assertEquals(env.commandsWrapped, 1) // it did go through the pausing hook
+    Using.resource(env.newSession(timeoutMs = Some(1000L))): s =>
+      val r = assertOk(s.run(s"""exec(${env.scalaString(sleep)}, List("2000")); println("woke")"""))
+      assert(r.output.contains("woke"), r.output)
+      assertEquals(env.commandsWrapped, 1) // it did go through the pausing hook
 
   // ── Output capture ──────────────────────────────────────────────
 
@@ -475,9 +501,9 @@ class ReplSessionSuite extends munit.FunSuite, ReplAssertions:
     assertOk(run("""println("java.lang.RuntimeException: boom\n  at rs$line$1$.x(rs$line$1:1)")"""))
   test("a closed session refuses to run"):
     val env = TestEnv(prefix = "atc-repl-closed")
-    val s = env.newSession()
-    s.close()
-    assertFails(s.run("1 + 1"), "closed")
+    Using.resource(env.newSession()): s =>
+      s.close()
+      assertFails(s.run("1 + 1"), "closed")
   test("only a stop trace that ends a timed-out snippet's output is dropped"):
     val trace = "java.lang.ThreadDeath\n  at rs$line$3$.<clinit>(rs$line$3:1)\n  ... 4 more"
     assertEquals(ReplSession.withoutStopTrace(s"progress 1\n$trace"), "progress 1")
@@ -530,15 +556,10 @@ class ReplSessionSuite extends munit.FunSuite, ReplAssertions:
     assertEquals(clock.paused, 0L)
 
   test("viewImage in REPL attaches images to ExecutionResult and resets between runs"):
-    System.setProperty("java.awt.headless", "true")
-    val imgBuf = java.awt.image.BufferedImage(16, 12, java.awt.image.BufferedImage.TYPE_INT_RGB)
-    val baos = java.io.ByteArrayOutputStream()
-    javax.imageio.ImageIO.write(imgBuf, "png", baos)
-    val pngBytes = baos.toByteArray.nn
+    val pngBytes = TestImages.pngBytes(16, 12)
     val imgEnv = TestEnv()
     java.nio.file.Files.write(imgEnv.root.resolve("diagram.png"), pngBytes)
-    val repl = ReplSession(SandboxConfig(mode = atc.perms.Mode.ReadOnly), imgEnv.host).init()
-    try
+    Using.resource(ReplSession(SandboxConfig(mode = atc.perms.Mode.ReadOnly), imgEnv.host).init()): repl =>
       val res = assertOk(repl.run("""viewImage("diagram.png")"""))
       assertEquals(res.images.size, 1)
       assertEquals(res.images.head.label, "diagram.png")
@@ -549,4 +570,39 @@ class ReplSessionSuite extends munit.FunSuite, ReplAssertions:
       // Next evaluation starts with no stale images.
       val next = assertOk(repl.run("1 + 1"))
       assertEquals(next.images, Nil)
-    finally repl.close()
+
+  test("ReplSession implements AutoCloseable and typed setUp allows valid identifiers containing 'error'"):
+    val env = TestEnv(prefix = "atc-repl-setup-typed")
+    Using.resource(env.newSession(preambleOverride = Some("import caps.*; @assumeSafe val errorCount = 0"))): s =>
+      assert(assertOk(s.run("errorCount + 1")).output.contains("1"))
+
+  test("recordAgentPrint keeps agent prints in output while excluding them from replOutput"):
+    val env = TestEnv(prefix = "atc-repl-output-split")
+    @volatile var activeSession: Option[ReplSession] = None
+    val splitOutput = new atc.host.HostOutput:
+      def print(agentText: String, userText: String): Unit =
+        activeSession.foreach(_.recordAgentPrint(agentText))
+    val host = atc.host.Host(
+      env.policy,
+      env.root,
+      splitOutput,
+      new atc.host.HostLlm:
+        def chat(message: String): String = ""
+        def classifiedChat(message: String): String = ""
+      ,
+      new atc.host.HostUi:
+        def askUser(question: String, options: List[String], multiple: Boolean): Option[String] = None
+        def showTodos(items: List[atc.lib.Todo]): Unit = ()
+        def setTitle(title: String): Unit = ()
+      ,
+    )
+    Using.resource(ReplSession(SandboxConfig(), host).init()): repl =>
+      activeSession = Some(repl)
+      val ok = assertOk(repl.run("""println("agent-line"); val echoed = 99"""))
+      assert(ok.output.contains("agent-line") && ok.output.contains("val echoed: Int = 99"), ok.output)
+      assert(!ok.replText.contains("agent-line") && ok.replText.contains("val echoed: Int = 99"), ok.replText)
+
+      val failed = assertFails(repl.run("""println("before-boom"); throw RuntimeException("kaboom")"""))
+      assert(failed.output.contains("before-boom"), failed.output)
+      assert(!failed.replText.contains("before-boom"), failed.replText)
+      assert(ReplOutput.firstProblem(failed).exists(_.contains("kaboom")), ReplOutput.firstProblem(failed).toString)

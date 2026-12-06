@@ -2,8 +2,8 @@ package atc.sandbox
 
 import atc.{LauncherEnvironment, ProcessEnvironment}
 import atc.lib.{Derivations, Interface, Runtime}
-import atc.platform.Platform
 
+import java.io.File
 import java.nio.file.{Files, Path, Paths}
 
 /** Isolates REPL classes from application internals. Agent code compiles against
@@ -23,7 +23,7 @@ object Sandbox:
       .orElse(setting(ClasspathProperty, sys.props.get(ClasspathProperty)))
     configured match
       case Some((source, cp)) =>
-        val paths = cp.split(Platform.pathListSeparator).toSeq.filter(_.nonEmpty)
+        val paths = cp.split(File.pathSeparatorChar).toSeq.filter(_.nonEmpty)
           .map(p => Paths.get(p).toAbsolutePath.nn.normalize.nn).filter(Files.exists(_))
         if paths.isEmpty then
           throw IllegalStateException(s"No existing entries in $source=$cp")

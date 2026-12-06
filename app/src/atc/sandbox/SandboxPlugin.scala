@@ -26,7 +26,7 @@ import scala.collection.mutable
   * mutating compiler settings while using the compiler's own parser and
   * directive extractor (no regex scanning over source text). */
 object SandboxPreCheck:
-  import SandboxPolicy.Denial
+  import SandboxPolicy.{Denial, RuleId}
 
   def check(parsed: Parsed)(using Context): Option[Denial] =
     val src = parsed.source.textContent()
@@ -34,7 +34,7 @@ object SandboxPreCheck:
       UsingDirectivesParser.extractLines(src).directiveLines.nonEmpty ||
         UsingDirectivesParser.parse(src).directives.nonEmpty
     if hasUsingDirective then
-      Some(Denial("directive-using", "//> using directives are forbidden"))
+      Some(Denial(RuleId.DirectiveUsing, "//> using directives are forbidden"))
     else
       var found: Option[Denial] = None
       val traverser = new untpd.UntypedTreeTraverser:
@@ -44,9 +44,9 @@ object SandboxPreCheck:
             tree match
               case untpd.Import(expr, _) =>
                 if untpd.languageImport(expr).isDefined then
-                  found = Some(Denial("language-import", "language imports are managed by the sandbox"))
+                  found = Some(Denial(RuleId.LanguageImport, "language imports are managed by the sandbox"))
                 else if rootIdentStartsWithDollar(expr) then
-                  found = Some(Denial("directive-import", "import $ directives are forbidden"))
+                  found = Some(Denial(RuleId.DirectiveImport, "import $ directives are forbidden"))
                 else ()
               case _ => traverseChildren(tree)
       parsed.trees.foreach(traverser.traverse)
@@ -68,46 +68,54 @@ final class SandboxPlugin(safeMode: Boolean, isActive: () => Boolean) extends St
     List(SandboxCheckPhase(safeMode, isActive))
 
 private final class SandboxCheckPhase(safeMode: Boolean, isActive: () => Boolean) extends PluginPhase:
-  import SandboxPolicy.Denial
-
   override val phaseName: String = "atcSandbox"
   override val runsAfter: Set[String] = Set("collectTopLevelImports")
   override val runsBefore: Set[String] = Set("posttyper")
 
+  private var extraSafeInstalled = false
+
   override def run(using Context): Unit =
-    if safeMode then SandboxPolicy.installExtraSafeRefs()
+    if safeMode && !extraSafeInstalled then
+      SandboxPolicy.installExtraSafeRefs()
+      extraSafeInstalled = true
     if isActive() then
       Checker(safeMode).traverse(ctx.compilationUnit.tpdTree)
 
 private final class Checker(safeMode: Boolean)(using Context) extends tpd.TreeTraverser:
-  import SandboxPolicy.Denial
+  import SandboxPolicy.{Denial, RuleId}
 
   private val reported = mutable.Set.empty[(Int, Int, String)]
+  private val symCache = IdentityHashMap[Symbol, Option[Denial]]()
+  private val cleanTypes = IdentityHashMap[Type, java.lang.Boolean]()
 
   private val errorClass: Symbol = defn.ErrorType.typeSymbol
   private val controlThrowableClass: Symbol = getClassIfDefined("scala.util.control.ControlThrowable")
   private val noStackTraceClass: Symbol = getClassIfDefined("scala.util.control.NoStackTrace")
   private val threadDeathClass: Symbol = getClassIfDefined("java.lang.ThreadDeath")
   private val interruptedExceptionClass: Symbol = getClassIfDefined("java.lang.InterruptedException")
+  private val growableClass: Symbol =
+    if safeMode then getClassIfDefined("scala.collection.mutable.Growable") else NoSymbol
+  private val shrinkableClass: Symbol =
+    if safeMode then getClassIfDefined("scala.collection.mutable.Shrinkable") else NoSymbol
 
   private val CatchAllDenial = Denial(
-    "catch-all",
+    RuleId.CatchAll,
     "A bare catch-all also catches fatal errors and the sandbox stop signal; catch a specific non-fatal type instead, e.g. case _: Exception",
   )
   private val CatchHandlerDenial = Denial(
-    "catch-handler",
+    RuleId.CatchHandler,
     "The handler of `catch` must be written as `case` arms; a handler value (a PartialFunction) cannot be checked for catching fatal errors",
   )
   private val CatchExtractorDenial = Denial(
-    "catch-extractor",
+    RuleId.CatchExtractor,
     "A catch arm must be a typed pattern such as case e: IllegalStateException; an extractor or identifier pattern (case NonFatal(e), case Handler()) runs code that can match fatal errors and the sandbox stop signal",
   )
   private val CatchFatalDenial = Denial(
-    "catch-fatal",
+    RuleId.CatchFatal,
     "Catching Throwable/Error/a fatal error is forbidden; catch a specific non-fatal type instead, e.g. case _: Exception (or a RuntimeException subtype)",
   )
   private val CatchTypeParamDenial = Denial(
-    "catch-type-param",
+    RuleId.CatchTypeParam,
     "Catching a type parameter, abstract type member, or opaque/unreduced type (`case _: T`) is forbidden: it erases to its bound and can catch fatal errors; catch a specific non-fatal type instead",
   )
 
@@ -118,8 +126,16 @@ private final class Checker(safeMode: Boolean)(using Context) extends tpd.TreeTr
       else (-1, -1, d.ruleId)
     if reported.add(key) then report.error(d.formatted, pos)
 
+  private def lookupSym(sym: Symbol): Option[Denial] =
+    val cached = symCache.get(sym)
+    if cached != null then cached
+    else
+      val result = SandboxPolicy.checkSymbol(sym, safeMode, growableClass, shrinkableClass)
+      symCache.put(sym, result)
+      result
+
   private def checkSym(sym: Symbol, pos: SrcPos): Unit =
-    SandboxPolicy.checkSymbol(sym, safeMode).foreach(deny(_, pos))
+    lookupSym(sym).foreach(deny(_, pos))
 
   /** Whether `tree` is a pure static qualifier chain (package/module/class path)
     * such as `java.lang.System` or `java.nio.charset.StandardCharsets`. */
@@ -142,75 +158,121 @@ private final class Checker(safeMode: Boolean)(using Context) extends tpd.TreeTr
 
   /** Recursively verify every external type referenced inside `tp` (including
     * dealiased targets, expression result types, union/intersection branches,
-    * type arguments, and bounds). */
+    * type arguments, and bounds). Clean, acyclic types free of source-local
+    * annotations are cached for the current compilation unit. */
   private def checkType(tp: Type, pos: SrcPos): Unit =
+    if tp == null || tp.eq(NoType) || tp.eq(NoPrefix) || tp.isError || cleanTypes.containsKey(tp) then return
     val visited = IdentityHashMap[Type, java.lang.Boolean]()
-    def loop(t: Type): Unit =
-      if t == null || t.eq(NoType) || t.eq(NoPrefix) || t.isError then ()
-      else if visited.put(t, java.lang.Boolean.TRUE) != null then ()
+
+    def checkList(types: List[Type]): Boolean =
+      var ok = true
+      var rest = types
+      while rest.nonEmpty do
+        if !loop(rest.head) then ok = false
+        rest = rest.tail
+      ok
+
+    // Returns true iff `t` and every reachable subtype is clean, acyclic, and free
+    // of source-local annotations (and thus safe to cache in `cleanTypes`).
+    def loop(t: Type): Boolean =
+      if t == null || t.eq(NoType) || t.eq(NoPrefix) || t.isError then true
+      else if cleanTypes.containsKey(t) then true
+      else if visited.put(t, java.lang.Boolean.TRUE) != null then false
       else
-        t match
+        val cacheable = t match
           case FlexibleType(underlying) =>
             loop(underlying)
           case at: AnnotatedType =>
             val annTree = at.annot.tree
-            if annTree.span.exists && !annTree.span.isZeroExtent && annTree.source == ctx.source then
+            val isLocal = annTree.span.exists && !annTree.span.isZeroExtent && annTree.source == ctx.source
+            var ok = true
+            if isLocal then
               val annotSym = at.annot.symbol
-              if annotSym.exists then checkSym(annotSym, annTree.srcPos.orElse(pos))
-            loop(at.parent)
+              if annotSym.exists then
+                lookupSym(annotSym).foreach: d =>
+                  deny(d, annTree.srcPos.orElse(pos))
+                  ok = false
+            val parentOk = loop(at.parent)
+            !isLocal && ok && parentOk
           case at: AppliedType =>
             val dealiased = at.dealias
             if dealiased ne at then loop(dealiased)
             else
-              loop(at.tycon)
-              at.args.foreach(loop)
+              val tyconOk = loop(at.tycon)
+              val argsOk = checkList(at.args)
+              tyconOk && argsOk
           case AndType(tp1, tp2) =>
-            loop(tp1)
-            loop(tp2)
+            val ok1 = loop(tp1)
+            val ok2 = loop(tp2)
+            ok1 && ok2
           case OrType(tp1, tp2) =>
-            loop(tp1)
-            loop(tp2)
+            val ok1 = loop(tp1)
+            val ok2 = loop(tp2)
+            ok1 && ok2
           case TypeBounds(lo, hi) =>
-            loop(lo)
-            loop(hi)
+            val ok1 = loop(lo)
+            val ok2 = loop(hi)
+            ok1 && ok2
           case rt: RefinedType =>
-            loop(rt.parent)
-            loop(rt.refinedInfo)
+            val ok1 = loop(rt.parent)
+            val ok2 = loop(rt.refinedInfo)
+            ok1 && ok2
           case rt: RecType =>
             loop(rt.parent)
           case mt: MatchType =>
             val norm = mt.normalized
             if (norm ne mt) && !norm.isInstanceOf[MatchType] then loop(norm)
             else
-              loop(mt.bound)
-              loop(mt.scrutinee)
+              val ok1 = loop(mt.bound)
+              val ok2 = loop(mt.scrutinee)
+              ok1 && ok2
           case ConstantType(Constant(cls: Type)) =>
             loop(cls)
           case tr: TermRef =>
             val sym = tr.termSymbol
-            if sym.exists && !sym.is(Flags.Package) then checkSym(sym, pos)
+            if sym.exists && !sym.is(Flags.Package) then
+              lookupSym(sym) match
+                case Some(d) =>
+                  deny(d, pos)
+                  false
+                case None => true
+            else true
           case tr: TypeRef =>
             val sym = tr.typeSymbol
             if sym.exists then
-              if !sym.is(Flags.TypeParam) && !sym.isAbstractOrParamType then checkSym(sym, pos)
+              var ok = true
+              if !sym.is(Flags.TypeParam) && !sym.isAbstractOrParamType then
+                lookupSym(sym).foreach: d =>
+                  deny(d, pos)
+                  ok = false
               if sym.isAliasType then
                 val dealiased = tr.dealias
-                if dealiased ne tr then loop(dealiased)
+                if dealiased ne tr then
+                  if !loop(dealiased) then ok = false
               else if sym.is(Flags.Opaque) && !SandboxPolicy.isUserDefined(sym) then
                 val alias = sym.opaqueAlias
-                if alias.exists then loop(alias)
+                if alias.exists then
+                  if !loop(alias) then ok = false
+              ok
+            else true
           case pt: PolyType =>
-            pt.paramInfos.foreach(loop)
-            loop(pt.resType)
+            val paramsOk = checkList(pt.paramInfos)
+            val resOk = loop(pt.resType)
+            paramsOk && resOk
           case mt: MethodType =>
-            mt.paramInfos.foreach(loop)
-            loop(mt.resType)
+            val paramsOk = checkList(mt.paramInfos)
+            val resOk = loop(mt.resType)
+            paramsOk && resOk
           case tl: TypeLambda =>
-            tl.paramInfos.foreach(loop)
-            loop(tl.resType)
+            val paramsOk = checkList(tl.paramInfos)
+            val resOk = loop(tl.resType)
+            paramsOk && resOk
           case lr: LazyRef =>
             loop(lr.ref)
-          case _ => ()
+          case _ => true
+        if cacheable then cleanTypes.put(t, java.lang.Boolean.TRUE)
+        cacheable
+
     loop(tp)
 
   /** Check the result type of an evaluated expression (catches methods on
@@ -238,10 +300,10 @@ private final class Checker(safeMode: Boolean)(using Context) extends tpd.TreeTr
     val expr = tree.expr
     val exprSym = expr.symbol
     if isLanguageRef(exprSym) then
-      deny(Denial("language-import", "language imports are managed by the sandbox"), tree.srcPos)
+      deny(Denial(RuleId.LanguageImport, "language imports are managed by the sandbox"), tree.srcPos)
       return
     if rootIdentStartsWithDollar(expr) then
-      deny(Denial("directive-import", "import $ directives are forbidden"), tree.srcPos)
+      deny(Denial(RuleId.DirectiveImport, "import $ directives are forbidden"), tree.srcPos)
       return
 
     if !isStaticPrefix(expr) then traverse(expr)
@@ -317,8 +379,6 @@ private final class Checker(safeMode: Boolean)(using Context) extends tpd.TreeTr
       checkCatchTypeArguments(tpt.tpe, pos)
     case tpd.Alternative(alts) =>
       alts.foreach(checkCatchPattern(_, fallbackPos))
-    case _: tpd.UnApply =>
-      deny(CatchExtractorDenial, pat.srcPos.orElse(fallbackPos))
     case _ =>
       deny(CatchExtractorDenial, pat.srcPos.orElse(fallbackPos))
 
@@ -343,7 +403,7 @@ private final class Checker(safeMode: Boolean)(using Context) extends tpd.TreeTr
             val d1 = classify(t1)
             val d2 = classify(t2)
             def isStop(d: Option[Denial]) =
-              d.exists(x => x.ruleId == "throwable-interrupted" || x.ruleId == "throwable-threaddeath")
+              d.exists(x => x.ruleId == RuleId.ThrowableInterrupted || x.ruleId == RuleId.ThrowableThreadDeath)
             if isStop(d1) then d1
             else if isStop(d2) then d2
             else if d1.isEmpty || d2.isEmpty then None
@@ -394,7 +454,7 @@ private final class Checker(safeMode: Boolean)(using Context) extends tpd.TreeTr
           sym == defn.Caps_CapSet || sym == defn.Caps_Capability ||
             SandboxPolicy.pathOf(sym).pkg == "scala.caps" || sym.is(Flags.Erased)
         if catchesFatalSuper || catchesFatalSub || isCapOrErased then Some(CatchFatalDenial)
-        else SandboxPolicy.checkSymbol(sym, safeMode)
+        else lookupSym(sym)
 
     val denial = classify(tp).orElse:
       // Defense in depth: verify the JVM-erased type that the `catch` bytecode will test.
@@ -438,12 +498,12 @@ private final class Checker(safeMode: Boolean)(using Context) extends tpd.TreeTr
       bindings.foreach(traverse)
 
     case _: tpd.Quote | _: tpd.Splice =>
-      deny(Denial("scala-quoted", "Quotes and splices (scala.quoted) are forbidden"), tree.srcPos)
+      deny(Denial(RuleId.ScalaQuoted, "Quotes and splices (scala.quoted) are forbidden"), tree.srcPos)
 
     case tree: tpd.TypeApply =>
       val sym = tree.symbol
       if sym == defn.Any_asInstanceOf || sym == defn.Any_typeCast then
-        deny(Denial("cast-escape", ".asInstanceOf is forbidden"), tree.srcPos)
+        deny(Denial(RuleId.CastEscape, ".asInstanceOf is forbidden"), tree.srcPos)
         // Still traverse receiver and type arguments for other violations.
         tree.fun match
           case sel: tpd.Select => traverse(sel.qualifier)
@@ -462,7 +522,7 @@ private final class Checker(safeMode: Boolean)(using Context) extends tpd.TreeTr
     case tree: tpd.Select =>
       val sym = tree.symbol
       if sym == defn.Any_asInstanceOf || sym == defn.Any_typeCast then
-        deny(Denial("cast-escape", ".asInstanceOf is forbidden"), tree.srcPos)
+        deny(Denial(RuleId.CastEscape, ".asInstanceOf is forbidden"), tree.srcPos)
         traverse(tree.qualifier)
       else
         // Traverse non-static qualifiers FIRST so chained accesses report the root

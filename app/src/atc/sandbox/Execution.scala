@@ -3,13 +3,19 @@ package atc.sandbox
 import atc.llm.ImageInput
 import atc.perms.Mode
 
-/** What one evaluation of agent code produced. */
+/** What one evaluation of agent code produced.
+  * `replOutput` holds the REPL-only portion (compiler diagnostics, echoed values, traces)
+  * without agent prints; `None` means `output` contains no separately streamed prints. */
 final case class ExecutionResult(
   success: Boolean,
   output: String,
   error: Option[String] = None,
   images: List[ImageInput] = Nil,
+  replOutput: Option[String] = None,
 ):
+  /** REPL output without agent prints, defaulting to `output` when prints were not split out. */
+  def replText: String = replOutput.getOrElse(output)
+
   /** What the agent gets to see. */
   def render: String =
     val parts = List(
@@ -25,14 +31,19 @@ object ExecutionResult:
   def failed(error: String): ExecutionResult = ExecutionResult(false, "", Some(error))
 
   private val hostFrame = """^\s+at (atc\.|java\.|jdk\.|scala\.|dotty\.|sun\.).*$""".r
-  private val elided = """^\s+\.\.\. \d+ (more|elided)$""".r
+  private[sandbox] val ElidedFrame = """^\.\.\. \d+ (more|elided)$""".r
 
   /** Drop stack frames that point into the host or the runtime from a trace the REPL
     * renders; frames in agent code (`rs$line$N`) are kept because they locate the
     * failing line. Printed output is never passed here. */
   def trimStackFrames(text: String): String =
     if !text.contains("at ") && !text.contains("... ") then text // ordinary output: no frame to drop
-    else text.linesIterator.filterNot(l => hostFrame.matches(l) || elided.matches(l)).mkString("\n")
+    else
+      text.linesIterator
+        .filterNot: l =>
+          hostFrame.matches(l) ||
+            (l.nonEmpty && Character.isWhitespace(l.charAt(0)) && ElidedFrame.matches(l.stripLeading))
+        .mkString("\n")
 
 /** Wall-clock accounting for the execution timeout: time spent waiting for the
   * user (permission prompts, questions) or for a command the agent runs does not

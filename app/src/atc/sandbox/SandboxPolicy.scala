@@ -31,6 +31,74 @@ import dotty.tools.dotc.util.Spans.NoSpan
   * because checks operate on resolved compiler symbols rather than source text. */
 object SandboxPolicy:
 
+  /** Stable machine-readable rule IDs shared by policy tables and [[SandboxPlugin]]. */
+  object RuleId:
+    val AtcRuntime = "atc-runtime"
+    val AtcHost = "atc-host"
+    val IoConsole = "io-console"
+    val IoPredefPrint = "io-predef-print"
+    val IoSystemOut = "io-system-out"
+    val IoSystemErr = "io-system-err"
+    val IoSystemIn = "io-system-in"
+    val CcUnsafeAnnot = "cc-unsafe-annot"
+    val CcUnsafeCaps = "cc-unsafe-caps"
+    val CcAssumeSafe = "cc-assume-safe"
+    val JvmNative = "jvm-native"
+    val JvmMonitor = "jvm-monitor"
+    val JvmInvoke = "jvm-invoke"
+    val JvmJdkInternal = "jvm-jdk-internal"
+    val JvmSun = "jvm-sun"
+    val JvmComSun = "jvm-com-sun"
+    val LanguageImport = "language-import"
+    val DirectiveUsing = "directive-using"
+    val DirectiveImport = "directive-import"
+    val SandboxDisallowed = "sandbox-disallowed"
+    val MutableState = "mutable-state"
+    val MutableBuilder = "mutable-builder"
+    val MutableCollection = "mutable-collection"
+    val ReflectGetClass = "reflect-getclass"
+    val ReflectClass = "reflect-class"
+    val ReflectSelectable = "reflect-selectable"
+    val ReflectJava = "reflect-java"
+    val ReflectScala = "reflect-scala"
+    val CastEscape = "cast-escape"
+    val SysLocale = "sys-locale"
+    val SysTimezone = "sys-timezone"
+    val SysProperties = "sys-properties"
+    val SysExit = "sys-exit"
+    val SysGetenv = "sys-getenv"
+    val SysGetprop = "sys-getprop"
+    val SysSetprop = "sys-setprop"
+    val SysLoad = "sys-load"
+    val SysSystem = "sys-system"
+    val SysSystemImport = "sys-system-import"
+    val SysThread = "sys-thread"
+    val SysScala = "sys-scala"
+    val FileIoJava = "file-io-java"
+    val FileIoNio = "file-io-nio"
+    val FileIoScala = "file-io-scala"
+    val ProcBuilder = "proc-builder"
+    val ProcRuntime = "proc-runtime"
+    val ProcScala = "proc-scala"
+    val NetJava = "net-java"
+    val NetJavax = "net-javax"
+    val ThrowableInterrupted = "throwable-interrupted"
+    val ThrowableThreadDeath = "throwable-threaddeath"
+    val Nowarn = "nowarn"
+    val CatchHelper = "catch-helper"
+    val CatchAll = "catch-all"
+    val CatchHandler = "catch-handler"
+    val CatchExtractor = "catch-extractor"
+    val CatchFatal = "catch-fatal"
+    val CatchTypeParam = "catch-type-param"
+    val ClassLoader = "classloader"
+    val ScalaRuntime = "scala-runtime"
+    val ScalaQuoted = "scala-quoted"
+    val DottyTools = "dotty-tools"
+    val ScalaTools = "scala-tools"
+    val Concurrency = "concurrency"
+    val RejectSafe = "reject-safe"
+
   /** A policy rejection with a stable machine-readable rule id and actionable explanation. */
   final case class Denial(ruleId: String, message: String):
     def formatted: String = s"[$ruleId] $message"
@@ -331,65 +399,65 @@ object SandboxPolicy:
   /** Classes inside otherwise-allowed packages that are ALWAYS forbidden. */
   private val DeniedClassesBoth: Map[String, Denial] = Map(
     "atc.lib.Runtime" -> Denial(
-      "atc-runtime",
+      RuleId.AtcRuntime,
       "atc.lib.Runtime is internal to the sandbox and cannot be accessed from agent code",
     ),
     "atc.lib.Derivations" -> Denial(
-      "atc-runtime",
+      RuleId.AtcRuntime,
       "atc.lib.Derivations is internal to the sandbox and cannot be accessed from agent code",
     ),
-    "scala.Console" -> Denial("io-console", "scala.Console is forbidden; use println"),
-    "scala.unchecked" -> Denial("cc-unsafe-annot", "@unchecked is forbidden in the sandbox"),
-    "scala.native" -> Denial("jvm-native", "@native is forbidden in the sandbox"),
-    "scala.unsafeExceptions" -> Denial("cc-unsafe-caps", "scala.unsafeExceptions is forbidden"),
-    "scala.language" -> Denial("language-import", "language imports are managed by the sandbox"),
-    "scala.languageFeature" -> Denial("language-import", "language features are managed by the sandbox"),
-    "scala.App" -> Denial("sandbox-disallowed", "scala.App is not allowed in the sandbox"),
-    "scala.DelayedInit" -> Denial("sandbox-disallowed", "scala.DelayedInit is not allowed in the sandbox"),
-    "scala.main" -> Denial("sandbox-disallowed", "@main is not allowed in the sandbox"),
-    "scala.caps.assumeSafe" -> Denial("cc-assume-safe", "@assumeSafe may only be used by the library"),
-    "scala.caps.rejectSafe" -> Denial("cc-assume-safe", "@rejectSafe may only be used by the library"),
-    "scala.caps.unsafe" -> Denial("cc-unsafe-caps", "caps.unsafe explicitly escapes capture checking"),
-    "scala.caps.internal" -> Denial("cc-unsafe-caps", "caps.internal is internal to capture checking"),
+    "scala.Console" -> Denial(RuleId.IoConsole, "scala.Console is forbidden; use println"),
+    "scala.unchecked" -> Denial(RuleId.CcUnsafeAnnot, "@unchecked is forbidden in the sandbox"),
+    "scala.native" -> Denial(RuleId.JvmNative, "@native is forbidden in the sandbox"),
+    "scala.unsafeExceptions" -> Denial(RuleId.CcUnsafeCaps, "scala.unsafeExceptions is forbidden"),
+    "scala.language" -> Denial(RuleId.LanguageImport, "language imports are managed by the sandbox"),
+    "scala.languageFeature" -> Denial(RuleId.LanguageImport, "language features are managed by the sandbox"),
+    "scala.App" -> Denial(RuleId.SandboxDisallowed, "scala.App is not allowed in the sandbox"),
+    "scala.DelayedInit" -> Denial(RuleId.SandboxDisallowed, "scala.DelayedInit is not allowed in the sandbox"),
+    "scala.main" -> Denial(RuleId.SandboxDisallowed, "@main is not allowed in the sandbox"),
+    "scala.caps.assumeSafe" -> Denial(RuleId.CcAssumeSafe, "@assumeSafe may only be used by the library"),
+    "scala.caps.rejectSafe" -> Denial(RuleId.CcAssumeSafe, "@rejectSafe may only be used by the library"),
+    "scala.caps.unsafe" -> Denial(RuleId.CcUnsafeCaps, "caps.unsafe explicitly escapes capture checking"),
+    "scala.caps.internal" -> Denial(RuleId.CcUnsafeCaps, "caps.internal is internal to capture checking"),
   )
 
   /** Classes inside otherwise-allowed packages that are forbidden ONLY in `safeMode = true`
     * (untracked mutable state that could leak secrets out of `Classified.map`). */
   private val DeniedClassesSafeOnly: Map[String, Denial] = Map(
     "scala.collection.immutable.LazyList" -> Denial(
-      "mutable-state",
+      RuleId.MutableState,
       "LazyList memoization is mutable state that safe mode does not track; use List, Vector, or View instead",
     ),
     "scala.collection.immutable.LazyListBase" -> Denial(
-      "mutable-state",
+      RuleId.MutableState,
       "LazyList memoization is mutable state that safe mode does not track; use List, Vector, or View instead",
     ),
     "scala.collection.immutable.LazyListIterable" -> Denial(
-      "mutable-state",
+      RuleId.MutableState,
       "LazyList memoization is mutable state that safe mode does not track; use List, Vector, or View instead",
     ),
     "scala.collection.immutable.LazyListIterableBase" -> Denial(
-      "mutable-state",
+      RuleId.MutableState,
       "LazyList memoization is mutable state that safe mode does not track; use List, Vector, or View instead",
     ),
     "scala.collection.immutable.Stream" -> Denial(
-      "mutable-state",
+      RuleId.MutableState,
       "Stream memoization is mutable state that safe mode does not track; use List, Vector, or View instead",
     ),
     "scala.collection.JavaConverters" -> Denial(
-      "mutable-state",
+      RuleId.MutableState,
       "JavaConverters exposes mutable Java collections that safe mode does not track",
     ),
     "scala.Symbol" -> Denial(
-      "mutable-state",
+      RuleId.MutableState,
       "scala.Symbol uses global mutable interning that safe mode does not track; use String instead",
     ),
     "scala.UniquenessCache" -> Denial(
-      "mutable-state",
+      RuleId.MutableState,
       "scala.UniquenessCache is mutable state that safe mode does not track",
     ),
     "java.util.Locale.Builder" -> Denial(
-      "mutable-state",
+      RuleId.MutableState,
       "Locale.Builder is mutable state that safe mode does not track; use Locale.forLanguageTag instead",
     ),
   )
@@ -422,65 +490,65 @@ object SandboxPolicy:
   /** Members forbidden on otherwise-allowed classes in BOTH modes. */
   private val DeniedMembersBoth: Map[String, Map[String, Denial]] = Map(
     "java.lang.Object" -> Map(
-      "getClass" -> Denial("reflect-getclass", "getClass is forbidden"),
-      "wait" -> Denial("jvm-monitor", "Object.wait is forbidden"),
-      "notify" -> Denial("jvm-monitor", "Object.notify is forbidden"),
-      "notifyAll" -> Denial("jvm-monitor", "Object.notifyAll is forbidden"),
-      "clone" -> Denial("jvm-monitor", "Object.clone is forbidden"),
-      "finalize" -> Denial("jvm-monitor", "Object.finalize is forbidden"),
+      "getClass" -> Denial(RuleId.ReflectGetClass, "getClass is forbidden"),
+      "wait" -> Denial(RuleId.JvmMonitor, "Object.wait is forbidden"),
+      "notify" -> Denial(RuleId.JvmMonitor, "Object.notify is forbidden"),
+      "notifyAll" -> Denial(RuleId.JvmMonitor, "Object.notifyAll is forbidden"),
+      "clone" -> Denial(RuleId.JvmMonitor, "Object.clone is forbidden"),
+      "finalize" -> Denial(RuleId.JvmMonitor, "Object.finalize is forbidden"),
     ),
     "scala.Any" -> Map(
-      "getClass" -> Denial("reflect-getclass", "getClass is forbidden"),
-      "asInstanceOf" -> Denial("cast-escape", ".asInstanceOf is forbidden"),
-      "$asInstanceOf$" -> Denial("cast-escape", ".asInstanceOf is forbidden"),
+      "getClass" -> Denial(RuleId.ReflectGetClass, "getClass is forbidden"),
+      "asInstanceOf" -> Denial(RuleId.CastEscape, ".asInstanceOf is forbidden"),
+      "$asInstanceOf$" -> Denial(RuleId.CastEscape, ".asInstanceOf is forbidden"),
     ),
     "scala.AnyRef" -> Map(
-      "getClass" -> Denial("reflect-getclass", "getClass is forbidden"),
-      "wait" -> Denial("jvm-monitor", "wait is forbidden"),
-      "notify" -> Denial("jvm-monitor", "notify is forbidden"),
-      "notifyAll" -> Denial("jvm-monitor", "notifyAll is forbidden"),
-      "clone" -> Denial("jvm-monitor", "clone is forbidden"),
-      "finalize" -> Denial("jvm-monitor", "finalize is forbidden"),
+      "getClass" -> Denial(RuleId.ReflectGetClass, "getClass is forbidden"),
+      "wait" -> Denial(RuleId.JvmMonitor, "wait is forbidden"),
+      "notify" -> Denial(RuleId.JvmMonitor, "notify is forbidden"),
+      "notifyAll" -> Denial(RuleId.JvmMonitor, "notifyAll is forbidden"),
+      "clone" -> Denial(RuleId.JvmMonitor, "clone is forbidden"),
+      "finalize" -> Denial(RuleId.JvmMonitor, "finalize is forbidden"),
     ),
     "scala.Predef" -> Map(
-      "print" -> Denial("io-predef-print", "Predef.print is forbidden; use println"),
-      "println" -> Denial("io-predef-print", "Predef.println is forbidden; use println"),
-      "printf" -> Denial("io-predef-print", "Predef.printf is forbidden; use println"),
-      "readLine" -> Denial("io-console", "Predef.readLine is forbidden; use ask"),
-      "readBoolean" -> Denial("io-console", "Predef.readBoolean is forbidden; use ask"),
-      "readByte" -> Denial("io-console", "Predef.readByte is forbidden; use ask"),
-      "readShort" -> Denial("io-console", "Predef.readShort is forbidden; use ask"),
-      "readChar" -> Denial("io-console", "Predef.readChar is forbidden; use ask"),
-      "readInt" -> Denial("io-console", "Predef.readInt is forbidden; use ask"),
-      "readLong" -> Denial("io-console", "Predef.readLong is forbidden; use ask"),
-      "readFloat" -> Denial("io-console", "Predef.readFloat is forbidden; use ask"),
-      "readDouble" -> Denial("io-console", "Predef.readDouble is forbidden; use ask"),
-      "readf" -> Denial("io-console", "Predef.readf is forbidden; use ask"),
-      "readf1" -> Denial("io-console", "Predef.readf1 is forbidden; use ask"),
-      "readf2" -> Denial("io-console", "Predef.readf2 is forbidden; use ask"),
-      "readf3" -> Denial("io-console", "Predef.readf3 is forbidden; use ask"),
+      "print" -> Denial(RuleId.IoPredefPrint, "Predef.print is forbidden; use println"),
+      "println" -> Denial(RuleId.IoPredefPrint, "Predef.println is forbidden; use println"),
+      "printf" -> Denial(RuleId.IoPredefPrint, "Predef.printf is forbidden; use println"),
+      "readLine" -> Denial(RuleId.IoConsole, "Predef.readLine is forbidden; use ask"),
+      "readBoolean" -> Denial(RuleId.IoConsole, "Predef.readBoolean is forbidden; use ask"),
+      "readByte" -> Denial(RuleId.IoConsole, "Predef.readByte is forbidden; use ask"),
+      "readShort" -> Denial(RuleId.IoConsole, "Predef.readShort is forbidden; use ask"),
+      "readChar" -> Denial(RuleId.IoConsole, "Predef.readChar is forbidden; use ask"),
+      "readInt" -> Denial(RuleId.IoConsole, "Predef.readInt is forbidden; use ask"),
+      "readLong" -> Denial(RuleId.IoConsole, "Predef.readLong is forbidden; use ask"),
+      "readFloat" -> Denial(RuleId.IoConsole, "Predef.readFloat is forbidden; use ask"),
+      "readDouble" -> Denial(RuleId.IoConsole, "Predef.readDouble is forbidden; use ask"),
+      "readf" -> Denial(RuleId.IoConsole, "Predef.readf is forbidden; use ask"),
+      "readf1" -> Denial(RuleId.IoConsole, "Predef.readf1 is forbidden; use ask"),
+      "readf2" -> Denial(RuleId.IoConsole, "Predef.readf2 is forbidden; use ask"),
+      "readf3" -> Denial(RuleId.IoConsole, "Predef.readf3 is forbidden; use ask"),
     ),
     "java.util.Locale" -> Map(
-      "setDefault" -> Denial("sys-locale", "Locale.setDefault mutates global JVM state and is forbidden"),
+      "setDefault" -> Denial(RuleId.SysLocale, "Locale.setDefault mutates global JVM state and is forbidden"),
     ),
     "java.util.TimeZone" -> Map(
-      "setDefault" -> Denial("sys-timezone", "TimeZone.setDefault mutates global JVM state and is forbidden"),
-      "setID" -> Denial("sys-timezone", "TimeZone.setID mutates shared state and is forbidden"),
-      "setRawOffset" -> Denial("sys-timezone", "TimeZone.setRawOffset mutates shared state and is forbidden"),
+      "setDefault" -> Denial(RuleId.SysTimezone, "TimeZone.setDefault mutates global JVM state and is forbidden"),
+      "setID" -> Denial(RuleId.SysTimezone, "TimeZone.setID mutates shared state and is forbidden"),
+      "setRawOffset" -> Denial(RuleId.SysTimezone, "TimeZone.setRawOffset mutates shared state and is forbidden"),
     ),
     "java.util.Base64.Encoder" -> Map(
-      "wrap" -> Denial("file-io-java", "Base64.Encoder.wrap requires java.io.OutputStream and is forbidden"),
+      "wrap" -> Denial(RuleId.FileIoJava, "Base64.Encoder.wrap requires java.io.OutputStream and is forbidden"),
     ),
     "java.util.Base64.Decoder" -> Map(
-      "wrap" -> Denial("file-io-java", "Base64.Decoder.wrap requires java.io.InputStream and is forbidden"),
+      "wrap" -> Denial(RuleId.FileIoJava, "Base64.Decoder.wrap requires java.io.InputStream and is forbidden"),
     ),
     "java.nio.charset.Charset" -> Map(
-      "newEncoder" -> Denial("file-io-nio", "Charset.newEncoder is forbidden; use String.getBytes(charset)"),
-      "newDecoder" -> Denial("file-io-nio", "Charset.newDecoder is forbidden; use new String(bytes, charset)"),
+      "newEncoder" -> Denial(RuleId.FileIoNio, "Charset.newEncoder is forbidden; use String.getBytes(charset)"),
+      "newDecoder" -> Denial(RuleId.FileIoNio, "Charset.newDecoder is forbidden; use new String(bytes, charset)"),
       "encode" ->
-        Denial("file-io-nio", "Charset.encode returns ByteBuffer and is forbidden; use String.getBytes(charset)"),
+        Denial(RuleId.FileIoNio, "Charset.encode returns ByteBuffer and is forbidden; use String.getBytes(charset)"),
       "decode" ->
-        Denial("file-io-nio", "Charset.decode requires ByteBuffer and is forbidden; use new String(bytes, charset)"),
+        Denial(RuleId.FileIoNio, "Charset.decode requires ByteBuffer and is forbidden; use new String(bytes, charset)"),
     ),
   )
 
@@ -488,40 +556,43 @@ object SandboxPolicy:
   private val DeniedMembersSafeOnly: Map[String, Map[String, Denial]] = Map(
     "java.lang.Throwable" -> Map(
       "addSuppressed" -> Denial(
-        "mutable-state",
+        RuleId.MutableState,
         "Throwable.addSuppressed mutates state that safe mode does not track",
       ),
       "initCause" -> Denial(
-        "mutable-state",
+        RuleId.MutableState,
         "Throwable.initCause mutates state that safe mode does not track",
       ),
       "setStackTrace" -> Denial(
-        "mutable-state",
+        RuleId.MutableState,
         "Throwable.setStackTrace mutates state that safe mode does not track",
       ),
       "fillInStackTrace" -> Denial(
-        "mutable-state",
+        RuleId.MutableState,
         "Throwable.fillInStackTrace mutates state that safe mode does not track",
       ),
     ),
     "java.lang.Math" -> Map(
-      "random" -> Denial("mutable-state", "Math.random uses global mutable RNG state that safe mode does not track"),
+      "random" -> Denial(
+        RuleId.MutableState,
+        "Math.random uses global mutable RNG state that safe mode does not track",
+      ),
     ),
     "java.lang.StrictMath" -> Map(
       "random" -> Denial(
-        "mutable-state",
+        RuleId.MutableState,
         "StrictMath.random uses global mutable RNG state that safe mode does not track",
       ),
     ),
     "java.util.UUID" -> Map(
       "randomUUID" -> Denial(
-        "mutable-state",
+        RuleId.MutableState,
         "UUID.randomUUID uses global RNG state that safe mode does not track",
       ),
     ),
     "java.nio.charset.Charset" -> Map(
       "availableCharsets" -> Denial(
-        "mutable-state",
+        RuleId.MutableState,
         "Charset.availableCharsets returns a java.util.SortedMap; use StandardCharsets or Charset.forName",
       ),
     ),
@@ -553,202 +624,220 @@ object SandboxPolicy:
           parts += cur.name.stripModuleClassSuffix.toString
         cur = cur.owner
       val chain = parts.result().reverse // class... :: member (or just class...)
-      val isTypeOrModule = sym.isClass || sym.is(Flags.Module) || sym.isType
       val full = if pkg.isEmpty then chain.mkString(".") else s"$pkg.${chain.mkString(".")}"
-      if isTypeOrModule then
-        val ownerCls =
-          if chain.size <= 1 then ""
-          else if pkg.isEmpty then chain.init.mkString(".")
-          else s"$pkg.${chain.init.mkString(".")}"
-        SymPath(pkg, ownerCls, full, chain.lastOption.getOrElse(""))
-      else
-        val ownerCls =
-          if chain.size <= 1 then ""
-          else if pkg.isEmpty then chain.init.mkString(".")
-          else s"$pkg.${chain.init.mkString(".")}"
-        SymPath(pkg, ownerCls, full, chain.lastOption.getOrElse(""))
+      val ownerCls =
+        if chain.size <= 1 then ""
+        else if pkg.isEmpty then chain.init.mkString(".")
+        else s"$pkg.${chain.init.mkString(".")}"
+      SymPath(pkg, ownerCls, full, chain.lastOption.getOrElse(""))
 
-  /** Check whether a class full name matches an allowlist set directly or as a
-    * nested class/object of an allowed enclosing class. */
-  private def matchesClassOrEnclosing(clsName: String, allowed: Set[String]): Boolean =
-    if clsName.isEmpty then false
-    else if allowed.contains(clsName) then true
-    else
-      var idx = clsName.lastIndexOf('.')
-      var found = false
-      while idx > 0 && !found do
-        val prefix = clsName.substring(0, idx).nn
-        if allowed.contains(prefix) then found = true
-        else idx = prefix.lastIndexOf('.')
-      found
+  private val Found: Option[Unit] = Some(())
 
-  /** Lookup an exact or enclosing class entry in a map (for denied classes). */
-  private def lookupClassOrEnclosing[A](clsName: String, table: Map[String, A]): Option[A] =
+  /** Walk `clsName` and each enclosing class prefix (`a.b.C.D` -> `a.b.C` -> ...)
+    * until `probe` returns `Some`. */
+  private def findClassOrEnclosing[A](clsName: String)(probe: String => Option[A]): Option[A] =
     if clsName.isEmpty then None
     else
-      table.get(clsName).orElse:
+      probe(clsName).orElse:
         var idx = clsName.lastIndexOf('.')
         var found: Option[A] = None
         while idx > 0 && found.isEmpty do
           val prefix = clsName.substring(0, idx).nn
-          table.get(prefix) match
+          probe(prefix) match
             case some @ Some(_) => found = some
             case None => idx = prefix.lastIndexOf('.')
         found
+
+  /** Check whether a class full name matches an allowlist set directly or as a
+    * nested class/object of an allowed enclosing class. */
+  private def matchesClassOrEnclosing(clsName: String, allowed: Set[String]): Boolean =
+    findClassOrEnclosing(clsName)(name => if allowed.contains(name) then Found else None).isDefined
+
+  /** Lookup an exact or enclosing class entry in a map (for denied classes). */
+  private def lookupClassOrEnclosing[A](clsName: String, table: Map[String, A]): Option[A] =
+    findClassOrEnclosing(clsName)(table.get)
+
+  private def matchesPkg(pkg: String, prefix: String): Boolean =
+    pkg == prefix || pkg.startsWith(prefix + ".")
+
+  private def matchesClass(target: String, owner: String, cls: String): Boolean =
+    target == cls || owner == cls
+
+  private val SystemMemberDenials: Map[String, Denial] = Map(
+    "out" -> Denial(RuleId.IoSystemOut, "System.out is forbidden; use println"),
+    "err" -> Denial(RuleId.IoSystemErr, "System.err is forbidden; use println"),
+    "in" -> Denial(RuleId.IoSystemIn, "System.in is forbidden"),
+    "exit" -> Denial(RuleId.SysExit, "System.exit is forbidden"),
+    "getenv" -> Denial(RuleId.SysGetenv, "System.getenv is forbidden"),
+    "getProperty" -> Denial(RuleId.SysGetprop, "System.getProperty is forbidden"),
+    "getProperties" -> Denial(RuleId.SysGetprop, "System.getProperty is forbidden"),
+    "setProperty" -> Denial(RuleId.SysSetprop, "System.setProperty is forbidden"),
+    "setProperties" -> Denial(RuleId.SysSetprop, "System.setProperty is forbidden"),
+    "clearProperty" -> Denial(RuleId.SysSetprop, "System.setProperty is forbidden"),
+  )
+
+  private val ExactClassDenials: Map[String, Denial] = Map(
+    "java.lang.InterruptedException" -> Denial(
+      RuleId.ThrowableInterrupted,
+      "InterruptedException may not be used in agent code (throwing or catching it can defeat the interrupt/timeout)",
+    ),
+    "java.lang.ThreadDeath" -> Denial(
+      RuleId.ThrowableThreadDeath,
+      "ThreadDeath is the sandbox stop signal and may not be used in agent code",
+    ),
+    "scala.annotation.nowarn" -> Denial(
+      RuleId.Nowarn,
+      "@nowarn is forbidden: it would silence warnings the sandbox treats as errors, such as a non-local return",
+    ),
+    "scala.util.Properties" -> Denial(
+      RuleId.SysProperties,
+      "scala.util.Properties is forbidden: it reads environment variables and system properties",
+    ),
+    "scala.util.PropertiesTrait" -> Denial(
+      RuleId.SysProperties,
+      "scala.util.Properties is forbidden: it reads environment variables and system properties",
+    ),
+    "java.lang.Runtime" -> Denial(RuleId.ProcRuntime, "java.lang.Runtime is forbidden; use exec"),
+    "scala.reflect.Selectable" -> Denial(
+      RuleId.ReflectSelectable,
+      "scala.reflect.Selectable (structural reflection) is forbidden",
+    ),
+  )
+
+  private val CatchHelperClasses: List[String] = List(
+    "scala.util.control.Exception",
+    "scala.util.control.Breaks",
+    "scala.util.control.NonLocalReturns",
+  )
+
+  private val ProcessClasses: Set[String] = Set(
+    "java.lang.ProcessBuilder",
+    "java.lang.Process",
+    "java.lang.ProcessHandle",
+  )
+
+  private val StringBuilderClasses: Set[String] = Set(
+    "scala.collection.mutable.StringBuilder",
+    "java.lang.StringBuilder",
+    "java.lang.StringBuffer",
+  )
+
+  private val PackageExplanations: Vector[(String, String, String => String)] = Vector(
+    ("java.io", RuleId.FileIoJava, t => s"Direct java.io access ($t) is forbidden; use the file API"),
+    ("java.nio", RuleId.FileIoNio, t => s"Direct java.nio access ($t) is forbidden; use the file API"),
+    ("scala.io", RuleId.FileIoScala, t => s"Direct scala.io access ($t) is forbidden; use the file API"),
+    ("scala.sys.process", RuleId.ProcScala, t => s"scala.sys.process ($t) is forbidden; use exec"),
+    ("scala.sys", RuleId.SysScala, t => s"scala.sys ($t) is forbidden"),
+    ("java.net", RuleId.NetJava, t => s"Direct java.net access ($t) is forbidden; use the http API"),
+    ("javax.net", RuleId.NetJavax, t => s"Direct javax.net access ($t) is forbidden; use the http API"),
+    ("java.lang.reflect", RuleId.ReflectJava, t => s"java.lang.reflect ($t) is forbidden"),
+    ("scala.reflect.runtime", RuleId.ReflectScala, t => s"scala.reflect.runtime ($t) is forbidden"),
+    ("java.lang.invoke", RuleId.JvmInvoke, t => s"java.lang.invoke ($t) is forbidden"),
+    (
+      "scala.runtime",
+      RuleId.ScalaRuntime,
+      t => s"scala.runtime ($t) is the compiler's support code and may not be used in agent code",
+    ),
+    ("scala.caps.unsafe", RuleId.CcUnsafeCaps, t => s"caps.unsafe ($t) explicitly escapes capture checking"),
+    ("scala.quoted", RuleId.ScalaQuoted, t => s"scala.quoted ($t) is forbidden"),
+    ("dotty", RuleId.DottyTools, t => s"dotty ($t) is forbidden"),
+    ("scala.tools", RuleId.ScalaTools, t => s"scala.tools ($t) is forbidden"),
+    ("scala.concurrent", RuleId.Concurrency, t => s"Direct concurrency API ($t) is forbidden; use parallel"),
+    ("java.util.concurrent", RuleId.Concurrency, t => s"Direct concurrency API ($t) is forbidden; use parallel"),
+    ("jdk", RuleId.JvmJdkInternal, t => s"jdk internal access ($t) is forbidden"),
+    ("sun", RuleId.JvmSun, t => s"sun.* access ($t) is forbidden"),
+    ("com.sun", RuleId.JvmComSun, t => s"com.sun.* access ($t) is forbidden"),
+    ("scala.language", RuleId.LanguageImport, _ => "language imports are managed by the sandbox"),
+  )
 
   /** Actionable denial message for a symbol that is outside the allowlist. */
   def explainDenied(path: SymPath, safeMode: Boolean): Denial =
     val target = path.fullClassOrMember
     val pkg = path.pkg
     val owner = if path.ownerClass.nonEmpty then path.ownerClass else target
+    val untracked = if safeMode then " that safe mode does not track" else ""
 
-    // Specific high-signal symbols first
-    if target == "java.lang.InterruptedException" || owner == "java.lang.InterruptedException" then
-      Denial(
-        "throwable-interrupted",
-        "InterruptedException may not be used in agent code (throwing or catching it can defeat the interrupt/timeout)",
-      )
-    else if target == "java.lang.ThreadDeath" || owner == "java.lang.ThreadDeath" then
-      Denial("throwable-threaddeath", "ThreadDeath is the sandbox stop signal and may not be used in agent code")
-    else if target == "scala.annotation.nowarn" || owner == "scala.annotation.nowarn" then
-      Denial(
-        "nowarn",
-        "@nowarn is forbidden: it would silence warnings the sandbox treats as errors, such as a non-local return",
-      )
-    else if target.startsWith("scala.annotation.unchecked") || target == "scala.unchecked" then
-      Denial("cc-unsafe-annot", "unchecked annotations are forbidden in the sandbox")
-    else if target == "scala.util.Properties" || target == "scala.util.PropertiesTrait" ||
-      owner == "scala.util.Properties" || owner == "scala.util.PropertiesTrait"
-    then
-      Denial(
-        "sys-properties",
-        "scala.util.Properties is forbidden: it reads environment variables and system properties",
-      )
-    else if owner == "scala.util.control.Exception" || owner.startsWith("scala.util.control.Exception.") ||
-      owner == "scala.util.control.Breaks" || owner.startsWith("scala.util.control.Breaks.") ||
-      owner == "scala.util.control.NonLocalReturns" || owner.startsWith("scala.util.control.NonLocalReturns.") ||
-      target == "scala.util.control.Exception" || target.startsWith("scala.util.control.Exception.") ||
-      target == "scala.util.control.Breaks" || target.startsWith("scala.util.control.Breaks.") ||
-      target == "scala.util.control.NonLocalReturns" || target.startsWith("scala.util.control.NonLocalReturns.")
-    then
-      Denial(
-        "catch-helper",
-        "scala.util.control.Exception, Breaks and NonLocalReturns are forbidden: they catch fatal errors, the stop signal or control throwables inside the library; use try/catch with a typed arm",
-      )
-    else if owner == "java.lang.System" then
-      path.member match
-        case "out" => Denial("io-system-out", "System.out is forbidden; use println")
-        case "err" => Denial("io-system-err", "System.err is forbidden; use println")
-        case "in" => Denial("io-system-in", "System.in is forbidden")
-        case "exit" => Denial("sys-exit", "System.exit is forbidden")
-        case "getenv" => Denial("sys-getenv", "System.getenv is forbidden")
-        case "getProperty" | "getProperties" => Denial("sys-getprop", "System.getProperty is forbidden")
-        case "setProperty" | "setProperties" | "clearProperty" =>
-          Denial("sys-setprop", "System.setProperty is forbidden")
-        case m if m.startsWith("load") => Denial("sys-load", "System.load/loadLibrary is forbidden")
-        case _ =>
+    ExactClassDenials.get(target).orElse(ExactClassDenials.get(owner)).getOrElse:
+      if target.startsWith("scala.annotation.unchecked") || target == "scala.unchecked" then
+        Denial(RuleId.CcUnsafeAnnot, "unchecked annotations are forbidden in the sandbox")
+      else if CatchHelperClasses.exists(matchesPkg(target, _)) then
+        Denial(
+          RuleId.CatchHelper,
+          "scala.util.control.Exception, Breaks and NonLocalReturns are forbidden: they catch fatal errors, the stop signal or control throwables inside the library; use try/catch with a typed arm",
+        )
+      else if owner == "java.lang.System" then
+        if target == "java.lang.System" then
           Denial(
-            "sys-system",
-            s"java.lang.System.${path.member} is forbidden (only currentTimeMillis, nanoTime, and lineSeparator are allowed)",
+            RuleId.SysSystem,
+            "java.lang.System is forbidden (only currentTimeMillis, nanoTime, and lineSeparator are allowed)",
           )
-    else if target == "java.lang.ProcessBuilder" || owner == "java.lang.ProcessBuilder" ||
-      target == "java.lang.Process" || owner == "java.lang.Process" ||
-      target == "java.lang.ProcessHandle" || owner == "java.lang.ProcessHandle"
-    then Denial("proc-builder", s"$target is forbidden; use exec")
-    else if target == "java.lang.Runtime" || owner == "java.lang.Runtime" then
-      Denial("proc-runtime", "java.lang.Runtime is forbidden; use exec")
-    else if target == "java.lang.Thread" || owner == "java.lang.Thread" then
-      Denial("sys-thread", s"Direct java.lang.Thread access ($target) is forbidden; use parallel")
-    else if target == "java.lang.ClassLoader" || owner == "java.lang.ClassLoader" ||
-      target.endsWith("ClassLoader") || owner.endsWith("ClassLoader")
-    then Denial("classloader", s"ClassLoader access ($target) is forbidden")
-    else if owner == "java.lang.Class" then
-      Denial("reflect-class", s"Reflective Class access ($target) is forbidden")
-    else if target == "scala.reflect.Selectable" || owner == "scala.reflect.Selectable" then
-      Denial("reflect-selectable", "scala.reflect.Selectable (structural reflection) is forbidden")
-    else if target == "scala.collection.mutable.StringBuilder" || owner == "scala.collection.mutable.StringBuilder" ||
-      target == "java.lang.StringBuilder" || owner == "java.lang.StringBuilder" ||
-      target == "java.lang.StringBuffer" || owner == "java.lang.StringBuffer"
-    then
-      Denial(
-        "mutable-builder",
-        "StringBuilder is mutable state that safe mode does not track; build the string with mkString or concatenation, or a local var over an immutable collection",
-      )
-    else if target == "scala.collection.mutable.Builder" || owner == "scala.collection.mutable.Builder" ||
-      target.endsWith("Builder") && pkg.startsWith("scala.collection")
-    then
-      Denial(
-        "mutable-builder",
-        s"$target is mutable state that safe mode does not track; build collections with immutable combinators or a local var over an immutable collection",
-      )
-    else if pkg == "scala.collection.mutable" || pkg.startsWith("scala.collection.mutable.") then
-      Denial(
-        "mutable-collection",
-        s"$target is not available in safe mode; use immutable collections or a local var over an immutable collection",
-      )
-    else if pkg == "java.util.stream" || pkg.startsWith("java.util.stream.") then
-      Denial("mutable-state", s"$target is mutable one-shot state that safe mode does not track; use Scala collections")
-    else if target == "java.util.regex.Matcher" || owner == "java.util.regex.Matcher" then
-      Denial(
-        "mutable-state",
-        "java.util.regex.Matcher is mutable state that safe mode does not track; use scala.util.matching.Regex methods (findFirstIn, findAllIn, replaceAllIn)",
-      )
-    else if target == "scala.util.Random" || owner == "scala.util.Random" ||
-      target == "java.util.Random" || owner == "java.util.Random" || pkg.startsWith("java.util.random")
-    then Denial("mutable-state", s"$target is mutable RNG state that safe mode does not track")
-    // Package-level categories
-    else if pkg == "atc" || (pkg.startsWith("atc.") && pkg != "atc.lib" && !pkg.startsWith("atc.lib.")) then
-      Denial("atc-host", s"application internals ($target) are not accessible")
-    else if pkg == "java.io" || pkg.startsWith("java.io.") then
-      Denial("file-io-java", s"Direct java.io access ($target) is forbidden; use the file API")
-    else if pkg == "java.nio" || pkg.startsWith("java.nio.") then
-      Denial("file-io-nio", s"Direct java.nio access ($target) is forbidden; use the file API")
-    else if pkg == "scala.io" || pkg.startsWith("scala.io.") then
-      Denial("file-io-scala", s"Direct scala.io access ($target) is forbidden; use the file API")
-    else if pkg == "scala.sys.process" || pkg.startsWith("scala.sys.process.") then
-      Denial("proc-scala", s"scala.sys.process ($target) is forbidden; use exec")
-    else if pkg == "scala.sys" || pkg.startsWith("scala.sys.") then
-      Denial("sys-scala", s"scala.sys ($target) is forbidden")
-    else if pkg == "java.net" || pkg.startsWith("java.net.") then
-      Denial("net-java", s"Direct java.net access ($target) is forbidden; use the http API")
-    else if pkg == "javax.net" || pkg.startsWith("javax.net.") then
-      Denial("net-javax", s"Direct javax.net access ($target) is forbidden; use the http API")
-    else if pkg == "java.lang.reflect" || pkg.startsWith("java.lang.reflect.") then
-      Denial("reflect-java", s"java.lang.reflect ($target) is forbidden")
-    else if pkg == "scala.reflect.runtime" || pkg.startsWith("scala.reflect.runtime.") then
-      Denial("reflect-scala", s"scala.reflect.runtime ($target) is forbidden")
-    else if pkg == "java.lang.invoke" || pkg.startsWith("java.lang.invoke.") then
-      Denial("jvm-invoke", s"java.lang.invoke ($target) is forbidden")
-    else if pkg == "scala.runtime" || pkg.startsWith("scala.runtime.") then
-      Denial(
-        "scala-runtime",
-        s"scala.runtime ($target) is the compiler's support code and may not be used in agent code"
-      )
-    else if pkg == "scala.caps.unsafe" || pkg.startsWith("scala.caps.unsafe.") then
-      Denial("cc-unsafe-caps", s"caps.unsafe ($target) explicitly escapes capture checking")
-    else if pkg == "scala.quoted" || pkg.startsWith("scala.quoted.") then
-      Denial("scala-quoted", s"scala.quoted ($target) is forbidden")
-    else if pkg == "dotty" || pkg.startsWith("dotty.") then
-      Denial("dotty-tools", s"dotty ($target) is forbidden")
-    else if pkg == "scala.tools" || pkg.startsWith("scala.tools.") then
-      Denial("scala-tools", s"scala.tools ($target) is forbidden")
-    else if pkg == "scala.concurrent" || pkg.startsWith("scala.concurrent.") ||
-      pkg == "java.util.concurrent" || pkg.startsWith("java.util.concurrent.")
-    then Denial("concurrency", s"Direct concurrency API ($target) is forbidden; use parallel")
-    else if pkg == "jdk" || pkg.startsWith("jdk.") then
-      Denial("jvm-jdk-internal", s"jdk internal access ($target) is forbidden")
-    else if pkg == "sun" || pkg.startsWith("sun.") then
-      Denial("jvm-sun", s"sun.* access ($target) is forbidden")
-    else if pkg == "com.sun" || pkg.startsWith("com.sun.") then
-      Denial("jvm-com-sun", s"com.sun.* access ($target) is forbidden")
-    else if pkg == "scala.language" || pkg.startsWith("scala.language.") then
-      Denial("language-import", "language imports are managed by the sandbox")
-    else
-      val modeNote = if safeMode then " in safe mode" else ""
-      Denial("sandbox-disallowed", s"$target is not allowed$modeNote")
+        else
+          SystemMemberDenials.get(path.member).getOrElse:
+            if path.member.startsWith("load") then Denial(RuleId.SysLoad, "System.load/loadLibrary is forbidden")
+            else
+              Denial(
+                RuleId.SysSystem,
+                s"java.lang.System.${path.member} is forbidden (only currentTimeMillis, nanoTime, and lineSeparator are allowed)",
+              )
+      else if ProcessClasses.contains(target) || ProcessClasses.contains(owner) then
+        Denial(RuleId.ProcBuilder, s"$target is forbidden; use exec")
+      else if matchesClass(target, owner, "java.lang.Thread") then
+        Denial(RuleId.SysThread, s"Direct java.lang.Thread access ($target) is forbidden; use parallel")
+      else if target.endsWith("ClassLoader") || owner.endsWith("ClassLoader") then
+        Denial(RuleId.ClassLoader, s"ClassLoader access ($target) is forbidden")
+      else if owner == "java.lang.Class" then
+        Denial(RuleId.ReflectClass, s"Reflective Class access ($target) is forbidden")
+      else if StringBuilderClasses.contains(target) || StringBuilderClasses.contains(owner) then
+        Denial(
+          RuleId.MutableBuilder,
+          s"StringBuilder is mutable state$untracked; build the string with mkString or concatenation, or a local var over an immutable collection",
+        )
+      else if matchesClass(target, owner, "scala.collection.mutable.Builder") ||
+        (target.endsWith("Builder") && pkg.startsWith("scala.collection"))
+      then
+        Denial(
+          RuleId.MutableBuilder,
+          s"$target is mutable state$untracked; build collections with immutable combinators or a local var over an immutable collection",
+        )
+      else if matchesPkg(pkg, "scala.collection.mutable") then
+        Denial(
+          RuleId.MutableCollection,
+          if safeMode then
+            s"$target is not available in safe mode; use immutable collections or a local var over an immutable collection"
+          else s"$target is forbidden",
+        )
+      else if matchesPkg(pkg, "java.util.stream") then
+        Denial(RuleId.MutableState, s"$target is mutable one-shot state$untracked; use Scala collections")
+      else if matchesClass(target, owner, "java.util.regex.Matcher") then
+        Denial(
+          RuleId.MutableState,
+          s"java.util.regex.Matcher is mutable state$untracked; use scala.util.matching.Regex methods (findFirstIn, findAllIn, replaceAllIn)",
+        )
+      else if matchesClass(target, owner, "scala.util.Random") || matchesClass(target, owner, "java.util.Random") ||
+        matchesPkg(pkg, "java.util.random")
+      then Denial(RuleId.MutableState, s"$target is mutable RNG state$untracked")
+      else if matchesPkg(pkg, "atc") && !matchesPkg(pkg, "atc.lib") then
+        Denial(RuleId.AtcHost, s"application internals ($target) are not accessible")
+      else
+        PackageExplanations
+          .collectFirst { case (prefix, ruleId, msg) if matchesPkg(pkg, prefix) => Denial(ruleId, msg(target)) }
+          .getOrElse:
+            val modeNote = if safeMode then " in safe mode" else ""
+            Denial(RuleId.SandboxDisallowed, s"$target is not allowed$modeNote")
 
   /** Check whether an external (non-package) symbol is allowed by the sandbox policy. */
   def checkSymbol(sym: Symbol, safeMode: Boolean)(using Context): Option[Denial] =
+    val growable = if safeMode then getClassIfDefined("scala.collection.mutable.Growable") else NoSymbol
+    val shrinkable = if safeMode then getClassIfDefined("scala.collection.mutable.Shrinkable") else NoSymbol
+    checkSymbol(sym, safeMode, growable, shrinkable)
+
+  /** Variant accepting pre-resolved `Growable`/`Shrinkable` symbols to avoid repeated lookups per unit. */
+  private[sandbox] def checkSymbol(
+    sym: Symbol,
+    safeMode: Boolean,
+    growable: Symbol,
+    shrinkable: Symbol,
+  )(using Context): Option[Denial] =
     if !sym.exists || isUserDefined(sym) || sym == defn.OpsPackageClass || sym.owner == defn.OpsPackageClass then None
     else if sym.is(Flags.Package) then checkPackageExplicit(sym, safeMode)
     else
@@ -766,7 +855,8 @@ object SandboxPolicy:
       // 2. In safeMode, reject any class/type deriving from `scala.collection.mutable.Growable`
       //    or `Shrinkable` (catches `List.newBuilder`, `VectorBuilder`, `HashMapBuilder`, etc.
       //    even when declared inside `scala.collection.immutable`).
-      else if safeMode && isUntrackedMutableCollection(sym) then Some(explainDenied(path, safeMode))
+      else if safeMode && isUntrackedMutableCollection(sym, growable, shrinkable) then
+        Some(explainDenied(path, safeMode))
       else
         // 3. Member-level allowlists (e.g. `java.lang.System`, `java.lang.Class`, `java.lang.Thread`).
         val isMember = !(sym.isClass || sym.is(Flags.Module) || sym.isType)
@@ -823,10 +913,10 @@ object SandboxPolicy:
     else
       val path = pathOf(sym)
       val clsName = path.fullClassOrMember
-      if MemberAllowlistBoth.contains(clsName) || MemberAllowlistMutableOnly.contains(clsName) then
+      if MemberAllowlistBoth.contains(clsName) || (!safeMode && MemberAllowlistMutableOnly.contains(clsName)) then
         Some(
           Denial(
-            if clsName == "java.lang.System" then "sys-system-import" else "sandbox-disallowed",
+            if clsName == "java.lang.System" then RuleId.SysSystemImport else RuleId.SandboxDisallowed,
             s"Wildcard import/export of $clsName is forbidden; call only its permitted members explicitly",
           )
         )
@@ -834,38 +924,26 @@ object SandboxPolicy:
 
   /** Whether `sym` is `@rejectSafe` (or owned by a `@rejectSafe` symbol). */
   private def rejectSafeDenial(sym: Symbol)(using Context): Option[Denial] =
-    var cur = sym
-    while cur.exists && !cur.is(Flags.Package) do
-      cur.getAnnotation(defn.RejectSafeAnnot) match
-        case Some(annot) =>
-          val path = pathOf(sym)
-          if path.fullClassOrMember.startsWith("atc.lib.Runtime") ||
-            path.fullClassOrMember.startsWith("atc.lib.Derivations")
-          then
-            return Some(
-              Denial(
-                "atc-runtime",
-                s"${path.fullClassOrMember} is internal to the sandbox and cannot be accessed from agent code",
-              )
-            )
-          val reason = annot.argumentConstantString(0).filter(_.nonEmpty).getOrElse("it is tagged @rejectSafe")
-          return Some(Denial("reject-safe", s"Cannot refer to ${path.fullClassOrMember}: $reason"))
-        case None => ()
-      cur = cur.owner
-    None
+    sym.ownersIterator
+      .takeWhile(cur => cur.exists && !cur.is(Flags.Package))
+      .flatMap(_.getAnnotation(defn.RejectSafeAnnot))
+      .nextOption()
+      .map: annot =>
+        val path = pathOf(sym)
+        val reason = annot.argumentConstantString(0).filter(_.nonEmpty).getOrElse("it is tagged @rejectSafe")
+        Denial(RuleId.RejectSafe, s"Cannot refer to ${path.fullClassOrMember}: $reason")
 
   /** Whether `sym` is a class/object deriving from `scala.collection.mutable.Growable`
     * or `Shrinkable` (such as `VectorBuilder`, `HashMapBuilder`, `StringBuilder`). */
-  private def isUntrackedMutableCollection(sym: Symbol)(using Context): Boolean =
+  private def isUntrackedMutableCollection(sym: Symbol, growable: Symbol, shrinkable: Symbol)(using Context): Boolean =
     val cls =
       if sym.isClass then sym
       else if sym.is(Flags.ModuleVal) then sym.moduleClass
       else NoSymbol
-    if !cls.exists then false
-    else
-      val growable = getClassIfDefined("scala.collection.mutable.Growable")
-      val shrinkable = getClassIfDefined("scala.collection.mutable.Shrinkable")
-      (growable.exists && cls.derivesFrom(growable)) || (shrinkable.exists && cls.derivesFrom(shrinkable))
+    cls.exists && ((growable.exists && cls.derivesFrom(growable)) || (shrinkable.exists && cls.derivesFrom(shrinkable)))
+
+  private def deniedMemberNames(clsName: String): Set[String] =
+    DeniedMembersBoth.getOrElse(clsName, Map.empty).keySet ++ DeniedMembersSafeOnly.getOrElse(clsName, Map.empty).keySet
 
   /** Mark ATC's curated pure JDK helpers with `@assumeSafe` so Dotty's `SafeRefs`
     * (running right after our phase in `PostTyper`) admits them alongside our
@@ -885,7 +963,7 @@ object SandboxPolicy:
             sym.addAnnotation(Annotation(defn.RejectSafeAnnot, List(tpd.Literal(Constant(""))), NoSpan))
         if sym.is(Flags.ModuleVal) then addRejectSafe(sym.moduleClass)
 
-    def assumeSafeClassAndModule(name: String, except: List[String] = Nil): Unit =
+    def assumeSafeClassAndModule(name: String, except: Set[String] = Set.empty): Unit =
       for sym <- List(getClassIfDefined(name), getModuleIfDefined(name)) if sym.exists do
         val target = if sym.is(Flags.ModuleVal) then sym.moduleClass else sym
         addAssumeSafe(target)
@@ -893,24 +971,21 @@ object SandboxPolicy:
           for n <- List(exc.toTermName, exc.toTypeName) do
             target.info.member(n).alternatives.foreach(m => addRejectSafe(m.symbol))
 
-    // 1. java.lang.System: ONLY the three pure time/separator static methods (NOT System itself!).
+    // 1. java.lang.System: ONLY the allowlisted pure time/separator static methods (NOT System itself!).
     val sysMod = getModuleIfDefined("java.lang.System")
     if sysMod.exists then
       val sysCls = sysMod.moduleClass
-      for m <- List("currentTimeMillis", "nanoTime", "lineSeparator") do
+      for m <- MemberAllowlistBoth.getOrElse("java.lang.System", Set.empty) do
         sysCls.info.member(m.toTermName).alternatives.foreach(alt => addAssumeSafe(alt.symbol))
 
-    // 2. java.util.Base64 and its Encoder / Decoder (excluding I/O stream `wrap`).
+    // 2. java.util.Base64 and its Encoder / Decoder (excluding denied members such as I/O stream `wrap`).
     assumeSafeClassAndModule("java.util.Base64")
-    assumeSafeClassAndModule("java.util.Base64$Encoder", except = List("wrap"))
-    assumeSafeClassAndModule("java.util.Base64$Decoder", except = List("wrap"))
+    assumeSafeClassAndModule("java.util.Base64$Encoder", except = deniedMemberNames("java.util.Base64.Encoder"))
+    assumeSafeClassAndModule("java.util.Base64$Decoder", except = deniedMemberNames("java.util.Base64.Decoder"))
 
-    // 3. java.nio.charset.StandardCharsets and read-only Charset.
+    // 3. java.nio.charset.StandardCharsets and read-only Charset (excluding all denied Charset members).
     assumeSafeClassAndModule("java.nio.charset.StandardCharsets")
-    assumeSafeClassAndModule(
-      "java.nio.charset.Charset",
-      except = List("newEncoder", "newDecoder", "encode", "decode", "availableCharsets"),
-    )
+    assumeSafeClassAndModule("java.nio.charset.Charset", except = deniedMemberNames("java.nio.charset.Charset"))
 
     // 4. Pure Scala stdlib helpers missing `@assumeSafe` in 3.11 nightly.
     assumeSafeClassAndModule("scala.util.control.NonFatal")

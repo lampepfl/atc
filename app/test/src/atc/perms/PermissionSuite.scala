@@ -1,32 +1,32 @@
 package atc.perms
 
-import atc.{ProcessFixture, ScalaSource, TestEnv}
+import atc.{ProcessFixture, ReplAssertions, ScalaSource, TestEnv, TestHelpers}
 import atc.host.*
 import atc.lib.{Classified, Exec, ExecOptions, FileSystem}
+import atc.llm.LocalServer
 import atc.platform.{Platform, PlatformPath}
 import atc.sandbox.ReplSession
 
-import com.sun.net.httpserver.{HttpExchange, HttpHandler, HttpServer}
-import java.net.InetSocketAddress
+import com.sun.net.httpserver.{HttpExchange, HttpHandler}
 import java.nio.file.{Files, Path}
 import java.util.concurrent.atomic.AtomicInteger
+import scala.util.Using
 
 /** Exec and network permission enforcement, at the host level and end-to-end
   * through a sandbox REPL. */
-class PermissionSuite extends munit.FunSuite:
+class PermissionSuite extends munit.FunSuite, ReplAssertions:
   override val munitTimeout = scala.concurrent.duration.Duration(5, "min")
 
   // A local HTTP server so network tests never touch the real internet.
-  var server: HttpServer = scala.compiletime.uninitialized
+  private var serverHandle: LocalServer.Handle | Null = null
   var port: Int = 0
   var host: String = ""
   val echoRequests = AtomicInteger(0)
+  private val valuePattern = ProcessFixture.pattern("value")
+  @volatile private var sharedReplSession: Option[ReplSession] = None
 
   override def beforeAll(): Unit =
-    server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).nn
-    port = server.getAddress.nn.getPort
-    host = s"127.0.0.1"
-    def handler(status: Int, body: HttpExchange => String) = new com.sun.net.httpserver.HttpHandler:
+    def handler(status: Int, body: HttpExchange => String) = new HttpHandler:
       def handle(ex: HttpExchange): Unit =
         val b = body(ex).getBytes("UTF-8")
         ex.sendResponseHeaders(status, b.length.toLong)
@@ -44,41 +44,47 @@ class PermissionSuite extends munit.FunSuite:
             out.write(chunk, 0, count)
             remaining -= count
         finally out.close()
-    server.createContext("/ok", handler(200, _ => "hello"))
-    server.createContext(
-      "/echo",
-      handler(
-        200,
-        ex => {
-          echoRequests.incrementAndGet()
-          String(ex.getRequestBody.nn.readAllBytes(), "UTF-8")
-        }
+    val handle = LocalServer.start: server =>
+      server.createContext("/ok", handler(200, _ => "hello"))
+      server.createContext(
+        "/echo",
+        handler(
+          200,
+          ex => {
+            echoRequests.incrementAndGet()
+            String(ex.getRequestBody.nn.readAllBytes(), "UTF-8")
+          }
+        )
       )
-    )
-    server.createContext(
-      "/header",
-      handler(200, ex => Option(ex.getRequestHeaders.nn.getFirst("X-Token")).getOrElse("(none)"))
-    )
-    server.createContext("/method", handler(200, ex => ex.getRequestMethod.nn))
-    server.createContext(
-      "/content-type",
-      handler(200, ex => ex.getRequestHeaders.nn.get("Content-Type").nn.toString) // e.g. "[text/plain]"
-    )
-    server.createContext("/not-found", handler(404, _ => """{"error":"not found"}"""))
-    server.createContext("/boom", handler(500, _ => "internal error: broke"))
-    server.createContext("/max-body", sizedHandler(Host.HttpMaxResponseBytes))
-    server.createContext("/too-large", sizedHandler(Host.HttpMaxResponseBytes + 1))
-    server.createContext(
-      "/redirect",
-      new HttpHandler:
-        def handle(ex: HttpExchange): Unit =
-          ex.getResponseHeaders.nn.add("Location", "/ok")
-          ex.sendResponseHeaders(302, -1)
-          ex.close()
-    )
-    server.start()
+      server.createContext(
+        "/header",
+        handler(200, ex => Option(ex.getRequestHeaders.nn.getFirst("X-Token")).getOrElse("(none)"))
+      )
+      server.createContext("/method", handler(200, ex => ex.getRequestMethod.nn))
+      server.createContext(
+        "/content-type",
+        handler(200, ex => ex.getRequestHeaders.nn.get("Content-Type").nn.toString) // e.g. "[text/plain]"
+      )
+      server.createContext("/not-found", handler(404, _ => """{"error":"not found"}"""))
+      server.createContext("/boom", handler(500, _ => "internal error: broke"))
+      server.createContext("/max-body", sizedHandler(Host.HttpMaxResponseBytes))
+      server.createContext("/too-large", sizedHandler(Host.HttpMaxResponseBytes + 1))
+      server.createContext(
+        "/redirect",
+        new HttpHandler:
+          def handle(ex: HttpExchange): Unit =
+            ex.getResponseHeaders.nn.add("Location", "/ok")
+            ex.sendResponseHeaders(302, -1)
+            ex.close()
+      )
+    serverHandle = handle
+    port = handle.port
+    host = handle.host
 
-  override def afterAll(): Unit = if server != null then server.stop(0)
+  override def afterAll(): Unit =
+    sharedReplSession.foreach(_.close())
+    val h = serverHandle
+    if h != null then h.close()
 
   private def url(path: String): String = s"http://$host:$port$path"
 
@@ -276,7 +282,6 @@ class PermissionSuite extends munit.FunSuite:
 
   // ── Environment variables (withEnv) ─────────────────────────────
 
-  private val valuePattern = ProcessFixture.pattern("value")
   private def stageLine(command: String): String = CommandLine.parsePipeline(command).stages.head.line
 
   test("withEnv sets its variables literally for every stage the block runs, and nowhere else"):
@@ -744,9 +749,11 @@ class PermissionSuite extends munit.FunSuite:
     assertEquals(r.map(_.exitCode), Some(0))
     assert(!cat.isAlive && cat.exitCode.contains(0))
     assertEquals(env.host.runningProcesses, Nil)
-    Thread.sleep(100) // the exit watcher reports asynchronously
+    TestHelpers.eventually("async process exit event")(
+      env.processEvents.synchronized(env.processEvents.exists(_.contains(s"p${cat.id} exited 0")))
+    )
     assertEquals(
-      env.processEvents.toList,
+      env.processEvents.synchronized(env.processEvents.toList),
       List(
         s"p${cat.id} started: $catShown",
         s"p${cat.id} < hello\n",
@@ -778,7 +785,7 @@ class PermissionSuite extends munit.FunSuite:
     val cat = env.host.spawn(fixture("cat"))
     cat.send("partial")
     cat.closeStdin()
-    Thread.sleep(200)
+    TestHelpers.eventually("cat process exit")(!cat.isAlive)
     val e2 = intercept[RuntimeException](cat.readUntil("never", 2000)) // exited before the match
     assert(e2.getMessage.nn.contains("exited") && e2.getMessage.nn.contains("partial"), e2.getMessage)
     assertEquals(cat.read(), "partial") // the unread output is still there
@@ -960,84 +967,94 @@ class PermissionSuite extends munit.FunSuite:
 
   // ── End-to-end through a sandbox REPL ───────────────────────────
 
-  private def withSession(
+  private lazy val sharedReplEnv: TestEnv = TestEnv(
+    commands = List(ProcessFixture.pattern("echo"), ProcessFixture.pattern("cat"), valuePattern, "GREETING=*"),
+    hosts = Nil,
+    prefix = "atc-perm-repl",
+  )
+  private def withSharedSession(body: (TestEnv, ReplSession) => Unit): Unit =
+    val s = sharedReplSession.getOrElse:
+      val created = sharedReplEnv.newSession()
+      sharedReplSession = Some(created)
+      created
+    sharedReplEnv.reset()
+    try body(sharedReplEnv, s)
+    finally sharedReplEnv.host.killProcesses()
+
+  private def withIsolatedSession(
     commands: List[String] = Nil,
     hosts: List[String] = Nil
   )(body: (TestEnv, ReplSession) => Unit): Unit =
     val env = TestEnv(commands = commands, hosts = hosts, prefix = "atc-perm-repl")
-    val s = env.newSession()
-    body(env, s)
+    Using.resource(env.newSession()): s =>
+      try body(env, s)
+      finally env.host.killProcesses()
 
   test("REPL: exec through the policy, denied then requested"):
     val echo = fixture("echo")
     val pwd = fixture("pwd")
     val pwdPattern = ProcessFixture.pattern("pwd")
-    withSession(commands = permits("echo")): (env, s) =>
-      val ok = s.run(s"""println(exec(${ujson.write(echo)}, List("from-repl")).stdout.trim)""")
-      assert(ok.success, ok.error.toString)
+    withSharedSession: (env, s) =>
+      assertOk(s.run(s"""println(exec(${env.scalaString(echo)}, List("from-repl")).stdout.trim)"""))
       assert(env.agentOut.toString.contains("from-repl"))
-      val denied = s.run(s"""exec(${ujson.write(pwd)})""")
-      assert(!denied.success)
-      assert(denied.output.contains("requestExec") || denied.error.exists(_.contains("requestExec")), denied.toString)
+      assertFails(s.run(s"""exec(${env.scalaString(pwd)})"""), "requestExec")
       env.decisions = List(Decision.AllowOnce)
-      val granted = s.run(
-        s"""requestExec(Set(${ujson.write(pwdPattern)}), "inspect cwd") { exec(${ujson.write(pwd)}).exitCode }"""
+      assertOk(
+        s.run(s"""requestExec(Set(${env.scalaString(pwdPattern)}), "inspect cwd") { exec(${env.scalaString(
+            pwd
+          )}).exitCode }""")
       )
-      assert(granted.success, granted.error.toString)
 
   test("REPL: withEnv sets a variable for the commands of its block"):
     val show = fixture("value", "GREETING")
-    withSession(commands = List(valuePattern, "GREETING=*")): (env, s) =>
-      val r = s.run(s"""withEnv(Map("GREETING" -> "from-repl")) { println(execOutput(${ujson.write(show)}).trim) }""")
-      assert(r.success, r.render)
+    withSharedSession: (env, s) =>
+      assertOk(
+        s.run(s"""withEnv(Map("GREETING" -> "from-repl")) { println(execOutput(${env.scalaString(show)}).trim) }""")
+      )
       assert(env.agentOut.toString.contains("from-repl"), env.agentOut.toString)
 
   test("REPL: a process spawned in withEnv can return as Process^{ex} and stays confined to requestExec"):
     val cat = fixture("cat")
-    withSession(commands = List(ProcessFixture.pattern("cat"), "GREETING=*")): (env, s) =>
+    withSharedSession: (env, s) =>
       // `withEnv` reuses `ex`'s scope (`Exec^{ex}`), so the spawned handle can return out of `withEnv`.
-      val returned = s.run(
-        s"""val p: Process^{ex} = withEnv(Map("GREETING" -> "hi")) { spawn(${ujson.write(cat)}) }
+      val returned = assertOk(s.run(
+        s"""val p: Process^{ex} = withEnv(Map("GREETING" -> "hi")) { spawn(${env.scalaString(cat)}) }
            |p.sendLine("back"); println(p.readUntil("back\\n", 5000).trim); p.kill()""".stripMargin
-      )
-      assert(returned.success, returned.render)
+      ))
       assert(returned.output.contains("back"), returned.output)
       // Inside `requestExec`, `withEnv` inherits that block's fresh `Exec^`, so handles still cannot escape it.
-      val leaked = s.run(
-        s"""val escaped = requestExec(Set(${ujson.write(ProcessFixture.pattern("cat"))})) {
-           |  withEnv(Map("GREETING" -> "hi")) { spawn(${ujson.write(cat)}) }
+      assertFails(s.run(
+        s"""val escaped = requestExec(Set(${env.scalaString(ProcessFixture.pattern("cat"))})) {
+           |  withEnv(Map("GREETING" -> "hi")) { spawn(${env.scalaString(cat)}) }
            |}""".stripMargin
-      )
-      assert(!leaked.success, leaked.render)
-      env.host.killProcesses()
+      ))
 
   test("REPL: a rejected command inside a granted scope still throws at runtime"):
     val echoPattern = ProcessFixture.pattern("echo")
-    withSession(commands = permits("echo")): (env, s) =>
+    withSharedSession: (env, s) =>
       env.decisions = List(Decision.AllowOnce)
-      val r = s.run(
-        s"""requestExec(Set(${ujson.write(echoPattern)})) { exec("rm", List("-rf", "/tmp/none")) }"""
+      assertFails(
+        s.run(s"""requestExec(Set(${env.scalaString(echoPattern)})) { exec("rm", List("-rf", "/tmp/none")) }"""),
+        "no permitted pattern",
       )
-      assert(!r.success)
-      assert((r.output + r.error.getOrElse("")).contains("no permitted pattern"), r.toString)
 
   test("REPL: network host is enforced and requestNetwork opens a scope"):
-    withSession(hosts = Nil): (env, s) =>
-      val denied = s.run(s"""httpGet("${url("/ok")}")""")
-      assert(!denied.success)
-      assert((denied.output + denied.error.getOrElse("")).contains("requestNetwork"), denied.toString)
+    withSharedSession: (env, s) =>
+      assertFails(s.run(s"""httpGet(${env.scalaString(url("/ok"))})"""), "requestNetwork")
       env.decisions = List(Decision.AllowOnce)
-      val ok = s.run(s"""requestNetwork(Set("$host"), "fetch") { httpGet("${url("/ok")}") }""")
-      assert(ok.success, ok.error.toString)
+      val ok = assertOk(
+        s.run(s"""requestNetwork(Set(${env.scalaString(host)}), "fetch") { httpGet(${env.scalaString(url("/ok"))}) }""")
+      )
       assert(ok.output.contains("hello"), ok.output)
 
   test("REPL: a server cannot launder a classified request header through its response"):
-    withSession(hosts = List(host)): (env, s) =>
+    withIsolatedSession(hosts = List(host)): (env, s) =>
       env.clearOutput()
-      val result = s.run(
-        s"""println(httpGet("${url("/header")}", Map.empty, Map("X-Token" -> classify("REFLECTED-SECRET"))))"""
-      )
-      assert(result.success, result.render)
+      val result = assertOk(s.run(
+        s"""println(httpGet(${env.scalaString(
+            url("/header")
+          )}, Map.empty, Map("X-Token" -> classify("REFLECTED-SECRET"))))"""
+      ))
       assert(result.output.contains("Classified(***)"), result.output)
       assert(!result.render.contains("REFLECTED-SECRET"), result.render)
       assert(!env.agentOut.toString.contains("REFLECTED-SECRET"), env.agentOut.toString)
@@ -1045,13 +1062,9 @@ class PermissionSuite extends munit.FunSuite:
 
   test("REPL: exec capability cannot leak out of requestExec"):
     val echoPattern = ProcessFixture.pattern("echo")
-    withSession(commands = permits("echo")): (_, s) =>
-      val r = s.run(s"""val leaked = requestExec(Set(${ujson.write(echoPattern)})) { summon[Exec] }""")
-      assert(!r.success)
-      assert((r.output + r.error.getOrElse("")).toLowerCase.contains("leak"), r.toString)
+    withSharedSession: (env, s) =>
+      assertFails(s.run(s"""val leaked = requestExec(Set(${env.scalaString(echoPattern)})) { summon[Exec] }"""), "leak")
 
   test("REPL: network capability cannot leak out of requestNetwork"):
-    withSession(hosts = Nil): (_, s) =>
-      val r = s.run("""val leaked = requestNetwork(Set("example.com")) { summon[Network] }""")
-      assert(!r.success)
-      assert((r.output + r.error.getOrElse("")).toLowerCase.contains("leak"), r.toString)
+    withSharedSession: (_, s) =>
+      assertFails(s.run("""val leaked = requestNetwork(Set("example.com")) { summon[Network] }"""), "leak")
