@@ -5,7 +5,7 @@
 (function () {
   'use strict';
 
-  var SUPPORTED_LANGS = ['en', 'fr', 'de', 'pl', 'zh', 'jp'];
+  var SUPPORTED_LANGS = ['en', 'zh', 'jp'];
   var currentLang = 'en';
 
   function t(key) {
@@ -17,7 +17,7 @@
   }
 
   /* ------------------------------------------------------------------------
-     1. Language Detection, Application & Disclosure Menu (en, fr, de, pl, zh, jp)
+     1. Language Detection, Application & Disclosure Menu (en, zh, jp)
      ------------------------------------------------------------------------ */
   function detectInitialLang() {
     try {
@@ -34,9 +34,6 @@
 
     try {
       var nav = (navigator.language || 'en').toLowerCase();
-      if (nav.indexOf('fr') === 0) return 'fr';
-      if (nav.indexOf('de') === 0) return 'de';
-      if (nav.indexOf('pl') === 0) return 'pl';
       if (nav.indexOf('zh') === 0) return 'zh';
       if (nav.indexOf('ja') === 0) return 'jp';
     } catch (e) {}
