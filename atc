@@ -2003,7 +2003,7 @@ build_startup_cache() {
   set -f
   # shellcheck disable=SC2086
   java ${DEFAULT_JVM_OPTS} ${VERSIONED_JVM_OPTS[@]+"${VERSIONED_JVM_OPTS[@]}"} "$STARTUP_CACHE_CREATE" \
-    ${ATC_JAVA_OPTS:-} ${JVM_OPTS[@]+"${JVM_OPTS[@]}"} -Dfile.encoding=UTF-8 -Datc.lib.classpath="$LIB_JAR" \
+    ${ATC_JAVA_OPTS:-} ${JVM_OPTS[@]+"${JVM_OPTS[@]}"} -Dfile.encoding=UTF-8 -Duser.home="$tmp" -Datc.lib.classpath="$LIB_JAR" \
     -jar "$APP_JAR" -c "${tmp}/train.json" -C "$tmp" -p 'run: 1 + 1' </dev/null >/dev/null 2>&1 || true
   set +f
   rm -rf -- "$tmp"

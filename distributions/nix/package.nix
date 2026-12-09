@@ -85,7 +85,10 @@ stdenv.mkDerivation (finalAttrs: {
       export COURSIER_CACHE="$TMPDIR/coursier"
       mkdir -p "$HOME" "$XDG_CACHE_HOME" "$COURSIER_CACHE"
 
-      mill --no-daemon __.prepareOffline
+      # On macOS, OpenJDK reads user.home from getpwuid rather than $HOME
+      # (which is /var/empty in the Nix sandbox).
+      JAVA_TOOL_OPTIONS="-Duser.home=$HOME" \
+        mill --no-daemon __.prepareOffline
 
       runHook postBuild
     '';
@@ -145,7 +148,11 @@ stdenv.mkDerivation (finalAttrs: {
     cp -r "${finalAttrs.millCache}" "$COURSIER_CACHE"
     chmod -R u+w "$COURSIER_CACHE"
 
-    mill --no-daemon --offline dist
+    # On macOS, OpenJDK reads user.home from getpwuid rather than $HOME
+    # (which is /var/empty in the Nix sandbox). Scope to mill so it does not
+    # leak into `atc rebuild-cache` in installPhase.
+    JAVA_TOOL_OPTIONS="-Duser.home=$HOME" \
+      mill --no-daemon --offline dist
 
     runHook postBuild
   '';

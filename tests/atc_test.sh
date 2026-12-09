@@ -642,6 +642,7 @@ assert_contains "training run creates the AOT cache" "-XX:AOTCacheOutput=$STARTU
 assert_contains "training run is one echo-model prompt turn" $'-p\nrun: 1 + 1' "$training"
 assert_contains "training run uses the JVM defaults" "$DEFAULT_FLAGS"$'\n--sun-misc-unsafe-memory-access=allow\n--enable-native-access=ALL-UNNAMED' "$training"
 assert_contains "training run uses a throwaway config and cwd" "/train.json" "$training"
+assert_contains "training run uses a throwaway user.home" "-Duser.home=$STARTUP_TMP/atc-startup-cache." "$training"
 real="$(awk 'BEGIN{RS="---\n"} NR==2' "$JAVA_CALLS")"
 assert_contains "real run uses the AOT cache after the defaults" \
   "$DEFAULT_FLAGS"$'\n--sun-misc-unsafe-memory-access=allow\n--enable-native-access=ALL-UNNAMED\n-XX:AOTCache='"$STARTUP_DIR/atc.aot"$'\n-Dfile.encoding' "$real"
