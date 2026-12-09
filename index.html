@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>ATC — Agent with Tracked Capabilities</title>
-  <meta name="description" content="ATC (Agent with Tracked Capabilities) is a safety-first coding agent powered by Scala 3 capture checking, layered deny-by-default permissions, and type-enforced secret isolation.">
+  <meta name="description" content="ATC (Agent with Tracked Capabilities) is a coding agent with compile-time capability checking in Scala 3, layered deny-by-default permissions, and type-enforced confidentiality.">
   <link rel="icon" type="image/svg+xml" href="assets/atc-logo.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -34,11 +34,11 @@
   </script>
   <link rel="stylesheet" href="css/style.css">
 </head>
-<body>
+<body id="top">
   <a class="skip-link" href="#main-content" data-i18n="a11y.skip">Skip to main content</a>
 
   <!-- Top Navigation -->
-  <header class="site-header" id="top">
+  <header class="site-header">
     <div class="container header-inner">
       <a class="brand" href="#top" aria-label="ATC Home" data-i18n-aria="a11y.home">
         <img class="brand-mark" src="assets/atc-logo.svg" alt="" width="28" height="28">
@@ -76,7 +76,7 @@
           </div>
         </div>
 
-        <button type="button" class="ctrl-btn icon-only theme-toggle" id="theme-toggle" aria-pressed="false" aria-label="Toggle dark or bright theme" data-i18n-aria="a11y.theme">
+        <button type="button" class="ctrl-btn icon-only theme-toggle" id="theme-toggle" aria-pressed="false" aria-label="Toggle light or dark theme" data-i18n-aria="a11y.theme">
           <svg class="icon-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="4"/>
             <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
@@ -123,13 +123,13 @@
           </p>
 
           <h1 class="hero-title" data-i18n="hero.title">
-            A safety-first coding agent enforced by Scala 3 capabilities.
+            A coding agent with statically tracked Scala 3 capabilities.
           </h1>
 
           <p class="hero-lead" data-i18n="hero.lead">
-            ATC runs agent-generated Scala 3 snippets in a persistent sandboxed REPL.
-            Static capability checking and <code>Classified[T]</code> boundaries verify code before execution,
-            while the host enforces layered deny-by-default permissions at runtime.
+            ATC executes agent-generated Scala 3 code in a persistent sandboxed REPL.
+            Compile-time capture checking and <code>Classified[T]</code> boundaries verify every snippet before it runs,
+            while the host enforces layered, deny-by-default permissions at runtime.
           </p>
 
           <div class="hero-actions">
@@ -158,7 +158,7 @@
               <dd data-i18n="hero.spec2v">Layered, deny-by-default</dd>
             </div>
             <div>
-              <dt data-i18n="hero.spec3k">Privacy</dt>
+              <dt data-i18n="hero.spec3k">Confidentiality</dt>
               <dd><code>Classified[T]</code></dd>
             </div>
             <div>
@@ -197,7 +197,7 @@
                   <line x1="56" y1="84" x2="82" y2="84" stroke="var(--term-dim)" stroke-width="2" opacity="0.55"/>
                 </svg>
                 <div class="term-banner-meta">
-                  <div class="term-banner-head"><span class="t-cyan t-bold">ATC</span> <span class="t-dim">v0.2.4</span></div>
+                  <div class="term-banner-head"><span class="t-cyan t-bold">ATC</span> <span class="t-dim">v0.3.0</span></div>
                   <div class="term-banner-sub t-dim">Agent with Tracked Capabilities</div>
                   <div class="term-kv"><span class="t-dim">model</span><span class="t-cyan">claude</span></div>
                   <div class="term-kv"><span class="t-dim">mode</span><span class="t-green t-bold">read-only</span></div>
@@ -243,8 +243,8 @@
             <h2 class="section-title" data-i18n="safety.title">Verifiable guarantees, not prompt instructions.</h2>
           </div>
           <p class="section-summary" data-i18n="safety.lead">
-            System prompts can be bypassed by prompt injection or model mistakes. ATC enforces authority,
-            permissions, and confidentiality at the type-checker and host-runtime layers.
+            System prompts can be bypassed through prompt injection or model errors. ATC instead enforces authority,
+            permissions, and confidentiality in the Scala 3 type checker and the host runtime.
           </p>
         </div>
 
@@ -252,36 +252,36 @@
           <article class="hg-item">
             <h3 data-i18n="safety.c1.title">Static Capability Discipline</h3>
             <p data-i18n="safety.c1.desc">
-              Every file mutation, subprocess, and HTTP request demands an explicit Scala 3 capability
+              Every file mutation, subprocess, and HTTP request requires an explicit Scala 3 capability
               (<code>FileSystem^</code>, <code>Exec^</code>, <code>Network^</code>). Safe mode blocks ambient JDK APIs,
-              and capture checking forbids temporary capabilities from escaping their lexical scope.
+              and capture checking prevents temporary capabilities from escaping their lexical scope.
             </p>
           </article>
 
           <article class="hg-item">
             <h3 data-i18n="safety.c2.title">Layered, Deny-by-Default Permissions</h3>
             <p data-i18n="safety.c2.desc">
-              Nothing is pre-authorized in the binary. Global and explicit (<code>-c</code>) policies can grant access,
-              while repository configs are confined to their own tree and can only tighten global limits. Unpermitted
-              operations prompt via scoped <code>request*</code> blocks, while locked rules and deny lists reject immediately.
+              Nothing is pre-authorized in the binary. Global and explicit (<code>-c</code>) policies may grant access,
+              whereas repository configurations are confined to their own directory tree and can only tighten global rules.
+              Unpermitted actions prompt through scoped <code>request*</code> blocks; locked rules and deny lists reject immediately.
             </p>
           </article>
 
           <article class="hg-item">
-            <h3 data-i18n="safety.c3.title">Type-Enforced Privacy Preservation</h3>
+            <h3 data-i18n="safety.c3.title">Type-Enforced Confidentiality</h3>
             <p data-i18n="safety.c3.desc">
-              Sensitive paths stay wrapped in <code>Classified[T]</code>. Because callbacks in <code>map</code>
-              may capture only read-only capabilities, leaking secrets to logs, files, or HTTP fails to compile;
-              the LLM only ever observes <code>Classified(***)</code> while your terminal renders <code>[classified]</code>.
+              Sensitive paths remain wrapped in <code>Classified[T]</code>. Because callbacks passed to <code>map</code>
+              may capture only read-only capabilities, attempts to leak secrets to logs, files, or HTTP fail to compile;
+              the model observes only <code>Classified(***)</code> while the terminal displays <code>[classified]</code>.
             </p>
           </article>
 
           <article class="hg-item">
-            <h3 data-i18n="safety.c4.title">Auditable REPL &amp; Local Privacy</h3>
+            <h3 data-i18n="safety.c4.title">Auditable REPL &amp; Local Deployment</h3>
             <p data-i18n="safety.c4.desc">
-              Every snippet is concise, inspectable Scala 3 checked by a pre-compile lexical validator and
-              restricted class loader. API keys stay owner-only in <code>~/.atc/keys.properties</code>,
-              project grants beyond file rules require explicit trust, and local endpoints like Ollama or vLLM
+              Each step is concise, inspectable Scala 3 checked by a pre-compile lexical validator and
+              a restricted class loader. API keys remain owner-only in <code>~/.atc/keys.properties</code>,
+              project grants beyond file rules require explicit trust, and local servers such as Ollama or vLLM
               can be configured by base URL.
             </p>
           </article>
@@ -295,10 +295,10 @@
         <div class="section-head">
           <div class="section-head-main">
             <p class="eyebrow" data-i18n="mech.kicker">02 · Core Mechanisms</p>
-            <h2 class="section-title" data-i18n="mech.title">Inspect every boundary in real Scala 3.</h2>
+            <h2 class="section-title" data-i18n="mech.title">How each boundary works in Scala 3.</h2>
           </div>
           <p class="section-summary" data-i18n="mech.lead">
-            Select a mechanism to see the Scala 3 types, compiler diagnostics, and policy semantics that govern the sandbox.
+            Select a mechanism below to inspect the Scala 3 types, compiler diagnostics, and policy rules governing the sandbox.
           </p>
         </div>
 
@@ -314,11 +314,11 @@
             </button>
             <button type="button" class="mech-tab" role="tab" id="tab-mech-classified" tabindex="-1" aria-selected="false" aria-controls="mech-classified" data-mech="classified">
               <span class="mech-tab-title" data-i18n="mech.t3.title">Classified[T] Confidentiality</span>
-              <span class="mech-tab-sub" data-i18n="mech.t3.sub">Compute on secrets without exposing plaintext to the LLM</span>
+              <span class="mech-tab-sub" data-i18n="mech.t3.sub">Compute on secrets without exposing plaintext to the model</span>
             </button>
             <button type="button" class="mech-tab" role="tab" id="tab-mech-policy" tabindex="-1" aria-selected="false" aria-controls="mech-policy" data-mech="policy">
               <span class="mech-tab-title" data-i18n="mech.t4.title">Layered Deny-by-Default Policy</span>
-              <span class="mech-tab-sub" data-i18n="mech.t4.sub">Project configs can only tighten; deny rules always win</span>
+              <span class="mech-tab-sub" data-i18n="mech.t4.sub">Repository rules only tighten; deny rules always take precedence</span>
             </button>
           </div>
 
@@ -343,8 +343,8 @@ e.<span class="syn-fn">write</span>(<span class="syn-str">"hello"</span>)       
 since its capture set {e} is read-only.</span></code></pre>
               </div>
               <p class="mech-note" data-i18n="mech.p1.note">
-                Read-only views propagate across helper functions and file handles. Even if a model attempts a write
-                in read-only mode, the Scala 3 capture checker rejects the snippet before bytecode is produced.
+                Read-only views propagate across helper functions and file handles. If the model attempts a write
+                in read-only mode, the Scala 3 capture checker rejects the snippet before bytecode is generated.
               </p>
             </div>
 
@@ -368,8 +368,8 @@ since its capture set {e} is read-only.</span></code></pre>
 <span class="syn-comment">// Borrowed capability cannot be stored in an outer val or closure</span></code></pre>
               </div>
               <p class="mech-note" data-i18n="mech.p2.note">
-                Capture checking prevents returning or retaining the lent capability past block exit, and the host
-                explicitly closes the scope on exit. Locked paths and deny rules reject immediately without prompting.
+                Capture checking statically prevents returning or storing the borrowed capability past block exit, and the host
+                closes the scope immediately upon exit. Locked paths and deny rules reject without prompting.
               </p>
             </div>
 
@@ -394,7 +394,7 @@ of an enclosing function literal with expected type String -> Unit.
 Note that `rs$line$3` is a capability because it contains a field user: atc.lib.UserIO^.</span></code></pre>
               </div>
               <p class="mech-note" data-i18n="mech.p3.note">
-                <code>Classified.map</code> admits only read-only captures (<code>T ->{any.rd} B</code>). Secrets can leave
+                <code>Classified.map</code> admits only read-only captures (<code>T ->{any.rd} B</code>). Classified values may exit
                 only through authorized sinks: terminal display, <code>writeClassified</code>, <code>rememberClassified</code>,
                 <code>classifiedChat</code> (to an isolated <code>classifiedModel</code>), <code>httpPostClassified</code>,
                 or <code>secretHeaders</code> to an allow-listed host.
@@ -423,9 +423,9 @@ Note that `rs$line$3` is a capability because it contains a field user: atc.lib.
 }</code></pre>
               </div>
               <p class="mech-note" data-i18n="mech.p4.note">
-                Global (<code>~/.atc/config.json</code>) and explicit (<code>-c</code>) layers may grant any permission;
-                repository configs (<code>.atc/config.json</code>) are confined to their own tree and can only tighten
-                global rules. Deny lists accumulate across all layers, and project grants beyond file rules require
+                Global (<code>~/.atc/config.json</code>) and explicit (<code>-c</code>) policies may grant any permission;
+                repository configurations (<code>.atc/config.json</code>) are confined to their own directory tree and can only tighten
+                global limits. Deny lists accumulate across all layers, and project grants beyond file rules require
                 explicit user trust whenever they change.
               </p>
             </div>
@@ -440,11 +440,11 @@ Note that `rs$line$3` is a capability because it contains a field user: atc.lib.
         <div class="section-head">
           <div class="section-head-main">
             <p class="eyebrow" data-i18n="interfaces.kicker">03 · Developer Interfaces</p>
-            <h2 class="section-title" data-i18n="interfaces.title">Native in the terminal. First-class in VS Code.</h2>
+            <h2 class="section-title" data-i18n="interfaces.title">Available in the terminal and VS Code.</h2>
           </div>
           <p class="section-summary" data-i18n="interfaces.lead">
-            Both interfaces drive the same capability-checked Scala 3 sandbox with live diffs, interactive
-            permission prompts, and explicit visual markers for classified data.
+            Both frontends drive the same capability-checked Scala 3 sandbox, providing live diffs, interactive
+            permission prompts, and explicit markers for classified output.
           </p>
         </div>
 
@@ -453,7 +453,7 @@ Note that `rs$line$3` is a capability because it contains a field user: atc.lib.
           <div class="stage-bar">
             <div>
               <h3 class="stage-title" data-i18n="tui.title">Interactive Terminal (TUI)</h3>
-              <p class="stage-subtitle" data-i18n="tui.subtitle">Keyboard-first workflow with inline slash commands, live turn steering, and resumable sessions.</p>
+              <p class="stage-subtitle" data-i18n="tui.subtitle">Keyboard-driven workflow with inline slash commands, mid-turn steering, and resumable sessions.</p>
             </div>
             <div class="stage-switcher" role="tablist" aria-label="TUI scenarios" data-i18n-aria="a11y.tuiTabs">
               <button type="button" class="seg-btn is-active" role="tab" id="tab-tui-perm" tabindex="0" aria-selected="true" aria-controls="tui-panel-perm" data-tui-scene="perm" data-i18n="tui.scenePerm">Permission Dialog</button>
@@ -577,16 +577,16 @@ Note that `rs$line$3` is a capability because it contains a field user: atc.lib.
 
           <div class="stage-callouts">
             <div class="callout-item">
-              <h4 data-i18n="tui.c1.title">Fast Keyboard Ergonomics</h4>
+              <h4 data-i18n="tui.c1.title">Keyboard Navigation</h4>
               <p data-i18n="tui.c1.desc">Inline <code>/</code> command completion, <code>Shift-Tab</code> mode switching, <code>Ctrl-O</code> expanded diffs, and <code>1–5</code> permission shortcuts.</p>
             </div>
             <div class="callout-item">
               <h4 data-i18n="tui.c2.title">Live Steering &amp; Background Monitors</h4>
-              <p data-i18n="tui.c2.desc">Send mid-turn corrections while tools run, inspect or stop background watchers with <code>/monitors</code>, and resume auto-saved sessions.</p>
+              <p data-i18n="tui.c2.desc">Send corrections while tools are running, inspect or stop background watchers with <code>/monitors</code>, and resume saved sessions.</p>
             </div>
             <div class="callout-item">
               <h4 data-i18n="tui.c3.title">Non-Interactive JSONL Mode</h4>
-              <p data-i18n="tui.c3.desc">Run single non-interactive turns with <code>atc -p "…" --output json</code> for CI pipelines and structured tooling.</p>
+              <p data-i18n="tui.c3.desc">Run single non-interactive turns with <code>atc -p "…" --output json</code> for CI pipelines and automated scripts.</p>
             </div>
           </div>
         </div>
@@ -817,16 +817,16 @@ Note that `rs$line$3` is a capability because it contains a field user: atc.lib.
 
           <div class="stage-callouts">
             <div class="callout-item">
-              <h4 data-i18n="vscode.c1.title">Turn Rail &amp; Clickable Diffs</h4>
+              <h4 data-i18n="vscode.c1.title">Turn Timeline &amp; Inline Diffs</h4>
               <p data-i18n="vscode.c1.desc">Collapsible Scala 3 REPL runs, distinct purple <code>🔒 Classified</code> strips, and one-click side-by-side Git diffs.</p>
             </div>
             <div class="callout-item">
-              <h4 data-i18n="vscode.c2.title">Inline Approval &amp; Onboarding</h4>
-              <p data-i18n="vscode.c2.desc">Approve scoped permissions, skills, and project trust inline; configure providers and models in the tabbed settings sheet.</p>
+              <h4 data-i18n="vscode.c2.title">Inline Approvals &amp; Configuration</h4>
+              <p data-i18n="vscode.c2.desc">Approve scoped permissions, skills, and project trust directly in the conversation, and manage providers and models in the settings view.</p>
             </div>
             <div class="callout-item">
-              <h4 data-i18n="vscode.c3.title">Workbench &amp; Schema Integration</h4>
-              <p data-i18n="vscode.c3.desc">Right-click to explain selections, fix diagnostics, or run Scala in the shared REPL, plus IntelliSense for <code>.atc/config.json</code>.</p>
+              <h4 data-i18n="vscode.c3.title">Editor &amp; Schema Integration</h4>
+              <p data-i18n="vscode.c3.desc">Use context-menu actions to explain selections, fix diagnostics, or run Scala in the shared REPL, with schema completion and validation for <code>.atc/config.json</code>.</p>
             </div>
           </div>
         </div>
@@ -839,11 +839,11 @@ Note that `rs$line$3` is a capability because it contains a field user: atc.lib.
         <div class="section-head">
           <div class="section-head-main">
             <p class="eyebrow" data-i18n="arch.kicker">04 · Capability Model</p>
-            <h2 class="section-title" data-i18n="arch.title">Two capability roots. Three sandbox modes.</h2>
+            <h2 class="section-title" data-i18n="arch.title">Two capability roots, three sandbox modes.</h2>
           </div>
           <p class="section-summary" data-i18n="arch.lead">
-            Machine effects derive from <code>io</code>; conversation effects derive independently from <code>user</code>.
-            Switching modes restricts what the agent can express without discarding conversation history.
+            Machine effects derive from <code>io</code>, while conversation effects derive independently from <code>user</code>.
+            Switching modes changes what effects the agent can express without discarding conversation history.
           </p>
         </div>
 
@@ -941,7 +941,7 @@ Note that `rs$line$3` is a capability because it contains a field user: atc.lib.
                 <td><code>Memory^{io.rd}</code></td>
                 <td class="cell-none">—</td>
                 <td class="cell-none">—</td>
-                <td data-i18n="matrix.roUse">Codebase inspection, review, and auditing with zero mutation authority</td>
+                <td data-i18n="matrix.roUse">Codebase inspection, review, and auditing without mutation authority</td>
               </tr>
               <tr>
                 <td><span class="mode-code is-local">local</span></td>
@@ -949,7 +949,7 @@ Note that `rs$line$3` is a capability because it contains a field user: atc.lib.
                 <td><code>Memory^{io}</code></td>
                 <td><code>Exec^{io}</code></td>
                 <td class="cell-none">—</td>
-                <td data-i18n="matrix.localUse">Editing, refactoring, and running allow-listed build or test commands without agent Network capability</td>
+                <td data-i18n="matrix.localUse">Editing, refactoring, and running allow-listed build or test commands without agent network access</td>
               </tr>
               <tr>
                 <td><span class="mode-code is-full">full</span></td>
@@ -957,7 +957,7 @@ Note that `rs$line$3` is a capability because it contains a field user: atc.lib.
                 <td><code>Memory^{io}</code></td>
                 <td><code>Exec^{io}</code></td>
                 <td><code>Network^{io}</code></td>
-                <td data-i18n="matrix.fullUse">Documentation lookup, allow-listed APIs, and provider web search</td>
+                <td data-i18n="matrix.fullUse">Documentation lookup, allow-listed HTTP APIs, and provider web search</td>
               </tr>
             </tbody>
           </table>
@@ -968,17 +968,17 @@ Note that `rs$line$3` is a capability because it contains a field user: atc.lib.
           <div class="trust-col">
             <h3 data-i18n="trust.enforcedTitle">Enforced by the Sandbox</h3>
             <ul class="trust-list">
-              <li data-i18n="trust.e1"><strong>No ambient authority:</strong> Agent Scala compiles only with capabilities explicitly in scope.</li>
-              <li data-i18n="trust.e2"><strong>Non-escaping scopes:</strong> Borrowed <code>request*</code> capabilities cannot outlive their block.</li>
-              <li data-i18n="trust.e3"><strong>Deny precedence:</strong> <code>denyCommands</code>, <code>denyHosts</code>, and <code>denyEnv</code> override every allow rule and grant.</li>
+              <li data-i18n="trust.e1"><strong>No ambient authority:</strong> Agent-generated Scala compiles only with capabilities explicitly in scope.</li>
+              <li data-i18n="trust.e2"><strong>Non-escaping scopes:</strong> Borrowed <code>request*</code> capabilities cannot outlive their lexical block.</li>
+              <li data-i18n="trust.e3"><strong>Deny precedence:</strong> <code>denyCommands</code>, <code>denyHosts</code>, and <code>denyEnv</code> override all allow rules and temporary grants.</li>
             </ul>
           </div>
           <div class="trust-col">
             <h3 data-i18n="trust.limitsTitle">Explicit Trust Boundaries</h3>
             <ul class="trust-list">
-              <li data-i18n="trust.l1"><strong>Authorized commands run with OS privileges:</strong> Approve narrow subcommands (<code>git status</code>, <code>./mill app.test</code>), never bare shells.</li>
-              <li data-i18n="trust.l2"><strong>Isolated classified models:</strong> Configure <code>classifiedModel</code> only for an offline local model; by default it stays unset.</li>
-              <li data-i18n="trust.l3"><strong>Side channels &amp; experimental TCB:</strong> Confidentiality tracking is termination-insensitive (timing/resource side channels are out of scope), and Scala 3 capture checking and safe mode are experimental compiler features alongside the JVM, OS, and host.</li>
+              <li data-i18n="trust.l1"><strong>Authorized commands run with OS privileges:</strong> Approve narrow subcommands (<code>git status</code>, <code>./mill app.test</code>) rather than bare shells.</li>
+              <li data-i18n="trust.l2"><strong>Isolated classified models:</strong> Configure <code>classifiedModel</code> only for an offline local model; it remains unset by default.</li>
+              <li data-i18n="trust.l3"><strong>Side channels &amp; experimental TCB:</strong> Confidentiality tracking is termination-insensitive (timing and resource side channels are out of scope), and Scala 3 capture checking and safe mode are experimental compiler features alongside the JVM, OS, and host.</li>
             </ul>
           </div>
         </div>
@@ -991,10 +991,10 @@ Note that `rs$line$3` is a capability because it contains a field user: atc.lib.
         <div class="section-head">
           <div class="section-head-main">
             <p class="eyebrow" data-i18n="start.kicker">05 · Quick Start</p>
-            <h2 class="section-title" data-i18n="start.title">Install once. Connect any provider or local model.</h2>
+            <h2 class="section-title" data-i18n="start.title">Install once and connect any provider or local model.</h2>
           </div>
           <p class="section-summary" data-i18n="start.lead">
-            Requires JDK 17+. The launcher verifies release SHA-256 digests from GitHub Releases and walks through first-run provider and project setup.
+            Requires JDK 21+. The launcher downloads the release from GitHub and walks through first-run configuration and project setup.
           </p>
         </div>
 
@@ -1036,7 +1036,7 @@ Note that `rs$line$3` is a capability because it contains a field user: atc.lib.
               </div>
               <div class="install-note">
                 <span class="install-note-marker" aria-hidden="true">→</span>
-                <p data-i18n="start.noteUnix">Opens a guided setup and installs <code>~/.local/bin/atc</code>. In a new terminal, run <code>cd ~/my-project &amp;&amp; atc</code>.</p>
+                <p data-i18n="start.noteUnix">Runs the guided setup and installs <code>~/.local/bin/atc</code>. In a new terminal, run <code>cd ~/my-project &amp;&amp; atc</code>.</p>
               </div>
             </div>
 
@@ -1057,17 +1057,17 @@ Note that `rs$line$3` is a capability because it contains a field user: atc.lib.
               </div>
               <div class="install-note">
                 <span class="install-note-marker" aria-hidden="true">→</span>
-                <p data-i18n="start.noteVscode">Requires JDK 17+ and ATC installed first. Install from the <a href="https://marketplace.visualstudio.com/items?itemName=noti0na1.atc-vscode" target="_blank" rel="noopener noreferrer">VS Code Marketplace</a> (or download the <code>.vsix</code> from <a href="https://github.com/lampepfl/atc/releases" target="_blank" rel="noopener noreferrer">GitHub Releases</a>), then press <code>Cmd+Alt+A</code> / <code>Ctrl+Alt+A</code>.</p>
+                <p data-i18n="start.noteVscode">Requires JDK 21+ and an existing ATC installation. Install from the <a href="https://marketplace.visualstudio.com/items?itemName=noti0na1.atc-vscode" target="_blank" rel="noopener noreferrer">VS Code Marketplace</a> (or download the <code>.vsix</code> from <a href="https://github.com/lampepfl/atc/releases" target="_blank" rel="noopener noreferrer">GitHub Releases</a>), then press <code>Cmd+Alt+A</code> / <code>Ctrl+Alt+A</code>.</p>
               </div>
             </div>
           </div>
 
           <aside class="providers-panel">
             <div class="providers-head">
-              <h3 data-i18n="start.providersTitle">Multi-Provider &amp; Local Endpoints</h3>
+              <h3 data-i18n="start.providersTitle">Model Providers &amp; Local Endpoints</h3>
               <p class="providers-desc" data-i18n="start.providersDesc">
-                Store API keys owner-only in <code>~/.atc/keys.properties</code>, sign in via browser OAuth or CLI,
-                or configure any OpenAI/Anthropic-compatible local server by base URL.
+                Store API keys with owner-only permissions in <code>~/.atc/keys.properties</code>, sign in via browser OAuth or CLI,
+                or configure any OpenAI- or Anthropic-compatible local server by base URL.
               </p>
             </div>
             <dl class="provider-list">
@@ -1099,8 +1099,8 @@ Note that `rs$line$3` is a capability because it contains a field user: atc.lib.
           <span class="footer-name">ATC</span>
         </div>
         <p class="footer-desc" data-i18n="footer.desc">
-          Agent with Tracked Capabilities — a safety-first coding agent powered by Scala 3 capture checking.
-          Developed at LAMP / EPFL, derived from TACIT.
+          Agent with Tracked Capabilities — a coding agent built on Scala 3 capture checking.
+          Developed at LAMP, EPFL; derived from TACIT.
         </p>
       </div>
 
