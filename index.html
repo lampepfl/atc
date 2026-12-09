@@ -8,7 +8,7 @@
   <link rel="icon" type="image/svg+xml" href="assets/atc-logo.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:ital,wght@0,400;0,500;0,600;1,400&family=Lato:wght@700;900&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:ital,wght@0,400;0,500;0,600;1,400&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,500;0,8..60,600;1,8..60,400&display=swap" rel="stylesheet">
   <script>
     (function () {
       var theme = null;
@@ -119,7 +119,6 @@
       <div class="container hero-grid">
         <div class="hero-copy">
           <p class="hero-meta-top">
-            <span class="scala-rule" aria-hidden="true"></span>
             <span data-i18n="hero.metaTop">Agent with Tracked Capabilities · LAMP / EPFL</span>
           </p>
 
@@ -173,9 +172,6 @@
         <div class="hero-stage">
           <div class="term-window" lang="en" role="region" aria-label="ATC Compile-Time Safety Preview" data-i18n-aria="a11y.heroTerm">
             <div class="term-chrome">
-              <div class="term-dots" aria-hidden="true">
-                <span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span>
-              </div>
               <div class="term-title">atc · acme-service</div>
               <div class="term-mode-tag is-ro">read-only</div>
             </div>
@@ -254,13 +250,7 @@
 
         <div class="hairline-grid">
           <article class="hg-item">
-            <div class="hg-head">
-              <svg class="hg-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M12 2l8 4v6c0 5-3.5 8.8-8 10-4.5-1.2-8-5-8-10V6l8-4z"/>
-                <path d="M9 12l2 2 4-4"/>
-              </svg>
-              <h3 data-i18n="safety.c1.title">Static Capability Discipline</h3>
-            </div>
+            <h3 data-i18n="safety.c1.title">Static Capability Discipline</h3>
             <p data-i18n="safety.c1.desc">
               Every file mutation, subprocess, and HTTP request demands an explicit Scala 3 capability
               (<code>FileSystem^</code>, <code>Exec^</code>, <code>Network^</code>). Safe mode blocks ambient JDK APIs,
@@ -269,13 +259,7 @@
           </article>
 
           <article class="hg-item">
-            <div class="hg-head">
-              <svg class="hg-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect x="3" y="11" width="18" height="10" rx="2"/>
-                <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
-              </svg>
-              <h3 data-i18n="safety.c2.title">Layered, Deny-by-Default Permissions</h3>
-            </div>
+            <h3 data-i18n="safety.c2.title">Layered, Deny-by-Default Permissions</h3>
             <p data-i18n="safety.c2.desc">
               Nothing is pre-authorized in the binary. Global and explicit (<code>-c</code>) policies can grant access,
               while repository configs are confined to their own tree and can only tighten global limits. Unpermitted
@@ -284,14 +268,7 @@
           </article>
 
           <article class="hg-item">
-            <div class="hg-head">
-              <svg class="hg-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12z"/>
-                <circle cx="12" cy="12" r="2.6"/>
-                <path d="M4 20L20 4"/>
-              </svg>
-              <h3 data-i18n="safety.c3.title">Type-Enforced Privacy Preservation</h3>
-            </div>
+            <h3 data-i18n="safety.c3.title">Type-Enforced Privacy Preservation</h3>
             <p data-i18n="safety.c3.desc">
               Sensitive paths stay wrapped in <code>Classified[T]</code>. Because callbacks in <code>map</code>
               may capture only read-only capabilities, leaking secrets to logs, files, or HTTP fails to compile;
@@ -300,14 +277,7 @@
           </article>
 
           <article class="hg-item">
-            <div class="hg-head">
-              <svg class="hg-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M12 3L3 8l9 5 9-5-9-5z"/>
-                <path d="M3 13l9 5 9-5"/>
-                <path d="M3 18l9 5 9-5"/>
-              </svg>
-              <h3 data-i18n="safety.c4.title">Auditable REPL &amp; Local Privacy</h3>
-            </div>
+            <h3 data-i18n="safety.c4.title">Auditable REPL &amp; Local Privacy</h3>
             <p data-i18n="safety.c4.desc">
               Every snippet is concise, inspectable Scala 3 checked by a pre-compile lexical validator and
               restricted class loader. API keys stay owner-only in <code>~/.atc/keys.properties</code>,
@@ -494,9 +464,6 @@ Note that `rs$line$3` is a capability because it contains a field user: atc.lib.
 
           <div class="term-window stage-term" lang="en" role="region" aria-label="Interactive ATC Terminal UI Illustration" data-i18n-aria="a11y.tuiRegion">
             <div class="term-chrome">
-              <div class="term-dots" aria-hidden="true">
-                <span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span>
-              </div>
               <div class="term-title" id="tui-window-title">? atc · my-scala-app</div>
               <div class="term-mode-tag" id="tui-window-mode">local</div>
             </div>
@@ -649,11 +616,7 @@ Note that `rs$line$3` is a capability because it contains a field user: atc.lib.
 
           <div class="vsc-window" lang="en" role="region" aria-label="Interactive ATC VS Code Extension Illustration" data-i18n-aria="a11y.vscRegion">
             <div class="vsc-titlebar">
-              <div class="term-dots" aria-hidden="true">
-                <span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span>
-              </div>
               <div class="vsc-title-text">atc-project — Visual Studio Code</div>
-              <div class="vsc-title-spacer"></div>
             </div>
 
             <div class="vsc-workbench">
@@ -892,66 +855,66 @@ Note that `rs$line$3` is a capability because it contains a field user: atc.lib.
                 <path d="M0 1.5L8 5L0 8.5Z" fill="var(--border-strong)"/>
               </marker>
               <marker id="arr-petrol" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                <path d="M0 1.5L8 5L0 8.5Z" fill="var(--petrol-accent)"/>
+                <path d="M0 1.5L8 5L0 8.5Z" fill="var(--slate-accent)"/>
               </marker>
             </defs>
 
-            <path d="M204 102 H284" stroke="var(--petrol-accent)" stroke-width="1.6" marker-end="url(#arr-petrol)"/>
-            <path d="M396 102 C448 102, 448 42, 502 42" stroke="var(--border-strong)" stroke-width="1.4" fill="none" marker-end="url(#arr-line)"/>
-            <path d="M396 102 C448 102, 448 102, 502 102" stroke="var(--border-strong)" stroke-width="1.4" fill="none" marker-end="url(#arr-line)"/>
-            <path d="M396 102 C448 102, 448 162, 502 162" stroke="var(--border-strong)" stroke-width="1.4" fill="none" marker-end="url(#arr-line)"/>
-            <path d="M396 102 C448 102, 448 222, 502 222" stroke="var(--border-strong)" stroke-width="1.4" fill="none" marker-end="url(#arr-line)"/>
-            <path d="M204 282 H502" stroke="var(--border-strong)" stroke-width="1.4" stroke-dasharray="4 4" marker-end="url(#arr-line)"/>
+            <path d="M204 102 H284" stroke="var(--slate-accent)" stroke-width="1.4" marker-end="url(#arr-petrol)"/>
+            <path d="M396 102 C448 102, 448 42, 502 42" stroke="var(--border-strong)" stroke-width="1.25" fill="none" marker-end="url(#arr-line)"/>
+            <path d="M396 102 C448 102, 448 102, 502 102" stroke="var(--border-strong)" stroke-width="1.25" fill="none" marker-end="url(#arr-line)"/>
+            <path d="M396 102 C448 102, 448 162, 502 162" stroke="var(--border-strong)" stroke-width="1.25" fill="none" marker-end="url(#arr-line)"/>
+            <path d="M396 102 C448 102, 448 222, 502 222" stroke="var(--border-strong)" stroke-width="1.25" fill="none" marker-end="url(#arr-line)"/>
+            <path d="M204 282 H502" stroke="var(--border-strong)" stroke-width="1.25" stroke-dasharray="4 4" marker-end="url(#arr-line)"/>
 
             <g>
-              <rect x="16" y="75" width="188" height="54" rx="6" fill="var(--surface)" stroke="var(--border-strong)"/>
-              <rect x="16" y="75" width="3" height="54" rx="1.5" fill="var(--petrol-accent)"/>
+              <rect x="16" y="75" width="188" height="54" rx="3" fill="var(--surface)" stroke="var(--border-strong)"/>
+              <rect x="16" y="75" width="3" height="54" rx="1" fill="var(--slate-accent)"/>
               <text x="32" y="99" class="svg-mono svg-strong">Runtime.rootIO</text>
               <text x="32" y="117" class="svg-sub" data-i18n="arch.svgRootIO">Machine effects root</text>
             </g>
 
             <g>
-              <rect x="290" y="75" width="106" height="54" rx="6" fill="var(--petrol-tint)" stroke="var(--petrol-accent)" stroke-width="1.4"/>
+              <rect x="290" y="75" width="106" height="54" rx="3" fill="var(--slate-tint)" stroke="var(--slate-accent)" stroke-width="1.25"/>
               <text x="343" y="99" text-anchor="middle" class="svg-mono svg-petrol">io: IOCap^</text>
               <text x="343" y="117" text-anchor="middle" class="svg-sub" data-i18n="arch.svgCapRoot">capture root</text>
             </g>
 
             <g>
-              <rect x="508" y="18" width="396" height="48" rx="6" fill="var(--surface)" stroke="var(--border)"/>
+              <rect x="508" y="18" width="396" height="48" rx="3" fill="var(--surface)" stroke="var(--border-strong)"/>
               <text x="524" y="39" class="svg-mono svg-strong">fs: FileSystem^{io}</text>
               <text x="524" y="56" class="svg-sub" data-i18n="arch.svgFs">Read files; mutate only with full view</text>
               <text x="890" y="45" text-anchor="end" class="svg-meta">read-only · local · full</text>
             </g>
 
             <g>
-              <rect x="508" y="78" width="396" height="48" rx="6" fill="var(--surface)" stroke="var(--border)"/>
+              <rect x="508" y="78" width="396" height="48" rx="3" fill="var(--surface)" stroke="var(--border-strong)"/>
               <text x="524" y="99" class="svg-mono svg-strong">mem: Memory^{io}</text>
               <text x="524" y="116" class="svg-sub" data-i18n="arch.svgMem">Private persistent &amp; classified memories</text>
               <text x="890" y="105" text-anchor="end" class="svg-meta">read-only · local · full</text>
             </g>
 
             <g>
-              <rect x="508" y="138" width="396" height="48" rx="6" fill="var(--surface)" stroke="var(--border)"/>
+              <rect x="508" y="138" width="396" height="48" rx="3" fill="var(--surface)" stroke="var(--border-strong)"/>
               <text x="524" y="159" class="svg-mono svg-strong">ex: Exec^{io}</text>
               <text x="524" y="176" class="svg-sub" data-i18n="arch.svgExec">Permitted subprocesses &amp; env rules</text>
               <text x="890" y="165" text-anchor="end" class="svg-meta">local · full</text>
             </g>
 
             <g>
-              <rect x="508" y="198" width="396" height="48" rx="6" fill="var(--surface)" stroke="var(--border)"/>
+              <rect x="508" y="198" width="396" height="48" rx="3" fill="var(--surface)" stroke="var(--border-strong)"/>
               <text x="524" y="219" class="svg-mono svg-strong">net: Network^{io}</text>
               <text x="524" y="236" class="svg-sub" data-i18n="arch.svgNet">Allow-listed HTTP &amp; secretHeaders</text>
               <text x="890" y="225" text-anchor="end" class="svg-meta svg-red">full</text>
             </g>
 
             <g>
-              <rect x="16" y="258" width="188" height="48" rx="6" fill="var(--surface)" stroke="var(--border-strong)"/>
+              <rect x="16" y="258" width="188" height="48" rx="3" fill="var(--surface)" stroke="var(--border-strong)"/>
               <text x="32" y="279" class="svg-mono svg-strong">Runtime.rootUser</text>
               <text x="32" y="296" class="svg-sub" data-i18n="arch.svgRootUser">Decoupled UI root</text>
             </g>
 
             <g>
-              <rect x="508" y="260" width="396" height="44" rx="6" fill="var(--surface)" stroke="var(--border)"/>
+              <rect x="508" y="260" width="396" height="44" rx="3" fill="var(--surface)" stroke="var(--border-strong)"/>
               <text x="524" y="280" class="svg-mono svg-strong">user: UserIO^</text>
               <text x="524" y="295" class="svg-sub" data-i18n="arch.svgUser">println · ask · setTodos · chat (always in scope)</text>
             </g>
@@ -1040,24 +1003,12 @@ Note that `rs$line$3` is a capability because it contains a field user: atc.lib.
             <div class="install-chrome">
               <div class="install-tabs" role="tablist" aria-label="Installation platform" data-i18n-aria="a11y.installTabs">
                 <button type="button" class="install-tab is-active" role="tab" id="tab-install-unix" tabindex="0" aria-selected="true" aria-controls="install-panel-unix" data-install="unix">
-                  <svg class="install-tab-icon" viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M5 7l3.5 3L5 13M10.5 13h4.5"/>
-                  </svg>
                   <span data-i18n="start.tabUnix">macOS &amp; Linux</span>
                 </button>
                 <button type="button" class="install-tab" role="tab" id="tab-install-win" tabindex="-1" aria-selected="false" aria-controls="install-panel-win" data-install="win">
-                  <svg class="install-tab-icon" viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
-                    <rect x="3" y="3" width="6" height="6" rx="1"/>
-                    <rect x="11" y="3" width="6" height="6" rx="1"/>
-                    <rect x="3" y="11" width="6" height="6" rx="1"/>
-                    <rect x="11" y="11" width="6" height="6" rx="1"/>
-                  </svg>
                   <span data-i18n="start.tabWin">Windows</span>
                 </button>
                 <button type="button" class="install-tab" role="tab" id="tab-install-vscode" tabindex="-1" aria-selected="false" aria-controls="install-panel-vscode" data-install="vscode">
-                  <svg class="install-tab-icon" viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M7.5 6L3.5 10l4 4M12.5 6l4 4-4 4"/>
-                  </svg>
                   <span data-i18n="start.tabVscode">VS Code</span>
                 </button>
               </div>
@@ -1113,14 +1064,7 @@ Note that `rs$line$3` is a capability because it contains a field user: atc.lib.
 
           <aside class="providers-panel">
             <div class="providers-head">
-              <div class="providers-title-wrap">
-                <svg class="providers-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <rect x="3" y="4" width="18" height="6" rx="1.5"/>
-                  <rect x="3" y="14" width="18" height="6" rx="1.5"/>
-                  <path d="M7 7h.01M7 17h.01"/>
-                </svg>
-                <h3 data-i18n="start.providersTitle">Multi-Provider &amp; Local Endpoints</h3>
-              </div>
+              <h3 data-i18n="start.providersTitle">Multi-Provider &amp; Local Endpoints</h3>
               <p class="providers-desc" data-i18n="start.providersDesc">
                 Store API keys owner-only in <code>~/.atc/keys.properties</code>, sign in via browser OAuth or CLI,
                 or configure any OpenAI/Anthropic-compatible local server by base URL.
@@ -1128,24 +1072,15 @@ Note that `rs$line$3` is a capability because it contains a field user: atc.lib.
             </div>
             <dl class="provider-list">
               <div class="provider-col">
-                <dt>
-                  <span class="provider-dot is-cloud" aria-hidden="true"></span>
-                  <span data-i18n="start.pCloud">Hosted APIs</span>
-                </dt>
+                <dt data-i18n="start.pCloud">Hosted APIs</dt>
                 <dd>Anthropic · OpenAI · Gemini · DeepSeek · OpenRouter</dd>
               </div>
               <div class="provider-col">
-                <dt>
-                  <span class="provider-dot is-plan" aria-hidden="true"></span>
-                  <span data-i18n="start.pPlan">Plan Sign-In</span>
-                </dt>
+                <dt data-i18n="start.pPlan">Plan Sign-In</dt>
                 <dd>ChatGPT&nbsp;OAuth · Claude&nbsp;Code&nbsp;CLI · Antigravity&nbsp;CLI</dd>
               </div>
               <div class="provider-col">
-                <dt>
-                  <span class="provider-dot is-local" aria-hidden="true"></span>
-                  <span data-i18n="start.pLocal">Private Local</span>
-                </dt>
+                <dt data-i18n="start.pLocal">Private Local</dt>
                 <dd data-i18n="start.pLocalDesc">Ollama · LM Studio · vLLM (optional isolated <code>classifiedModel</code>)</dd>
               </div>
             </dl>
