@@ -32,6 +32,10 @@ LIB_JAR_NAME="atc-lib.jar"
 APP_JAR="${CACHE_DIR}/${APP_JAR_NAME}"
 LIB_JAR="${CACHE_DIR}/${LIB_JAR_NAME}"
 RELEASE_MARKER="${CACHE_DIR}/release.txt"
+# Present in package-managed installations (e.g. Nix, Homebrew, Linux distros): disables
+# operations that modify the cache or wrapper (setup, update, self update/uninstall, dev,
+# startup update checks, and rebuilding the startup cache).
+DISTRO_MARKER="${CACHE_DIR}/distro.txt"
 # 'atc dev <checkout>' copies the jars a checkout's `./mill dist` built from
 # this directory, and marks the cache with "dev|<that directory>".
 DIST_SUBDIR="out/dist.dest"
@@ -120,6 +124,27 @@ fail() {
 
 require_command() {
   command -v "$1" >/dev/null 2>&1 || fail "$1 is required but was not found."
+}
+
+is_distro_managed() {
+  [[ -f "$DISTRO_MARKER" ]]
+}
+
+# Refuse operations that modify a package-managed cache or wrapper.
+require_not_distro_managed() {
+  local action="$1" distro=""
+  if is_distro_managed; then
+    if [[ -r "$DISTRO_MARKER" ]]; then
+      IFS= read -r distro < "$DISTRO_MARKER" || true
+      distro="${distro#"${distro%%[![:space:]]*}"}"
+      distro="${distro%"${distro##*[![:space:]]}"}"
+    fi
+    if [[ -n "$distro" ]]; then
+      fail "'${action}' is disabled because this ATC installation is managed by ${distro} (${DISTRO_MARKER})."
+    else
+      fail "'${action}' is disabled because this ATC installation is managed by a package manager (${DISTRO_MARKER})."
+    fi
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -1229,6 +1254,7 @@ _tw_flush() {
 download_latest_release() (
   local json release_key assets_info tmp_dir name url _digest digest tag sizes total size done_bytes=0 started=""
 
+  require_not_distro_managed "atc update"
   # Setup has its tower up already; an update (or the startup offer) raises its own.
   if [[ -z "$TOWER_PID" ]]; then
     tower_start update
@@ -1375,6 +1401,7 @@ update_terminal_available() {
 
 should_check_update() {
   [[ "${ATC_CHECK_UPDATES:-1}" != "0" ]] || return 1
+  ! is_distro_managed || return 1
   update_terminal_available || return 1
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -1402,6 +1429,7 @@ offer_startup_update() {
 
 offer_release_update() {
   local installed current_tag json latest latest_tag answer
+  ! is_distro_managed || return 0
   installed="$(cat "$RELEASE_MARKER" 2>/dev/null)" || return 0
   # An absent, unknown or development marker cannot identify an installed release.
   [[ "$installed" =~ ^[0-9]+\|v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 0
@@ -1593,6 +1621,7 @@ self_path() {
 
 install_self() (
   local source_path tmp_path=""
+  require_not_distro_managed "atc setup"
   source_path="$(self_path)"
   mkdir -p "$INSTALL_DIR"
   if [[ "$source_path" != "$INSTALL_PATH" ]]; then
@@ -1622,10 +1651,18 @@ download_latest_self() { # $1 = output path, then extra curl arguments
 }
 
 require_cached_jars() {
-  [[ -f "$APP_JAR" && -f "$LIB_JAR" ]] \
-    || fail "No ATC jars were found in ${CACHE_DIR}. Run 'atc setup' (first time) or 'atc update'."
-  [[ "$(cat "$RELEASE_MARKER" 2>/dev/null)" != "$INCOMPLETE_MARKER" ]] \
-    || fail "An update of the ATC jars in ${CACHE_DIR} did not finish. Run 'atc update'."
+  if [[ ! -f "$APP_JAR" || ! -f "$LIB_JAR" ]]; then
+    if is_distro_managed; then
+      fail "No ATC jars were found in ${CACHE_DIR}."
+    fi
+    fail "No ATC jars were found in ${CACHE_DIR}. Run 'atc setup' (first time) or 'atc update'."
+  fi
+  if [[ "$(cat "$RELEASE_MARKER" 2>/dev/null)" == "$INCOMPLETE_MARKER" ]]; then
+    if is_distro_managed; then
+      fail "The ATC jars in ${CACHE_DIR} are marked incomplete."
+    fi
+    fail "An update of the ATC jars in ${CACHE_DIR} did not finish. Run 'atc update'."
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -1656,6 +1693,7 @@ dev_source() {
 install_dev_build() (
   local dir="$1" dist app lib tmp_dir=""
 
+  require_not_distro_managed "atc dev"
   [[ -n "$dir" ]] || fail "atc dev needs the checkout directory: atc dev <checkout> (build it first with './mill dist')."
   [[ -d "$dir" ]] || fail "${dir} does not exist."
   dir="$(CDPATH='' cd -- "$dir" && pwd)"
@@ -1693,6 +1731,7 @@ install_dev_build() (
 # ---------------------------------------------------------------------------
 
 cmd_setup() {
+  require_not_distro_managed "atc setup"
   local on_path=false
   [[ ":$PATH:" != *":${INSTALL_DIR}:"* ]] || on_path=true
   tower_start setup
@@ -1724,6 +1763,7 @@ cmd_setup() {
 }
 
 cmd_update() {
+  require_not_distro_managed "atc update"
   download_latest_release
 }
 
@@ -1772,6 +1812,7 @@ install_staged_self() {
 cmd_self_update() (
   local source_path
 
+  require_not_distro_managed "atc self update"
   source_path="$(self_path)"
   [[ -f "$source_path" ]] || fail "Current atc script was not found at ${source_path}."
   # Clean up the temp file on a signal too; global so the trap sees it at fire time.
@@ -1798,6 +1839,7 @@ cmd_self_update() (
 # atc, as a developer sets it up) is the same file as that copy, so links are left alone too.
 offer_self_update() {
   local source_path stamp answer
+  ! is_distro_managed || return 0
   source_path="$(self_path)"
   [[ -f "$source_path" && "$source_path" -ef "$INSTALL_PATH" && ! -L "$source_path" && ! -L "$INSTALL_PATH" ]] ||
     return 0
@@ -1854,6 +1896,7 @@ validate_cache_removal() {
 }
 
 cmd_uninstall() {
+  require_not_distro_managed "atc self uninstall"
   validate_cache_removal
   if [[ -f "$INSTALL_PATH" ]]; then
     rm -f "$INSTALL_PATH"
@@ -1880,6 +1923,7 @@ cmd_uninstall() {
 }
 
 cmd_dev() {
+  require_not_distro_managed "atc dev"
   install_dev_build "${1:-}"
 }
 
@@ -1947,6 +1991,7 @@ startup_cache_current() {
 # jar that is newer than it, so a future-dated jar cannot force a rebuild on every run.
 build_startup_cache() {
   local tmp jar
+  ! is_distro_managed || return 1
   echo "atc: preparing the JVM startup cache (once per release and JDK, a few seconds)..." >&2
   rm -f -- "$STARTUP_CACHE_FILE"
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/atc-startup-cache.XXXXXX")" || return 1
@@ -1984,6 +2029,7 @@ prepare_startup_cache() {
   [[ "${ATC_STARTUP_CACHE:-1}" != "0" ]] || return 0
   startup_cache_flags || return 0
   if ! startup_cache_current; then
+    ! is_distro_managed || return 0
     { mkdir -p "$STARTUP_CACHE_DIR" && [[ -w "$STARTUP_CACHE_DIR" ]]; } 2>/dev/null || return 0
     build_startup_cache || true
   fi
