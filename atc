@@ -2037,6 +2037,23 @@ prepare_startup_cache() {
   return 0
 }
 
+cmd_rebuild_cache() {
+  require_not_distro_managed "atc rebuild-cache"
+  extract_jvm_options "$@"
+  set -- ${RUN_ARGS[@]+"${RUN_ARGS[@]}"}
+  [[ $# -eq 0 ]] || fail "rebuild-cache only accepts JVM heap flags (-Xmx/-Xms)."
+  ensure_java
+  require_cached_jars
+  startup_cache_flags || fail "JVM startup cache is not supported on Java ${JAVA_MAJOR}."
+  mkdir -p "$STARTUP_CACHE_DIR" || fail "cannot create the startup cache directory ${STARTUP_CACHE_DIR}."
+  [[ -w "$STARTUP_CACHE_DIR" ]] || fail "startup cache directory ${STARTUP_CACHE_DIR} is not writable."
+  build_startup_cache || fail "could not build the JVM startup cache."
+  if [[ ! -s "$STARTUP_CACHE_FILE" ]]; then
+    rm -f -- "$STARTUP_CACHE_KEY"
+    fail "could not build the JVM startup cache."
+  fi
+}
+
 cmd_run() {
   local dev_dir
   extract_jvm_options "$@"
@@ -2101,6 +2118,10 @@ main() {
       shift
       [[ $# -le 1 ]] || fail "dev takes one argument, the checkout directory."
       cmd_dev "$@"
+      ;;
+    rebuild-cache)
+      shift
+      cmd_rebuild_cache "$@"
       ;;
     ""|-*)
       # No command, or ATC's own flags (-C, -m, -p, --mode, --init, --version...) or -Xmx/-Xms: run ATC.

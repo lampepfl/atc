@@ -1469,7 +1469,8 @@ for pair in \
   "update:atc update" \
   "self update:atc self update" \
   "self uninstall:atc self uninstall" \
-  "dev:atc dev"; do
+  "dev:atc dev" \
+  "rebuild-cache:atc rebuild-cache"; do
   sub="${pair%%:*}"
   label="${pair#*:}"
   # shellcheck disable=SC2086
@@ -1597,6 +1598,73 @@ err="$(env PATH="$distro_java_bin:$PATH" HOME="$distro_home" ATC_CACHE_DIR="$dis
 assert_contains "distro missing jars: reports missing jars" "No ATC jars were found" "$err"
 assert_eq "distro missing jars: does not suggest setup/update" "" \
   "$(printf '%s\n' "$err" | grep -E 'atc setup|atc update' || true)"
+
+# ---------------------------------------------------------------------------
+echo "--- hidden rebuild-cache subcommand ---"
+
+assert_eq "rebuild-cache is hidden from help" "" "$(main help | grep -F 'rebuild-cache' || true)"
+
+rc_dir="$TEST_TMP/rebuild-cache"
+rc_cache="$rc_dir/cache"
+rc_java_bin="$rc_dir/java-bin"
+rc_fail_bin="$rc_dir/java-fail-bin"
+mkdir -p "$rc_cache" "$rc_java_bin" "$rc_fail_bin"
+printf 'app\n' > "$rc_cache/atc.jar"
+printf 'lib\n' > "$rc_cache/atc-lib.jar"
+printf '1|v0.1.0\n' > "$rc_cache/release.txt"
+export JAVA_CALLS="$rc_dir/java-calls.log"
+export JAVA_VERSION_CALLS="$rc_dir/java-version-calls.log"
+write_mock_java "$rc_java_bin/java" 'openjdk version "25.0.4" 2026-07-21 LTS'$'\nOpenJDK Runtime Environment (build test)' \
+  'for a in "$@"; do case "$a" in -XX:AOTCacheOutput=*) echo rebuilt > "${a#*=}" ;; esac; done'
+write_mock_java "$rc_fail_bin/java" 'openjdk version "25.0.4" 2026-07-21 LTS'$'\nOpenJDK Runtime Environment (build test)' ''
+
+# Builds only the startup cache (training run only, no app launch).
+: > "$JAVA_CALLS"
+rc_err="$(env PATH="$rc_java_bin:$PATH" ATC_CACHE_DIR="$rc_cache" ATC_STARTUP_CACHE=0 \
+  bash -c "source '$WRAPPER'; main rebuild-cache" 2>&1)"
+assert_contains "rebuild-cache announces cache build" "preparing the JVM startup cache" "$rc_err"
+assert_eq "rebuild-cache runs only the training invocation" "1" "$(java_calls)"
+assert_contains "rebuild-cache invokes AOTCacheOutput" "-XX:AOTCacheOutput=$rc_cache/startup/atc.aot" "$(cat "$JAVA_CALLS")"
+assert_eq "rebuild-cache writes cache file" "rebuilt" "$(cat "$rc_cache/startup/atc.aot")"
+assert_succeeds "rebuild-cache writes key.txt" test -f "$rc_cache/startup/key.txt"
+
+# A subsequent run reuses the pre-built cache with a single java call.
+: > "$JAVA_CALLS"
+rc_out="$(env PATH="$rc_java_bin:$PATH" ATC_CACHE_DIR="$rc_cache" ATC_CHECK_UPDATES=0 \
+  bash -c "source '$WRAPPER'; main -C /work" 2>&1)"
+assert_eq "run after rebuild-cache reuses cache" "1" "$(java_calls)"
+assert_contains "run after rebuild-cache passes AOTCache" "-XX:AOTCache=$rc_cache/startup/atc.aot" "$rc_out"
+
+# Calling rebuild-cache again forces a rebuild even when the cache is already current.
+printf 'stale-content\n' > "$rc_cache/startup/atc.aot"
+: > "$JAVA_CALLS"
+env PATH="$rc_java_bin:$PATH" ATC_CACHE_DIR="$rc_cache" \
+  bash -c "source '$WRAPPER'; main rebuild-cache" >/dev/null 2>&1
+assert_eq "rebuild-cache forces rebuild when already current" "1" "$(java_calls)"
+assert_eq "rebuild-cache overwrote cache file" "rebuilt" "$(cat "$rc_cache/startup/atc.aot")"
+
+# Supports JVM heap flags (-Xmx/-Xms) and ATC_JAVA_OPTS, and rejects other arguments.
+: > "$JAVA_CALLS"
+env PATH="$rc_java_bin:$PATH" ATC_CACHE_DIR="$rc_cache" ATC_JAVA_OPTS="-Dfoo=bar" \
+  bash -c "source '$WRAPPER'; main rebuild-cache -Xmx4g" >/dev/null 2>&1
+assert_eq "rebuild-cache -Xmx4g runs training once" "1" "$(java_calls)"
+assert_contains "rebuild-cache records ATC_JAVA_OPTS and -Xmx in key.txt" $'-Dfoo=bar\n-Xmx4g' "$(cat "$rc_cache/startup/key.txt")"
+
+assert_fails "rebuild-cache rejects unexpected arguments" \
+  env PATH="$rc_java_bin:$PATH" ATC_CACHE_DIR="$rc_cache" \
+    bash -c "source '$WRAPPER'; main rebuild-cache --help"
+err="$(env PATH="$rc_java_bin:$PATH" ATC_CACHE_DIR="$rc_cache" \
+  bash -c "source '$WRAPPER'; main rebuild-cache extra" 2>&1 || true)"
+assert_contains "rebuild-cache unexpected arg error" "only accepts JVM heap flags" "$err"
+
+# Fails cleanly and removes key.txt when the cache file is not produced.
+rm -rf "$rc_cache/startup"
+assert_fails "rebuild-cache fails when JDK does not create cache" \
+  env PATH="$rc_fail_bin:$PATH" ATC_CACHE_DIR="$rc_cache" \
+    bash -c "source '$WRAPPER'; main rebuild-cache"
+assert_fails "rebuild-cache failure leaves no key.txt" test -e "$rc_cache/startup/key.txt"
+assert_fails "rebuild-cache failure leaves no cache file" test -e "$rc_cache/startup/atc.aot"
+unset JAVA_CALLS JAVA_VERSION_CALLS
 
 # ---------------------------------------------------------------------------
 echo
