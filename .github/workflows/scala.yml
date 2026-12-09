@@ -122,6 +122,78 @@ jobs:
         if-no-files-found: error
         retention-days: 14
 
+  # On PRs that modify build.mill, rebuild the Nix fixed-output dependency cache
+  # (`millCache`) and fail with the new `depHash` if it no longer matches
+  # `distributions/nix/package.nix`.
+  check-nix-mill-cache:
+    if: github.event_name == 'pull_request'
+    name: Check Nix millCache hash
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+        fetch-depth: 0
+    - name: Check whether build.mill changed
+      id: changes
+      shell: bash
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: |
+        set -euo pipefail
+        if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+          git fetch --no-tags origin "$BASE_SHA"
+        fi
+        if git diff --name-only "$BASE_SHA"...HEAD -- build.mill | grep -q '^build\.mill$'; then
+          echo "build_mill=true" >> "$GITHUB_OUTPUT"
+          echo "build.mill changed in this PR; rebuilding Nix millCache."
+        else
+          echo "build_mill=false" >> "$GITHUB_OUTPUT"
+          echo "build.mill did not change; skipping Nix millCache check."
+        fi
+    - name: Install Nix
+      if: steps.changes.outputs.build_mill == 'true'
+      uses: cachix/install-nix-action@v32
+      with:
+        github_access_token: ${{ secrets.GITHUB_TOKEN }}
+        extra_nix_config: |
+          experimental-features = nix-command flakes
+    - name: Rebuild millCache and verify depHash
+      if: steps.changes.outputs.build_mill == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        log="$(mktemp)"
+        trap 'rm -f "$log"' EXIT
+
+        if nix build --no-link --print-build-logs .#atc.millCache 2>&1 | tee "$log"; then
+          echo "Nix millCache depHash is up to date."
+          exit 0
+        fi
+
+        specified_hash="$(sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g' "$log" | sed -nE 's|^[[:space:]]*specified:[[:space:]]*(sha256-[A-Za-z0-9+/=]+).*$|\1|p' | tail -n 1)"
+        got_hash="$(sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g' "$log" | sed -nE 's|^[[:space:]]*got:[[:space:]]*(sha256-[A-Za-z0-9+/=]+).*$|\1|p' | tail -n 1)"
+        if [[ -n "$got_hash" ]]; then
+          dep_hash_line="$(awk '/^[[:space:]]*depHash[[:space:]]*=/ { print NR; exit }' distributions/nix/package.nix)"
+          echo "::error file=distributions/nix/package.nix${dep_hash_line:+,line=${dep_hash_line}}::Nix millCache depHash changed after modifying build.mill. Update depHash in distributions/nix/package.nix from \"${specified_hash:-<unknown>}\" to \"${got_hash}\"."
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            {
+              echo "### Nix \`millCache\` hash mismatch"
+              echo ""
+              echo "\`build.mill\` changed, so \`depHash\` in \`distributions/nix/package.nix\` needs to be updated:"
+              echo ""
+              echo '```nix'
+              echo "depHash = \"${got_hash}\";"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+        else
+          echo "::error::Failed to rebuild Nix millCache (see build log above)."
+        fi
+        exit 1
+
   # Publishing a GitHub release (tag X.Y.Z or vX.Y.Z) builds the distribution jars
   # and the compiled VS Code extension (.vsix) in separate, cache-free jobs so npm
   # packaging cannot touch the tested CLI jars. Only `publish-release` receives
