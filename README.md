@@ -74,6 +74,12 @@ and offers to upgrade whenever a newer release is published. Run `atc help` to l
 (`update`, `uninstall`, and more). To build from source instead, see
 [doc/development.md](doc/development.md#building-and-running).
 
+**Nix:** Run directly from the flake (see [flake.nix](./flake.nix) for more details):
+
+```bash
+nix run github:lampepfl/atc
+```
+
 <details>
 <summary><strong>Windows (best-effort support)</strong></summary>
 

@@ -224,7 +224,7 @@ mkdir -p "$built_checkout/out/dist.dest"
 cp "$REPO_ROOT/start.sh" "$REPO_ROOT/atc" "$built_checkout/"
 echo app > "$built_checkout/out/dist.dest/atc.jar"
 echo lib > "$built_checkout/out/dist.dest/atc-lib.jar"
-start_output="$(env -i HOME="$TEST_TMP" PATH="$start_dir:/usr/bin:/bin" ATC_ENV_FILE="$start_dir/test.env" \
+start_output="$(env -i HOME="$TEST_TMP" PATH="$start_dir:$PATH" ATC_ENV_FILE="$start_dir/test.env" \
   ATC_SKIP_BUILD=1 ATC_STARTUP_CACHE=0 ATC_TEST_KEPT=exported /bin/sh "$built_checkout/start.sh" -p 'quoted "prompt"')"
 assert_contains "start.sh reads CRLF and preserves exported values" \
   'loaded=<from file> kept=<exported> malformed=<> literal=<$(must_stay_literal)>' "$start_output"
@@ -237,7 +237,7 @@ missing_jar_checkout="$TEST_TMP/missing-jar-checkout"
 mkdir -p "$missing_jar_checkout"
 cp "$REPO_ROOT/start.sh" "$REPO_ROOT/atc" "$missing_jar_checkout/"
 rc=0
-missing_err="$(env -i HOME="$TEST_TMP" PATH="$start_dir:/usr/bin:/bin" ATC_SKIP_BUILD=1 \
+missing_err="$(env -i HOME="$TEST_TMP" PATH="$start_dir:$PATH" ATC_SKIP_BUILD=1 \
   /bin/sh "$missing_jar_checkout/start.sh" 2>&1 >/dev/null)" || rc=$?
 assert_eq "start.sh exits non-zero when ATC_SKIP_BUILD=1 and jars are missing" "1" "$rc"
 assert_contains "start.sh reports missing distribution clearly" "no distribution" "$missing_err"
@@ -246,7 +246,7 @@ assert_contains "start.sh reports missing distribution clearly" "no distribution
 write_mock_java "$start_dir/picked-up/java" \
   $'Picked up JAVA_TOOL_OPTIONS: -Dfoo=bar\nopenjdk version "24.0.1" 2025-04-15' \
   'printf "arg=<%s>\n" "$@"; exit 0'
-start_output="$(env -i HOME="$TEST_TMP" PATH="$start_dir/picked-up:/usr/bin:/bin" ATC_SKIP_BUILD=1 \
+start_output="$(env -i HOME="$TEST_TMP" PATH="$start_dir/picked-up:$PATH" ATC_SKIP_BUILD=1 \
   ATC_STARTUP_CACHE=0 /bin/sh "$built_checkout/start.sh")"
 assert_contains "start.sh finds the version after a 'Picked up' line" 'arg=<--enable-native-access=ALL-UNNAMED>' "$start_output"
 
@@ -264,7 +264,7 @@ mkdir -p out/dist.dest && echo app > out/dist.dest/atc.jar && echo lib > out/dis
 MILL
 chmod +x "$fake_checkout/mill"
 fake_start() { # [env file]
-  env -i HOME="$TEST_TMP" PATH="$start_dir:/usr/bin:/bin" ATC_ENV_FILE="${1:-$start_dir/test.env}" \
+  env -i HOME="$TEST_TMP" PATH="$start_dir:$PATH" ATC_ENV_FILE="${1:-$start_dir/test.env}" \
     ATC_STARTUP_CACHE=0 /bin/sh "$fake_checkout/start.sh" 2>/dev/null
 }
 builds() { wc -l < "$fake_checkout/mill.log" | tr -d ' '; }
@@ -294,7 +294,7 @@ done
 printf "arg=<%s>\n" "$@"
 exit 0'
 fake_cache_start() {
-  env -i HOME="$TEST_TMP" TMPDIR="$checkout_tmp" PATH="$start_dir/java25:/usr/bin:/bin" ATC_ENV_FILE="$start_dir/skip.env" \
+  env -i HOME="$TEST_TMP" TMPDIR="$checkout_tmp" PATH="$start_dir/java25:$PATH" ATC_ENV_FILE="$start_dir/skip.env" \
     TRAIN_LOG="$TEST_TMP/train.log" ATC_JAVA_OPTS=-Dfoo=bar /bin/sh "$fake_checkout/start.sh" -Xmx4g 2>/dev/null
 }
 fake_startup="$fake_checkout/out/dist.dest/startup"
@@ -318,7 +318,7 @@ spaced_checkout="$TEST_TMP/spaced checkout"
 mkdir -p "$spaced_checkout/out/dist.dest"
 cp "$REPO_ROOT/start.sh" "$REPO_ROOT/atc" "$spaced_checkout/"
 cp "$fake_checkout/out/dist.dest/atc.jar" "$fake_checkout/out/dist.dest/atc-lib.jar" "$spaced_checkout/out/dist.dest/"
-start_output="$(env -i HOME="$TEST_TMP" TMPDIR="$checkout_tmp" PATH="$start_dir/java25:/usr/bin:/bin" ATC_ENV_FILE="$start_dir/skip.env" \
+start_output="$(env -i HOME="$TEST_TMP" TMPDIR="$checkout_tmp" PATH="$start_dir/java25:$PATH" ATC_ENV_FILE="$start_dir/skip.env" \
   TRAIN_LOG="$TEST_TMP/train.log" /bin/sh "$spaced_checkout/start.sh" 2>/dev/null)"
 assert_contains "start.sh passes a cache path with a space as one argument" \
   "arg=<-XX:AOTCache=$spaced_checkout/out/dist.dest/startup/atc.aot>" "$start_output"
@@ -642,6 +642,7 @@ assert_contains "training run creates the AOT cache" "-XX:AOTCacheOutput=$STARTU
 assert_contains "training run is one echo-model prompt turn" $'-p\nrun: 1 + 1' "$training"
 assert_contains "training run uses the JVM defaults" "$DEFAULT_FLAGS"$'\n--sun-misc-unsafe-memory-access=allow\n--enable-native-access=ALL-UNNAMED' "$training"
 assert_contains "training run uses a throwaway config and cwd" "/train.json" "$training"
+assert_contains "training run uses a throwaway user.home" "-Duser.home=$STARTUP_TMP/atc-startup-cache." "$training"
 real="$(awk 'BEGIN{RS="---\n"} NR==2' "$JAVA_CALLS")"
 assert_contains "real run uses the AOT cache after the defaults" \
   "$DEFAULT_FLAGS"$'\n--sun-misc-unsafe-memory-access=allow\n--enable-native-access=ALL-UNNAMED\n-XX:AOTCache='"$STARTUP_DIR/atc.aot"$'\n-Dfile.encoding' "$real"
@@ -1438,6 +1439,233 @@ if have_sha256_tool; then
     assert_eq "$scenario: old marker remains" "1|v0.1.0" "$(cat "$STARTUP_CASE_DIR/cache/release.txt")"
   done
 fi
+
+# ---------------------------------------------------------------------------
+echo "--- distro.txt marker: disables cache/wrapper mutations ---"
+
+distro_dir="$TEST_TMP/distro"
+distro_home="$distro_dir/home"
+distro_cache="$distro_dir/cache"
+distro_bin="$distro_dir/bin"
+distro_checkout="$distro_dir/checkout"
+mkdir -p "$distro_home" "$distro_cache" "$distro_bin" "$distro_checkout/out/dist.dest"
+printf 'distro app\n' > "$distro_cache/atc.jar"
+printf 'distro lib\n' > "$distro_cache/atc-lib.jar"
+printf '1|v0.1.0\n' > "$distro_cache/release.txt"
+: > "$distro_cache/distro.txt"
+printf 'dev app\n' > "$distro_checkout/out/dist.dest/atc.jar"
+printf 'dev lib\n' > "$distro_checkout/out/dist.dest/atc-lib.jar"
+cp "$WRAPPER" "$distro_bin/atc"
+chmod 755 "$distro_bin/atc"
+printf '%s\nexport PATH="%s:$PATH"\n%s\n' "$PATH_MARKER_BEGIN" "$distro_bin" "$PATH_MARKER_END" > "$distro_home/.bashrc"
+
+distro_run() {
+  env HOME="$distro_home" ATC_CACHE_DIR="$distro_cache" ATC_INSTALL_DIR="$distro_bin" \
+    ATC_NO_ANIMATION=1 bash -c "source '$WRAPPER'; main \"\$@\"" _ "$@"
+}
+
+# Empty distro.txt disables setup, update, self update, self uninstall, and dev.
+for pair in \
+  "setup:atc setup" \
+  "update:atc update" \
+  "self update:atc self update" \
+  "self uninstall:atc self uninstall" \
+  "dev:atc dev" \
+  "rebuild-cache:atc rebuild-cache"; do
+  sub="${pair%%:*}"
+  label="${pair#*:}"
+  # shellcheck disable=SC2086
+  if [[ "$sub" == "dev" ]]; then
+    assert_fails "distro.txt disables $label" distro_run dev "$distro_checkout"
+    err="$(distro_run dev "$distro_checkout" 2>&1 || true)"
+  else
+    assert_fails "distro.txt disables $label" distro_run $sub
+    err="$(distro_run $sub 2>&1 || true)"
+  fi
+  assert_contains "distro.txt $label error names package manager" "managed by a package manager" "$err"
+  assert_contains "distro.txt $label error names marker path" "$distro_cache/distro.txt" "$err"
+done
+
+# None of those disabled commands modified the cache, wrapper, or shell profile.
+assert_eq "distro.txt: app jar untouched" "distro app" "$(cat "$distro_cache/atc.jar")"
+assert_eq "distro.txt: lib jar untouched" "distro lib" "$(cat "$distro_cache/atc-lib.jar")"
+assert_eq "distro.txt: release marker untouched" "1|v0.1.0" "$(cat "$distro_cache/release.txt")"
+assert_succeeds "distro.txt: wrapper still present" test -f "$distro_bin/atc"
+assert_contains "distro.txt: shell profile untouched" "$PATH_MARKER_BEGIN" "$(cat "$distro_home/.bashrc")"
+
+# Direct helper calls are also refused.
+assert_fails "distro.txt disables download_latest_release" \
+  env HOME="$distro_home" ATC_CACHE_DIR="$distro_cache" ATC_INSTALL_DIR="$distro_bin" \
+    bash -c "source '$WRAPPER'; download_latest_release"
+assert_fails "distro.txt disables install_self" \
+  env HOME="$distro_home" ATC_CACHE_DIR="$distro_cache" ATC_INSTALL_DIR="$distro_bin" \
+    bash -c "source '$WRAPPER'; install_self"
+assert_fails "distro.txt disables install_dev_build" \
+  env HOME="$distro_home" ATC_CACHE_DIR="$distro_cache" ATC_INSTALL_DIR="$distro_bin" \
+    bash -c "source '$WRAPPER'; install_dev_build '$distro_checkout'"
+assert_fails "distro.txt disables build_startup_cache" \
+  env HOME="$distro_home" ATC_CACHE_DIR="$distro_cache" ATC_INSTALL_DIR="$distro_bin" \
+    bash -c "source '$WRAPPER'; build_startup_cache"
+
+# Help commands still work.
+assert_succeeds "distro.txt: help still works" distro_run help
+assert_succeeds "distro.txt: self help still works" distro_run self help
+
+# Non-empty distro.txt (with or without newline / surrounding spaces) names the distro.
+printf 'Nix\n' > "$distro_cache/distro.txt"
+err="$(distro_run update 2>&1 || true)"
+assert_contains "named distro.txt (Nix) appears in error" "managed by Nix" "$err"
+printf '  Homebrew  ' > "$distro_cache/distro.txt"
+err="$(distro_run setup 2>&1 || true)"
+assert_contains "named distro.txt (trimmed, no newline) appears in error" "managed by Homebrew" "$err"
+: > "$distro_cache/distro.txt"
+
+# Interactive startup: no release check, no self-update check, no self-check stamp written.
+distro_startup_dir="$distro_dir/startup-check"
+mkdir -p "$distro_startup_dir/cache" "$distro_startup_dir/bin"
+printf 'distro app\n' > "$distro_startup_dir/cache/atc.jar"
+printf 'distro lib\n' > "$distro_startup_dir/cache/atc-lib.jar"
+printf '1|v0.1.0\n' > "$distro_startup_dir/cache/release.txt"
+printf 'Nix\n' > "$distro_startup_dir/cache/distro.txt"
+printf '%s\n' "$FIXTURE_JSON" > "$distro_startup_dir/release.json"
+cp "$WRAPPER" "$distro_startup_dir/bin/atc"
+chmod 755 "$distro_startup_dir/bin/atc"
+printf 'request\n' > "$distro_startup_dir/input"
+distro_rc=0
+env PATH="$startup_bin:$PATH" ATC_CACHE_DIR="$distro_startup_dir/cache" ATC_INSTALL_DIR="$distro_startup_dir/bin" \
+  ATC_CHECK_UPDATES=1 STARTUP_SCENARIO="distro" STARTUP_CASE_DIR="$distro_startup_dir" \
+  WRAPPER_UNDER_TEST="$distro_startup_dir/bin/atc" \
+  bash "$startup_driver" -C /work < "$distro_startup_dir/input" \
+  > "$distro_startup_dir/stdout" 2> "$distro_startup_dir/stderr" || distro_rc=$?
+assert_eq "distro startup: launch succeeds" "0" "$distro_rc"
+assert_contains "distro startup: app runs" "app:distro app" "$(cat "$distro_startup_dir/stdout")"
+assert_contains "distro startup: args forwarded" $'arg:-C\narg:/work' "$(cat "$distro_startup_dir/stdout")"
+assert_contains "distro startup: stdin untouched" "stdin:request" "$(cat "$distro_startup_dir/stdout")"
+assert_fails "distro startup: no release lookup" test -e "$distro_startup_dir/checks"
+assert_fails "distro startup: no self-check stamp written" test -e "$distro_startup_dir/cache/self-check"
+assert_eq "distro startup: no update prompts" "" "$(grep -E 'Upgrade now|newer atc wrapper' "$distro_startup_dir/stderr" || true)"
+
+# Startup cache under distro.txt: never builds or rebuilds even when cache dir is writable,
+# reuses a pre-built cache only when its key matches, and skips a mismatched pre-built cache.
+export JAVA_CALLS="$distro_dir/java-calls.log"
+export JAVA_VERSION_CALLS="$distro_dir/java-version-calls.log"
+distro_java_bin="$distro_dir/java-bin"
+mkdir -p "$distro_java_bin"
+write_mock_java "$distro_java_bin/java" 'openjdk version "25.0.4" 2026-07-21 LTS'$'\nOpenJDK Runtime Environment (build test)' \
+  'for a in "$@"; do case "$a" in -XX:AOTCacheOutput=*) echo built > "${a#*=}" ;; esac; done'
+
+: > "$JAVA_CALLS"
+: > "$JAVA_VERSION_CALLS"
+distro_out="$(env PATH="$distro_java_bin:$PATH" HOME="$distro_home" ATC_CACHE_DIR="$distro_cache" \
+  ATC_CHECK_UPDATES=0 bash -c "source '$WRAPPER'; main -C /work" 2>&1)"
+assert_eq "distro run without startup cache: no training run" "1" "$(java_calls)"
+assert_fails "distro run without startup cache: startup dir not created" test -e "$distro_cache/startup"
+assert_eq "distro run without startup cache: no AOTCache flag" "" \
+  "$(printf '%s\n' "$distro_out" | grep -- 'AOTCache\|startup cache' || true)"
+
+# Pre-build a matching startup cache (as a distro package build step might), then verify
+# reuse when options match and no rebuild when options differ.
+mkdir -p "$distro_cache/startup"
+printf 'prebuilt-aot\n' > "$distro_cache/startup/atc.aot"
+env PATH="$distro_java_bin:$PATH" HOME="$distro_home" ATC_CACHE_DIR="$distro_cache" \
+  bash -c "source '$WRAPPER'; ensure_java; JVM_OPTS=(); startup_cache_key > '$distro_cache/startup/key.txt'"
+key_before="$(cat "$distro_cache/startup/key.txt")"
+
+: > "$JAVA_CALLS"
+distro_out="$(env PATH="$distro_java_bin:$PATH" HOME="$distro_home" ATC_CACHE_DIR="$distro_cache" \
+  ATC_CHECK_UPDATES=0 bash -c "source '$WRAPPER'; main -C /work" 2>&1)"
+assert_eq "distro run with matching pre-built cache: single java call" "1" "$(java_calls)"
+assert_contains "distro run with matching pre-built cache: uses AOTCache" \
+  "-XX:AOTCache=$distro_cache/startup/atc.aot" "$distro_out"
+
+: > "$JAVA_CALLS"
+distro_out="$(env PATH="$distro_java_bin:$PATH" HOME="$distro_home" ATC_CACHE_DIR="$distro_cache" \
+  ATC_CHECK_UPDATES=0 bash -c "source '$WRAPPER'; main -Xmx4g -C /work" 2>&1)"
+assert_eq "distro run with mismatched JVM opts: no rebuild training run" "1" "$(java_calls)"
+assert_eq "distro run with mismatched JVM opts: skips stale AOTCache" "" \
+  "$(printf '%s\n' "$distro_out" | grep -- 'AOTCache' || true)"
+assert_eq "distro run with mismatched JVM opts: pre-built cache file untouched" "prebuilt-aot" \
+  "$(cat "$distro_cache/startup/atc.aot")"
+assert_eq "distro run with mismatched JVM opts: pre-built key.txt untouched" "$key_before" \
+  "$(cat "$distro_cache/startup/key.txt")"
+unset JAVA_CALLS JAVA_VERSION_CALLS
+
+# Missing jars under distro.txt do not suggest disabled setup/update commands.
+distro_empty_cache="$distro_dir/empty-cache"
+mkdir -p "$distro_empty_cache"
+: > "$distro_empty_cache/distro.txt"
+err="$(env PATH="$distro_java_bin:$PATH" HOME="$distro_home" ATC_CACHE_DIR="$distro_empty_cache" \
+  bash -c "source '$WRAPPER'; main" 2>&1 || true)"
+assert_contains "distro missing jars: reports missing jars" "No ATC jars were found" "$err"
+assert_eq "distro missing jars: does not suggest setup/update" "" \
+  "$(printf '%s\n' "$err" | grep -E 'atc setup|atc update' || true)"
+
+# ---------------------------------------------------------------------------
+echo "--- hidden rebuild-cache subcommand ---"
+
+assert_eq "rebuild-cache is hidden from help" "" "$(main help | grep -F 'rebuild-cache' || true)"
+
+rc_dir="$TEST_TMP/rebuild-cache"
+rc_cache="$rc_dir/cache"
+rc_java_bin="$rc_dir/java-bin"
+rc_fail_bin="$rc_dir/java-fail-bin"
+mkdir -p "$rc_cache" "$rc_java_bin" "$rc_fail_bin"
+printf 'app\n' > "$rc_cache/atc.jar"
+printf 'lib\n' > "$rc_cache/atc-lib.jar"
+printf '1|v0.1.0\n' > "$rc_cache/release.txt"
+export JAVA_CALLS="$rc_dir/java-calls.log"
+export JAVA_VERSION_CALLS="$rc_dir/java-version-calls.log"
+write_mock_java "$rc_java_bin/java" 'openjdk version "25.0.4" 2026-07-21 LTS'$'\nOpenJDK Runtime Environment (build test)' \
+  'for a in "$@"; do case "$a" in -XX:AOTCacheOutput=*) echo rebuilt > "${a#*=}" ;; esac; done'
+write_mock_java "$rc_fail_bin/java" 'openjdk version "25.0.4" 2026-07-21 LTS'$'\nOpenJDK Runtime Environment (build test)' ''
+
+# Builds only the startup cache (training run only, no app launch).
+: > "$JAVA_CALLS"
+rc_err="$(env PATH="$rc_java_bin:$PATH" ATC_CACHE_DIR="$rc_cache" ATC_STARTUP_CACHE=0 \
+  bash -c "source '$WRAPPER'; main rebuild-cache" 2>&1)"
+assert_contains "rebuild-cache announces cache build" "preparing the JVM startup cache" "$rc_err"
+assert_eq "rebuild-cache runs only the training invocation" "1" "$(java_calls)"
+assert_contains "rebuild-cache invokes AOTCacheOutput" "-XX:AOTCacheOutput=$rc_cache/startup/atc.aot" "$(cat "$JAVA_CALLS")"
+assert_eq "rebuild-cache writes cache file" "rebuilt" "$(cat "$rc_cache/startup/atc.aot")"
+assert_succeeds "rebuild-cache writes key.txt" test -f "$rc_cache/startup/key.txt"
+
+# A subsequent run reuses the pre-built cache with a single java call.
+: > "$JAVA_CALLS"
+rc_out="$(env PATH="$rc_java_bin:$PATH" ATC_CACHE_DIR="$rc_cache" ATC_CHECK_UPDATES=0 \
+  bash -c "source '$WRAPPER'; main -C /work" 2>&1)"
+assert_eq "run after rebuild-cache reuses cache" "1" "$(java_calls)"
+assert_contains "run after rebuild-cache passes AOTCache" "-XX:AOTCache=$rc_cache/startup/atc.aot" "$rc_out"
+
+# Calling rebuild-cache again forces a rebuild even when the cache is already current.
+printf 'stale-content\n' > "$rc_cache/startup/atc.aot"
+: > "$JAVA_CALLS"
+env PATH="$rc_java_bin:$PATH" ATC_CACHE_DIR="$rc_cache" \
+  bash -c "source '$WRAPPER'; main rebuild-cache" >/dev/null 2>&1
+assert_eq "rebuild-cache forces rebuild when already current" "1" "$(java_calls)"
+assert_eq "rebuild-cache overwrote cache file" "rebuilt" "$(cat "$rc_cache/startup/atc.aot")"
+
+# Supports JVM heap flags (-Xmx/-Xms) and ATC_JAVA_OPTS, and rejects other arguments.
+: > "$JAVA_CALLS"
+env PATH="$rc_java_bin:$PATH" ATC_CACHE_DIR="$rc_cache" ATC_JAVA_OPTS="-Dfoo=bar" \
+  bash -c "source '$WRAPPER'; main rebuild-cache -Xmx4g" >/dev/null 2>&1
+assert_eq "rebuild-cache -Xmx4g runs training once" "1" "$(java_calls)"
+assert_contains "rebuild-cache records ATC_JAVA_OPTS and -Xmx in key.txt" $'-Dfoo=bar\n-Xmx4g' "$(cat "$rc_cache/startup/key.txt")"
+
+assert_fails "rebuild-cache rejects unexpected arguments" \
+  env PATH="$rc_java_bin:$PATH" ATC_CACHE_DIR="$rc_cache" \
+    bash -c "source '$WRAPPER'; main rebuild-cache --help"
+err="$(env PATH="$rc_java_bin:$PATH" ATC_CACHE_DIR="$rc_cache" \
+  bash -c "source '$WRAPPER'; main rebuild-cache extra" 2>&1 || true)"
+assert_contains "rebuild-cache unexpected arg error" "only accepts JVM heap flags" "$err"
+
+# Fails cleanly and removes key.txt when the cache file is not produced.
+rm -rf "$rc_cache/startup"
+assert_fails "rebuild-cache fails when JDK does not create cache" \
+  env PATH="$rc_fail_bin:$PATH" ATC_CACHE_DIR="$rc_cache" \
+    bash -c "source '$WRAPPER'; main rebuild-cache"
+assert_fails "rebuild-cache failure leaves no key.txt" test -e "$rc_cache/startup/key.txt"
+assert_fails "rebuild-cache failure leaves no cache file" test -e "$rc_cache/startup/atc.aot"
+unset JAVA_CALLS JAVA_VERSION_CALLS
 
 # ---------------------------------------------------------------------------
 echo
