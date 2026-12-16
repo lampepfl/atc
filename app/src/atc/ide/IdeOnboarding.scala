@@ -100,6 +100,22 @@ private[ide] final class IdeOnboarding(
           case _ => false
       case _ => false
 
+  /** Probing and saving must agree on which credentials may travel to a new server. */
+  private def providerUrl(
+    provider: ProviderConfig,
+    requested: Option[String],
+    newKey: Option[String],
+  ): Either[String, Option[String]] = requested match
+    case None => Right(provider.url)
+    case Some(raw) =>
+      ProviderEdits.validateHttpUrl(raw).flatMap: url =>
+        if sameOrigin(provider.url, Some(url)) then Right(Some(url))
+        else if provider.api.flatMap(ProviderConfig.canonicalApi).contains("chatgpt") || provider.headers.nonEmpty then
+          Left("This provider uses sign-in or custom headers. Add a separate provider for a different server.")
+        else if newKey.isEmpty && (provider.key.isDefined || provider.keyEnv.isDefined) then
+          Left("Enter an API key for the new server. Stored keys belong to the previous server.")
+        else Right(Some(url))
+
   def chatGptEmailOpt: Option[String] =
     chatGptAuth.load().map(saved => saved.email.getOrElse("signed in"))
 
@@ -310,74 +326,37 @@ private[ide] final class IdeOnboarding(
       clearProbedFor(probeKeyName)
       def runProbe(): Unit =
         try
-          val validatedUrl =
-            nonEmpty(probe.url).map(u =>
-              ProviderEdits.validateHttpUrl(u).fold(msg => throw IllegalArgumentException(msg), identity)
-            )
           val typedKey = nonEmpty(probe.apiKey)
-
-          // Never inherit an existing provider's stored credentials when creating a new custom server.
-          val existingOpt =
-            if probe.isNew && presetNameOpt.isEmpty then None
-            else nameOpt.flatMap(configuration.settings.providers.get)
+          val requested = nonEmpty(probe.url)
+          val custom = probe.isNew && presetNameOpt.isEmpty
+          val existingOpt = if custom then None else nameOpt.flatMap(configuration.settings.providers.get)
           val presetOpt =
-            if probe.isNew && presetNameOpt.isEmpty then None
-            else
-              presetNameOpt.flatMap(n => ProviderPreset.all.find(_.name == n))
-                .orElse(nameOpt.flatMap(n => ProviderPreset.all.find(_.name == n)))
-
-          // Bind stored credential reuse strictly to the previously configured/preset origin.
-          val (providerName, baseProvider, allowStoredKeys) = existingOpt match
-            case Some(p) =>
-              val updatedUrl = validatedUrl.orElse(p.url)
-              val originMatches = sameOrigin(p.url, updatedUrl)
-              val sanitized =
-                if originMatches then p.copy(url = updatedUrl)
-                else p.copy(url = updatedUrl, key = None, keyEnv = None)
-              (nameOpt.getOrElse(""), sanitized, originMatches)
-            case None =>
-              presetOpt match
-                case Some(preset) =>
-                  val updatedUrl = validatedUrl.orElse(preset.url)
-                  val originMatches = sameOrigin(preset.url, updatedUrl)
-                  val sanitized =
-                    if originMatches then preset.config.copy(url = updatedUrl)
-                    else preset.config.copy(url = updatedUrl, key = None, keyEnv = None)
-                  (preset.name, sanitized, originMatches)
-                case None =>
-                  val name = nameOpt.getOrElse("custom")
-                  val api = nonEmpty(probe.api).getOrElse("openai")
-                  val url =
-                    validatedUrl.getOrElse(throw IllegalArgumentException("Base URL is required for custom providers."))
-                  val keyVar =
-                    Option.when(typedKey.isDefined)(KeyBindings.allocateKeyVariable(name, configuration.keys))
-                  (name, ProviderConfig(api = Some(api), url = Some(url), key = keyVar.map(v => s"$${$v}")), false)
-
-          val keyVar = baseProvider.key.flatMap(KeyBindings.envRefName).orElse(baseProvider.keyEnv)
+            if custom then None
+            else presetNameOpt.orElse(nameOpt).flatMap(n => ProviderPreset.all.find(_.name == n))
+          val providerName = nameOpt.orElse(presetOpt.map(_.name)).getOrElse("custom")
+          val base = existingOpt.orElse(presetOpt.map(_.config)).getOrElse:
+            if requested.isEmpty then throw IllegalArgumentException("Base URL is required for custom providers.")
+            ProviderConfig(api = Some(nonEmpty(probe.api).getOrElse("openai")))
+          val url = providerUrl(base, requested, typedKey).fold(msg => throw IllegalArgumentException(msg), identity)
+          val sameServer = sameOrigin(base.url, url)
           val effectiveProvider =
-            if typedKey.isDefined && keyVar.isEmpty then
-              val v = KeyBindings.allocateKeyVariable(providerName, configuration.keys)
-              baseProvider.copy(key = Some(s"$${$v}"))
-            else baseProvider
-          val effectiveKeyVar = effectiveProvider.key.flatMap(KeyBindings.envRefName).orElse(effectiveProvider.keyEnv)
-          val baseKeys = if allowStoredKeys then configuration.keys else KeyBindings.empty
-          val effectiveKeys = (effectiveKeyVar, typedKey) match
-            case (Some(v), Some(k)) => KeyBindings((Path.of("(typed)"), Map(v -> k)) :: baseKeys.files)
-            case _ => baseKeys
-
-          val endpointOpt = ModelCatalog.endpoint(providerName, effectiveProvider, effectiveKeys)
+            if typedKey.isDefined then base.copy(url = url, key = None, keyEnv = None)
+            else base.copy(url = url)
+          val endpointOpt = ModelCatalog.endpoint(providerName, effectiveProvider, configuration.keys)
+            .map(spec => spec.copy(apiKey = typedKey.orElse(spec.apiKey)))
           val listed: List[ModelSpec] = endpointOpt match
             case None =>
-              if existingOpt.exists(_.models.nonEmpty) && allowStoredKeys then Nil
+              if existingOpt.exists(_.models.nonEmpty) && sameServer then Nil
               else
-                val varHint = effectiveKeyVar.fold("API key")(v => s"API key ($v)")
+                val keyVar = base.key.flatMap(KeyBindings.envRefName).orElse(base.keyEnv)
+                val varHint = keyVar.fold("API key")(v => s"API key ($v)")
                 throw IllegalArgumentException(s"Enter an $varHint to fetch models for $providerName.")
             case Some(spec) =>
-              val fetched = ChatModel.listModels(spec)
+              val fetched = ChatModel.listModels(spec, configuration.hiddenEnvironmentVariables)
               val stillCurrent =
                 !transport.isClosing && Option(probeGeneration.get(probeKeyName)).contains(seq)
               if stillCurrent then
-                if existingOpt.isDefined && allowStoredKeys then
+                if existingOpt.isDefined && sameServer then
                   lists.foreach(_.save(spec, fetched))
                   onModelsListUpdated()
                 else if fetched.nonEmpty then
@@ -521,29 +500,21 @@ private[ide] final class IdeOnboarding(
 
     val validatedResult: Either[String, (String, ProviderConfig, Option[String], Boolean)] = existingOpt match
       case Some(existing) =>
-        val urlCheck: Either[String, Option[String]] = trimmedUrl match
-          case None => Right(existing.url)
-          case Some(u) => ProviderEdits.validateHttpUrl(u).map(Some(_))
-        urlCheck.map: urlOpt =>
-          val existingVar = existing.key.flatMap(KeyBindings.envRefName).orElse(existing.keyEnv)
-          val keyVar =
-            existingVar.orElse(Option.when(typedKey.isDefined)(KeyBindings.allocateKeyVariable(
-              rawName,
-              configuration.keys,
-            )))
-          // When rotating a provider that previously stored a literal `key`, migrate it to `${VAR}`.
-          val updatedKey =
-            if typedKey.isDefined && existingVar.isEmpty then keyVar.map(v => s"$${$v}")
-            else existing.key.orElse(if existing.keyEnv.isDefined then None else keyVar.map(v => s"$${$v}"))
-          val updated = existing.copy(url = urlOpt, key = updatedKey)
-          (rawName, updated, keyVar, false)
+        providerUrl(existing, trimmedUrl, typedKey).map: urlOpt =>
+          val updated = existing.copy(url = urlOpt)
+          val existingVar = existing.key match
+            case Some(key) => KeyBindings.envRefName(key)
+            case None => existing.keyEnv
+          if typedKey.isEmpty then (rawName, updated, None, false)
+          else if sameOrigin(existing.url, urlOpt) && existingVar.isDefined then (rawName, updated, existingVar, false)
+          else
+            // A new server must not overwrite a shared key or fall back to the old keyEnv.
+            val name = KeyBindings.allocateKeyVariable(rawName, configuration.keys)
+            (rawName, updated.copy(key = Some(s"$${$name}"), keyEnv = None), Some(name), false)
       case None =>
         presetOpt match
           case Some(preset) =>
-            val urlCheck: Either[String, Option[String]] = trimmedUrl match
-              case None => Right(preset.url)
-              case Some(u) => ProviderEdits.validateHttpUrl(u).map(Some(_))
-            urlCheck.map: urlOpt =>
+            providerUrl(preset.config, trimmedUrl, typedKey).map: urlOpt =>
               (preset.name, preset.config.copy(url = urlOpt), preset.keyVariable, true)
           case None =>
             val existingNames = if globalMissing then Set.empty[String] else configuration.settings.providers.keySet
@@ -555,7 +526,7 @@ private[ide] final class IdeOnboarding(
                 case None if api == "openai" || api == "anthropic" || api == "openai-responses" =>
                   Left("Base URL is required for custom providers.")
                 case None => Right(None)
-                case Some(u) => ProviderEdits.validateHttpUrl(u).map(Some(_))
+                case Some(_) => providerUrl(ProviderConfig(api = Some(api)), trimmedUrl, typedKey)
             yield
               val keyVar = Option.when(typedKey.isDefined)(KeyBindings.allocateKeyVariable(name, configuration.keys))
               val cfg = ProviderConfig(api = Some(api), url = urlOpt, key = keyVar.map(v => s"$${$v}"))
@@ -598,6 +569,8 @@ private[ide] final class IdeOnboarding(
                 edits += ProviderEdits.Edit(List("providers", providerName, "url"), providerCfg.url.map(ujson.Str(_)))
               if providerCfg.key != existingOpt.flatMap(_.key) then
                 edits += ProviderEdits.Edit(List("providers", providerName, "key"), providerCfg.key.map(ujson.Str(_)))
+              if providerCfg.keyEnv != existingOpt.flatMap(_.keyEnv) then
+                edits += ProviderEdits.Edit(List("providers", providerName, "keyEnv"), None)
               val editList = edits.result()
               if editList.isEmpty then Right(false)
               else applyProviderEdits(configuration, editList, into = None).map(_ => false)

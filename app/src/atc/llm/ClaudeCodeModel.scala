@@ -23,7 +23,8 @@ import scala.util.control.NonFatal
   * process that is given the history as a transcript. */
 final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => CliProcess.Handle)
     extends CliSessionModel[ClaudeCli](spec, AnthropicModel.Efforts):
-  def this(spec: ModelSpec) = this(spec, ClaudeCli.launch)
+  def this(spec: ModelSpec, hiddenEnv: => Set[String] = Set.empty) =
+    this(spec, args => ClaudeCli.launch(args, hiddenEnv))
 
   import ClaudeCodeModel.*
 

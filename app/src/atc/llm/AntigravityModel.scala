@@ -24,7 +24,8 @@ final class AntigravityModel(
   spec: ModelSpec,
   launch: AntigravityCli.LaunchSpec => CliProcess.Handle,
 ) extends CliSessionModel[AntigravityModel.Handle](spec, AntigravityModel.Efforts):
-  def this(spec: ModelSpec) = this(spec, AntigravityCli.launch)
+  def this(spec: ModelSpec, hiddenEnv: => Set[String] = Set.empty) =
+    this(spec, args => AntigravityCli.launch(args, hiddenEnv))
 
   import AntigravityModel.*
 

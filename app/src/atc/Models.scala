@@ -43,14 +43,15 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
   @volatile private var networkMode = true
 
   private def buildSnapshot(cfg: Configuration): Models.Snapshot =
-    val cat = cfg.catalog(ChatModel.listModels, lists)
+    def discover(spec: ModelSpec) = ChatModel.listModels(spec, cfg.hiddenEnvironmentVariables)
+    val cat = cfg.catalog(discover, lists)
     val granting =
       if cfg.layers.forall(_.origin.grants) then cat
-      else cfg.granting.catalog(ChatModel.listModels, lists)
+      else cfg.granting.catalog(discover, lists)
     Models.Snapshot(cfg, cat, granting)
 
   private def createClient(spec: ModelSpec): ChatModel =
-    val model = ChatModel.create(spec)
+    val model = ChatModel.create(spec, configuration.hiddenEnvironmentVariables)
     if !networkMode then model.useWebSearch(false)
     model
 

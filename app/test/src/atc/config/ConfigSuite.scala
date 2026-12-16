@@ -1154,6 +1154,18 @@ class ConfigSuite extends munit.FunSuite:
       "top-level effort enum",
     )
 
+  test("key rotation respects escaped names and continuations in other bindings"):
+    val file = writeCfg(tempDir(), Config.KeysFile, "# comment\\\nOTHER=one\\\nTOKEN=two\nTO\\KEN=old\nLAST=end\\")
+    KeyBindings.bind(file, "TOKEN", "fresh-secret")
+    val keys = KeyBindings.load(List(file))
+    assertEquals(keys.get("OTHER"), Some("oneTOKEN=two"))
+    assertEquals(keys.get("LAST"), Some("end"))
+    assertEquals(keys.get("TOKEN"), Some("fresh-secret"))
+    assert(!Files.readString(file).nn.contains("old"))
+    assert(!keys.toString.contains("fresh-secret"))
+    KeyBindings.unbind(file, "TOKEN")
+    assert(!KeyBindings.read(file).contains("TOKEN"))
+
   test("KeyBindings.allocateKeyVariable skips already-bound variable names"):
     val empty = KeyBindings.empty
     assertEquals(KeyBindings.allocateKeyVariable("my-proxy", empty), "MY_PROXY_API_KEY")

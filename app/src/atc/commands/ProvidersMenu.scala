@@ -96,7 +96,7 @@ final class ProvidersMenu(app: App, modelCommands: ModelCommands):
     val listed = ModelCatalog.endpoint(name, p, models.configuration.keys).fold(Nil): spec =>
       tui.info(s"Fetching the models of $name...")
       try
-        val fetched = ChatModel.listModels(spec)
+        val fetched = ChatModel.listModels(spec, models.configuration.hiddenEnvironmentVariables)
         models.lists.save(spec, fetched)
         fetched
       catch
@@ -142,11 +142,12 @@ final class ProvidersMenu(app: App, modelCommands: ModelCommands):
     tui.chooseOrBack("Add a provider", labels).foreach: index =>
       val ui = Setup.firstRunUi(tui)
       val keys = models.configuration.keys
+      def listModels(spec: ModelSpec) = ChatModel.listModels(spec, models.configuration.hiddenEnvironmentVariables)
       val outcome = addable.lift(index) match
-        case Some(preset) => FirstRun.provider(ui, preset, keys, ChatModel.listModels, Some(Setup.signIn))
+        case Some(preset) => FirstRun.provider(ui, preset, keys, listModels, Some(Setup.signIn))
         case None =>
           val taken = models.configuration.settings.providers.keySet ++ ProviderPreset.all.map(_.name)
-          FirstRun.custom(ui, FirstRun.CustomServers(index - addable.size), taken, keys, ChatModel.listModels)
+          FirstRun.custom(ui, FirstRun.CustomServers(index - addable.size), taken, keys, listModels)
       outcome match
         case Some(ready) =>
           // The key is bound first, since the reload builds the new model with it; a failed

@@ -233,6 +233,23 @@ class PolicySuite extends munit.FunSuite:
     assertEquals(prompter.requests.size, 2)
     p.closeScope(e2)
 
+  test("closing an outer request invalidates nested grants and handles even before the inner blocks exit"):
+    val p = Policy(Nil, Nil, Nil, _ => Decision.AllowOnce)
+    val outer = p.requestFile(ScopeId.Base, root, Access.Read, "")
+    val inner = p.requestExec(outer, List("npm test"), "")
+    val nested = p.requestNet(inner, List("example.com"), "")
+    val sibling = p.requestFile(ScopeId.Base, root, Access.Read, "")
+    assert(p.commandAllowed(nested, "npm test"))
+    assert(p.scopeVisibleFrom(ScopeId.Base, nested))
+    p.closeScope(outer)
+    intercept[SecurityException](p.effective(inner, root))
+    intercept[SecurityException](p.commandAllowed(nested, "npm test"))
+    intercept[SecurityException](p.hostAllowed(nested, "example.com"))
+    assert(!p.scopeVisibleFrom(ScopeId.Base, nested))
+    assert(!p.scopeVisibleFrom(inner, ScopeId.Base))
+    assert(p.effective(sibling, root).canRead)
+    assertEquals(p.openScopeCount, 1)
+
   test("a request scope holds only what the prompt asked for, so revoking a session grant reaches into it"):
     val p =
       Policy(Nil, Nil, Nil, ScriptedPrompter(List.fill(2)(Decision.AllowSession) ++ List.fill(2)(Decision.AllowOnce)))

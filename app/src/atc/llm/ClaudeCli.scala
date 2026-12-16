@@ -261,11 +261,11 @@ private[atc] object ClaudeCli:
 
   /** Start `claude` with `args` in an empty temporary directory, so no project file of the
     * working directory can configure it. */
-  def launch(args: List[String]): CliProcess.Handle =
+  def launch(args: List[String], hiddenEnv: Set[String]): CliProcess.Handle =
     CliProcess.launch(
       dirPrefix = "atc-claude-code",
       command = "claude" :: args,
-      removedEnv = Removed,
+      removedEnv = hiddenEnv ++ Removed,
       extraEnv = Settings,
       notFoundMessage =
         "Claude Code (`claude`) is not on the PATH; install it from https://claude.com/claude-code and sign in",

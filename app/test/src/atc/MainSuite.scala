@@ -47,6 +47,25 @@ class MainSuite extends munit.FunSuite:
     val missing = intercept[IllegalArgumentException](parse("-p"))
     assert(missing.getMessage.nn.contains("requires a value"), missing.getMessage)
 
+  test("child processes drop credentials and launcher arguments before applying explicit overrides"):
+    def child(windows: Boolean) =
+      val env = java.util.HashMap[String, String]()
+      env.put("ATC_INTERNAL_ARG_0", "private prompt")
+      env.put("OPENAI_API_KEY", "sdk key")
+      env.put("Custom_Token", "provider key")
+      env.put("Other", "keep")
+      env.put("Path", "inherited")
+      ProcessEnvironment.configureChild(env, Set("CUSTOM_TOKEN"), Map("PATH" -> "explicit"), windows)
+      env
+    val windows = child(windows = true)
+    assertEquals(windows.size(), 2)
+    assertEquals(windows.get("PATH"), "explicit")
+    assertEquals(windows.get("Other"), "keep")
+    val unix = child(windows = false)
+    assertEquals(unix.size(), 4)
+    assertEquals(unix.get("Custom_Token"), "provider key")
+    assertEquals(unix.get("Path"), "inherited")
+
   test("the internal Windows argument protocol restores Unicode, quotes, and empty values"):
     val values = List("-C", "C:\\仕事 dir", "-p", "run: println(\"Ω !\")", "")
     val environment =

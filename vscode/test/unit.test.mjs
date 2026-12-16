@@ -512,6 +512,9 @@ describe('hostSecurity', () => {
     assert.equal(isAllowedWebviewCommand(123), false);
 
     assert.equal(isAllowedChatGptLoginUrl('https://auth.openai.com/oauth/authorize?client_id=1'), true);
+    assert.equal(isAllowedChatGptLoginUrl('https://auth.openai.com:443/oauth/authorize'), true);
+    assert.equal(isAllowedChatGptLoginUrl('https://auth.openai.com:8443/oauth/authorize'), false);
+    assert.equal(isAllowedChatGptLoginUrl('https://user@auth.openai.com/oauth/authorize'), false);
     assert.equal(isAllowedChatGptLoginUrl('http://auth.openai.com/oauth/authorize'), false);
     assert.equal(isAllowedChatGptLoginUrl('https://evil.example/oauth'), false);
   });
@@ -565,11 +568,59 @@ describe('hostSecurity', () => {
     assert.equal(isLikelySensitiveFile('/repo/.env'), true);
     assert.equal(isLikelySensitiveFile('/repo/.env.local'), true);
     assert.equal(isLikelySensitiveFile('/repo/secrets/token.txt'), true);
+    assert.equal(isLikelySensitiveFile('/repo/.SSH/config'), true);
     assert.equal(isLikelySensitiveFile('/repo/src/Main.scala'), false);
   });
 });
 
 describe('pathPolicyCore', () => {
+  it('asks before sharing content if a running backend fails to verify the requested file', async () => {
+    const client = Object.assign(new EventEmitter(), { isRunning: true, send: () => true });
+    const prompts = [];
+    const check = () => checkEditorContentAccess({
+      client,
+      workspaceRoot: os.tmpdir(),
+      documentUri: { scheme: 'file', fsPath: path.join(os.tmpdir(), 'notes.txt') },
+      actionLabel: 'Send',
+      timeoutMs: 5,
+      confirm: async (_, detail) => { prompts.push(detail); return false; },
+    });
+    assert.equal(await check(), false);
+    assert.equal(client.listenerCount('event'), 0);
+    client.send = () => false;
+    assert.equal(await check(), false);
+    client.send = ({ requestId }) => client.emit('event', {
+      type: 'path_policy', requestId, path: 'elsewhere', classified: false, access: 'read', withinWorkspace: true,
+    });
+    assert.equal(await check(), false);
+    assert.equal(client.listenerCount('event'), 0);
+    assert.equal(prompts.length, 3);
+    for (const detail of prompts) assert.match(detail, /could not verify/);
+  });
+
+  it('recognizes sensitive files through offline workspace aliases and Git revisions', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'atc-editor-'));
+    try {
+      const env = path.join(root, '.env');
+      fs.writeFileSync(env, '');
+      const allowed = (scheme, fsPath) => checkEditorContentAccess({
+        client: { isRunning: false }, workspaceRoot: root, documentUri: { scheme, fsPath },
+        actionLabel: 'Send', confirm: async () => false,
+      });
+      assert.equal(await allowed('git', env), false);
+      const link = path.join(root, 'notes.txt');
+      try {
+        fs.symlinkSync(env, link);
+      } catch (err) {
+        if (process.platform === 'win32' && ['EPERM', 'EACCES'].includes(err.code)) return;
+        throw err;
+      }
+      assert.equal(await allowed('file', link), false);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('evaluates backend path policy and offline fallbacks with injected confirm callback', async () => {
     const ws = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'atc-pp-ws-')));
     const ext = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'atc-pp-ext-')));
@@ -597,7 +648,7 @@ describe('pathPolicyCore', () => {
         },
       };
 
-      // Non-file scheme always allowed without prompting
+      // Untitled buffers have no file to check.
       assert.equal(
         await checkEditorContentAccess({
           client: offlineClient,

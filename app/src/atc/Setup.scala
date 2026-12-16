@@ -71,7 +71,7 @@ object Setup:
         if tui.menusAvailable then
           // Only the user's own keys: a project's key file is not trusted yet.
           val keys = KeyBindings.load(List(globalKeysPath))
-          FirstRun.run(firstRunUi(tui), ProviderPreset.all, keys, ChatModel.listModels, signIn)
+          FirstRun.run(firstRunUi(tui), ProviderPreset.all, keys, ChatModel.listModels(_, keys.names.toSet), signIn)
         else if tui.confirm("Write the starting config and key bindings there?") then
           FirstRun.Outcome.ConfigureYourself
         else FirstRun.Outcome.NotNow

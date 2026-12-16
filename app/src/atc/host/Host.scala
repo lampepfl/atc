@@ -70,7 +70,7 @@ final class Host(
     try operation(id)
     finally
       try policy.closeScope(id)
-      finally killProcessesInScope(id)
+      finally killClosedScopeProcesses()
 
   /** The `texts` of the tool call being evaluated; empty between calls and for `/run`. */
   private val callTexts = StateRef(Map.empty[String, String])

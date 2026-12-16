@@ -19,7 +19,6 @@ import atc.llm.{CancelledException, ChatModel, ImageInput, TokenUsage}
 import atc.memory.MemoryStore
 import atc.perms.{Decision, PermissionRequest, Policy, ScopeId, SessionGrant}
 import atc.platform.PlatformPath
-import atc.platform.PlatformPath./
 import atc.sandbox.ExecutionResult
 import atc.skills.{Skill, SkillManager, Skills, SkillWritePreview}
 import atc.ui.{Format, Notifier}
@@ -305,9 +304,7 @@ private[ide] final class IdeSession(
 
   def checkPathPolicy(requestId: String, rawPath: String): Unit =
     try
-      val parsed = PlatformPath.parse(rawPath.trim)
-      val resolved = (if parsed.isAbsolute then parsed else cwd / parsed).normalize.nn
-      val canonical = PlatformPath.canonical(resolved)
+      val canonical = host.canonical(rawPath)
       val perm = policy.effective(ScopeId.Base, canonical)
       val within = PlatformPath.within(canonical, PlatformPath.canonical(cwd))
       transport.emit(

@@ -2,7 +2,7 @@ package atc.host
 
 import atc.{Debug, ScalaSource}
 import atc.perms.{Perm, ScopeId}
-import atc.platform.PlatformPath
+import atc.platform.{OwnerOnlyFiles, PlatformPath}
 import atc.platform.PlatformPath./
 
 import java.nio.charset.StandardCharsets
@@ -136,9 +136,7 @@ private[host] trait HostPaths:
     // computation is inspected: neither its failure nor content that cannot be
     // encoded may decide whether the file exists afterwards.
     try
-      if !Files.exists(path) then
-        Files.createFile(path)
-        ()
+      if !Files.exists(path) then OwnerOnlyFiles.create(path, Array.emptyByteArray)
     catch case NonFatal(_) => ()
     content match
       case Success(value) =>
@@ -146,7 +144,17 @@ private[host] trait HostPaths:
         // failure, fatal errors included, nor its message may reach the agent:
         // either would reveal a success/failure bit, and an exception can quote
         // the content.
-        if ClassifiedImpl.attempt(Files.writeString(path, value, StandardCharsets.UTF_8)).isFailure then
+        // Do not recreate a missing target with default permissions after inspecting the value.
+        val written = ClassifiedImpl.attempt:
+          Files.writeString(
+            path,
+            value,
+            StandardCharsets.UTF_8,
+            StandardOpenOption.WRITE,
+            StandardOpenOption.TRUNCATE_EXISTING,
+            LinkOption.NOFOLLOW_LINKS
+          )
+        if written.isFailure then
           classifiedSinkFailed(s"writing '${PlatformPath.portable(path)}'")
       case Failure(_) => classifiedSinkFailed(s"writing '${PlatformPath.portable(path)}'")
 

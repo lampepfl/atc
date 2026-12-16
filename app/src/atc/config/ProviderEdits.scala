@@ -60,9 +60,10 @@ object ProviderEdits:
       try
         val uri = URI(url)
         Option(uri.getScheme).exists(s => s.equalsIgnoreCase("http") || s.equalsIgnoreCase("https")) &&
-        Option(uri.getHost).exists(_.nonEmpty)
+        Option(uri.getHost).exists(_.nonEmpty) && uri.getRawUserInfo == null &&
+        (uri.getPort == -1 || (uri.getPort >= 1 && uri.getPort <= 65535))
       catch case _: URISyntaxException => false
-    if valid then Right(url) else Left(s"'$url' is not a valid http or https URL.")
+    if valid then Right(url) else Left("Enter a valid http or https URL without embedded credentials.")
 
   /** Compute the minimal set of edits leaving exactly `chosen` enabled: existing entries
     * toggle `enabled`, while newly chosen discovered models materialize as full entries. */

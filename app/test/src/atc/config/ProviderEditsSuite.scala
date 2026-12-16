@@ -176,3 +176,6 @@ class ProviderEditsSuite extends munit.FunSuite:
     assertEquals(ProviderEdits.validateHttpUrl("http://127.0.0.1:8080"), Right("http://127.0.0.1:8080"))
     assert(ProviderEdits.validateHttpUrl("ftp://example.com").isLeft)
     assert(ProviderEdits.validateHttpUrl("not a url").isLeft)
+    assert(ProviderEdits.validateHttpUrl("https://example.com:65536").isLeft)
+    val invalid = ProviderEdits.validateHttpUrl("https://user:private-token@example.com")
+    assert(invalid.isLeft && !invalid.toString.contains("private-token"))

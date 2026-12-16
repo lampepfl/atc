@@ -198,7 +198,7 @@ export class AtcChatViewProvider implements vscode.WebviewViewProvider, vscode.D
     try {
       const parsed = new URL(rawUrl);
       if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-        void vscode.env.openExternal(vscode.Uri.parse(rawUrl));
+        void vscode.env.openExternal(vscode.Uri.parse(parsed.href));
       }
     } catch {
       // ignore invalid URLs

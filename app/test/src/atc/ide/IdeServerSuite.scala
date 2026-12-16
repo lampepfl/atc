@@ -569,6 +569,14 @@ class IdeServerSuite extends munit.FunSuite:
       assertEquals(p1("classified").bool, true)
       assertEquals(p1("withinWorkspace").bool, true)
 
+      // Whitespace is part of a POSIX filename. Trimming this name would check the public file.
+      if !atc.platform.Platform.isWindows then
+        val link = project.resolve("readme.txt ").nn
+        Files.createSymbolicLink(link, project.resolve("secrets/token.txt"))
+        harness.send(ujson.Obj("type" -> "check_path_policy", "requestId" -> "link", "path" -> link.toString))
+        val result = harness.collectUntil(e => e("type").str == "path_policy" && e("requestId").str == "link").last
+        assert(result("classified").bool)
+
       harness.send(
         ujson.Obj("type" -> "check_path_policy", "requestId" -> "p2", "path" -> outsideA.resolve("o.txt").toString)
       )
@@ -619,8 +627,7 @@ class IdeServerSuite extends munit.FunSuite:
       assert(updatedCfg.contains("${LEGACY_API_KEY}"), s"Expected env ref in config.json: $updatedCfg")
       assert(Files.readString(globalDir.resolve("keys.properties")).nn.contains(rotatedSecret))
 
-      // 3. Probing a new custom server (`isNew = true`) under an existing provider's name with a different origin
-      //    must NOT inherit its stored credential (no key bound -> fails asking for key or connects without key).
+      // Neither probing nor saving a different port may reuse the existing key.
       harness.send(
         ujson.Obj(
           "type" -> "probe_provider",
@@ -633,6 +640,56 @@ class IdeServerSuite extends munit.FunSuite:
       val probeRes =
         harness.collectUntil(e => e("type").str == "provider_models" && e("requestId").str == "pr-origin").last
       assertEquals(probeRes("ok").bool, false)
+      assert(probeRes("error").str.contains("new server"))
+      def saveUrl(url: String): String =
+        harness.send(ujson.Obj("type" -> "save_provider", "name" -> "legacy", "url" -> url))
+        harness.collectUntil(e => Set("error", "provider_saved").contains(e("type").str)).last("type").str
+      assertEquals(saveUrl("http://127.0.0.1:10/v1"), "error")
+      assertEquals(Files.readString(globalDir.resolve("config.json")).nn, updatedCfg)
+      assertEquals(saveUrl("http://127.0.0.1:9/v2"), "provider_saved")
+      harness.send(ujson.Obj(
+        "type" -> "save_provider",
+        "name" -> "legacy",
+        "url" -> "http://127.0.0.1:10/v1",
+        "apiKey" -> "new-server-key",
+      ))
+      val changed = harness.collectUntil(e => Set("error", "provider_saved").contains(e("type").str)).last
+      assertEquals(changed("type").str, "provider_saved")
+      val keys = atc.config.KeyBindings.load(List(globalDir.resolve("keys.properties").nn))
+      assertEquals(keys.get("LEGACY_API_KEY"), Some(rotatedSecret))
+      assertEquals(keys.get("LEGACY_API_KEY_2"), Some("new-server-key"))
+    finally harness.close()
+
+  test("provider probes and saves keep stored headers and ChatGPT sign-in on the original server"):
+    val (project, globalDir) = setupEchoProject()
+    val config = globalDir.resolve("config.json").nn
+    val json = ujson.read(Files.readString(config).nn)
+    json("providers")("gateway") = ujson.Obj(
+      "api" -> "openai",
+      "url" -> "http://127.0.0.1:9/v1",
+      "headers" -> ujson.Obj("X-Token" -> "private-value"),
+      "models" -> ujson.Obj("m" -> ujson.Obj()),
+    )
+    val before = ujson.write(json)
+    Files.writeString(config, before)
+    val harness = IdeHarness(Cli.Args(cwd = project, ide = true), globalDir)
+    try
+      harness.collectUntil(_("type").str == "ready")
+      for name <- List("gateway", "chatgpt") do
+        val fields = ujson.Obj("name" -> name, "url" -> "http://127.0.0.1:10/v1", "apiKey" -> "replacement")
+        if name == "chatgpt" then fields("preset") = name
+        fields("type") = "probe_provider"
+        fields("requestId") = name
+        harness.send(fields)
+        val result = harness.collectUntil(_("type").str == "provider_models").last
+        assert(!result("ok").bool && result("error").str.contains("different server"))
+        fields("type") = "save_provider"
+        harness.send(fields)
+        val saved = harness.collectUntil(e => Set("error", "provider_saved").contains(e("type").str)).last
+        assertEquals(saved("type").str, "error")
+        assert(!ujson.write(saved).contains("private-value"))
+      assertEquals(Files.readString(config).nn, before)
+      assert(!Files.exists(globalDir.resolve("keys.properties")))
     finally harness.close()
 
   test("declining project trust during setup is remembered without re-prompting"):

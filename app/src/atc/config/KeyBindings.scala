@@ -10,7 +10,6 @@ import java.nio.file.{Files, Path}
 import java.nio.file.attribute.PosixFilePermission
 import java.util.{Locale, Properties}
 import java.util.concurrent.locks.ReentrantLock
-import java.util.regex.Pattern
 import scala.jdk.CollectionConverters.*
 import scala.util.control.NonFatal
 
@@ -33,6 +32,8 @@ final case class KeyBindings(files: List[(Path, Map[String, String])], warnings:
   def names: List[String] = files.flatMap(_._2.keys).distinct.sorted
 
   def sources: List[Path] = files.map(_._1)
+
+  override def toString: String = s"KeyBindings(${names.mkString(", ")})"
 
   /** A `${VAR}` reference resolved through these bindings; anything else is the
     * literal value. `None` when nothing binds the variable or the literal is
@@ -116,7 +117,10 @@ object KeyBindings:
       val text = s"# API keys for the providers in config.json, one NAME=value per line.\n$line\n"
       OwnerOnlyFiles.create(path, TextFiles.strictUtf8(text))
     else
-      rewrite(path, name)((kept, eol) => (kept :+ line).mkString("", eol, eol))
+      rewrite(path, name): (kept, eol) =>
+        // An unfinished continuation at EOF must not absorb the newly appended key.
+        val prefix = if kept.lastOption.exists(endsWithOddBackslashes) then kept :+ "" else kept
+        (prefix :+ line).mkString("", eol, eol)
 
   /** Remove any binding of `name` from `path` while preserving all other bindings and comments. */
   def unbind(path: Path, name: String): Unit = fileLock.withLock:
@@ -132,13 +136,23 @@ object KeyBindings:
     OwnerOnlyFiles.replace(path.toRealPath().nn, TextFiles.strictUtf8(text), keepPermissions = false)
 
   private def withoutBinding(lines: List[String], name: String): List[String] =
-    val binds = s"^\\s*${Pattern.quote(name)}\\s*[=:\\s]".r
     val kept = List.newBuilder[String]
-    var skippingContinuation = false
-    for current <- lines do
-      if skippingContinuation then skippingContinuation = endsWithOddBackslashes(current)
-      else if binds.findFirstIn(current + " ").isDefined then skippingContinuation = endsWithOddBackslashes(current)
-      else kept += current
+    val remaining = lines.iterator
+    while remaining.hasNext do
+      var line = remaining.next()
+      val start = line.dropWhile(c => c == ' ' || c == '\t' || c == '\f')
+      if start.isEmpty || start.startsWith("#") || start.startsWith("!") then kept += line
+      else
+        // Parse a whole property, including escaped names and continued values, just as read() does.
+        val property = List.newBuilder[String]
+        property += line
+        while endsWithOddBackslashes(line) && remaining.hasNext do
+          line = remaining.next()
+          property += line
+        val raw = property.result()
+        val parsed = Properties()
+        parsed.load(StringReader(raw.mkString("\n")))
+        if !parsed.containsKey(name) then kept ++= raw
     kept.result()
 
   private def endsWithOddBackslashes(line: String): Boolean =

@@ -89,6 +89,23 @@ class SessionStoreSuite extends munit.FunSuite:
     assert(empty.copy(task = TaskNotes(goal = "finish the tests")).nonEmpty)
     assert(empty.copy(history = List(Msg.User("hello"))).nonEmpty)
 
+  test("a checkpoint cannot replace a resumable session with state exceeding the reader's limits"):
+    val path = TestEnv.tempDir("atc-session-limits").resolve("last.json").nn
+    SessionStore.checkpoint(path, snapshot)
+    val before = SessionStore.read(path)
+    val invalid = List(
+      snapshot.copy(pendingNotes = List.fill(201)("note")),
+      snapshot.copy(todos = List.fill(501)(Todo("todo", TodoStatus.Pending))),
+      snapshot.copy(todos = List(Todo("x" * 2001, TodoStatus.Pending))),
+      snapshot.copy(task = TaskNotes(goal = "x" * (atc.host.HostInteraction.MaxTaskNotesChars + 1))),
+      snapshot.copy(userRequests = List("x" * (Conversation.MaxRequestChars + 1))),
+      snapshot.copy(userRequests = List.fill(Conversation.RecentRequests + 2)("request")),
+    )
+    for state <- invalid do
+      intercept[IllegalArgumentException](SessionStore.decode(SessionStore.encode(state)))
+      intercept[IllegalArgumentException](SessionStore.checkpoint(path, state))
+      assertEquals(SessionStore.read(path), before)
+
   test("deeply nested JSON and non-regular files are rejected cleanly"):
     val deep = "[" * 20000 + "]" * 20000
     val err = intercept[IllegalArgumentException](SessionStore.decode(deep))

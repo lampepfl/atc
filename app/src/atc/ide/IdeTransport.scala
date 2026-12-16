@@ -475,9 +475,9 @@ private[ide] final class IdeTransport(
           case None =>
             val within =
               try
-                val p = PlatformPath.parse(path.trim)
-                val resolved = (if p.isAbsolute then p else cwd / p).normalize.nn
-                PlatformPath.within(PlatformPath.canonical(resolved), PlatformPath.canonical(cwd))
+                val p = PlatformPath.parse(path)
+                if PlatformPath.isUnc(p) && p.getRoot != cwd.getRoot then false
+                else PlatformPath.within(PlatformPath.canonical(cwd / p), PlatformPath.canonical(cwd))
               catch case NonFatal(_) => false
             emit(IdeProtocol.pathPolicyResult(reqId, path, classified = false, access = "none", locked = false, within))
       case "toggle_skill" =>

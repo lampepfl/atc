@@ -142,11 +142,16 @@ final class Policy(
     * make the host refuse it too, so nothing depends on the REPL alone. */
   @volatile var mode: Mode = Mode.Full
 
+  /** A child retains references to its ancestors. If an outer block ends first, its
+    * grants and all capabilities borrowed through it must expire together. */
+  private def liveScope(id: ScopeId): Option[Scope] =
+    scopes.get(id).filter(s => s == base || s.chain.forall(parent => scopes.contains(parent.id)))
+
+  private[atc] def isScopeOpen(id: ScopeId): Boolean = liveScope(id).isDefined
+
   private def scope(id: ScopeId): Scope =
-    scopes.getOrElse(
-      id,
+    liveScope(id).getOrElse:
       throw SecurityException(s"Permission scope $id is not open (the capability escaped its block?)")
-    )
 
   /** Refuse an operation on a handle, such as a spawned `Process`, after its
     * scope closes. This is the same check applied to an escaped capability. */
@@ -158,7 +163,7 @@ final class Policy(
     * the other or its ancestor. Closing a `request*` scope therefore makes its
     * handles unreachable from the base scope. */
   def scopeVisibleFrom(caller: ScopeId, owned: ScopeId): Boolean =
-    (scopes.get(caller), scopes.get(owned)) match
+    (liveScope(caller), liveScope(owned)) match
       case (Some(c), Some(o)) =>
         c.chain.exists(_.id == owned) || o.chain.exists(_.id == caller)
       case _ => false
@@ -596,7 +601,7 @@ final class Policy(
     decisionLog.set(Vector.empty)
     matchingRulesCache.clear()
 
-  def openScopeCount: Int = scopes.size - 1
+  def openScopeCount: Int = scopes.keysIterator.count(id => id != ScopeId.Base && isScopeOpen(id))
 
   /** Structured, read-only view of the configured policy rules for IDE clients. */
   private[atc] def snapshot: Policy.Snapshot =

@@ -161,6 +161,11 @@ capability checks and security boundaries as the CLI.
   shared REPL, view live status in the status bar, and get JSON Schema validation for
   `.atc/config.json`.
 
+The extension asks before sharing protected editor content or sending a file whose
+policy a running ATC session cannot verify. If you change the server for a provider
+with a saved key, enter a key for the new server. For providers with custom headers
+or ChatGPT sign-in, add a separate provider for the new server.
+
 After [installing ATC](#quick-start), install the extension from the
 [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=noti0na1.atc-vscode)
 (search for **ATC — Agent with Tracked Capabilities**) or from the command line:

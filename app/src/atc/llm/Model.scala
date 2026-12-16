@@ -243,15 +243,15 @@ trait ChatModel extends AutoCloseable:
   def simple(system: Option[String], prompt: String, thinking: Boolean = true): Reply
 
 object ChatModel:
-  /** The client for one configured model, chosen by its provider's `api`. */
-  def create(spec: ModelSpec): ChatModel =
+  /** Re-evaluate hidden names at process launch as cached clients can survive a config reload. */
+  def create(spec: ModelSpec, hiddenEnv: => Set[String] = Set.empty): ChatModel =
     ProviderConfig.canonicalApi(spec.api) match
       case Some("anthropic") => AnthropicModel(spec)
       case Some("openai-responses") => OpenAIResponsesModel(spec)
       case Some("openai") => OpenAIChatModel(spec)
       case Some("chatgpt") => ChatGPTModel(spec, ChatGPTAuth.default)
-      case Some("claude-code") => ClaudeCodeModel(spec)
-      case Some("antigravity") => AntigravityModel(spec)
+      case Some("claude-code") => ClaudeCodeModel(spec, hiddenEnv)
+      case Some("antigravity") => AntigravityModel(spec, hiddenEnv)
       case Some("echo") => EchoModel(spec.alias, spec.ref, spec.settings.contextWindow.map(_.toInt))
       case _ => throw IllegalArgumentException(
           s"Unknown api '${spec.api.trim}' for provider '${spec.provider}' (expected ${ProviderConfig.apiNames})"
@@ -259,7 +259,7 @@ object ChatModel:
 
   /** The models a provider's endpoint lists (`provider` has an empty alias and
     * model id), each as a spec named by its model id. */
-  def listModels(provider: ModelSpec): List[ModelSpec] =
-    Using.resource(create(provider)):
+  def listModels(provider: ModelSpec, hiddenEnv: Set[String] = Set.empty): List[ModelSpec] =
+    Using.resource(create(provider, hiddenEnv)):
       case m: SpecModel => m.listModels()
       case _ => Nil

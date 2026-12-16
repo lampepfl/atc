@@ -591,6 +591,19 @@ class HostSuite extends munit.FunSuite:
     intercept[SecurityException](writeClassified("src/leak.txt", classify("x")))
     assert(!Files.exists(root.resolve("src/leak.txt")))
 
+  test("closing a parent request cleans up processes started in a nested scope"):
+    val local = TestEnv(commands = List(ProcessFixture.pattern("cat")))
+    val outer = local.policy.requestExec(ScopeId.Base, Nil, "")
+    val inner = local.policy.requestExec(outer, Nil, "")
+    try
+      local.host.inScope(outer): _ =>
+        local.host.spawn(ProcessFixture.command("cat"))(using ExecImpl(inner), local.fs)
+        assertEquals(local.host.processCount, 1)
+      assertEquals(local.host.processCount, 0)
+    finally
+      local.policy.closeScope(inner)
+      local.host.killProcesses()
+
   test("request scope grants access outside cwd once"):
     val other = TestEnv.outsideDir()
     env.decisions = List(Decision.AllowOnce)

@@ -381,11 +381,11 @@ private[atc] object AntigravityCli:
 
   /** Start `agy` in an isolated temporary directory containing only our custom agent definition,
     * so no files of the user's project can configure or be read by it. */
-  def launch(spec: LaunchSpec): CliProcess.Handle =
+  def launch(spec: LaunchSpec, hiddenEnv: Set[String]): CliProcess.Handle =
     CliProcess.launch(
       dirPrefix = "atc-antigravity",
       command = "agy" :: spec.args,
-      removedEnv = Removed,
+      removedEnv = hiddenEnv ++ Removed,
       extraEnv = Map.empty,
       notFoundMessage =
         "Antigravity CLI (`agy`) is not on the PATH; install it from https://antigravity.google and sign in",
