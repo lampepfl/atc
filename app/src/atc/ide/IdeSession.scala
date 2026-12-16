@@ -1,7 +1,7 @@
 package atc.ide
 
 import atc.{ApiReference, Cli, Debug, Main, Models, SandboxRepl, SessionCore, Threads}
-import atc.agent.{Agent, AgentUI, InputPredictor, ScalaToolRunner, SessionStore, TurnOutcome}
+import atc.agent.{Agent, AgentUI, InputPredictor, ScalaToolRunner, SessionSnapshot, SessionStore, TurnOutcome}
 import atc.commands.{
   ConfigCommands,
   MemoryCommands,
@@ -371,9 +371,14 @@ private[ide] final class IdeSession(
         )
           .flatMap(_.value.get("allow").flatMap(_.boolOpt))
           .getOrElse(false)
-    refreshCatalogsAsync()
-    sandbox.warm()
     emitReady()
+    refreshCatalogsAsync()
+    val previous =
+      SessionCommands.startupSession(autoSaveFile, config.startup, msg => transport.emit(IdeProtocol.warn(msg))): _ =>
+        frontend.askUser(SessionCommands.ResumeQuestion, SessionCommands.ResumeOptions, multiple = false)
+          .contains(SessionCommands.ResumeLabel)
+    previous.foreach(restoreSession)
+    sandbox.warm()
     SessionCore.warnIfCwdUnreadable(
       policy,
       cwd,
@@ -1109,20 +1114,21 @@ private[ide] final class IdeSession(
             else s"Saved session not found: $cleaned"
           )
         )
-      else
-        val saved = SessionStore.read(target)
-        if startOver() then
-          refreshSkills()
-          val (modelHint, msg) = SessionCommands.restoreInto(saved, models, agent, host)
-          transport.emit(IdeProtocol.historyRestored(saved))
-          transport.emit(IdeProtocol.todos(saved.todos))
-          modelHint.foreach(h => transport.emit(IdeProtocol.info(h)))
-          transport.emit(IdeProtocol.success(msg))
-          emitState()
+      else restoreSession(SessionStore.read(target))
     catch
       case NonFatal(e) =>
         transport.emit(IdeProtocol.error(s"Could not resume session: ${Debug.describe(e)}"))
         Debug.trace(e)
+
+  private def restoreSession(saved: SessionSnapshot): Unit =
+    if startOver() then
+      refreshSkills()
+      val (modelHint, msg) = SessionCommands.restoreInto(saved, models, agent, host)
+      transport.emit(IdeProtocol.historyRestored(saved))
+      transport.emit(IdeProtocol.todos(saved.todos))
+      modelHint.foreach(h => transport.emit(IdeProtocol.info(h)))
+      transport.emit(IdeProtocol.success(msg))
+      emitState()
 
   private def runPermsCommand(arg: String): Unit =
     SlashCommand.words(arg) match
@@ -1285,12 +1291,14 @@ private[ide] final class IdeSession(
                 setting.parse(value) match
                   case Left(problem) => transport.emit(IdeProtocol.error(problem))
                   case Right(parsed) =>
-                    val scopeName = scopeOpt.headOption.getOrElse("session").toLowerCase(Locale.ROOT)
-                    ConfigCommands.availableScopes(models.configuration, cwd, globalPath).find(_.name ==
-                      scopeName) match
+                    val scopeName = scopeOpt.headOption.getOrElse(setting.scopeNames.head).toLowerCase(Locale.ROOT)
+                    val scopes = setting.scopes(models.configuration, cwd, globalPath)
+                    scopes.find(_.name == scopeName) match
                       case None =>
                         transport.emit(
-                          IdeProtocol.error(s"'$scopeName' is not a valid scope here (session|project|global)")
+                          IdeProtocol.error(
+                            s"'$scopeName' is not a valid scope here (${scopes.map(_.name).mkString("|")})"
+                          )
                         )
                       case Some(scope) =>
                         ConfigCommands.applySetting(cwd, globalDir, models, setting, parsed, scope.path)(next =>
@@ -1301,11 +1309,7 @@ private[ide] final class IdeSession(
                             emitState()
                           case Left(err) => transport.emit(IdeProtocol.error(err))
               case _ =>
-                transport.emit(
-                  IdeProtocol.error(
-                    s"Usage: /config ${setting.key} <value> [${ConfigCommands.ScopeNames.mkString("|")}]"
-                  )
-                )
+                transport.emit(IdeProtocol.error(setting.usage))
 
   private def showTask(): Unit =
     StatusCommands.formatTask(host.currentTaskNotes, host.currentTodos.size, includeTodosHint = false) match

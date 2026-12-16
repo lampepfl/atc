@@ -238,8 +238,11 @@ Interactive terminal sessions save after every turn and again when the session e
 `/quit`, its aliases, Ctrl-D or an error, so a closed terminal or a signal loses at most the
 turn in progress. `SessionStore.autoSavePath` hashes the canonical working directory with
 SHA-256 to select a checkpoint under `~/.atc/sessions/`. This works with read-only project
-directories and keeps different working directories separate. Startup offers to resume that
-checkpoint; bare `/resume` opens an interactive picker over saved sessions in
+directories and keeps different working directories separate. Both frontends use
+`SessionCommands.startupSession` to decide whether to restore that checkpoint.
+`startup` defaults to `ask`, which offers a choice only for a valid, non-empty save.
+`resume` restores it automatically and `fresh` skips reading it. A missing or invalid save
+leaves the session empty. Bare `/resume` opens an interactive picker over saved sessions in
 `~/.atc/sessions/` (with this directory's checkpoint first, or restores it directly when
 menus are unavailable). Empty sessions leave it unchanged, so declining
 the startup offer and immediately quitting does not erase previous work; `/new` deletes it,

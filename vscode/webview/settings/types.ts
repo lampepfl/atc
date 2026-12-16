@@ -47,6 +47,13 @@ export interface ConfigFieldSpec {
 
 export const DEFAULT_CONFIG_SPECS: readonly ConfigFieldSpec[] = [
   {
+    key: 'startup',
+    label: 'On startup',
+    help: 'Choose whether to resume the last session, start fresh, or ask on the next launch.',
+    kind: 'select',
+    choices: ['resume', 'fresh', 'ask'],
+  },
+  {
     key: 'predictInput',
     label: 'Predict next prompt',
     help: 'Suggest next prompt after each turn as ghost text',

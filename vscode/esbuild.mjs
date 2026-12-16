@@ -59,6 +59,7 @@ const testHelpersConfig = {
     'webview/settings/providerDetail.ts',
     'webview/settings/quickPickers.ts',
     'webview/settings/modelEditor.ts',
+    'webview/settings/generalTab.ts',
   ],
   bundle: true,
   platform: 'node',

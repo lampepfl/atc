@@ -504,7 +504,7 @@ denies `rm -rf *`, `sudo`, and bare shells, and grants no files, commands, or ho
 Because a project config lives inside the repository, it can grant file access only within that
 repository, cannot relax global limits, and cannot alter a provider's endpoint or key. Grants
 extending beyond the repository's files—pre-approved commands and hosts, `env` rules, a classified
-model, provider web search, and project `.atc/keys.properties`—take effect only after ATC displays
+model, provider web search, automatic session resumption, and project `.atc/keys.properties`—take effect only after ATC displays
 them and you explicitly trust them; ATC re-prompts whenever those entries change. A project
 configuration owned by another user is ignored. Exact merge semantics are documented in
 [doc/configuration-and-providers.md](doc/configuration-and-providers.md#configuration-semantics).
@@ -548,11 +548,6 @@ A provider defines an endpoint (`api`, optional `url`, and `key`) along with its
 `models` to discover models directly from the provider. Use `/providers` to enable, disable, or add
 providers and models, `/model` to select a model, and `/effort` to adjust reasoning effort (both
 persisted in the project config). `webSearch` enables provider-hosted web search where supported.
-
-Choose **Refresh all models** in `/providers` or run `/providers refresh` to fetch the latest lists
-and model details from enabled providers. Use `/providers refresh <name>` for one provider.
-The VS Code **Providers** tab has the same controls. Refresh keeps your shortlist, aliases, and
-explicit settings. If a provider fails, ATC keeps its last successful list.
 
 Interactive ATC and VS Code refresh automatically discovered lists in the background at startup.
 Providers with explicit model entries are checked on manual refresh. **Unavailable** means the

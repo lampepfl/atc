@@ -136,6 +136,12 @@
       "default": "compact",
       "description": "Verbosity of the bundled sandbox API reference in the system prompt."
     },
+    "startup": {
+      "type": "string",
+      "enum": ["resume", "fresh", "ask"],
+      "default": "ask",
+      "description": "On interactive startup, resume the directory's last session, start fresh, or ask when a saved session exists."
+    },
     "predictInput": {
       "type": "boolean",
       "default": true,

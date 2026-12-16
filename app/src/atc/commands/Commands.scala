@@ -197,6 +197,7 @@ object Commands:
           case (Cmd.Output, _ :: Nil) => source.outputIds()
           case (Cmd.Config, _ :: Nil) => "show" :: ConfigCommands.Setting.values.toList.map(_.key)
           case (Cmd.Config, key :: _ :: Nil) => ConfigCommands.Setting.named(key).fold(Nil)(_.choices)
-          case (Cmd.Config, key :: _ :: _ :: Nil) if ConfigCommands.Setting.named(key).isDefined => source.scopes()
+          case (Cmd.Config, key :: _ :: _ :: Nil) =>
+            ConfigCommands.Setting.named(key).fold(Nil)(setting => setting.scopeNames.intersect(source.scopes()))
           case _ => Nil
     case Nil => Nil

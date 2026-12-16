@@ -212,9 +212,9 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
         case None =>
           warnIfCwdUnreadable()
           banner()
-          if args.images.nonEmpty then commands.imageCommands.stageCliImages(args.images)
           models.catalog.refresh()
           if tui.menusAvailable then commands.sessionCommands.offerResume()
+          if args.images.nonEmpty then commands.imageCommands.stageCliImages(args.images)
           sandbox.warm() // after the resume offer: restoring would only discard it
           try interactive()
           finally if tui.menusAvailable then commands.sessionCommands.saveOnExit()

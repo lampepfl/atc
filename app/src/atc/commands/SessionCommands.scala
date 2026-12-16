@@ -151,28 +151,17 @@ final class SessionCommands(app: App):
         tui.chooseIndex("Resume a saved session", labels).flatMap(ordered.lift).foreach: (selected, _) =>
           restore(SessionStore.read(selected.path))
 
-  /** At the start: offer to continue the conversation saved in this directory. */
+  /** Apply this directory's startup preference before warming the REPL. */
   def offerResume(): Unit =
-    try
-      if Files.exists(autoSaveFile) then
-        val saved = SessionStore.read(autoSaveFile)
-        if saved.nonEmpty then
-          val age = SessionStore.formatRelativeAge(Files.getLastModifiedTime(autoSaveFile).nn.toInstant.nn)
-          val meta = s"Saved $age · ${Format.plural(saved.history.size, "message")} · ${saved.model}"
-          val snippet =
-            if saved.task.goal.nonEmpty then s"Goal: ${saved.task.goal}"
-            else saved.userRequests.lastOption.fold("")(text => s"Last request: $text")
-          tui.preview(if snippet.isEmpty then meta else s"$meta — $snippet")
-          tui.choose(
-            "Continue your last session in this directory?",
-            List("Resume last session", "Start a new session")
-          ) match
-            case Some("Resume last session") => restore(saved)
-            case _ => ()
-    catch
-      case NonFatal(error) =>
-        tui.warn(s"Could not load the previous session: ${Debug.describe(error)}")
-        Debug.trace(error)
+    val previous = SessionCommands.startupSession(autoSaveFile, app.config.startup, tui.warn): saved =>
+      val age = SessionStore.formatRelativeAge(Files.getLastModifiedTime(autoSaveFile).nn.toInstant.nn)
+      val meta = s"Saved $age · ${Format.plural(saved.history.size, "message")} · ${saved.model}"
+      val snippet =
+        if saved.task.goal.nonEmpty then s"Goal: ${saved.task.goal}"
+        else saved.userRequests.lastOption.fold("")(text => s"Last request: $text")
+      tui.preview(if snippet.isEmpty then meta else s"$meta — $snippet")
+      tui.choose(SessionCommands.ResumeQuestion, SessionCommands.ResumeOptions).contains(SessionCommands.ResumeLabel)
+    previous.foreach(restore)
 
   /** After a turn: keep the conversation for [[offerResume]]. An empty conversation
     * leaves the previous save in place. True when the conversation was written. */
@@ -193,6 +182,28 @@ final class SessionCommands(app: App):
 
 object SessionCommands:
   private val PreviewMaxChars = 48
+  private[atc] val ResumeQuestion = "Continue your last session in this directory?"
+  private[atc] val ResumeLabel = "Resume last session"
+  private[atc] val ResumeOptions = List(ResumeLabel, "Start fresh")
+
+  /** Fresh startup skips the checkpoint entirely. Keep it available for a later manual resume. */
+  private[atc] def startupSession(
+    path: => Path,
+    startup: String,
+    warn: String => Unit,
+  )(ask: SessionSnapshot => Boolean): Option[SessionSnapshot] =
+    if startup.equalsIgnoreCase("fresh") then None
+    else
+      try
+        val file = path
+        Option.when(Files.exists(file))(SessionStore.read(file))
+          .filter(_.nonEmpty)
+          .filter(saved => startup.equalsIgnoreCase("resume") || ask(saved))
+      catch
+        case NonFatal(error) =>
+          warn(s"Could not load the previous session: ${Debug.describe(error)}")
+          Debug.trace(error)
+          None
 
   /** Outcome of switching sandbox modes via `/mode`. */
   enum ModeResult:

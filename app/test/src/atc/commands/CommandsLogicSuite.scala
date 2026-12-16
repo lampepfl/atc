@@ -174,6 +174,30 @@ class CommandsLogicSuite extends munit.FunSuite:
     assert(listText.contains("/review") && listText.contains("[manual only]"), listText)
     assertEquals(SkillCommands.formatList(Nil, cwd), SkillCommands.EmptyMessage)
 
+  test("startup only prompts for a usable checkpoint and a fresh start preserves it"):
+    val path = TestEnv.tempDir("atc-startup").resolve("last.json").nn
+    val warnings = scala.collection.mutable.ListBuffer.empty[String]
+    def load(mode: String, answer: => Boolean = fail("unexpected prompt")) =
+      SessionCommands.startupSession(path, mode, msg => warnings += msg)(_ => answer)
+    assertEquals(load("resume"), None)
+    assertEquals(load("ask"), None)
+    val empty = atc.agent.SessionSnapshot(Nil, Nil, Nil, atc.lib.TaskNotes(), Nil, "echo/echo")
+    SessionStore.checkpoint(path, empty)
+    assertEquals(load("ask"), None)
+    assertEquals(load("resume"), None)
+    val saved = empty.copy(history = List(atc.llm.Msg.User("continue this")))
+    SessionStore.checkpoint(path, saved)
+    assertEquals(load("RESUME"), Some(saved))
+    assertEquals(load("ask", true), Some(saved))
+    assertEquals(load("ask", false), None)
+    assertEquals(load("fresh"), None)
+    assertEquals(SessionStore.read(path), saved)
+    Files.writeString(path, "broken")
+    assertEquals(load("fresh"), None)
+    assert(warnings.isEmpty)
+    assertEquals(load("resume"), None)
+    assertEquals(warnings.size, 1)
+
   test("SessionCommands.formatEntry handles empty previews and surrogate-safe truncation"):
     val now = Instant.parse("2026-12-01T12:00:00Z").nn
     val emptySummary = SessionStore.Summary(

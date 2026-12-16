@@ -27,8 +27,9 @@ wherever they match.
 | Mode and numeric limits | Granting layers set values; project layers may only tighten them |
 | Safe mode, gitignore visibility | Project layers may enable, but cannot disable, an enabled restriction |
 
-A project layer's `commands`, `hosts`, `env` and `classifiedModel`, a `webSearch: true` at its top
-level or on a model entry, and its `keys.properties` reach beyond its own files, and a cloned
+A project layer's `commands`, `hosts`, `env` and `classifiedModel`, automatic resumption
+(`"startup": "resume"`), a `webSearch: true` at its top level or on a model entry, and its
+`keys.properties` reach beyond its own files, and a cloned
 repository can ship them. Provider web search is an outbound channel that `hosts` and
 `denyHosts` do not govern. `ProjectTrust` records a SHA-256 fingerprint of exactly these per
 project root in `~/.atc/trusted-projects.json` (owner-only, serialized with file/process locking),
@@ -72,7 +73,12 @@ rules, provider and model settings, and case-insensitive uniqueness of provider 
 model aliases before startup; `model` and `classifiedModel` are resolved at startup (see
 [Models and providers](#models-and-providers)).
 
-`/config` (`ConfigCommands`) changes only `predictInput`, `notifications`, `webSearch`,
+`/config startup <resume|fresh|ask> [global|project]` selects how the next interactive
+terminal or IDE session handles the working directory's autosave. The default is `ask`.
+The terminal offers a scope picker. Without a picker or an explicit scope the setting
+is saved globally. The session scope expires before the next launch, so it is omitted.
+
+The other settings that `/config` (`ConfigCommands`) changes are `predictInput`, `notifications`, `webSearch`,
 `autoCompactThreshold`, `compactKeepRatio` and `apiReference`. They are outside `PolicyKeys`, so
 none can loosen the sandbox, and a project config may set them; one that turns `webSearch` on needs
 trust. A change goes into a `session` layer that `Models` keeps in memory and appends after

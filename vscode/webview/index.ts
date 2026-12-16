@@ -225,7 +225,8 @@ function applyState(state: StateEvent): void {
     dom.restartAfterInitBtn.classList.add('hidden');
   }
 
-  dom.resumeLastCard.classList.toggle('hidden', !state.hasAutoSave);
+  // Older backends rely on this card. Current ones handle the startup choice themselves.
+  dom.resumeLastCard.classList.toggle('hidden', !state.hasAutoSave || state.settings?.startup !== undefined);
 
   if (state.sessionGrants.length > 0) {
     dom.grantsBadge.textContent = `${state.sessionGrants.length} grant${state.sessionGrants.length === 1 ? '' : 's'}`;
@@ -295,6 +296,9 @@ function applyConnection(status: ConnectionStatus, message?: string, launchInfo?
     dom.connectionBanner.classList.add('hidden');
     settingsUi.setLaunchError(undefined);
   } else if (status === 'starting') {
+    if (hasConnectedOnce) {
+      timeline.clearTimeline();
+    }
     dom.connectionBanner.classList.remove('hidden', 'is-error');
     dom.connectionBannerText.textContent = message ?? `Starting ATC${launchInfo ? ` (${launchInfo})` : ''}…`;
     dom.connActionBtn.classList.add('hidden');

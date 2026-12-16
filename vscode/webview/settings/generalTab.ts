@@ -36,6 +36,10 @@ export function renderGeneralTabHtml(params: {
         </div>`
       );
     } else {
+      const needsScope = spec.key === 'startup' && configScope === 'session';
+      const hint = needsScope
+        ? (state.projectConfigExists ? 'Choose Project or Global above' : 'Choose Global above')
+        : spec.key;
       const choices = spec.choices ?? [];
       const allChoices = cur && !choices.includes(cur) ? [cur, ...choices] : choices;
       const optionsHtml = allChoices
@@ -43,11 +47,12 @@ export function renderGeneralTabHtml(params: {
         .join('');
       rows.push(
         `<div class="config-row" data-tip="${escapeHtml(spec.label)} (${escapeHtml(spec.key)})" data-tip-sub="${escapeHtml(spec.help)}">
-          <div class="config-row-label">
+          <div class="config-row-label${needsScope ? ' config-scope-hint' : ''}">
             <span class="config-title">${escapeHtml(spec.label)}</span>
-            <span class="config-key-tag">${escapeHtml(spec.key)}</span>
+            <span class="config-key-tag">${escapeHtml(hint)}</span>
           </div>
-          <select class="config-select" data-config-select="${escapeHtml(spec.key)}"
+          <select class="config-select" data-config-select="${escapeHtml(spec.key)}"${needsScope ? ' disabled' : ''}
+            aria-label="${escapeHtml(spec.label)}"
             data-tip="Set ${escapeHtml(spec.key)} (${configScope})"
             data-tip-sub="${escapeHtml(spec.help)}">${optionsHtml}</select>
         </div>`

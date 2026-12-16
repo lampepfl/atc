@@ -59,6 +59,8 @@ class SlashCommandSuite extends munit.FunSuite:
     assertEquals(complete("/effort", ""), List("low", "high"))
     assertEquals(complete("/permissions", ""), List("revoke"))
     assertEquals(complete("/config", "notifications", ""), List("auto", "system", "terminal", "bell", "off"))
+    assertEquals(complete("/config", "startup", ""), List("resume", "fresh", "ask"))
+    assertEquals(complete("/config", "startup", "fresh", ""), List("global", "project"))
     assertEquals(complete("/model", "a", ""), Nil)
     assertEquals(complete("/bogus", ""), Nil)
 

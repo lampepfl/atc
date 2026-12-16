@@ -49,6 +49,7 @@ object ConfigValidation:
     )
     config.executionTimeoutMs.foreach(requirePositive("executionTimeoutMs", _))
     validateChoice("notifications", config.notifications, NotificationChoices)
+    validateChoice("startup", config.startup, Config.StartupChoices)
     validateChoice("apiReference", config.apiReference, ApiReferenceChoices)
     config.effort.foreach(validateChoice("effort", _, ModelConfig.ReasoningEfforts :+ ModelConfig.DefaultEffort))
     validateMode(config.mode, "")

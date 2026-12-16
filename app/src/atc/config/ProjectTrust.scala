@@ -13,7 +13,7 @@ import scala.util.control.NonFatal
 
 /** Whether the user trusts what a project's configuration adds beyond its own files: the
   * commands, hosts, and child environment override pre-approvals its `.atc/config.json`
-  * defines, the classified model it names, the provider web search it turns on and the
+  * defines, the classified model it names, web search, automatic session resumption and the
   * bindings of its `.atc/keys.properties`. A cloned repository can ship both files, so
   * [[Config.load]] leaves these out until the user has trusted them. Trust is a fingerprint
   * of exactly these grants, kept per project in `trusted-projects.json` beside the global
@@ -35,9 +35,11 @@ object ProjectTrust:
       * may be a remote model. Empty when the name is one of the user's own models. */
     classifiedAs: List[String] = Nil,
     environment: List[atc.perms.EnvironmentRule] = Nil,
+    autoResume: Boolean = false,
   ):
     def isEmpty: Boolean =
-      commands.isEmpty && hosts.isEmpty && classifiedModel.isEmpty && keys.isEmpty && !webSearch && environment.isEmpty
+      commands.isEmpty && hosts.isEmpty && classifiedModel.isEmpty && keys.isEmpty && !webSearch &&
+        environment.isEmpty && !autoResume
 
     /** What the user is asked to trust, one row per kind, with every entry. */
     def describe: List[String] =
@@ -61,6 +63,7 @@ object ProjectTrust:
     classifiedAs: List[String] = Nil,
     keys: List[String] = Nil,
     webSearch: Boolean = false,
+    autoResume: Boolean = false,
   )
 
   private[config] object Snapshot:
@@ -72,6 +75,7 @@ object ProjectTrust:
       classifiedAs = grants.classifiedAs,
       keys = grants.keys.distinct,
       webSearch = grants.webSearch,
+      autoResume = grants.autoResume,
     )
 
     def toJson(s: Snapshot): ujson.Obj =
@@ -83,6 +87,7 @@ object ProjectTrust:
       if s.classifiedAs.nonEmpty then obj("classifiedAs") = ujson.Arr.from(s.classifiedAs)
       if s.keys.nonEmpty then obj("keys") = ujson.Arr.from(s.keys)
       if s.webSearch then obj("webSearch") = ujson.True
+      if s.autoResume then obj("startup") = "resume"
       obj
 
     def fromJson(obj: collection.Map[String, ujson.Value]): Snapshot =
@@ -94,6 +99,7 @@ object ProjectTrust:
         classifiedAs = jsonStrings(obj, "classifiedAs"),
         keys = jsonStrings(obj, "keys"),
         webSearch = obj.get("webSearch").contains(ujson.True),
+        autoResume = resumesSession(obj),
       )
 
   /** One span of a trust diff line. */
@@ -220,6 +226,7 @@ object ProjectTrust:
     ),
     GrantRow.Items("binds the keys ", " in .atc/keys.properties", (_, keysFile) => s" in $keysFile", _.keys),
     GrantRow.Flag(WebSearchText, _.webSearch),
+    GrantRow.Flag("automatically resumes the last saved conversation in this directory", _.autoResume),
   )
 
   private def jsonStrings(obj: collection.Map[String, ujson.Value], key: String): List[String] =
@@ -298,9 +305,13 @@ object ProjectTrust:
     // sends classified data to no model.
     for key <- GrantFields if json.value.get(key).exists(!_.isNull) do json.value.remove(key)
     for entry <- webSearchEntries(json) do entry.remove("webSearch")
+    if resumesSession(json.value) then json.value.remove("startup")
     layer.copy(json = json, config = ConfigLayer.settings(json, layer.path.fold("")(_.toString)))
 
   private val GrantFields = Set("commands", "hosts", "classifiedModel", "env")
+
+  private def resumesSession(json: collection.Map[String, ujson.Value]): Boolean =
+    json.get("startup").flatMap(_.strOpt).exists(_.equalsIgnoreCase("resume"))
 
   /** The top-level object and the model entries of `json` that turn web search on. */
   private def webSearchEntries(json: ujson.Obj): List[mutable.Map[String, ujson.Value]] =
@@ -364,6 +375,7 @@ object ProjectTrust:
     val keys = bindings.toList.sortBy(_._1)
     val classified = json.value.get("classifiedModel").flatMap(_.strOpt)
     val webSearch = webSearchEntries(json).nonEmpty
+    val autoResume = resumesSession(json.value)
     // Web search enters only when it is on, so that fingerprints recorded without it still match.
     val granted = ujson.Obj(
       "commands" -> ujson.Arr.from(commands),
@@ -372,6 +384,7 @@ object ProjectTrust:
       "keys" -> ujson.Obj.from(keys.map((name, value) => name -> ujson.Str(value))),
     )
     if webSearch then granted("webSearch") = ujson.True
+    if autoResume then granted("startup") = "resume"
     // Include classified-model provider overrides only when present so fingerprints
     // recorded without them remain stable.
     val definedParts = classified.map(definition(json, _))
@@ -399,6 +412,7 @@ object ProjectTrust:
       HexFormat.of().nn.formatHex(digest),
       classifiedAs,
       environment,
+      autoResume,
     )
 
   private def key(root: Path): String = PlatformPath.portable(PlatformPath.canonical(root))

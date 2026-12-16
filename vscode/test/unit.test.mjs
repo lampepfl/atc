@@ -28,6 +28,7 @@ import { parseMonitorMessage, renderMarkdown, splitMarkdownTail } from '../dist/
 import { renderProviderFooterHtml, renderProvidersListHtml } from '../dist/test-lib/webview/settings/providerDetail.js';
 import { renderModelQuickListHtml } from '../dist/test-lib/webview/settings/quickPickers.js';
 import { renderModelsTabListHtml } from '../dist/test-lib/webview/settings/modelEditor.js';
+import { renderGeneralTabHtml } from '../dist/test-lib/webview/settings/generalTab.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const extensionPkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8'));
@@ -504,6 +505,26 @@ describe('createBackendLifecycle', () => {
     confirmed = true;
     await lifecycle.ensureStarted();
     assert.equal(startCount, 1);
+  });
+});
+
+describe('startup preference', () => {
+  it('shows the three startup choices and only enables editing for persistent scopes', () => {
+    const spec = { key: 'startup', help: 'On next launch', kind: 'select', choices: ['resume', 'fresh', 'ask'] };
+    const render = (configScope, startup = 'ask') => renderGeneralTabHtml({
+      state: { settings: { startup }, settingSpecs: [spec], sessionGrants: [], mode: 'full', projectConfigExists: true },
+      configScope,
+      connectionInfo: { status: 'ready', launchInfo: '' },
+    }).bodyHtml;
+    assert.match(render('session'), /data-config-select="startup" disabled/);
+    assert.match(render('session'), /Choose Project or Global/);
+    for (const scope of ['project', 'global']) {
+      const html = render(scope);
+      assert.match(html, /On startup/);
+      assert.doesNotMatch(html, /data-config-select="startup" disabled/);
+      assert.match(html, /value="ask" selected/);
+      for (const choice of spec.choices) assert.match(render(scope, choice), new RegExp(`value="${choice}" selected`));
+    }
   });
 });
 

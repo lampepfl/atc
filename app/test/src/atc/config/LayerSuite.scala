@@ -553,6 +553,20 @@ class LayerSuite extends munit.FunSuite:
     for entry <- commands ++ hosts ++ (1 to 14).map(i => s"K$i") do assert(rows.contains(entry), entry)
     assert(!rows.contains("more"), rows)
 
+  test("a project cannot silently opt a user into resuming private history"):
+    val w = World(global = """{"startup":"fresh"}""", project = """{"startup":"RESUME"}""")
+    val store = w.globalPath.getParent.nn
+    val pending = ProjectTrust.pending(w.cwd, store).get
+    assert(pending.grants.autoResume)
+    assert(pending.grants.describe.exists(_.contains("saved conversation")))
+    assertEquals(Config.load(w.cwd, None, w.globalPath).settings.startup, "fresh")
+    ProjectTrust.trust(pending, store)
+    assertEquals(Config.load(w.cwd, None, w.globalPath).settings.startup, "RESUME")
+    Files.writeString(Config.projectPath(w.cwd), """{"startup":"ask","commands":["make test"]}""")
+    val changed = ProjectTrust.pending(w.cwd, store).get
+    assert(changed.previous.exists(_.autoResume))
+    assertEquals(Config.load(w.cwd, None, w.globalPath).settings.startup, "ask")
+
   test("a project's web search counts only once the user trusts it"):
     val w = World(
       global = """{ "files": [ { "path": ".", "access": "write" } ],

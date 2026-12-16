@@ -853,6 +853,13 @@ class ConfigSuite extends munit.FunSuite:
     try assertEquals(entries.count(), 2L)
     finally entries.close()
 
+  test("startup defaults to ask, accepts resume and fresh, and rejects unknown behaviors"):
+    assertEquals(load(configFile("{}")).settings.startup, "ask")
+    for value <- Config.StartupChoices do
+      assertEquals(load(configFile(s"""{"startup":"$value"}""")).settings.startup, value)
+    assert(loadError("""{"startup":"continue"}""").contains("startup"))
+    assert(loadError("""{"startup":null}""").contains("startup"))
+
   test("notifications accepts the known methods only"):
     assertEquals(upickle.default.read[Config]("{}").notifications, "auto")
     List("auto", "system", "terminal", "bell", "off", "Bell").foreach: value =>
@@ -1206,6 +1213,8 @@ class ConfigSuite extends munit.FunSuite:
       obj("enum").arr.collect { case ujson.Str(s) => s }.toSet
 
     assertEquals(schemaKeys(schema), Config().productElementNames.toSet, "top-level Config keys")
+    assertEquals(schema("properties")("startup")("default").str, Config().startup)
+    assertEquals(schema("properties")("startup")("enum").arr.map(_.str).toList, Config.StartupChoices)
     assertEquals(schemaKeys(defs("provider").obj), ProviderConfig().productElementNames.toSet, "ProviderConfig keys")
     assertEquals(
       schemaKeys(defs("provider").obj("properties").obj("reasoningStyle").obj),

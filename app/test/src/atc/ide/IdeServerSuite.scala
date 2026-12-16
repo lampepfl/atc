@@ -1,7 +1,7 @@
 package atc.ide
 
 import atc.{Cli, ProcessFixture, ScalaSource, SessionCore, TestEnv, TestImages, TestPipe}
-import atc.agent.SessionSnapshot
+import atc.agent.{SessionSnapshot, SessionStore}
 import atc.commands.ConfigCommands
 import atc.config.{ModelConfig, ModelSpec, ProviderEdits}
 import atc.lib.TaskNotes
@@ -194,6 +194,60 @@ class IdeServerSuite extends munit.FunSuite:
     // Skill approval never permits session-wide grants.
     assertEquals(IdeProtocol.parseSkillDecision(ujson.Obj("decision" -> "allow_session")), Decision.Deny)
     assertEquals(IdeProtocol.parseSkillDecision(ujson.Obj("decision" -> "allow_once")), Decision.AllowOnce)
+
+  test("startup choices persist across IDE launches and never replay a saved turn"):
+    val (project, globalDir) = setupEchoProject()
+    val file = SessionStore.autoSavePath(globalDir.getParent.nn, project)
+    val saved =
+      SessionSnapshot(List(Msg.User("run: 1 + 1")), Nil, Nil, TaskNotes(goal = "saved goal"), Nil, "echo/echo")
+    SessionStore.checkpoint(file, saved)
+
+    def launch(expected: String)(run: IdeHarness => Unit): Unit =
+      val harness = IdeHarness(Cli.Args(cwd = project, ide = true), globalDir)
+      try
+        val ready = harness.collectUntil(_("type").str == "ready", 15).last
+        assertEquals(ready("state")("settings")("startup").str, expected)
+        val spec = ready("settingSpecs").arr.find(_("key").str == "startup").get
+        assertEquals(spec("choices").arr.map(_.str).toList, List("resume", "fresh", "ask"))
+        run(harness)
+      finally harness.close()
+
+    def choose(h: IdeHarness, answer: String): Unit =
+      val question = h.collectUntil(_("type").str == "ask_request", 10).last
+      assert(question("options").arr.exists(_.str == answer))
+      h.send(ujson.Obj("type" -> "ask_response", "id" -> question("id"), "answer" -> answer))
+
+    def set(h: IdeHarness, value: String, scope: String): Unit =
+      h.send(ujson.Obj("type" -> "command", "line" -> s"/config startup $value $scope"))
+      val events = h.collectUntil(e => e("type").str == "state" && e("settings")("startup").str == value, 10)
+      assert(!events.exists(e => Set("ask_request", "history_restored", "session_cleared").contains(e("type").str)))
+
+    def checkRestored(h: IdeHarness): Unit =
+      val events = h.collectUntil(e => e("type").str == "state" && e("task")("goal").str == "saved goal", 10)
+      assertEquals(events.count(_("type").str == "history_restored"), 1)
+      assert(!events.exists(e => Set("ask_request", "turn_start", "tool_start").contains(e("type").str)))
+      assert(events.last("sessionGrants").arr.isEmpty)
+
+    launch("ask"): h =>
+      choose(h, "Start fresh")
+      h.send(ujson.Obj("type" -> "command", "line" -> "/config startup fresh session"))
+      assert(h.collectUntil(_("type").str == "error", 10).last("message").str.contains("global"))
+      set(h, "resume", "global")
+    assertEquals(SessionStore.read(file), saved)
+    launch("resume"): h =>
+      checkRestored(h)
+      set(h, "fresh", "project")
+    launch("fresh"): h =>
+      h.send(ujson.Obj("type" -> "get_state"))
+      val events = h.collectUntil(_("type").str == "state", 10)
+      assert(!events.exists(e => Set("ask_request", "history_restored").contains(e("type").str)))
+      assertEquals(events.last("task")("goal").str, "")
+      h.send(ujson.Obj("type" -> "resume_session"))
+      checkRestored(h)
+      set(h, "ask", "project")
+    launch("ask"): h =>
+      choose(h, "Resume last session")
+      checkRestored(h)
 
   test("end-to-end IDE session runs REPL turns, permissions, askUser, classified print, mode switch, and resume"):
     val (project, globalDir) = setupEchoProject()

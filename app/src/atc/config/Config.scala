@@ -268,6 +268,8 @@ final case class Config(
     * descriptions (marking entries that also have `@full` with `…` for `help("name")`), which
     * suits smaller context windows; `full` renders complete `@full` API documentation. */
   apiReference: String = "compact",
+  /** What to do with this directory's last saved session on interactive startup. */
+  startup: String = "ask",
   /** After each turn, ask the agent model to guess the next request and offer
     * it as ghost text at the prompt (Tab / → accepts). One extra, small model
     * call per turn; `false` turns it off. */
@@ -292,6 +294,8 @@ final case class Config(
 /** Where the configuration files are, and how they are created, loaded and edited in place.
   * [[Configuration.combine]] merges the layers and [[ConfigValidation]] checks the result. */
 object Config:
+  val StartupChoices = List("resume", "fresh", "ask")
+
   /** `~/.atc`: the global configuration and the state atc keeps between sessions. */
   def globalDir: Path = PlatformPath.userHome / ".atc"
 
