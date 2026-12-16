@@ -1,7 +1,7 @@
 package atc.ui
 
 import atc.TextFiles
-import atc.agent.TurnOutcome
+import atc.agent.{StreamRate, TurnOutcome}
 import atc.concurrent.StateRef
 
 import org.jline.terminal.{Size, Terminal}
@@ -14,8 +14,8 @@ import scala.jdk.CollectionConverters.*
 /** The footer (JLine `Status`), the window title, and the program status. The footer shows
   * what the turn is doing, an unsent correction, or the keys a pop-up takes; between turns
   * it shows the mode, model, directory, live processes and monitors, and an expanded-view
-  * indicator on the left, with context usage right-aligned at the right edge (and retained
-  * during turns). The title is `atc · <directory>`, or the name `/title` gave the tab,
+  * indicator on the left, with context usage on the right alongside the live streaming
+  * speed during turns. The title is `atc · <directory>`, or the name `/title` gave the tab,
   * marked while a turn runs (`●`) or a pop-up waits during one (`?`), so a tab that needs
   * the user stands out. The terminal's own title is saved first (xterm's title stack) and
   * restored by `close`. Inside tmux the title also names the `window`, which is what tmux
@@ -29,6 +29,7 @@ private[ui] final class StatusLine(
   popupOpen: () => Boolean,
   queuedInputs: () => Int,
   window: Option[TmuxWindow] = None,
+  streamRate: StreamRate = StreamRate(),
 ):
   import screen.{g, plain, terminal, width}
 
@@ -118,10 +119,16 @@ private[ui] final class StatusLine(
     state.update(_.copy(turnStarted = System.nanoTime(), operation = "starting turn"))
     refresh()
 
-  def setOperation(label: String): Unit = screen.withLock:
+  def setOperation(label: String, delta: String = ""): Unit = screen.withLock:
+    val sampled = streamRate.record(delta)
     val changed = state.modify: s =>
       if s.operation == label then (s, false) else (s.copy(operation = label), true)
-    if changed then refresh()
+    if changed || sampled.nonEmpty then refresh()
+
+  def endStream(): Unit = screen.withLock:
+    val visible = streamRate.current.nonEmpty
+    streamRate.reset()
+    if visible then refresh()
 
   def withOperation[A](label: String)(body: => A): A =
     showing(_.operation, (s, v) => s.copy(operation = v), label)(body)
@@ -233,16 +240,19 @@ private[ui] final class StatusLine(
   private def expandedBadge(s: StatusLine.ViewState): String =
     if s.expandedView then s"$sep${screen.styled("expanded", Ansi.Dim)}" else ""
 
-  /** Place `right` flush at the right edge of the footer (`width - 1` cells), truncating
-    * `left` first when needed so the right badge stays visible whenever room permits. */
-  private def placeRight(left: String, right: String): String =
+  /** Keep context at the right edge, dropping speed first if the badges won't fit. */
+  private def placeRight(left: String, ctx: String, speed: Option[Long] = None): String =
+    val right = speed match
+      case Some(rate) => screen.styled(s"$rate T/s", Ansi.Dim) + (if ctx.isEmpty then "" else sep + ctx)
+      case None => ctx
     if right.isEmpty then left
     else
       val room = width - 1
       val rightWidth = Screen.displayWidth(right)
       val minGap = 2
       val leftBudget = room - rightWidth - minGap
-      if leftBudget < 4 then left
+      if leftBudget < 4 then
+        if speed.nonEmpty then placeRight(left, ctx) else left
       else
         val fittedLeft = screen.fit(left, rightWidth + minGap)
         val pad = (room - Screen.displayWidth(fittedLeft) - rightWidth).max(minGap)
@@ -279,7 +289,7 @@ private[ui] final class StatusLine(
           val frame = screen.styled(g.spinner(step), Ansi.Cyan, Ansi.Bold)
           val left =
             s"$frame ${TextFiles.takeChars(Ansi.sanitizeInline(s.operation), (width / 2).max(20))}$elapsed$waitingText$sep$ctxText$live$exp"
-          placeRight(left, ctx)
+          placeRight(left, ctx, streamRate.current)
         else placeRight(s"$ctxText$live$exp", ctx)
 
   /** Restore the terminal's title and the tmux window's name, clear the program status and

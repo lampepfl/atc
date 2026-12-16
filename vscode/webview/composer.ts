@@ -114,6 +114,7 @@ export class ComposerController {
 
   private currentSuggestion: string | null = null;
   private isBusy = false;
+  private streamSpeedTimer: number | undefined;
 
   private readonly promptHistory: string[] = [];
   private historyIndex = -1;
@@ -167,9 +168,25 @@ export class ComposerController {
     this.isBusy = busy;
     if (busy) {
       this.setSuggestion(null);
+    } else {
+      this.setStreamSpeed();
     }
     this.syncPlaceholderAndSuggestion();
     this.syncComposerButtons();
+  }
+
+  setStreamSpeed(tokensPerSecond?: number): void {
+    window.clearTimeout(this.streamSpeedTimer);
+    const speed = this.dom.streamSpeed;
+    if (tokensPerSecond === undefined) {
+      speed.classList.add('hidden');
+      speed.textContent = '';
+      return;
+    }
+    speed.textContent = `${tokensPerSecond} T/s`;
+    speed.classList.remove('hidden');
+    // Expire stalled streams with the backend's two-second sampling window.
+    this.streamSpeedTimer = window.setTimeout(() => this.setStreamSpeed(), 2000);
   }
 
   clearPendingImages(): void {

@@ -228,11 +228,11 @@ export class AtcChatViewProvider implements vscode.WebviewViewProvider, vscode.D
     // Coalesce adjacent stream chunks and supersede volatile status snapshots.
     const last = this.pendingEvents[this.pendingEvents.length - 1];
     if (event.type === 'delta' && last?.type === 'delta') {
-      this.pendingEvents[this.pendingEvents.length - 1] = { type: 'delta', text: last.text + event.text };
+      this.pendingEvents[this.pendingEvents.length - 1] = { ...last, ...event, text: last.text + event.text };
       return;
     }
     if (event.type === 'thinking' && last?.type === 'thinking') {
-      this.pendingEvents[this.pendingEvents.length - 1] = { type: 'thinking', delta: last.delta + event.delta };
+      this.pendingEvents[this.pendingEvents.length - 1] = { ...last, ...event, delta: last.delta + event.delta };
       return;
     }
     if (event.type === 'command_output' && last?.type === 'command_output') {

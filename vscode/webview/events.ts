@@ -84,17 +84,21 @@ export function dispatchServerEvent(ev: ServerEvent, ctx: EventDispatchContext):
       break;
     case 'thinking':
       ctx.setLiveStatus('Reasoning…');
+      if (ev.tokensPerSecond !== undefined) ctx.composer.setStreamSpeed(ev.tokensPerSecond);
       ctx.timeline.appendThinkingDelta(ev.delta);
       break;
     case 'delta':
       ctx.timeline.finishThinking();
       ctx.setLiveStatus('Responding…');
+      if (ev.tokensPerSecond !== undefined) ctx.composer.setStreamSpeed(ev.tokensPerSecond);
       ctx.timeline.appendAssistantDelta(ev.text);
       break;
     case 'note':
+      if (ev.text) ctx.composer.setStreamSpeed();
       ctx.timeline.appendNote(ev.text);
       break;
     case 'assistant_end':
+      ctx.composer.setStreamSpeed();
       ctx.timeline.finishAssistantStep();
       break;
     case 'tool_start':

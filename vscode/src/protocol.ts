@@ -485,8 +485,8 @@ export type ServerEvent =
   | OpenPanelEvent
   | { type: 'turn_start'; input: string; source: string; images?: ImageAttachmentInfo[] }
   | { type: 'status'; text: string }
-  | { type: 'thinking'; delta: string }
-  | { type: 'delta'; text: string }
+  | { type: 'thinking'; delta: string; tokensPerSecond?: number }
+  | { type: 'delta'; text: string; tokensPerSecond?: number }
   | { type: 'note'; text: string }
   | { type: 'assistant_end' }
   | {

@@ -107,14 +107,21 @@ During a turn, Enter submits a steering message while unsent text previews in th
 line. Bracketed pastes preserve newlines without submitting individual lines, and the footer
 refreshes when the paste finishes or pauses rather than on every byte. `StatusLine` uses
 JLine `Status` to reserve a terminal row for the active operation, elapsed time, mode, model,
-directory, live spawned process/monitor counts, expanded badge, and right-aligned context
-usage. The host pushes count updates through `HostOutput.backgroundChanged` after releasing
+directory, live spawned process/monitor counts, expanded badge, streaming speed, and right-aligned
+context usage. The host pushes count updates through `HostOutput.backgroundChanged` after releasing
 its locks to prevent lock-order deadlock; while the prompt reads, `Tui.backgroundChanged`
 updates the footer inside `PromptReader.whileReading` (`callWidget`). Every footer update
 flows through `StatusLine.draw`, which flushes the terminal writer after `Status.update` so
 JLine's closing synchronized-output sequence (`ESC[?2026l`) is never left buffered. Before
 clearing the screen (`/new`, Ctrl-L), `Screen.beforeClear` resets the footer's scroll region
 and clears its row so terminals move the entire viewport into scrollback.
+
+`StreamRate` estimates output tokens per second from the character count of streamed reasoning
+and reply text, using the same four characters per token as `ContextManager`. The first chunk
+sets the baseline. Samples cover the last two seconds and update at most four times a second.
+The IDE sends fresh samples in the optional `tokensPerSecond` field on `thinking` and `delta`
+events. The footer and the sidebar clear the reading on a search, a stall or the end of a
+response. Provider-reported usage and cost accounting are unchanged.
 
 Resize signals update the footer even while a menu has paused the turn's key reader. `Screen`
 caches terminal dimensions per resize. Streaming text flushes once per incoming update.

@@ -6,6 +6,9 @@ ATC is a coding agent that operates through an in-process Scala 3 REPL and a cap
 
 This extension runs a persistent `atc --ide` session directly inside VS Code with a sidebar chat view, inline file diffs, interactive permission approval cards, image attachments, and editor commands.
 
+While the model streams reasoning or reply text, its estimated speed in tokens per second
+(e.g. `120 T/s`) appears on the right above the input box.
+
 ## Quick Start
 
 ### 1. Install ATC

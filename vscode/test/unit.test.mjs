@@ -23,6 +23,8 @@ import {
 import { buildLaunchSpec, hasApproveAllArg, resolveAtcExecutable } from '../dist/test-lib/src/launcher.js';
 import { checkEditorContentAccess } from '../dist/test-lib/src/pathPolicyCore.js';
 import { createBackendLifecycle } from '../dist/test-lib/src/starter.js';
+import { ComposerController } from '../dist/test-lib/webview/composer.js';
+import { dispatchServerEvent } from '../dist/test-lib/webview/events.js';
 import { highlightScala, parseDiffStartLine, renderDiffHtml } from '../dist/test-lib/webview/highlight.js';
 import { parseMonitorMessage, renderMarkdown, splitMarkdownTail } from '../dist/test-lib/webview/markdown.js';
 import { PromptCardsController } from '../dist/test-lib/webview/prompts.js';
@@ -508,6 +510,54 @@ describe('createBackendLifecycle', () => {
     confirmed = true;
     await lifecycle.ensureStarted();
     assert.equal(startCount, 1);
+  });
+});
+
+describe('streaming speed above the composer', () => {
+  it('keeps the latest sample across deltas and clears it on pauses, completion and disconnect', () => {
+    const original = globalThis.window;
+    let expire;
+    globalThis.window = {
+      setTimeout(callback) { expire = callback; return 1; },
+      clearTimeout() { expire = undefined; },
+    };
+    const classes = new Set(['hidden']);
+    const streamSpeed = { classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c) } };
+    const composer = Object.assign(Object.create(ComposerController.prototype), {
+      dom: { streamSpeed },
+      syncPlaceholderAndSuggestion() {},
+      syncComposerButtons() {},
+    });
+    const timeline = {
+      appendThinkingDelta() {}, finishThinking() {}, appendAssistantDelta() {}, appendNote() {}, finishAssistantStep() {},
+    };
+    const send = (event) => dispatchServerEvent(event, { composer, timeline, setLiveStatus() {} });
+    try {
+      send({ type: 'delta', text: 'first' });
+      assert.ok(classes.has('hidden'));
+      send({ type: 'thinking', delta: 'reasoning', tokensPerSecond: 120 });
+      send({ type: 'note', text: '' });
+      send({ type: 'delta', text: 'answer' });
+      assert.ok(!classes.has('hidden'));
+      assert.equal(streamSpeed.textContent, '120 T/s');
+      const sample = { type: 'delta', text: 'more', tokensPerSecond: 95 };
+      send(sample);
+      assert.equal(streamSpeed.textContent, '95 T/s');
+      expire();
+      assert.ok(classes.has('hidden'));
+      send(sample);
+      send({ type: 'note', text: 'web search' });
+      assert.ok(classes.has('hidden'));
+      send(sample);
+      send({ type: 'assistant_end' });
+      assert.ok(classes.has('hidden'));
+      assert.equal(expire, undefined);
+      send(sample);
+      composer.setBusy(false);
+      assert.ok(classes.has('hidden'));
+    } finally {
+      globalThis.window = original;
+    }
   });
 });
 

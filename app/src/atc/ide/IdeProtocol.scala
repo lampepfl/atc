@@ -185,11 +185,15 @@ private[atc] object IdeProtocol:
   def status(text: String): ujson.Obj =
     ujson.Obj("type" -> "status", "text" -> text)
 
-  def thinking(delta: String): ujson.Obj =
-    ujson.Obj("type" -> "thinking", "delta" -> delta)
+  private def withRate(event: ujson.Obj, tokensPerSecond: Option[Long]): ujson.Obj =
+    tokensPerSecond.foreach(rate => event("tokensPerSecond") = ujson.Num(rate.toDouble))
+    event
 
-  def delta(text: String): ujson.Obj =
-    ujson.Obj("type" -> "delta", "text" -> text)
+  def thinking(delta: String, tokensPerSecond: Option[Long]): ujson.Obj =
+    withRate(ujson.Obj("type" -> "thinking", "delta" -> delta), tokensPerSecond)
+
+  def delta(text: String, tokensPerSecond: Option[Long]): ujson.Obj =
+    withRate(ujson.Obj("type" -> "delta", "text" -> text), tokensPerSecond)
 
   def note(text: String): ujson.Obj =
     ujson.Obj("type" -> "note", "text" -> text)

@@ -1,7 +1,7 @@
 package atc.ide
 
 import atc.{Cli, ProcessFixture, ScalaSource, SessionCore, TestEnv, TestImages, TestPipe}
-import atc.agent.{AgentMessages, SessionSnapshot, SessionStore}
+import atc.agent.{AgentMessages, SessionSnapshot, SessionStore, StreamRate}
 import atc.commands.ConfigCommands
 import atc.config.{ModelConfig, ModelSpec, ProviderEdits}
 import atc.lib.{TaskNotes, Todo, TodoStatus}
@@ -13,6 +13,7 @@ import java.io.{ByteArrayOutputStream, OutputStream, PrintStream, StringReader}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
 import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
+import java.util.concurrent.atomic.AtomicInteger
 import scala.util.control.NonFatal
 
 /** Unit tests for [[IdeProtocol]] and end-to-end tests for [[IdeServer]] over in-memory JSONL streams. */
@@ -122,6 +123,32 @@ class IdeServerSuite extends munit.FunSuite:
          |""".stripMargin,
     )
     (project, globalDir)
+
+  test("IDE speed samples span reasoning and reply chunks but exclude searches and prior responses"):
+    var now = 0L
+    val events = scala.collection.mutable.ListBuffer.empty[ujson.Obj]
+    val ui = IdeAgentUi(events += _, AtomicInteger(), StreamRate(() => now))
+    def hasRate = events.last.obj.contains("tokensPerSecond")
+    ui.thinkingDelta("first chunk")
+    assert(!hasRate)
+    now += 100_000_000L
+    (1 to 60).foreach(_ => ui.thinkingDelta("x"))
+    assert(!hasRate)
+    now += 150_000_000L
+    ui.thinkingDelta("x" * 60)
+    assertEquals(events.last("tokensPerSecond").num, 120.0)
+    ui.assistantNote("")
+    now += 250_000_000L
+    ui.assistantDelta("x" * 40)
+    assertEquals(events.last("tokensPerSecond").num, 80.0)
+    ui.assistantNote("web search")
+    now += 500_000_000L
+    ui.assistantDelta("after search")
+    assert(!hasRate)
+    ui.assistantEnd()
+    now += 500_000_000L
+    ui.assistantDelta("next response")
+    assert(!hasRate)
 
   test("IdeProtocol encodes permission, ask, and skill requests with visible escaping and fails closed"):
     // Use a Windows-portable Path here and verify control/newline/bidi escaping directly so the

@@ -1,7 +1,9 @@
 package atc.ide
 
 import atc.{ApiReference, Cli, Debug, Main, Models, SandboxRepl, SessionCore, Threads}
-import atc.agent.{Agent, AgentUI, InputPredictor, ScalaToolRunner, SessionSnapshot, SessionStore, TurnOutcome}
+import atc.agent.{
+  Agent, AgentUI, InputPredictor, ScalaToolRunner, SessionSnapshot, SessionStore, StreamRate, TurnOutcome
+}
 import atc.commands.{
   ConfigCommands,
   MemoryCommands,
@@ -1393,7 +1395,10 @@ private[ide] final class IdeSession(
 private[ide] final class IdeAgentUi(
   emit: ujson.Obj => Unit,
   nextToolId: AtomicInteger,
+  streamRate: StreamRate = StreamRate(),
 ) extends AgentUI:
+  // Cancellation can end the stream on the turn thread while a provider callback is finishing.
+  private val streamLock = ReentrantLock()
   @volatile private var currentToolId: Int = 0
   @volatile var onToolCompleted: () => Unit = () => ()
   @volatile var onConfirmMoreToolCalls: (Int, Int) => Boolean = (_, _) => false
@@ -1403,14 +1408,16 @@ private[ide] final class IdeAgentUi(
     currentToolId = id
     emit(IdeProtocol.toolStart(id, "/run", code, Nil))
 
-  override def assistantDelta(text: String): Unit =
-    if text.nonEmpty then emit(IdeProtocol.delta(text))
-  override def assistantNote(text: String): Unit =
+  override def assistantDelta(text: String): Unit = streamLock.withLock:
+    if text.nonEmpty then emit(IdeProtocol.delta(text, streamRate.record(text)))
+  override def assistantNote(text: String): Unit = streamLock.withLock:
+    if text.nonEmpty then streamRate.reset()
     emit(IdeProtocol.note(text))
-  override def assistantEnd(): Unit =
+  override def assistantEnd(): Unit = streamLock.withLock:
+    streamRate.reset()
     emit(IdeProtocol.assistantEnd())
-  override def thinkingDelta(text: String): Unit =
-    if text.nonEmpty then emit(IdeProtocol.thinking(text))
+  override def thinkingDelta(text: String): Unit = streamLock.withLock:
+    if text.nonEmpty then emit(IdeProtocol.thinking(text, streamRate.record(text)))
   override def toolStart(code: String, texts: List[(String, String)]): Unit =
     val id = nextToolId.incrementAndGet()
     currentToolId = id

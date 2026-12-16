@@ -190,22 +190,25 @@ export function buildWebviewHtml({ cspSource, nonce, scriptUri, styleUri }: Webv
 
       <!-- Ephemeral Live Tray (only visible when working or tasks/background/grants/queue are active) -->
       <div id="live-tray" class="live-tray hidden">
-        <span id="status-chip" class="tray-chip tray-status hidden">
-          <span class="spinner"></span>
-          <span id="status-text">Working…</span>
-        </span>
-        <button type="button" id="todos-chip" class="tray-chip hidden"
-          data-tip="Tracked session tasks"
-          data-tip-sub="Click to view full task checklist"></button>
-        <button type="button" id="bg-chip" class="tray-chip tray-bg hidden"
-          data-tip="Live background processes & monitors"
-          data-tip-sub="Click to inspect, kill processes, or stop monitors"></button>
-        <button type="button" id="grants-badge" class="tray-chip hidden"
-          data-tip="Active session permission grants"
-          data-tip-sub="Click to inspect or revoke grants"></button>
-        <span id="queued-badge" class="tray-chip tray-static hidden"
-          data-tip="Queued steering messages"
-          data-tip-sub="Delivered to ATC before the next tool call"></span>
+        <div class="tray-chips">
+          <span id="status-chip" class="tray-chip tray-status hidden">
+            <span class="spinner"></span>
+            <span id="status-text">Working…</span>
+          </span>
+          <button type="button" id="todos-chip" class="tray-chip hidden"
+            data-tip="Tracked session tasks"
+            data-tip-sub="Click to view full task checklist"></button>
+          <button type="button" id="bg-chip" class="tray-chip tray-bg hidden"
+            data-tip="Live background processes & monitors"
+            data-tip-sub="Click to inspect, kill processes, or stop monitors"></button>
+          <button type="button" id="grants-badge" class="tray-chip hidden"
+            data-tip="Active session permission grants"
+            data-tip-sub="Click to inspect or revoke grants"></button>
+          <span id="queued-badge" class="tray-chip tray-static hidden"
+            data-tip="Queued steering messages"
+            data-tip-sub="Delivered to ATC before the next tool call"></span>
+        </div>
+        <span id="stream-speed" class="hidden" data-tip="Estimated output tokens per second"></span>
       </div>
 
       <!-- Floating Composer -->

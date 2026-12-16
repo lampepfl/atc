@@ -425,7 +425,7 @@ final class Tui private (
   // ── model output: reasoning and prose ─────────────────────────────
 
   def thinkingDelta(text: String): Unit = frame:
-    statusLine.setOperation("reasoning")
+    statusLine.setOperation("reasoning", text)
     thinking.delta(Ansi.sanitize(text))
 
   /** Live and saved replies use the same bullet, Markdown styles, highlighting and wrapping. */
@@ -440,7 +440,7 @@ final class Tui private (
       )
 
   def assistantDelta(text: String): Unit = frame:
-    statusLine.setOperation("responding")
+    statusLine.setOperation("responding", text)
     screen.stopSpinner()
     val clean = Ansi.sanitize(text) // model text: no terminal control may reach the screen
     if proseOpen then
@@ -476,10 +476,12 @@ final class Tui private (
       if proseOpen then writeGuttered(markdown.fold("\n")(_.push("\n")), Indent, isAnswer = true)
       else ensureNewline()
     else
+      statusLine.endStream()
       ensureNewline()
       status(text)
 
   def assistantEnd(): Unit = frame:
+    statusLine.endStream()
     endText()
     ensureNewline()
 

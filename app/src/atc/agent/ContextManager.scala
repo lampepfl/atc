@@ -200,9 +200,11 @@ object ContextManager:
 
   final case class Preparation(history: List[Msg], estimatedInput: Long, warnings: List[String])
 
+  private[agent] inline val CharsPerToken = 4
+
   /** A rough token count: about four characters per token, corrected at run
     * time by [[ContextManager]]'s calibration against provider counts. */
-  inline def estimateTokens(text: String): Long = (text.length.toLong + 3) / 4
+  inline def estimateTokens(text: String): Long = (text.length.toLong + CharsPerToken - 1) / CharsPerToken
 
   /** Estimate a neutral message, including per-message framing. */
   def estimateTokens(msg: Msg): Long = estimateTokens(msg, replayed = _ => true)

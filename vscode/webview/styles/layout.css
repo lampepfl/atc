@@ -186,12 +186,28 @@
   align-items: center;
   gap: 5px;
   margin-bottom: 6px;
+}
+
+.tray-chips {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
   overflow-x: auto;
   scrollbar-width: none;
 }
 
-.live-tray::-webkit-scrollbar {
+.tray-chips::-webkit-scrollbar {
   display: none;
+}
+
+#stream-speed {
+  margin-left: auto;
+  padding-right: 2px;
+  color: var(--atc-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .tray-chip {
