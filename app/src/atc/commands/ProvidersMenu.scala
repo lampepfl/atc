@@ -105,17 +105,13 @@ final class ProvidersMenu(app: App, modelCommands: ModelCommands):
           Nil
     val choices = ProviderEdits.choices(p, listed)
     val used = modelCommands.inUse.filter(_._1.provider == name)
-    def matchesChoice(m: ModelSpec, c: Choice): Boolean = c match
-      case Choice.Configured(alias, _) => m.alias == alias
-      case Choice.Listed(spec) => spec.modelId == m.modelId
-    def isUsed(c: Choice): Boolean = used.exists((m, _) => matchesChoice(m, c))
     val labels = choices.map:
       case Choice.Configured(alias, m) => s"$alias  ${m.displayName.orElse(m.name).getOrElse("")}".trim
       case Choice.Listed(spec) => spec.displayName.fold(spec.modelId)(n => s"$n  (${spec.modelId})")
     val checked = choices.indices.filter: i =>
       choices(i) match
         case Choice.Configured(_, m) => m.enabled
-        case c => isUsed(c)
+        case c => used.exists((model, _) => c.matches(model))
     .toSet
     if choices.isEmpty then
       tui.error(s"$name has no models to choose from")
@@ -123,7 +119,7 @@ final class ProvidersMenu(app: App, modelCommands: ModelCommands):
     else
       tui.chooseMany(s"Models $name offers", labels, checked).exists: ticked =>
         val chosen = ticked.map(choices)
-        val droppedUsed = used.find((m, _) => !chosen.exists(matchesChoice(m, _)))
+        val droppedUsed = used.find((m, _) => !chosen.exists(_.matches(m)))
         droppedUsed match
           case Some((m, role)) =>
             tui.error(s"${m.ref} is $role; switch to another model first")

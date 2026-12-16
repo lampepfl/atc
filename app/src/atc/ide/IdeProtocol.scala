@@ -11,7 +11,6 @@ import atc.config.{
   ProviderConfig,
   ProviderEdits,
   ProviderPreset,
-  Tokens,
 }
 import atc.host.FileChange
 import atc.lib.{MonitorInfo, TaskNotes, Todo}
@@ -543,7 +542,7 @@ private[atc] object IdeProtocol:
     settings.displayName.foreach(d => obj("displayName") = d)
     settings.reasoning.foreach(r => obj("reasoning") = r)
     settings.efforts.foreach(es => obj("efforts") = ujson.Arr.from(es))
-    settings.contextWindow.foreach(cw => obj("contextWindow") = Tokens.format(cw))
+    settings.contextWindow.foreach(cw => obj("contextWindow") = cw.format)
     settings.webSearch.foreach(ws => obj("webSearch") = ws)
     obj
 
@@ -633,14 +632,14 @@ private[atc] object IdeProtocol:
   def providerChoiceJson(choice: ProviderEdits.Choice, inUse: Boolean): ujson.Obj = choice match
     case ProviderEdits.Choice.Configured(alias, m) =>
       val obj = configuredModelJson(alias, m)
-      obj("id") = alias
+      obj("id") = choice.id
       obj("configured") = true
       obj("inUse") = inUse
       obj
     case ProviderEdits.Choice.Listed(spec) =>
       appendModelSettings(
         ujson.Obj(
-          "id" -> spec.modelId,
+          "id" -> choice.id,
           "alias" -> spec.alias,
           "modelId" -> spec.modelId,
           "enabled" -> inUse,

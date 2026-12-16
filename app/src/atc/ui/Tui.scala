@@ -2,7 +2,7 @@ package atc.ui
 
 import atc.{Debug, ProcessEnvironment, TextFiles}
 import atc.agent.{AgentUI, ContextManager, TurnOutcome}
-import atc.concurrent.Locks.withLock
+import atc.concurrent.Locks.{withInterruptibleLock, withLock}
 import atc.host.FileChange
 import atc.lib.Todo
 import atc.llm.{ImageInput, TokenUsage}
@@ -526,8 +526,7 @@ final class Tui private (
     * During a turn the program status is `blocked` on `kind` (`permission`,
     * `question` or `auth`), with `message` saying what the pop-up asks. */
   private def popupBlock[T](kind: String, message: String)(body: => T): T =
-    popupLock.lockInterruptibly()
-    try
+    popupLock.withInterruptibleLock:
       keys.withPaused:
         val outer = statusLine.waitingFor
         frame:
@@ -549,7 +548,6 @@ final class Tui private (
             if popupDepth == 0 then
               tool.release()
               processLog.flush()
-    finally popupLock.unlock()
 
   /** A single-choice pop-up for a slash command (`/model`, `/classifiedmodel`).
     * `None` when there is no terminal for menus, no options, or the user

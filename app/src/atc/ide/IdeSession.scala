@@ -14,6 +14,7 @@ import atc.commands.{
 import atc.concurrent.Locks.withLock
 import atc.config.{Config, Configuration, ModelCatalog, ModelConfig, ProjectRules, ProviderEdits}
 import atc.host.{FileChange, Host}
+import atc.ide.IdeProviderEdits.modelEdit
 import atc.lib.Todo
 import atc.llm.{CancelledException, ChatModel, ImageInput, TokenUsage}
 import atc.memory.MemoryStore
@@ -934,14 +935,8 @@ private[ide] final class IdeSession(
             .flatMap(models.lists.load).getOrElse(Nil)
           val choices = ProviderEdits.choices(p, stored)
           val selectedSet = selectedIds.toSet
-          val chosen = choices.filter:
-            case ProviderEdits.Choice.Configured(alias, _) => selectedSet.contains(alias)
-            case ProviderEdits.Choice.Listed(spec) => selectedSet.contains(spec.modelId)
-          .toSet
-          val droppedUsed = used.find: (m, _) =>
-            !chosen.exists:
-              case ProviderEdits.Choice.Configured(alias, _) => m.alias == alias
-              case ProviderEdits.Choice.Listed(spec) => spec.modelId == m.modelId
+          val chosen = choices.filter(c => selectedSet.contains(c.id)).toSet
+          val droppedUsed = used.find((m, _) => !chosen.exists(_.matches(m)))
           droppedUsed match
             case Some((m, role)) =>
               transport.emit(IdeProtocol.error(s"${m.ref} is $role; switch to another model before turning it off."))
@@ -966,7 +961,7 @@ private[ide] final class IdeSession(
             case Some((m, role)) =>
               transport.emit(IdeProtocol.error(s"${m.ref} is $role; switch to another model before disabling it."))
             case None =>
-              onboarding.buildModelConfigEdit(providerName, alias, p.models.get(alias), cfg) match
+              cfg.modelEdit(p.models.get(alias)) match
                 case Right(edit) => applyProviderEdit(List(edit), s"Saved model $providerName/$alias")
                 case Left(err) => transport.emit(IdeProtocol.error(err))
 

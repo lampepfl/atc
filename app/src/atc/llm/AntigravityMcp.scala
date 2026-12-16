@@ -1,6 +1,7 @@
 package atc.llm
 
 import atc.{Debug, Threads}
+import atc.llm.SdkJson.{field, strField}
 
 import com.sun.net.httpserver.{HttpExchange, HttpServer}
 
@@ -98,7 +99,7 @@ private[atc] object AntigravityMcp:
       parseObject(rawBytes) match
         case None => respond(exchange, 400, Array.emptyByteArray)
         case Some(msg) =>
-          SdkJson.field(msg, "id").filterNot(_.isNull) match
+          msg.field("id").filterNot(_.isNull) match
             case None =>
               // JSON-RPC notification (e.g. notifications/initialized, notifications/roots/list_changed).
               respond(exchange, 202, Array.emptyByteArray)
@@ -121,17 +122,17 @@ private[atc] object AntigravityMcp:
     tools: List[ToolSpec],
     toolNames: Set[String],
     onCall: ToolCall => CompletableFuture[ToolResult],
-  ): Either[ujson.Obj, ujson.Value] = SdkJson.strField(msg, "method") match
+  ): Either[ujson.Obj, ujson.Value] = msg.strField("method") match
     case Some("initialize") => Right(McpJson.initializeResult(msg, McpVersion, AntigravityCli.Server))
     case Some("ping") => Right(ujson.Obj())
     case Some("tools/list") => Right(McpJson.toolsListResult(tools))
     case Some("tools/call") =>
-      val params = SdkJson.field(msg, "params").getOrElse(ujson.Obj())
-      val name = SdkJson.strField(params, "name").getOrElse("")
+      val params = msg.field("params").getOrElse(ujson.Obj())
+      val name = params.strField("name").getOrElse("")
       val toolResult =
         if !toolNames.contains(name) then ToolResult("", s"Unknown tool: $name", isError = true)
         else
-          val args: ujson.Value = SdkJson.field(params, "arguments") match
+          val args: ujson.Value = params.field("arguments") match
             case Some(o: ujson.Obj) => o
             case _ => ujson.Obj()
           val callId = s"agy-${CallSeq.incrementAndGet()}"

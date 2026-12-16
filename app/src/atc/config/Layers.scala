@@ -335,7 +335,8 @@ object Configuration:
     * towards "stricter" or stays put, so this can never widen the policy. */
   private def tighten(base: Config, layer: ConfigLayer): Config =
     val n = layer.config
-    def onlyIfSet[T](key: String)(stricter: => T)(keep: => T): T = if layer.defines(key) then stricter else keep
+    inline def onlyIfSet[T](key: String)(inline stricter: T)(inline keep: T): T =
+      if layer.defines(key) then stricter else keep
     base.copy(
       mode = onlyIfSet("mode")(stricterMode(base.mode, n.mode))(base.mode),
       safeMode = base.safeMode || (layer.defines("safeMode") && n.safeMode),

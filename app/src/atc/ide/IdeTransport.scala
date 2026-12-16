@@ -1,7 +1,7 @@
 package atc.ide
 
 import atc.{Debug, Threads}
-import atc.concurrent.Locks.withLock
+import atc.concurrent.Locks.{withInterruptibleLock, withLock}
 import atc.llm.ImageInput
 import atc.platform.PlatformPath
 import atc.platform.PlatformPath./
@@ -236,9 +236,8 @@ private[ide] final class IdeTransport(
     expectedResponseType: String,
     generation: Option[Long] = None,
   )(payload: String => ujson.Obj): Option[ujson.Obj] =
-    popupLock.lockInterruptibly()
-    try requestBlocking(expectedResponseType, generation)(payload)
-    finally popupLock.unlock()
+    popupLock.withInterruptibleLock:
+      requestBlocking(expectedResponseType, generation)(payload)
 
   /** Send a blocking client prompt and wait until the matching `expectedResponseType` arrives,
     * or return `None` if cancelled or closed. */

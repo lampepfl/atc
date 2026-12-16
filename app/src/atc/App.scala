@@ -62,8 +62,8 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
 
   private def canPredict: Boolean = tui.suggestionsAvailable && args.prompt.isEmpty
 
-  private def onTerminal(action: => Unit): Unit = if json.isEmpty then action
-  private def emitProcessEvent(text: String): Unit = onTerminal(tui.processEvent(text))
+  private inline def onTerminal(inline action: Unit): Unit = if json.isEmpty then action
+  private inline def emitProcessEvent(inline text: String): Unit = onTerminal(tui.processEvent(text))
 
   private def askPermission(request: PermissionRequest): Decision =
     SessionCore.askAndPersist(

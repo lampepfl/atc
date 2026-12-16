@@ -87,32 +87,26 @@ object Processes:
       fed.await()
       write(text)
 
-    private def write(text: String): Unit =
-      stdinLock.lock()
+    private def write(text: String): Unit = stdinLock.withLock:
+      if stdinClosed then throw RuntimeException(s"the stdin of '$line' is closed")
       try
-        if stdinClosed then throw RuntimeException(s"the stdin of '$line' is closed")
-        try
-          stdin.write(text.getBytes(StandardCharsets.UTF_8))
-          stdin.flush()
-        catch
-          case e: IOException =>
-            throw RuntimeException(
-              s"could not write to '$line' (exited? ${exitCode.fold("no")(c => s"yes, code $c")}): ${e.getMessage}"
-            )
-      finally stdinLock.unlock()
+        stdin.write(text.getBytes(StandardCharsets.UTF_8))
+        stdin.flush()
+      catch
+        case e: IOException =>
+          throw RuntimeException(
+            s"could not write to '$line' (exited? ${exitCode.fold("no")(c => s"yes, code $c")}): ${e.getMessage}"
+          )
 
     def closeStdin(): Unit =
       fed.await()
       closeInput()
 
-    private def closeInput(): Unit =
-      stdinLock.lock()
-      try
-        if !stdinClosed then
-          stdinClosed = true
-          try stdin.close()
-          catch case _: IOException => ()
-      finally stdinLock.unlock()
+    private def closeInput(): Unit = stdinLock.withLock:
+      if !stdinClosed then
+        stdinClosed = true
+        try stdin.close()
+        catch case _: IOException => ()
 
     /** Consume and return unread stdout, or `""` when empty. */
     def read(): String = stdoutBuf.take()

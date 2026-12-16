@@ -2,6 +2,7 @@ package atc.llm
 
 import atc.Debug
 import atc.config.{ModelConfig, ModelSpec, Tokens}
+import atc.llm.SdkJson.{arrField, field, numField, strField}
 
 import java.io.IOException
 import java.util.Locale
@@ -33,22 +34,15 @@ final class AntigravityModel(
   protected val sessionLabel: String = "Antigravity"
   protected val closedMessage: String = "AntigravityModel has been closed"
 
+  /** Read until an MCP tool call or the end of the ACP prompt turn. */
   protected def readResponse(
     handle: Handle,
     sink: StreamSink,
     cancelled: () => Boolean,
     native: Option[NativeTurn],
     fromToolResults: Boolean,
-  ): Completion = read(handle.cli, sink, cancelled, native, cumulativeUsage = fromToolResults)
-
-  /** Read one response: until an MCP tool call arrives, or until the ACP prompt turn ends. */
-  private def read(
-    cli: AntigravityCli,
-    sink: StreamSink,
-    cancelled: () => Boolean,
-    native: Option[NativeTurn],
-    cumulativeUsage: Boolean = false,
   ): Completion =
+    val cli = handle.cli
     val text = StringBuilder()
     var thought = 0
     var inText = false
@@ -68,7 +62,7 @@ final class AntigravityModel(
       if cancelled() then throw CancelledException()
       cli.next() match
         case AntigravityCli.Event.Update(update) =>
-          SdkJson.strField(update, "sessionUpdate") match
+          update.strField("sessionUpdate") match
             case Some("agent_thought_chunk") =>
               inText = false
               chunkText(update).foreach: t =>
@@ -83,7 +77,7 @@ final class AntigravityModel(
                 else text.append(t)
                 sink.text(t)
             case Some("tool_call")
-                if SdkJson.strField(update, "name").contains(AntigravityCli.WebSearchTool) =>
+                if update.strField("name").contains(AntigravityCli.WebSearchTool) =>
               inText = false
               sink.note("web search")
             case _ => ()
@@ -92,7 +86,7 @@ final class AntigravityModel(
           done(List(call), TokenUsage(), "tool_use", CompletionStop.Complete)
         case AntigravityCli.Event.TurnFinished(stop, usage) =>
           // After tool calls, ACP reports cumulative turn input tokens rather than a single request's context size.
-          done(Nil, usage, stop, stopOf(stop), calibrateContext = !cumulativeUsage)
+          done(Nil, usage, stop, stopOf(stop), calibrateContext = !fromToolResults)
         case AntigravityCli.Event.TurnError(code, message) =>
           if AntigravityCli.isAuthError(code, message) then throw IOException(AntigravityCli.AuthErrorMessage)
           else throw IOException(s"Antigravity: $message")
@@ -111,7 +105,7 @@ final class AntigravityModel(
     try
       cli.initialize()
       val sess = cli.newSession()
-      val sessionId = SdkJson.strField(sess, "sessionId").getOrElse("")
+      val sessionId = sess.strField("sessionId").getOrElse("")
       models(spec, sess, id => queryEfforts(cli, sessionId, id))
     finally cli.close()
 
@@ -126,7 +120,7 @@ final class AntigravityModel(
     try
       cli.initialize()
       val sess = cli.newSession()
-      val sessionId = SdkJson.strField(sess, "sessionId").getOrElse(
+      val sessionId = sess.strField("sessionId").getOrElse(
         throw IOException("Antigravity did not return a session id")
       )
       val levels = selectModel(cli, sessionId, sess)
@@ -188,7 +182,7 @@ private[atc] object AntigravityModel:
   private final case class SelectOption(value: String, name: Option[String])
 
   private def chunkText(update: ujson.Value): Option[String] =
-    SdkJson.field(update, "content").flatMap(SdkJson.strField(_, "text")).filter(_.nonEmpty)
+    update.field("content").flatMap(_.strField("text")).filter(_.nonEmpty)
 
   /** Normalize an ACP `stopReason`: `"cancelled"` and `"max_turn_requests"` ended the turn
     * before the model finished, so they must not count as a complete answer. */
@@ -198,18 +192,18 @@ private[atc] object AntigravityModel:
       case _ => CompletionStop.fromReason(reason)
 
   private def lowestEffort(levels: List[String]): Option[String] =
-    ModelConfig.ReasoningEfforts.flatMap(e => levels.find(_.equalsIgnoreCase(e))).headOption
+    ModelConfig.ReasoningEfforts.iterator.flatMap(e => levels.find(_.equalsIgnoreCase(e))).nextOption()
       .orElse(levels.headOption)
 
   private def configOptions(response: ujson.Value, id: String): List[SelectOption] =
     val options =
       for
-        configs <- SdkJson.arrField(response, "configOptions")
-        entry <- configs.find(c => SdkJson.strField(c, "id").contains(id))
-        opts <- SdkJson.arrField(entry, "options")
+        configs <- response.arrField("configOptions")
+        entry <- configs.find(_.strField("id").contains(id))
+        opts <- entry.arrField("options")
       yield opts.flatMap: o =>
-        SdkJson.strField(o, "value").filter(_.nonEmpty).map: v =>
-          SelectOption(v, SdkJson.strField(o, "name").flatMap(Providers.singleLine))
+        o.strField("value").filter(_.nonEmpty).map: v =>
+          SelectOption(v, o.strField("name").flatMap(Providers.singleLine))
     options.getOrElse(Nil)
 
   private def thoughtLevelsOf(response: ujson.Value): List[String] =
@@ -238,18 +232,14 @@ private[atc] object AntigravityModel:
           ),
         )
     else
-      val available =
-        for
-          m <- SdkJson.field(sess, "models")
-          arr <- SdkJson.arrField(m, "availableModels")
-        yield arr
+      val available = sess.field("models").flatMap(_.arrField("availableModels"))
       available.getOrElse(Nil).flatMap: m =>
-        SdkJson.strField(m, "modelId").filter(_.nonEmpty).map: id =>
-          val window = SdkJson.numField(m, "contextWindow").map(_.toLong).flatMap(Tokens.from)
+        m.strField("modelId").filter(_.nonEmpty).map: id =>
+          val window = m.numField("contextWindow").map(_.toLong).flatMap(Tokens.from)
           spec.listed(
             id,
             spec.settings.copy(
-              displayName = SdkJson.strField(m, "name").flatMap(Providers.singleLine),
+              displayName = m.strField("name").flatMap(Providers.singleLine),
               efforts = Some(Nil),
               contextWindow = spec.settings.contextWindow.orElse(window),
             ),

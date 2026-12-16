@@ -2,6 +2,7 @@ package atc.llm
 
 import atc.{Debug, Threads}
 import atc.config.{ModelSpec, Tokens}
+import atc.llm.SdkJson.{arrField, boolField, field, numField, strField, trimmedField}
 
 import java.io.IOException
 import java.nio.charset.StandardCharsets.UTF_8
@@ -43,17 +44,14 @@ final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => CliProcess.
     if fresh && settings.contextWindow.isEmpty && reported.isEmpty then
       reported = windowOf(_ => cli.contextWindow(), modelId).map(_.toInt)
 
+  /** Read until a tool call or the end of the CLI turn. */
   protected def readResponse(
     cli: ClaudeCli,
     sink: StreamSink,
     cancelled: () => Boolean,
     native: Option[NativeTurn],
     fromToolResults: Boolean,
-  ): Completion = read(cli, sink, cancelled, native)
-
-  /** Read one response: until it calls tools, or until the CLI's turn ends. */
-  private def read(cli: ClaudeCli, sink: StreamSink, cancelled: () => Boolean, native: Option[NativeTurn])
-    : Completion =
+  ): Completion =
     val text = StringBuilder()
     var calls = List.newBuilder[ToolCall]
     var totalUsage = TokenUsage()
@@ -80,85 +78,86 @@ final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => CliProcess.
         contextInput = Option.when(lastMessageInput > 0)(lastMessageInput),
       )
 
+    def streamEvent(event: ujson.Value): Option[Completion] =
+      event.strField("type") match
+        case Some("message_start") =>
+          commitMessageUsage()
+          stop = "end_turn"
+          calls = List.newBuilder[ToolCall]
+          event.field("message").flatMap(_.field("usage")).foreach: u =>
+            messageUsage = usageOf(u)
+          None
+        case Some("content_block_start") =>
+          event.field("content_block").foreach: block =>
+            block.strField("type") match
+              case Some("text") => sink.note("") // a new text block
+              case Some("server_tool_use") => sink.note("web search")
+              case Some("tool_use")
+                  if !block.strField("name").exists(_.startsWith(ClaudeCli.ToolPrefix)) =>
+                sink.note("web search") // the CLI's own WebSearch, the only built-in tool it may have
+              case _ => ()
+          None
+        case Some("content_block_delta") =>
+          event.field("delta").foreach: delta =>
+            delta.strField("type") match
+              case Some("text_delta") => delta.strField("text").filter(_.nonEmpty).foreach(sink.text)
+              case Some("thinking_delta") =>
+                delta.strField("thinking").filter(_.nonEmpty).foreach: t =>
+                  thought += t.length
+                  sink.thinking(t)
+              case _ => ()
+          None
+        case Some("message_delta") =>
+          event.field("delta").flatMap(_.strField("stop_reason")).foreach(stop = _)
+          event.field("usage").foreach(u => messageUsage = mergeUsage(messageUsage, u))
+          None
+        case Some("message_stop") =>
+          commitMessageUsage()
+          val collected = calls.result()
+          Option.when(collected.nonEmpty)(done(collected, stop))
+        case _ => None
+
+    def assistantBlock(block: ujson.Value): Unit =
+      block.strField("type") match
+        case Some("text") => block.strField("text").foreach(t => Providers.appendBlock(text, t))
+        case Some("tool_use") =>
+          for
+            name <- block.strField("name").filter(_.startsWith(ClaudeCli.ToolPrefix))
+            id <- block.strField("id")
+          do
+            val input = block.field("input").getOrElse(ujson.Obj())
+            calls += ToolCall(id, name.stripPrefix(ClaudeCli.ToolPrefix), ujson.write(input))
+        case _ => ()
+
+    def finish(message: ujson.Value): Completion =
+      val failed = message.boolField("is_error").getOrElse(false) ||
+        !message.strField("subtype").contains("success")
+      if failed then
+        val errors = message.arrField("errors").map(_.flatMap(_.strOpt).mkString("; "))
+          .filter(_.trim.nonEmpty)
+        val why = message.trimmedField("result")
+          .orElse(errors)
+          .orElse(message.strField("subtype"))
+          .getOrElse("the request failed")
+        throw IOException(s"Claude Code: $why")
+      message.strField("stop_reason").foreach(stop = _)
+      done(Nil, stop)
+
     @tailrec
     def loop(): Completion =
       if cancelled() then throw CancelledException()
       val message = cli.next()
-      // Subagent messages carry the id of the tool call that started them; there are none, but never mix them in.
-      val main = SdkJson.field(message, "parent_tool_use_id").forall(_.isNull)
-      SdkJson.strField(message, "type") match
+      // A subagent message carries the id of the tool call that started it.
+      val main = message.field("parent_tool_use_id").forall(_.isNull)
+      message.strField("type") match
         case Some("stream_event") if main =>
-          val finished = SdkJson.field(message, "event").flatMap: event =>
-            SdkJson.strField(event, "type") match
-              case Some("message_start") =>
-                commitMessageUsage()
-                stop = "end_turn"
-                calls = List.newBuilder[ToolCall]
-                SdkJson.field(event, "message").flatMap(SdkJson.field(_, "usage")).foreach: u =>
-                  messageUsage = usageOf(u)
-                None
-              case Some("content_block_start") =>
-                SdkJson.field(event, "content_block").foreach: block =>
-                  SdkJson.strField(block, "type") match
-                    case Some("text") => sink.note("") // a new text block
-                    case Some("server_tool_use") => sink.note("web search")
-                    case Some("tool_use")
-                        if !SdkJson.strField(block, "name").exists(_.startsWith(ClaudeCli.ToolPrefix)) =>
-                      sink.note("web search") // the CLI's own WebSearch, the only built-in tool it may have
-                    case _ => ()
-                None
-              case Some("content_block_delta") =>
-                SdkJson.field(event, "delta").foreach: delta =>
-                  SdkJson.strField(delta, "type") match
-                    case Some("text_delta") => SdkJson.strField(delta, "text").filter(_.nonEmpty).foreach(sink.text)
-                    case Some("thinking_delta") =>
-                      SdkJson.strField(delta, "thinking").filter(_.nonEmpty).foreach: t =>
-                        thought += t.length
-                        sink.thinking(t)
-                    case _ => ()
-                None
-              case Some("message_delta") =>
-                SdkJson.field(event, "delta").flatMap(SdkJson.strField(_, "stop_reason")).foreach(stop = _)
-                SdkJson.field(event, "usage").foreach(u => messageUsage = mergeUsage(messageUsage, u))
-                None
-              case Some("message_stop") =>
-                commitMessageUsage()
-                val collected = calls.result()
-                Option.when(collected.nonEmpty)(done(collected, stop))
-              case _ => None
-          finished match
-            case Some(c) => c
+          message.field("event").flatMap(streamEvent) match
+            case Some(completion) => completion
             case None => loop()
         case Some("assistant") if main =>
-          for
-            msg <- SdkJson.field(message, "message")
-            content <- SdkJson.arrField(msg, "content")
-            block <- content
-          do
-            SdkJson.strField(block, "type") match
-              case Some("text") => SdkJson.strField(block, "text").foreach(t => Providers.appendBlock(text, t))
-              case Some("tool_use") =>
-                for
-                  name <- SdkJson.strField(block, "name").filter(_.startsWith(ClaudeCli.ToolPrefix))
-                  id <- SdkJson.strField(block, "id")
-                do
-                  val input = SdkJson.field(block, "input").getOrElse(ujson.Obj())
-                  calls += ToolCall(id, name.stripPrefix(ClaudeCli.ToolPrefix), ujson.write(input))
-              case _ => ()
+          message.field("message").flatMap(_.arrField("content")).getOrElse(Nil).foreach(assistantBlock)
           loop()
-        case Some("result") =>
-          val failed = SdkJson.boolField(message, "is_error").getOrElse(false) ||
-            !SdkJson.strField(message, "subtype").contains("success")
-          if failed then
-            val errors = SdkJson.arrField(message, "errors").map(_.flatMap(_.strOpt).mkString("; "))
-              .filter(_.trim.nonEmpty)
-            val why = SdkJson.trimmedField(message, "result")
-              .orElse(errors)
-              .orElse(SdkJson.strField(message, "subtype"))
-              .getOrElse("the request failed")
-            throw IOException(s"Claude Code: $why")
-          SdkJson.strField(message, "stop_reason").foreach(stop = _)
-          done(Nil, stop)
+        case Some("result") => finish(message)
         case _ => loop()
 
     loop()
@@ -170,7 +169,13 @@ final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => CliProcess.
     val cli = ClaudeCli.start(launch(arguments(Nil, thinking = true)), Nil)
     try
       val answer = cli.initialize(Providers.DefaultInstructions)
-      models(spec, answer, id => { cli.setModel(id); cli.contextWindow() })
+      models(
+        spec,
+        answer,
+        id =>
+          cli.setModel(id)
+          cli.contextWindow()
+      )
     finally cli.close()
 
   /** Fail with what to do when Claude Code is signed in to nothing. */
@@ -185,7 +190,7 @@ final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => CliProcess.
     try reader.join(Providers.ListTimeout.toMillis)
     finally process.stop()
     val loggedIn =
-      try SdkJson.boolField(ujson.read(output.get()), "loggedIn")
+      try ujson.read(output.get()).boolField("loggedIn")
       catch case NonFatal(_) => None
     if loggedIn.contains(false) then
       throw IOException("Claude Code is not signed in; run `claude auth login` in a terminal, then try again")
@@ -246,7 +251,7 @@ private[atc] object ClaudeCodeModel:
 
   /** `input` is the whole prompt, as for the Anthropic adapter. */
   private def usageOf(u: ujson.Value): TokenUsage =
-    def count(key: String) = SdkJson.numField(u, key).fold(0L)(_.toLong)
+    def count(key: String) = u.numField(key).fold(0L)(_.toLong)
     val cacheRead = count("cache_read_input_tokens")
     TokenUsage(
       count("input_tokens") + cacheRead + count("cache_creation_input_tokens"),
@@ -257,9 +262,9 @@ private[atc] object ClaudeCodeModel:
   /** Merge cumulative `message_delta` usage into the running `message_start` usage without double counting. */
   private def mergeUsage(current: TokenUsage, delta: ujson.Value): TokenUsage =
     val reported = usageOf(delta)
-    val hasInput = SdkJson.numField(delta, "input_tokens").isDefined ||
-      SdkJson.numField(delta, "cache_read_input_tokens").isDefined ||
-      SdkJson.numField(delta, "cache_creation_input_tokens").isDefined
+    val hasInput = delta.numField("input_tokens").isDefined ||
+      delta.numField("cache_read_input_tokens").isDefined ||
+      delta.numField("cache_creation_input_tokens").isDefined
     TokenUsage(
       input = if hasInput then reported.input else current.input,
       output = reported.output.max(current.output),
@@ -271,15 +276,15 @@ private[atc] object ClaudeCodeModel:
     * and is left out. */
   private[atc] def models(spec: ModelSpec, answer: ujson.Value, window: String => Option[Long])
     : List[ModelSpec] =
-    SdkJson.arrField(answer, "models").getOrElse(Nil).flatMap: m =>
-      SdkJson.strField(m, "value").filter(v => v.nonEmpty && v != "default").map: id =>
-        val efforts = SdkJson.arrField(m, "supportedEffortLevels")
+    answer.arrField("models").getOrElse(Nil).flatMap: m =>
+      m.strField("value").filter(v => v.nonEmpty && v != "default").map: id =>
+        val efforts = m.arrField("supportedEffortLevels")
           .flatMap(levels => Providers.validEfforts(levels.flatMap(_.strOpt), AllowedEfforts))
-        val adaptive = SdkJson.boolField(m, "supportsAdaptiveThinking")
+        val adaptive = m.boolField("supportsAdaptiveThinking")
         spec.listed(
           id,
           spec.settings.copy(
-            displayName = SdkJson.strField(m, "displayName").flatMap(Providers.singleLine),
+            displayName = m.strField("displayName").flatMap(Providers.singleLine),
             efforts = Some(efforts.getOrElse(Nil)),
             thinking = adaptive.filterNot(identity),
             contextWindow = spec.settings.contextWindow.orElse(windowOf(window, id)),

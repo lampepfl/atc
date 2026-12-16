@@ -164,6 +164,8 @@ The IDE backend under `app/src/atc/ide/` is split into focused modules sharing
 - `IdeOnboarding` — configuration loading, `trust_request` prompts (using the shared
   `ProjectTrust.promptSummary` model), first-run provider setup, provider model probing, and
   ChatGPT OAuth sign-in.
+- `IdeProviderEdits` — origin checks shared by probing and saving, validation of provider
+  changes, and translation of partial model settings into configuration edits.
 - `IdeSession` — active session loop, slash-command handlers, and serialized state publishing
   with monotonic state revisions (preventing out-of-order `busy` snapshots) and cached static
   metadata.

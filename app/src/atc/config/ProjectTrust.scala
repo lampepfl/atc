@@ -1,18 +1,14 @@
 package atc.config
 
 import atc.{Debug, TextFiles}
-import atc.concurrent.Locks.withLock
 import atc.platform.{OwnerOnlyFiles, PlatformPath}
 import atc.platform.PlatformPath./
 
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{Files, Path, StandardOpenOption}
+import java.nio.file.{Files, Path}
 import java.security.MessageDigest
 import java.util.{HexFormat, Locale}
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.locks.ReentrantLock
 import scala.collection.mutable
-import scala.util.Using
 import scala.util.control.NonFatal
 
 /** Whether the user trusts what a project's configuration adds beyond its own files: the
@@ -226,8 +222,6 @@ object ProjectTrust:
     GrantRow.Flag(WebSearchText, _.webSearch),
   )
 
-  private val JvmLocks = ConcurrentHashMap[Path, ReentrantLock]()
-
   private def jsonStrings(obj: collection.Map[String, ujson.Value], key: String): List[String] =
     obj.get(key).flatMap(_.arrOpt).fold(Nil)(_.toList.flatMap(_.strOpt))
 
@@ -281,20 +275,8 @@ object ProjectTrust:
     if created.nonEmpty && !waiting then record(root, of(readConfig(root, atcDir), readKeys(root, atcDir)), atcDir)
     created
 
-  /** Run `step` holding a JVM lock and an OS file lock on `trusted-projects.json.lock` so
-    * concurrent sessions never lose updates when recording trust. */
-  private def locked[T](atcDir: Path)(step: => T): T =
-    val file = atcDir / StoreFile
-    val lockPath = file.toAbsolutePath.nn.resolveSibling(s"${file.getFileName}.lock").nn
-    Option(lockPath.getParent).foreach(OwnerOnlyFiles.createDirectories)
-    val lockKey = PlatformPath.canonical(lockPath)
-    val jvmLock = JvmLocks.computeIfAbsent(lockKey, _ => ReentrantLock()).nn
-    jvmLock.withLock:
-      val channel = OwnerOnlyFiles.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE)
-      Using.resource(channel)(c => Using.resource(c.lock().nn)(_ => step))
-
   private def record(root: Path, grants: Grants, atcDir: Path): Unit =
-    locked(atcDir):
+    OwnerOnlyFiles.withFileLock(atcDir / StoreFile):
       val existing = read(atcDir)
       val k = key(root)
       if grants.isEmpty then

@@ -1,16 +1,10 @@
 package atc.llm
 
-import atc.{Debug, Main, Threads}
+import atc.Debug
 import atc.concurrent.StateRef
 import atc.config.ModelSpec
 
-import java.io.{BufferedReader, IOException, InputStream, InputStreamReader, OutputStream}
-import java.nio.charset.StandardCharsets.UTF_8
-import java.util.concurrent.{CompletableFuture, ExecutionException, TimeUnit, TimeoutException}
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.locks.ReentrantLock
-import scala.util.Using
-import scala.util.control.NonFatal
 
 /** Shared session lifecycle for CLI-backed model adapters (`claude`, `agy`):
   * reuses one running subprocess while successive turns extend its seen history with the
@@ -174,71 +168,3 @@ private[llm] object CliSessionModel:
     def canAnswer(callIds: List[String]): Boolean = true
     def prompt(text: String, images: List[ImageInput] = Nil): Unit
     def answer(result: ToolResult): Unit
-
-/** Shared newline-delimited JSON stdio transport helpers for CLI-backed adapters. */
-private[llm] object NdjsonTransport:
-  def exited(label: String, diagnostics: () => String): IOException =
-    IOException(s"$label exited${diagnostics().trim.linesIterator.toList.lastOption.fold("")(": " + _)}")
-
-  def send(out: OutputStream, lock: ReentrantLock, message: ujson.Value, onError: () => IOException): Unit =
-    lock.lock()
-    try
-      out.write((ujson.write(message) + "\n").getBytes(UTF_8))
-      out.flush()
-    catch case _: IOException => throw onError()
-    finally lock.unlock()
-
-  def awaitReply[A](future: CompletableFuture[A], timeoutSeconds: Long, onTimeout: => IOException): A =
-    try future.get(timeoutSeconds, TimeUnit.SECONDS)
-    catch
-      case e: ExecutionException => throw Option(e.getCause).getOrElse(e)
-      case _: TimeoutException => throw onTimeout
-
-  def startReader(
-    threadName: String,
-    logTag: String,
-    in: InputStream,
-    isEnded: () => Boolean,
-    onMessage: ujson.Value => Unit,
-    onFinish: () => Unit,
-  ): Unit =
-    val _ = Threads.startVirtual(threadName): () =>
-      try
-        Using.resource(BufferedReader(InputStreamReader(in, UTF_8))): reader =>
-          Iterator.continually(reader.readLine()).takeWhile(_ != null).map(_.nn).filter(_.trim.nonEmpty).foreach:
-            text =>
-              try onMessage(ujson.read(text))
-              catch case NonFatal(e) => Debug.log(s"$logTag: unreadable message ${text.take(200)}: ${Debug.message(e)}")
-      catch case NonFatal(e) => if !isEnded() then Debug.log(s"$logTag: reading failed: ${Debug.message(e)}")
-      finally onFinish()
-
-/** Shared MCP JSON-RPC payload encoders used by both `ClaudeCli` and `AntigravityMcp`. */
-private[llm] object McpJson:
-  def initializeResult(msg: ujson.Value, defaultVersion: String, serverName: String): ujson.Obj =
-    val version = SdkJson.field(msg, "params").flatMap(SdkJson.strField(_, "protocolVersion"))
-    ujson.Obj(
-      "protocolVersion" -> version.getOrElse(defaultVersion),
-      "capabilities" -> ujson.Obj("tools" -> ujson.Obj()),
-      "serverInfo" -> ujson.Obj("name" -> serverName, "version" -> Main.Version),
-    )
-
-  def toolsListResult(tools: List[ToolSpec]): ujson.Obj =
-    val listed = tools.map: t =>
-      ujson.Obj("name" -> t.name, "description" -> t.description, "inputSchema" -> t.parameters)
-    ujson.Obj("tools" -> ujson.Arr.from(listed))
-
-  def toolResult(result: ToolResult): ujson.Obj =
-    val content =
-      if result.images.isEmpty then ujson.Arr(ujson.Obj("type" -> "text", "text" -> result.output))
-      else
-        val blocks = List.newBuilder[ujson.Value]
-        if result.output.nonEmpty then blocks += ujson.Obj("type" -> "text", "text" -> result.output)
-        result.images.foreach: img =>
-          blocks += ujson.Obj("type" -> "image", "data" -> img.data, "mimeType" -> img.mediaType)
-        ujson.Arr.from(blocks.result())
-    ujson.Obj(
-      "content" -> content,
-      "isError" -> result.isError,
-    )
-
-  def toolError(text: String): ujson.Obj = toolResult(ToolResult("", text, isError = true))

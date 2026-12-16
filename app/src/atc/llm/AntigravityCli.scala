@@ -2,6 +2,7 @@ package atc.llm
 
 import atc.Main
 import atc.concurrent.StateRef
+import atc.llm.SdkJson.{arrField, field, numField, strField}
 import atc.platform.PlatformPath./
 
 import ox.channels.{Channel, ChannelClosed}
@@ -212,7 +213,7 @@ private[atc] final class AntigravityCli private (
     finally state.update(s => s.copy(replies = s.replies - id))
 
   private def send(message: ujson.Value): Unit =
-    NdjsonTransport.send(process.input, sendLock, message, () => exited())
+    NdjsonTransport.send(process.input, sendLock, message, exited())
 
   private def receive(message: ujson.Value): Unit = message.objOpt.foreach: obj =>
     val method = obj.get("method").flatMap(_.strOpt)
@@ -252,8 +253,8 @@ private[atc] final class AntigravityCli private (
         case Some((code, msg)) =>
           val _ = events.sendOrClosed(Event.TurnError(code, msg))
         case None =>
-          val stop = SdkJson.strField(result, "stopReason").getOrElse("end_turn")
-          val usage = SdkJson.field(result, "usage").map(usageOf).getOrElse(TokenUsage())
+          val stop = result.strField("stopReason").getOrElse("end_turn")
+          val usage = result.field("usage").map(usageOf).getOrElse(TokenUsage())
           val _ = events.sendOrClosed(Event.TurnFinished(stop, usage))
     else
       state.get.replies.get(id).foreach: done =>
@@ -263,16 +264,16 @@ private[atc] final class AntigravityCli private (
 
   private def parseError(obj: collection.Map[String, ujson.Value], fallback: String): Option[(Int, String)] =
     obj.get("error").filterNot(_.isNull).map: err =>
-      val code = SdkJson.numField(err, "code").map(_.toInt).getOrElse(-1)
-      val msg = SdkJson.strField(err, "message").getOrElse(fallback)
+      val code = err.numField("code").map(_.toInt).getOrElse(-1)
+      val msg = err.strField("message").getOrElse(fallback)
       (code, msg)
 
   /** Handle server-to-client JSON-RPC requests. Only `session/request_permission` is handled:
     * ATC's offered MCP tools (and `search_web` when enabled) are allowed once; every other tool is denied. */
   private def handleServerRequest(id: ujson.Value, method: String, params: ujson.Value): Unit = method match
     case "session/request_permission" =>
-      val toolName = SdkJson.field(params, "toolCall").flatMap(SdkJson.strField(_, "name")).getOrElse("")
-      val options = SdkJson.arrField(params, "options").getOrElse(Nil)
+      val toolName = params.field("toolCall").flatMap(_.strField("name")).getOrElse("")
+      val options = params.arrField("options").getOrElse(Nil)
       val inTurn = state.get.promptRequest.isDefined
       val permitted = inTurn && (allowedTools.contains(toolName) || (allowWebSearch && toolName == WebSearchTool))
       val chosen =
@@ -294,11 +295,11 @@ private[atc] final class AntigravityCli private (
     preferredKind: String,
     fallbackPrefix: Option[String],
   ): Option[String] =
-    options.find(o => SdkJson.strField(o, "kind").contains(preferredKind))
+    options.find(o => o.strField("kind").contains(preferredKind))
       .orElse(fallbackPrefix.flatMap(prefix =>
-        options.find(o => SdkJson.strField(o, "kind").exists(_.startsWith(prefix)))
+        options.find(o => o.strField("kind").exists(_.startsWith(prefix)))
       ))
-      .flatMap(SdkJson.strField(_, "optionId"))
+      .flatMap(_.strField("optionId"))
 
 private[atc] object AntigravityCli:
   /** The MCP server name; Antigravity names its eagerly registered tools `mcp_<server>_<tool>`. */
@@ -405,7 +406,7 @@ private[atc] object AntigravityCli:
 
   /** `input` is the whole prompt (non-cached + cache reads + cache writes), matching ATC's accounting. */
   private[atc] def usageOf(u: ujson.Value): TokenUsage =
-    def count(key: String) = SdkJson.numField(u, key).fold(0L)(_.toLong)
+    def count(key: String) = u.numField(key).fold(0L)(_.toLong)
     val cacheRead = count("cachedReadTokens")
     val cacheWrite = count("cachedWriteTokens")
     TokenUsage(count("inputTokens") + cacheRead + cacheWrite, count("outputTokens"), cacheRead)

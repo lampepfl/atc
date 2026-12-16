@@ -18,6 +18,15 @@ object ProviderEdits:
     case Configured(alias: String, model: ModelConfig)
     case Listed(spec: ModelSpec)
 
+    /** Configured models are selected by alias, discovered models by their provider ID. */
+    def id: String = this match
+      case Configured(alias, _) => alias
+      case Listed(spec) => spec.modelId
+
+    def matches(model: ModelSpec): Boolean = this match
+      case Configured(alias, _) => model.alias == alias
+      case Listed(spec) => model.modelId == spec.modelId
+
   /** Enable or disable `provider`; enabling removes the key since enabled is the default. */
   def setEnabled(provider: String, on: Boolean): List[Edit] =
     List(Edit(List("providers", provider, "enabled"), Option.when(!on)(ujson.False)))
@@ -103,7 +112,7 @@ object ProviderEdits:
     ujson.Obj.from(
       Option.when(alias != spec.modelId)("name" -> ujson.Str(spec.modelId)).toList ++
         displayName.map("displayName" -> ujson.Str(_)) ++
-        s.contextWindow.map(t => "contextWindow" -> Tokens.toJson(t)) ++
+        s.contextWindow.map(t => "contextWindow" -> t.toJson) ++
         efforts.map(e => "efforts" -> ujson.Arr.from(e.map(ujson.Str(_)))) ++
         // The default effort the list reported, which the listed model starts with; validation
         // refuses a level the config does not know or that is not in `efforts`.

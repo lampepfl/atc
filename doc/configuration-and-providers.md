@@ -605,7 +605,9 @@ Both CLI-backed adapters (`ClaudeCodeModel` and `AntigravityModel`) extend the s
 `CliSessionModel` base class, which manages session reuse across incremental turns,
 `NativeTurn` continuation matching, transcript fallback when history diverges (compaction,
 context cut, interrupt, model switch, or resume), cancellation teardown, and MCP tool-call
-handshakes.
+handshakes. `NdjsonTransport` reads and writes the CLI message stream. `McpJson` builds
+the shared MCP responses. The field accessors in `SdkJson` let the adapters handle
+missing or mistyped JSON fields as `None`.
 
 The `claude-code` api reaches the models of a Claude plan through the `claude` CLI the user
 installed and signed in to; ATC never reads its credentials. `ClaudeCli` starts `claude -p`
