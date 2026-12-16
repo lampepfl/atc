@@ -368,7 +368,7 @@ final class Tui private (
       "Shift-Tab" -> "Cycle sandbox mode (or move backward in completions)",
       "Shift-Enter / Alt-Enter / \\ + Enter" -> "Insert a newline without sending",
       s"Tab / $rightKey" -> "Complete a command or accept a suggestion",
-      "1..9" -> "Pick a menu item directly (in short single-choice pop-ups)",
+      "1..9" -> "Pick a menu item directly (in short single-choice popups)",
       "Ctrl-O" -> "Toggle expanded tool output and reasoning",
       "Ctrl-V" -> "Paste an image from the clipboard (or drag-and-drop image files)",
       "Ctrl-C" -> "Interrupt the current turn, or clear the prompt",
@@ -381,7 +381,7 @@ final class Tui private (
     val shortcutFields = shortcuts.map((keys, description) => styled(keys, Cyan) -> description)
     TextLayout.fields(shortcutFields, width).foreach(renderedLine)
 
-  /** The start-up banner: ATC tower emblem, title, aligned metadata rows and key hints. */
+  /** The startup banner: ATC tower emblem, title, aligned metadata rows and key hints. */
   def banner(
     title: String,
     version: String,
@@ -896,11 +896,11 @@ object Tui:
     if !forceAscii && Option(encoding).exists(_.name.nn.toUpperCase(Locale.ROOT).contains("UTF")) then Glyphs.unicode
     else Glyphs.ascii
 
-  /** Semantic color role for a start-up banner field value. */
+  /** Semantic color role for a startup banner field value. */
   enum BannerTone:
     case Default, Accent, Safe, Caution, Warning
 
-  /** One metadata row in the start-up banner: `label`, its `value` (optionally colored by
+  /** One metadata row in the startup banner: `label`, its `value` (optionally colored by
     * `tone`), and any unstyled `rest` that follows on the same value line. */
   final case class BannerRow(
     label: String,

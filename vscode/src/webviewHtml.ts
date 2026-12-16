@@ -245,9 +245,9 @@ export function buildWebviewHtml({ cspSource, nonce, scriptUri, styleUri }: Webv
             </div>
           </div>
           <div class="composer-right">
-            <button type="button" id="context-meter" class="ctx-btn hidden" aria-label="Context usage and cost" aria-expanded="false"
+            <button type="button" id="context-meter" class="ctx-btn hidden" aria-label="Usage and context" aria-expanded="false"
               data-tip="Context window usage"
-              data-tip-sub="Click to open Usage &amp; Cost breakdown">
+              data-tip-sub="Click to open Usage &amp; Context breakdown">
               <svg class="ctx-ring" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
                 <circle class="ctx-ring-track" cx="8" cy="8" r="6" fill="none" stroke-width="2.1" />
                 <circle id="ctx-ring-fill" class="ctx-ring-fill" cx="8" cy="8" r="6" fill="none" stroke-width="2.1"

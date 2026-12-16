@@ -377,7 +377,7 @@ class AgentLoopSuite extends munit.FunSuite:
     turn("go")
     // MaxResumes resume-rounds after the first completion → MaxResumes+1 assistant messages, then stop
     assertEquals(assistants.size, Agent.MaxResumes + 1)
-    assert(ui.warnings.exists(_.contains("remained unfinished")), ui.warnings.toString)
+    assert(ui.warnings.exists(_.contains("did not finish")), ui.warnings.toString)
 
   test("provider length stops resume instead of being mistaken for a final answer"):
     val cut = completion("partial", reason = "length", stop = CompletionStop.Truncated)
@@ -640,7 +640,7 @@ class AgentLoopSuite extends munit.FunSuite:
     import loop.*
     turn("task")
     turn("next")
-    assert(ui.warnings.exists(_.contains("no smaller summary")), ui.warnings.toString)
+    assert(ui.warnings.exists(_.contains("did not reduce context size")), ui.warnings.toString)
     assertEquals(agent.history.last, Msg.Assistant("second", Nil, None))
     assert(agent.history.forall(_ != Msg.Assistant("expanded " * 6000, Nil, None)))
     turn("again")
@@ -673,7 +673,7 @@ class AgentLoopSuite extends munit.FunSuite:
     import loop.*
     turn("task")
     turn("next")
-    assert(ui.warnings.exists(_.contains("no smaller summary")), ui.warnings.toString)
+    assert(ui.warnings.exists(_.contains("did not reduce context size")), ui.warnings.toString)
 
     agent.clear()
     turn("task")

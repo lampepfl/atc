@@ -121,12 +121,12 @@ file. `atc dev <checkout>` copies an existing local distribution and records `de
 it does not build, and `atc update` replaces it with a release.
 
 `atc setup` and `atc update` (also the first run's download and an accepted startup offer)
-show their progress on the tower of the start-up banner (`Banner.tower`), one part per stage
+show their progress on the tower of the startup banner (`Banner.tower`), one part per stage
 lit bottom up: the base for setup's checks (Java, the wrapper, `PATH`) or, for an update,
 the installed release; the shaft for the download, filled in eighths of a row from the bytes
 on disk against the assets' `size` fields; the cab for the checksums; the beacon once the
 release is installed. A part waiting its turn is drawn with the thin twin of its glyphs, so
-lit and unlit differ without colour (`NO_COLOR` keeps bold and dim), and a successful run
+lit and unlit differ without color (`NO_COLOR` keeps bold and dim), and a successful run
 ends on the banner's tower. The steps append `key=value` lines to a state file in a temporary
 directory, and a background renderer redraws the rows that changed about 20 times a second
 on stderr, so no step waits for a frame and a stalled download still animates; curl's own

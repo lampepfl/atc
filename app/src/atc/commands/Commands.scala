@@ -105,7 +105,8 @@ final class Commands(app: App):
     case Cmd.Compact => sessionCommands.compact(arg)
     case Cmd.Todos => tui.showTodosNow(host.currentTodos)
     case Cmd.Title =>
-      tui.info(tui.nameTab(arg).fold("The terminal tab is not named here (see `terminalTitle`).")("tab title: " + _))
+      tui.info(tui.nameTab(arg).fold("Terminal tab titles are not enabled here (see `terminalTitle`).")("tab title: " +
+        _))
     // Model-generated process names: `println` strips terminal controls.
     case Cmd.Ps => tui.println(host.processSummary)
     case Cmd.Kill =>

@@ -74,7 +74,7 @@ final class ConfigCommands(app: App):
             val scopes = available(setting)
             val found = scopes.find(_.name == name.toLowerCase(Locale.ROOT))
             if found.isEmpty then
-              tui.error(s"'$name' is not where a setting can be saved here (${scopes.map(_.name).mkString("|")})")
+              tui.error(s"Invalid scope '$name' (expected ${scopes.map(_.name).mkString(" | ")})")
             found
           case None if tui.menusAvailable => pickScope(setting, text.trim)
           case None => available(setting).headOption
@@ -160,11 +160,11 @@ object ConfigCommands:
     case Notifications
         extends Setting(
           "notifications",
-          "how to tell you a turn ended while away",
+          "how to notify you when a turn finishes",
           List("auto", "system", "terminal", "bell", "off"),
         )
     case WebSearch
-        extends Setting("webSearch", "the provider's web search, unless a model sets it", List("true", "false"))
+        extends Setting("webSearch", "enable provider web search unless overridden by a model", List("true", "false"))
     case AutoCompactThreshold
         extends Setting(
           "autoCompactThreshold",
@@ -178,7 +178,11 @@ object ConfigCommands:
           List("0", "0.1", "0.2", "0.3", "0.5"),
         )
     case ApiReference
-        extends Setting("apiReference", "how much API documentation the system prompt holds", List("compact", "full"))
+        extends Setting(
+          "apiReference",
+          "how much API documentation to include in the system prompt",
+          List("compact", "full")
+        )
 
     /** A session-only startup preference would expire before it could take effect. */
     def scopeNames: List[String] = if this == Startup then List("global", "project") else ScopeNames

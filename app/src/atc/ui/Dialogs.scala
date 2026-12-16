@@ -71,7 +71,8 @@ private[ui] final class Dialogs(
       // then says so and opens on the denial: Enter alone must not allow what was not read.
       val tooTall = !plain && 1 + totalRows + choices.size + 2 > screen.height
       if tooTall then
-        val warning = s"${g.warn} $totalRows rows: the first are above this window. Scroll up and read them all."
+        val warning =
+          s"${g.warn} $totalRows rows: the top lines scrolled out of view. Scroll up to read the full request."
         write(Under + styled(warning, Yellow, Bold) + "\n")
       tooTall
 

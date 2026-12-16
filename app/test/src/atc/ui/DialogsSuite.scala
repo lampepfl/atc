@@ -60,10 +60,10 @@ class DialogsSuite extends munit.FunSuite:
     val many = ExecRequest((1 to 40).map(i => s"tool$i --flag").toList, "run the build")
     withDialogs("\r"): (long, out) =>
       assertEquals(long.permission(many), Decision.Deny)
-      assert(written(out).contains("the first are above this window"), written(out))
+      assert(written(out).contains("the top lines scrolled out of view"), written(out))
     withDialogs("\r"): (short, shortOut) =>
       assertEquals(short.permission(ExecRequest(List("npm test"), "run the tests")), Decision.AllowOnce)
-      assert(!written(shortOut).contains("above this window"), written(shortOut))
+      assert(!written(shortOut).contains("scrolled out of view"), written(shortOut))
 
   test("after empty instructions the permission menu opens again on that row, not on Allow once"):
     // Up from the first row reaches the last, the instructions; Enter with nothing typed goes back
@@ -231,7 +231,7 @@ class DialogsSuite extends munit.FunSuite:
     )
     withDialogs("\r"): (d, out) =>
       assertEquals(d.confirmSkill(tallPreview), Decision.Deny)
-      assert(written(out).contains("the first are above this window"), written(out))
+      assert(written(out).contains("the top lines scrolled out of view"), written(out))
 
   test("Dialogs.runApproval handles zero-delay approval, empty-revision retry, and cancellation"):
     def runWith(d: Dialogs): Decision =

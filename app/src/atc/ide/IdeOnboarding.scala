@@ -157,7 +157,7 @@ private[ide] final class IdeOnboarding(
     if bundledGlobal then
       transport.emit(
         IdeProtocol.info(
-          s"Using the built-in starting config (no ${PlatformPath.display(globalPath)} yet; run `atc --init-global` to create it)."
+          s"Using the built-in starter config (no ${PlatformPath.display(globalPath)} yet; run `atc --init-global` to create it)."
         )
       )
 

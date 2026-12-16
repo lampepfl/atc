@@ -16,7 +16,7 @@ object Main:
   lazy val Version: String = Resources.text("/atc/version.txt").map(_.trim).filter(_.nonEmpty).getOrElse("dev")
 
   lazy val usage: String =
-    s"""atc $Version: a minimal coding agent with tracked capabilities
+    s"""atc $Version: a safety-first coding agent with tracked capabilities
        |
        |Usage: atc [options]
        |  -c, --config <file>   extra config file (merged over ~/.atc/config.json and the project's .atc/config.json)

@@ -151,7 +151,7 @@ object MemoryCommands:
       case other => Left(s"Unknown scope '$other' (expected project, global, or all).")
 
   def clearPrompt(targets: List[MemoryScope], count: Int): (String, String) =
-    val label = if targets.size == 2 then "all project and global" else targets.head.label
+    val label = if targets.size == 2 then "project and global" else targets.head.label
     val noun = if count == 1 then "memory" else "memories"
     label -> s"Delete $count $label $noun?"
 

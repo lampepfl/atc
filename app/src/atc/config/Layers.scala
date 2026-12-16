@@ -96,10 +96,10 @@ object ConfigLayer:
     val json = parse(text, path.toString)
     ConfigLayer(origin, Some(path), json, settings(json, path.toString), base)
 
-  /** The starting global config as an in-memory layer, for a run without a
+  /** The starter global config as an in-memory layer, for a run without a
     * `~/.atc/config.json`. */
   def bundled: ConfigLayer =
-    val where = "the bundled starting config"
+    val where = "the bundled starter config"
     val json = parse(Config.globalTemplate, where)
     ConfigLayer(Origin.Global, None, json, settings(json, where), None)
 
@@ -164,7 +164,7 @@ final case class Configuration(
   keys: KeyBindings = KeyBindings.empty,
   layeredMemoryRules: List[LayeredMemoryRule] = Nil,
 ):
-  /** Whether the bundled starting config stands in for a missing global one. */
+  /** Whether the bundled starter config stands in for a missing global one. */
   def bundledGlobal: Boolean = layers.exists(l => l.origin == Origin.Global && l.path.isEmpty)
 
   /** The configured file rules, in layer order. Nothing is granted here or

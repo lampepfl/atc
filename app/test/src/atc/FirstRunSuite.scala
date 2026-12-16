@@ -61,7 +61,7 @@ class FirstRunSuite extends munit.FunSuite:
     assertEquals(asked.toList, List(Some("wrong"), Some("good")))
     val shown = ui.shown.result()
     assert(shown.contains("info: Create a key at https://console.anthropic.com/settings/keys"), shown)
-    assert(shown.exists(_.startsWith("error: Could not list the models of Anthropic: 401")), shown)
+    assert(shown.exists(_.startsWith("error: Could not list models from Anthropic: 401")), shown)
 
   test("a key that is already bound is used without asking"):
     val asked = mutable.ListBuffer[Option[String]]()

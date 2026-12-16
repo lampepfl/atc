@@ -258,7 +258,7 @@ object SessionCommands:
     case Agent.CompactOutcome.NothingToCompact =>
       CompactNotice.Info("Nothing to compact: the conversation fits the retention budget; history unchanged.")
     case Agent.CompactOutcome.SummaryNotSmaller =>
-      CompactNotice.Warn("The summary was no smaller than the history it would replace; history unchanged.")
+      CompactNotice.Warn("The summary did not reduce context size; history unchanged.")
 
   /** Cycle (when `arg` is blank) or parse `arg` as a sandbox mode, restarting the REPL on change. */
   def switchMode(

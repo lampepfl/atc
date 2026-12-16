@@ -95,7 +95,7 @@ object Prompts:
     val referenceNote =
       if compactReference then
         "Shortened doc comments below end with `…`. Before first using a helper marked with `…` whose grammar,\n" +
-          "limits, or failure modes matter, read its whole documentation with\n" +
+          "limits, or failure modes matter, read its full documentation with\n" +
           "`help(\"name\")` (e.g. `println(help(\"name\"))`) rather than guessing; one snippet can inspect several names."
       else
         "Every helper for this mode is documented below with its grammar and failure modes: read its doc comment before the\n" +

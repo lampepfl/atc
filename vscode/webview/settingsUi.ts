@@ -9,6 +9,7 @@ import {
   SetupRequiredEvent,
   StateEvent,
 } from '../src/protocol';
+import { readModelEditorSubmission, syncFormFieldToDraft } from './settings/formSync';
 import { renderGeneralTabHtml } from './settings/generalTab';
 import { renderModelsTabHtml, renderModelsTabListHtml } from './settings/modelEditor';
 import {
@@ -27,7 +28,6 @@ import {
   buildModelEditStateFromSpec,
   ChatGptOAuthState,
   ConfigTab,
-  CustomProviderApi,
   ModelEditState,
   ProviderDetailState,
   ProviderWizardState,
@@ -38,8 +38,13 @@ import {
   renderLaunchErrorHtml,
   renderOnboardingShellHtml,
   renderProviderWizardHtml,
-  renderWizardModelListHtml,
 } from './settings/wizard';
+import {
+  createEmptyWizard,
+  handleWizardChange,
+  handleWizardClick,
+  handleWizardInput,
+} from './settings/wizardActions';
 
 export type { ConfigTab, SettingsUiElements, SettingsUiHost } from './settings/types';
 
@@ -151,7 +156,7 @@ export class SettingsUiController {
     if (!this.onboardingWizard) {
       // Leave project-config initialization unchecked by default so starter command and network
       // grants are only written and trusted when the user explicitly opts in.
-      this.onboardingWizard = this.createEmptyWizard('onboarding', false);
+      this.onboardingWizard = createEmptyWizard('onboarding', false);
     } else {
       this.onboardingWizard.saving = false;
       if (ev.projectConfigExists || ev.cwdReadable) {
@@ -411,27 +416,6 @@ export class SettingsUiController {
     this.els.configFooter.innerHTML = renderProviderFooterHtml(state);
   }
 
-  private createEmptyWizard(mode: 'onboarding' | 'add', initProject: boolean): ProviderWizardState {
-    return {
-      mode,
-      step: 'choose',
-      isCustom: false,
-      customName: 'ollama',
-      customApi: 'openai',
-      url: 'http://localhost:11434/v1',
-      apiKey: '',
-      probing: false,
-      probeError: '',
-      probeRequestId: '',
-      models: [],
-      modelFilter: '',
-      selectedModelId: '',
-      selectedEffort: 'default',
-      initProject,
-      saving: false,
-    };
-  }
-
   private syncOnboardingVisibility(): void {
     const show = Boolean(this.setupState || (!this.state && this.launchError));
     this.els.onboardingView.classList.toggle('hidden', !show);
@@ -515,6 +499,14 @@ export class SettingsUiController {
     return mode === 'onboarding' ? this.onboardingWizard : this.addProviderWizard;
   }
 
+  private syncField(el: HTMLElement): boolean {
+    return syncFormFieldToDraft(el, {
+      oauth: this.oauth,
+      providerDetail: this.providerDetail,
+      editingModel: this.editingModel,
+    });
+  }
+
   private triggerWizardProbe(w: ProviderWizardState): void {
     w.probing = true;
     w.probeError = '';
@@ -549,52 +541,9 @@ export class SettingsUiController {
     });
   }
 
-  private syncFormFieldToDraft(el: HTMLElement): boolean {
-    if (el.id === 'oauth-paste-input') {
-      this.oauth.draftPasteUrl = (el as HTMLInputElement).value;
-      return true;
-    }
-    if (this.providerDetail) {
-      if (el.id === 'prov-detail-key') {
-        this.providerDetail.draftApiKey = (el as HTMLInputElement).value;
-        return true;
-      }
-      if (el.id === 'prov-detail-url') {
-        this.providerDetail.draftUrl = (el as HTMLInputElement).value;
-        this.providerDetail.dirtyUrl = true;
-        return true;
-      }
-    }
-    if (this.editingModel) {
-      const m = this.editingModel;
-      switch (el.id) {
-        case 'me-alias':
-          m.alias = (el as HTMLInputElement).value;
-          return true;
-        case 'me-modelId':
-          m.modelId = (el as HTMLInputElement).value;
-          return true;
-        case 'me-displayName':
-          m.displayName = (el as HTMLInputElement).value;
-          return true;
-        case 'me-reasoning':
-          m.reasoning = (el as HTMLSelectElement).value;
-          return true;
-        case 'me-contextWindow':
-          m.contextWindow = (el as HTMLInputElement).value;
-          return true;
-        case 'me-webSearch':
-          m.webSearch = (el as HTMLSelectElement).value as 'inherit' | 'true' | 'false';
-          return true;
-        case 'me-enabled':
-          m.enabled = (el as HTMLSelectElement).value === 'true';
-          return true;
-      }
-    }
-    return false;
-  }
-
   private wireEvents(): void {
+    const lookupWizard = (mode?: string) => this.getWizard(mode);
+
     this.els.configPanel.addEventListener('click', (e) => {
       const target = e.target as HTMLElement;
       const tabBtn = target.closest<HTMLButtonElement>('[data-config-tab]');
@@ -611,25 +560,20 @@ export class SettingsUiController {
 
     this.els.onboardingView.addEventListener('input', (e) => {
       const el = e.target as HTMLElement;
-      if (this.handleWizardInput(el, this.els.onboardingView)) {
-        return;
+      if (!handleWizardInput(el, this.els.onboardingView, lookupWizard)) {
+        this.syncField(el);
       }
-      this.syncFormFieldToDraft(el);
     });
     this.els.onboardingView.addEventListener('change', (e) => {
       const el = e.target as HTMLElement;
-      if (this.handleWizardChange(el)) {
-        return;
+      if (!handleWizardChange(el, lookupWizard)) {
+        this.syncField(el);
       }
-      this.syncFormFieldToDraft(el);
     });
 
     this.els.configPanel.addEventListener('input', (e) => {
       const el = e.target as HTMLElement;
-      if (this.handleWizardInput(el, this.els.configBody)) {
-        return;
-      }
-      if (this.syncFormFieldToDraft(el)) {
+      if (handleWizardInput(el, this.els.configBody, lookupWizard) || this.syncField(el)) {
         return;
       }
       // Update only `.picker-list` on filter keystrokes so `<input>` focus and caret never jump.
@@ -650,10 +594,7 @@ export class SettingsUiController {
 
     this.els.configPanel.addEventListener('change', (e) => {
       const el = e.target as HTMLElement;
-      if (this.handleWizardChange(el)) {
-        return;
-      }
-      if (this.syncFormFieldToDraft(el)) {
+      if (handleWizardChange(el, lookupWizard) || this.syncField(el)) {
         return;
       }
       const select = el.closest<HTMLSelectElement>('[data-config-select]');
@@ -719,69 +660,34 @@ export class SettingsUiController {
     });
   }
 
-  private handleWizardInput(el: HTMLElement, container: HTMLElement): boolean {
-    const field = el.dataset.wizField;
-    const mode = el.dataset.wizMode;
-    if (!field || !mode) {
-      return false;
-    }
-    const w = this.getWizard(mode);
-    if (!w) {
-      return false;
-    }
-    const val = (el as HTMLInputElement).value;
-    switch (field) {
-      case 'customName':
-        w.customName = val;
-        break;
-      case 'url':
-        w.url = val;
-        break;
-      case 'apiKey':
-        w.apiKey = val;
-        break;
-      case 'selectedModelId':
-        w.selectedModelId = val;
-        break;
-      case 'modelFilter': {
-        w.modelFilter = val;
-        const list = container.querySelector<HTMLElement>('.picker-list');
-        if (list) {
-          list.innerHTML = renderWizardModelListHtml(w);
-        }
-        break;
-      }
-    }
-    return true;
-  }
-
-  private handleWizardChange(el: HTMLElement): boolean {
-    if (el.matches('[data-wiz-field="customApi"]')) {
-      const w = this.getWizard(el.dataset.wizMode);
-      if (w) {
-        w.customApi = (el as HTMLSelectElement).value as CustomProviderApi;
-      }
-      return true;
-    }
-    if (el.matches('[data-wiz-init-project]')) {
-      const w = this.getWizard(el.dataset.wizMode);
-      if (w) {
-        w.initProject = (el as HTMLInputElement).checked;
-      }
-      return true;
-    }
-    return false;
-  }
-
   private handleSharedClick(target: HTMLElement): void {
-    // External links
+    if (this.handleOnboardingAndOAuthClick(target)) {
+      return;
+    }
+    if (
+      handleWizardClick(target, {
+        getWizard: (mode) => this.getWizard(mode),
+        getPresets: () => this.setupState?.presets ?? this.state?.providerPresets ?? [],
+        rerender: () => this.rerenderActiveViews(),
+        triggerProbe: (w) => this.triggerWizardProbe(w),
+        finish: (w) => this.finishWizard(w),
+      })
+    ) {
+      return;
+    }
+    if (this.handleGeneralTabClick(target) || this.handleProvidersTabClick(target)) {
+      return;
+    }
+    this.handleModelsTabClick(target);
+  }
+
+  private handleOnboardingAndOAuthClick(target: HTMLElement): boolean {
     const urlBtn = target.closest<HTMLElement>('[data-open-url]');
     if (urlBtn?.dataset.openUrl) {
       this.host.postHost({ type: 'open_external_url', url: urlBtn.dataset.openUrl });
-      return;
+      return true;
     }
 
-    // Copy snippet button (onboarding)
     const copyTxt = target.closest<HTMLButtonElement>('[data-copy-text]');
     if (copyTxt?.dataset.copyText) {
       void navigator.clipboard.writeText(decodeURIComponent(copyTxt.dataset.copyText)).then(() => {
@@ -791,10 +697,9 @@ export class SettingsUiController {
           copyTxt.textContent = prev;
         }, 1200);
       });
-      return;
+      return true;
     }
 
-    // Onboarding actions
     const onboardAct = target.closest<HTMLButtonElement>('[data-onboard-action]');
     if (onboardAct?.dataset.onboardAction) {
       switch (onboardAct.dataset.onboardAction) {
@@ -827,16 +732,15 @@ export class SettingsUiController {
           this.host.sendAtc({ type: 'skip_setup' });
           break;
       }
-      return;
+      return true;
     }
 
-    // ChatGPT OAuth controls
     const oauthStart = target.closest<HTMLButtonElement>('[data-oauth-start]');
     if (oauthStart) {
       this.oauth = { active: true, url: '', error: '', email: '', draftPasteUrl: '' };
       this.host.sendAtc({ type: 'chatgpt_login_start', again: oauthStart.dataset.oauthStart === 'again' });
       this.rerenderActiveViews();
-      return;
+      return true;
     }
     if (target.closest('[data-oauth-paste]')) {
       const root = this.setupState ? this.els.onboardingView : this.els.configBody;
@@ -846,139 +750,30 @@ export class SettingsUiController {
         this.oauth.draftPasteUrl = '';
         this.host.sendAtc({ type: 'chatgpt_login_paste', url: pasted });
       }
-      return;
+      return true;
     }
     if (target.closest('[data-oauth-cancel]')) {
       this.oauth = { active: false, url: '', error: '', email: '', draftPasteUrl: '' };
       this.host.sendAtc({ type: 'chatgpt_login_cancel' });
       this.rerenderActiveViews();
-      return;
+      return true;
     }
 
-    // Provider Wizard controls (both onboarding & in-sheet Add Provider)
-    const presetBtn = target.closest<HTMLButtonElement>('[data-wiz-preset]');
-    if (presetBtn?.dataset.wizPreset) {
-      const w = this.getWizard(presetBtn.dataset.wizMode);
-      const presets = this.setupState?.presets ?? this.state?.providerPresets ?? [];
-      const preset = presets.find((p) => p.name === presetBtn.dataset.wizPreset);
-      if (w && preset) {
-        w.isCustom = false;
-        w.preset = preset;
-        w.apiKey = '';
-        w.probeError = '';
-        w.step = 'auth';
-        this.rerenderActiveViews();
-      }
-      return;
-    }
-    const customBtn = target.closest<HTMLButtonElement>('[data-wiz-custom]');
-    if (customBtn) {
-      const w = this.getWizard(customBtn.dataset.wizMode);
-      if (w) {
-        w.isCustom = true;
-        w.preset = undefined;
-        w.apiKey = '';
-        w.probeError = '';
-        w.step = 'auth';
-        this.rerenderActiveViews();
-      }
-      return;
-    }
-    const quickFill = target.closest<HTMLButtonElement>('[data-wiz-quickfill]');
-    if (quickFill?.dataset.wizQuickfill) {
-      const w = this.getWizard(quickFill.dataset.wizMode);
-      if (w) {
-        w.apiKey = '';
-        if (quickFill.dataset.wizQuickfill === 'ollama') {
-          w.customName = 'ollama';
-          w.customApi = 'openai';
-          w.url = 'http://localhost:11434/v1';
-        } else if (quickFill.dataset.wizQuickfill === 'lmstudio') {
-          w.customName = 'lmstudio';
-          w.customApi = 'openai';
-          w.url = 'http://localhost:1234/v1';
-        } else if (quickFill.dataset.wizQuickfill === 'vllm') {
-          w.customName = 'vllm';
-          w.customApi = 'openai';
-          w.url = 'http://localhost:8000/v1';
-        }
-        this.rerenderActiveViews();
-      }
-      return;
-    }
-    const backBtn = target.closest<HTMLButtonElement>('[data-wiz-back]');
-    if (backBtn?.dataset.wizBack) {
-      const w = this.getWizard(backBtn.dataset.wizMode);
-      if (w) {
-        w.step = backBtn.dataset.wizBack as 'choose' | 'auth';
-        if (w.step === 'choose') {
-          w.apiKey = '';
-        }
-        w.probeError = '';
-        this.rerenderActiveViews();
-      }
-      return;
-    }
-    const probeBtn = target.closest<HTMLButtonElement>('[data-wiz-probe]');
-    if (probeBtn) {
-      const w = this.getWizard(probeBtn.dataset.wizMode);
-      if (w) {
-        this.triggerWizardProbe(w);
-      }
-      return;
-    }
-    const skipProbeBtn = target.closest<HTMLButtonElement>('[data-wiz-skip-probe]');
-    if (skipProbeBtn) {
-      const w = this.getWizard(skipProbeBtn.dataset.wizMode);
-      if (w) {
-        w.models = [];
-        w.probeError = '';
-        w.step = 'model';
-        this.rerenderActiveViews();
-      }
-      return;
-    }
-    const selectModelBtn = target.closest<HTMLButtonElement>('[data-wiz-select-model]');
-    if (selectModelBtn?.dataset.wizSelectModel) {
-      const w = this.getWizard(selectModelBtn.dataset.wizMode);
-      if (w) {
-        w.selectedModelId = selectModelBtn.dataset.wizSelectModel;
-        const found = w.models.find((m) => m.modelId === w.selectedModelId);
-        w.selectedEffort = found?.reasoning ?? 'default';
-        this.rerenderActiveViews();
-      }
-      return;
-    }
-    const wizEffortBtn = target.closest<HTMLButtonElement>('[data-wiz-effort]');
-    if (wizEffortBtn?.dataset.wizEffort) {
-      const w = this.getWizard(wizEffortBtn.dataset.wizMode);
-      if (w) {
-        w.selectedEffort = wizEffortBtn.dataset.wizEffort;
-        this.rerenderActiveViews();
-      }
-      return;
-    }
-    const finishBtn = target.closest<HTMLButtonElement>('[data-wiz-finish]');
-    if (finishBtn) {
-      const w = this.getWizard(finishBtn.dataset.wizMode);
-      if (w) {
-        this.finishWizard(w);
-      }
-      return;
-    }
+    return false;
+  }
 
-    // General tab scope & toggles & footer actions
+  private handleGeneralTabClick(target: HTMLElement): boolean {
     const cfgScopeBtn = target.closest<HTMLButtonElement>('[data-cfg-scope]');
     if (cfgScopeBtn && !cfgScopeBtn.disabled && cfgScopeBtn.dataset.cfgScope) {
       this.configScope = cfgScopeBtn.dataset.cfgScope as ConfigScope;
       this.renderConfigSheet();
-      return;
+      return true;
     }
     const effScopeBtn = target.closest<HTMLButtonElement>('[data-effort-scope]');
     if (effScopeBtn && !effScopeBtn.disabled && effScopeBtn.dataset.effortScope) {
       this.effortScope = effScopeBtn.dataset.effortScope as ConfigScope;
       this.renderConfigSheet();
-      return;
+      return true;
     }
     const toggleBtn = target.closest<HTMLButtonElement>('[data-config-toggle]');
     if (toggleBtn?.dataset.configToggle) {
@@ -987,7 +782,7 @@ export class SettingsUiController {
         type: 'command',
         line: `/config ${toggleBtn.dataset.configToggle} ${next} ${this.configScope}`,
       });
-      return;
+      return true;
     }
     const cfgAction = target.closest<HTMLButtonElement>('[data-cfg-action]');
     if (cfgAction?.dataset.cfgAction) {
@@ -1008,31 +803,33 @@ export class SettingsUiController {
           this.host.sendAtc({ type: 'command', line: '/config show' });
           break;
       }
-      return;
+      return true;
     }
+    return false;
+  }
 
-    // Providers tab actions
+  private handleProvidersTabClick(target: HTMLElement): boolean {
     const refresh = target.closest<HTMLButtonElement>('[data-prov-refresh]');
     if (refresh && !refresh.disabled) {
       const name = refresh.dataset.provRefresh;
       this.host.sendAtc({ type: 'command', line: name ? `/providers refresh ${name}` : '/providers refresh' });
-      return;
+      return true;
     }
     if (target.closest('[data-prov-start-add]')) {
-      this.addProviderWizard = this.createEmptyWizard('add', false);
+      this.addProviderWizard = createEmptyWizard('add', false);
       this.renderConfigSheet();
-      return;
+      return true;
     }
     if (target.closest('[data-prov-cancel-add]')) {
       this.addProviderWizard = undefined;
       this.renderConfigSheet();
-      return;
+      return true;
     }
     const provToggle = target.closest<HTMLButtonElement>('[data-prov-toggle]');
     if (provToggle?.dataset.provToggle) {
       const next = provToggle.dataset.enabled !== 'true';
       this.host.sendAtc({ type: 'toggle_provider', name: provToggle.dataset.provToggle, enabled: next });
-      return;
+      return true;
     }
     const provOpen = target.closest<HTMLElement>('[data-prov-open]');
     if (provOpen?.dataset.provOpen) {
@@ -1051,13 +848,13 @@ export class SettingsUiController {
         dirtyUrl: false,
       };
       this.renderConfigSheet();
-      return;
+      return true;
     }
     if (target.closest('[data-prov-back]')) {
       this.providerDetail = undefined;
       this.editingModel = undefined;
       this.renderConfigSheet();
-      return;
+      return true;
     }
     const subviewBtn = target.closest<HTMLButtonElement>('[data-prov-subview]');
     if (subviewBtn?.dataset.provSubview && this.providerDetail) {
@@ -1066,7 +863,7 @@ export class SettingsUiController {
         this.editingModel = undefined;
       }
       this.renderConfigSheet();
-      return;
+      return true;
     }
     const saveDetailBtn = target.closest<HTMLButtonElement>('[data-prov-save-detail]');
     if (saveDetailBtn?.dataset.provSaveDetail) {
@@ -1087,7 +884,7 @@ export class SettingsUiController {
       if (keyInput) {
         keyInput.value = '';
       }
-      return;
+      return true;
     }
     const chooseModelsBtn = target.closest<HTMLButtonElement>('[data-prov-choose-models]');
     if (chooseModelsBtn?.dataset.provChooseModels && this.providerDetail) {
@@ -1103,7 +900,7 @@ export class SettingsUiController {
         requestId: reqId,
         name: chooseModelsBtn.dataset.provChooseModels,
       });
-      return;
+      return true;
     }
     if (target.closest('[data-shortlist-save]') && this.providerDetail) {
       this.host.sendAtc({
@@ -1114,7 +911,7 @@ export class SettingsUiController {
       });
       this.providerDetail.subview = 'main';
       this.renderConfigSheet();
-      return;
+      return true;
     }
     const showAllBtn = target.closest<HTMLButtonElement>('[data-prov-show-all]');
     if (showAllBtn?.dataset.provShowAll) {
@@ -1123,7 +920,7 @@ export class SettingsUiController {
         name: showAllBtn.dataset.provShowAll,
         mode: 'all',
       });
-      return;
+      return true;
     }
     const addModelBtn = target.closest<HTMLButtonElement>('[data-prov-add-model]');
     if (addModelBtn?.dataset.provAddModel && this.providerDetail) {
@@ -1140,7 +937,7 @@ export class SettingsUiController {
       };
       this.providerDetail.subview = 'add_model';
       this.renderConfigSheet();
-      return;
+      return true;
     }
     const provEditModel = target.closest<HTMLButtonElement>('[data-prov-edit-model]');
     if (provEditModel?.dataset.provEditModel && this.providerDetail && this.state) {
@@ -1151,10 +948,12 @@ export class SettingsUiController {
         this.providerDetail.subview = 'add_model';
         this.renderConfigSheet();
       }
-      return;
+      return true;
     }
+    return false;
+  }
 
-    // Models tab actions
+  private handleModelsTabClick(target: HTMLElement): void {
     const tabPickModel = target.closest<HTMLButtonElement>('[data-models-tab-pick]');
     if (tabPickModel?.dataset.modelsTabPick) {
       this.host.sendAtc({
@@ -1184,44 +983,14 @@ export class SettingsUiController {
       return;
     }
     if (target.closest('[data-model-edit-save]') && this.editingModel) {
-      const aliasEl = this.els.configBody.querySelector<HTMLInputElement>('#me-alias');
-      const modelIdEl = this.els.configBody.querySelector<HTMLInputElement>('#me-modelId');
-      const displayEl = this.els.configBody.querySelector<HTMLInputElement>('#me-displayName');
-      const reasoningEl = this.els.configBody.querySelector<HTMLSelectElement>('#me-reasoning');
-      const ctxEl = this.els.configBody.querySelector<HTMLInputElement>('#me-contextWindow');
-      const wsEl = this.els.configBody.querySelector<HTMLSelectElement>('#me-webSearch');
-      const enEl = this.els.configBody.querySelector<HTMLSelectElement>('#me-enabled');
-
-      const m = this.editingModel;
-      const alias = m.isNew ? (aliasEl?.value ?? m.alias).trim() : m.alias;
-      if (!alias) {
-        aliasEl?.focus();
+      const payload = readModelEditorSubmission(this.els.configBody, this.editingModel);
+      if (!payload) {
         return;
       }
-      m.alias = alias;
-      m.modelId = (modelIdEl?.value ?? m.modelId).trim();
-      m.displayName = (displayEl?.value ?? m.displayName).trim();
-      m.reasoning = reasoningEl?.value ?? m.reasoning;
-      m.contextWindow = (ctxEl?.value ?? m.contextWindow).trim();
-      m.webSearch = (wsEl?.value ?? m.webSearch) as 'inherit' | 'true' | 'false';
-      m.enabled = (enEl?.value ?? String(m.enabled)) === 'true';
-      m.saving = true;
-      m.saveError = undefined;
-
       // Wait for backend acknowledgement (`state` or `error`) before clearing `editingModel`,
       // so validation errors keep the user's unsaved inputs intact.
       this.renderConfigSheet();
-      this.host.sendAtc({
-        type: 'configure_model',
-        provider: m.provider,
-        alias,
-        modelId: m.modelId || alias,
-        displayName: m.displayName,
-        reasoning: m.reasoning,
-        contextWindow: m.contextWindow,
-        webSearch: m.webSearch === 'inherit' ? null : m.webSearch === 'true',
-        enabled: m.enabled,
-      });
+      this.host.sendAtc(payload);
     }
   }
 }

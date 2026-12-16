@@ -13,13 +13,13 @@ Back to [Development guide](development.md).
 | `concurrent/` | Immutable state updates (`StateRef`), background work that keeps the latest request (`LatestTask`), and inline lock helpers (`Locks.withLock`, `Locks.withInterruptibleLock`) |
 | `config/` | Configuration layers (`Layers`), atomic config edits (`ConfigEdits`), validation (`ConfigValidation`), `ProjectTrust`, `ProjectRules`, `ProjectConventions` (`AGENTS.md` / `CLAUDE.md`), `KeyBindings`, `ProviderEdits`, `ModelPresets`, `ModelCatalog`, and its on-disk cache (`ModelListStore`) |
 | `host/` | File, memory, process, network, monitor, skill, and user operations implementing `Interface` |
-| `ide/` | Interactive `--ide` bidirectional JSONL stdio server (`IdeServer`, `IdeTransport`, `IdeOnboarding`, `IdeProviderEdits`, `IdeSession`, `IdeProtocol`) |
+| `ide/` | Interactive `--ide` bidirectional JSONL stdio server (`IdeServer`, `IdeTransport`, `IdeOnboarding`, `IdeProviderEdits`, `IdeSession`, `IdeStatePublisher`, `IdeModelActions`, `IdeCommands`, `IdeAgentUi`, `IdeProtocol`, `IdeStateJson`) |
 | `llm/` | Provider-neutral messages, HTTP/SDK adapters, shared CLI session driver (`CliSessionModel`), image preparation (`Images`), and request cancellation (`ModelRequest`) |
 | `memory/` | User-private, owner-only persistent memory store (`~/.atc/memory/`, partitioned into `plain/` and `classified/`) |
 | `perms/` | Unified file/memory `Policy`, permission scopes, `PathPattern`, `MemoryPattern`, `EnvironmentRule`, `Mode`, and `GitIgnore` visibility |
 | `platform/` | OS behavior, `PlatformPath`, `OwnerOnlyFiles`, `Clipboard`, `Interruptible`, `PathGlob`, and `WindowsExecutable` |
-| `sandbox/` | Compiler setup, `SandboxPlugin`/`SandboxPolicy` AST checks, `ReplSession`, `ReplOutput`, `Sandbox` class loading, and interruption |
-| `skills/` | Discovery of `~/.atc/skills` and `.atc/skills` (`Skills`), enable/delete management (`SkillManager`), `/<skill>` expansion, and user-approved `createSkill` writes (`SkillWriter`) |
+| `sandbox/` | Compiler setup, `SandboxPlugin`/`SandboxPolicy` (`SandboxPolicyTables`) AST checks, `ReplSession`, `ReplOutput`, `Sandbox` class loading, and interruption |
+| `skills/` | Discovery of `~/.atc/skills` and `.atc/skills` (`Skills`), enable/delete management (`SkillManager`), `/<skill>` expansion, and user-approved `createSkill` writes (`SkillWriter`, `SkillDiff`) |
 | `ui/` | JLine input (`PromptReader`, `CommandPopup`, `KeyReader`), streaming output (`MarkdownStream`, `ToolBlock`, `ThinkingView`), `StatusLine`, `Dialogs`, `ListMenu`, and `Highlight` |
 | `vscode/` | TypeScript VS Code extension host (`src/`), modular webview (`webview/`), and `schemas/atc-config.schema.json` talking to `atc --ide` |
 

@@ -60,7 +60,7 @@ final class ModelCommands(app: App):
     val current = agent.classifiedModel.map(models.describe).getOrElse("(none)")
     def persist(value: Option[ujson.Value]): String = remember("classifiedModel", value)
     def disable(): Unit = tui.success(ModelCommands.disableClassified(agent, persist))
-    val noneRow = "none  classifiedChat off: classified data goes to no model" +
+    val noneRow = "none  disable classifiedChat (do not send classified data to any model)" +
       (if agent.classifiedModel.isEmpty then "  [classified]" else "")
     if ModelCommands.DisableWords.contains(arg.trim.toLowerCase(Locale.ROOT)) then disable()
     else
@@ -106,11 +106,11 @@ final class ModelCommands(app: App):
     val model = agent.model
     val current = model.effort.getOrElse(ModelConfig.DefaultEffort)
     val choices = effortChoices
-    if choices.isEmpty then tui.info(s"${model.ref} takes no reasoning effort")
+    if choices.isEmpty then tui.info(s"${model.ref} does not support reasoning effort")
     else
       val chosen =
         if arg.nonEmpty then Some(arg)
-        else tui.choose(s"Choose the reasoning effort of ${model.ref}", choices, choices.indexOf(current).max(0))
+        else tui.choose(s"Reasoning effort for ${model.ref}", choices, choices.indexOf(current).max(0))
       chosen match
         case None => tui.info(s"effort: $current (${choices.mkString(" | ")})")
         case Some(raw) =>
@@ -171,7 +171,7 @@ object ModelCommands:
   def applyEffort(model: ChatModel, rawLevel: String): Either[String, String] =
     val choices = effortChoices(model)
     val level = rawLevel.trim.toLowerCase(Locale.ROOT)
-    if !choices.contains(level) then Left(s"${model.ref} takes ${choices.mkString(" | ")}, not '$level'")
+    if !choices.contains(level) then Left(s"${model.ref} supports ${choices.mkString(" | ")}, not '$level'")
     else
       model.effort = Option.when(level != ModelConfig.DefaultEffort)(level)
       Right(level)

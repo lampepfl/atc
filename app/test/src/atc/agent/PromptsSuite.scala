@@ -91,14 +91,14 @@ class PromptsSuite extends munit.FunSuite:
       compact.contains(s"```scala\n${ApiReference.compact(atc.perms.Mode.Full).stripTrailing}\n```"),
       "the compact reference is there",
     )
-    assert(compact.contains("read its whole documentation with\n`help(\"name\")`"), compact)
+    assert(compact.contains("read its full documentation with\n`help(\"name\")`"), compact)
     assert(!compact.contains(ApiReference.full(atc.perms.Mode.Full).stripTrailing), "not the whole source")
     val full = agentPrompt(Config(apiReference = "full"), env = env)
     assert(
       full.contains(s"```scala\n${ApiReference.full(atc.perms.Mode.Full).stripTrailing}\n```"),
       "the whole source is there",
     )
-    assert(!full.contains("read its whole documentation"), full)
+    assert(!full.contains("read its full documentation"), full)
 
     // Switching policy mode filters out unavailable APIs from the prompt.
     env.policy.mode = atc.perms.Mode.ReadOnly

@@ -54,6 +54,7 @@ const testHelpersConfig = {
     'src/starter.ts',
     'src/hostSecurity.ts',
     'src/pathPolicyCore.ts',
+    'src/pendingEventQueue.ts',
     'webview/composer.ts',
     'webview/events.ts',
     'webview/markdown.ts',
