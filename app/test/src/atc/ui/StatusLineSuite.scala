@@ -127,21 +127,21 @@ class StatusLineSuite extends munit.FunSuite:
     val status = StatusLine(TestTerminal.screen(), () => true, () => false, () => 0, streamRate = StreamRate(() => now))
     status.beginTurn()
     status.setOperation("reasoning", "first chunk")
-    assert(!status.label.contains("T/s"), status.label)
+    assert(!status.label.contains("tok/s"), status.label)
     now += 500_000_000L
     status.setOperation("responding", "x" * 240)
-    assert(status.label.endsWith("  120 T/s"), status.label)
+    assert(status.label.endsWith("  120 tok/s"), status.label)
     status.contextUsage = Some(46_000L -> Some(200_000))
     assertEquals(Screen.displayWidth(status.renderedLabel), 79)
-    assert(status.label.endsWith("  120 T/s · 23% ctx"), status.label)
+    assert(status.label.endsWith("  120 tok/s · 23% ctx"), status.label)
     now += 2_000_000_000L
-    assert(!status.label.contains("T/s"), status.label)
+    assert(!status.label.contains("tok/s"), status.label)
     status.setOperation("responding", "resumed")
     now += 500_000_000L
     status.setOperation("responding", "x" * 80)
-    assert(status.label.endsWith("  40 T/s · 23% ctx"), status.label)
+    assert(status.label.endsWith("  40 tok/s · 23% ctx"), status.label)
     status.endStream()
-    assert(!status.label.contains("T/s"), status.label)
+    assert(!status.label.contains("tok/s"), status.label)
 
   test("narrow footers keep context when speed would crowd out the operation"):
     var now = 0L
@@ -154,7 +154,7 @@ class StatusLineSuite extends munit.FunSuite:
     status.setOperation("reasoning", "x" * 240)
     assertEquals(Screen.displayWidth(status.renderedLabel), 19)
     assert(status.label.endsWith("  23% ctx"), status.label)
-    assert(!status.label.contains("T/s"), status.label)
+    assert(!status.label.contains("tok/s"), status.label)
 
   test("a long left footer truncates to preserve the right-aligned context badge, and drops it on tiny terminals"):
     val narrow = TestTerminal.screen(width = 36)

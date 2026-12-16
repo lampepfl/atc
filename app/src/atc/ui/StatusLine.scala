@@ -243,7 +243,7 @@ private[ui] final class StatusLine(
   /** Keep context at the right edge, dropping speed first if the badges won't fit. */
   private def placeRight(left: String, ctx: String, speed: Option[Long] = None): String =
     val right = speed match
-      case Some(rate) => screen.styled(s"$rate T/s", Ansi.Dim) + (if ctx.isEmpty then "" else sep + ctx)
+      case Some(rate) => screen.styled(s"$rate tok/s", Ansi.Dim) + (if ctx.isEmpty then "" else sep + ctx)
       case None => ctx
     if right.isEmpty then left
     else

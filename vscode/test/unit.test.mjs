@@ -540,10 +540,10 @@ describe('streaming speed above the composer', () => {
       send({ type: 'note', text: '' });
       send({ type: 'delta', text: 'answer' });
       assert.ok(!classes.has('hidden'));
-      assert.equal(streamSpeed.textContent, '120 T/s');
+      assert.equal(streamSpeed.textContent, '120 tok/s');
       const sample = { type: 'delta', text: 'more', tokensPerSecond: 95 };
       send(sample);
-      assert.equal(streamSpeed.textContent, '95 T/s');
+      assert.equal(streamSpeed.textContent, '95 tok/s');
       expire();
       assert.ok(classes.has('hidden'));
       send(sample);

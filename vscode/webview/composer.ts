@@ -108,7 +108,7 @@ export class ComposerController {
       speed.textContent = '';
       return;
     }
-    speed.textContent = `${tokensPerSecond} T/s`;
+    speed.textContent = `${tokensPerSecond} tok/s`;
     speed.classList.remove('hidden');
     // Expire stalled streams with the backend's two-second sampling window.
     this.streamSpeedTimer = window.setTimeout(() => this.setStreamSpeed(), 2000);

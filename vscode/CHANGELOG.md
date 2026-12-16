@@ -4,7 +4,7 @@ All notable changes to the **ATC — Agent with Tracked Capabilities** VS Code e
 
 ## [0.3.0]
 
-- Live token streaming speed indicator (`T/s`) during reasoning and reply streaming.
+- Live token streaming speed indicator (`tok/s`) during reasoning and reply streaming.
 - Session startup preference (`startup`: `ask` / `resume` / `fresh`) with per-project "Don't ask again" support and full timeline restoration on resume.
 - On-demand model catalog refresh (**Refresh Models** / **Refresh All Models**) and **Unavailable** status badges for missing credentials, failed listings, or removed model IDs.
 - Modularized extension host and webview internals with improved UI copy and protocol parity tests.

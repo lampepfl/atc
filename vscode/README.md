@@ -41,7 +41,7 @@ This installs `atc` to `%USERPROFILE%\.atc\bin` and adds it to your user `Path`.
 
 - **Refreshing models:** In **Providers**, select **Refresh All Models** to update the model picker without restarting ATC, or open a provider and select **Refresh Models** to fetch only its list using its saved settings. The panel reports model counts and any providers that failed to refresh.
 - **Unavailable models:** An **Unavailable** badge marks a missing key, a failed listing, or a model ID absent from the provider's latest list. Cached models remain selectable while you retry.
-- **Streaming speed:** While the model streams reasoning or reply text, its estimated throughput in tokens per second (e.g., `120 T/s`) appears on the right above the input box.
+- **Streaming speed:** While the model streams reasoning or reply text, its estimated throughput in tokens per second (e.g., `120 tok/s`) appears on the right above the input box.
 
 ## Settings
 
