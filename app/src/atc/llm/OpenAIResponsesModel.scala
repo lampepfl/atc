@@ -12,7 +12,6 @@ import java.util.Locale
 import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
 import scala.jdk.OptionConverters.*
-import scala.util.Try
 
 /** OpenAI Responses API (official Java SDK), streaming, with the built-in
   * `web_search` tool when enabled. */
@@ -134,20 +133,21 @@ class OpenAIResponsesModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
   private def messageText(r: Response): String =
     Providers.joinBlocks:
       for
-        item <- r.output().asScala if item.isMessage
-        part <- item.asMessage().content().asScala
-        t <- part.outputText().toScala.map(_.text()).orElse(part.refusal().toScala.map(_.refusal()))
+        item <- r.outputOrThrow().asScala if item.isMessage
+        part <- item.asMessage().contentOrThrow().asScala
+        t <- part.outputText().toScala.map(_.textOrThrow()).orElse(part.refusal().toScala.map(_.refusalOrThrow()))
       yield t
 
   private def incompleteReason(r: Response): Option[String] =
     r.incompleteDetails().toScala.flatMap(_.reason().toScala).map(_.asString())
 
   private def extract(r: Response): Completion =
+    val output = r.outputOrThrow()
     val calls = List.newBuilder[ToolCall]
-    r.output().asScala.foreach: it =>
+    output.asScala.foreach: it =>
       if it.isFunctionCall then
         val fc = it.asFunctionCall()
-        calls += ToolCall(fc.callId(), fc.name(), fc.arguments())
+        calls += ToolCall(fc.callIdOrThrow(), fc.nameOrThrow(), fc.argumentsOrThrow())
     // `status=incomplete` alone loses why generation stopped. Preserve the
     // reason so max-output truncation can resume while a content filter cannot.
     val stop =
@@ -155,7 +155,7 @@ class OpenAIResponsesModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
     // A response whose last item is a server-side tool call (web search) was
     // cut off by the server; the model has not produced its answer yet.
     val toolCalls = calls.result()
-    val lastItem = r.output().asScala.lastOption
+    val lastItem = output.asScala.lastOption
     val paused = toolCalls.isEmpty && lastItem.exists(i => !i.isMessage && !i.isFunctionCall && !i.isReasoning)
     // An incomplete response whose reason is missing or unknown was cut where nobody said: its
     // calls may be partial, so it must not count as complete.
@@ -163,7 +163,7 @@ class OpenAIResponsesModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
     val status = CompletionStop.fromReason(stop, paused) match
       case CompletionStop.Complete if incomplete => CompletionStop.Incomplete
       case other => other
-    Completion(messageText(r), toolCalls, Some(NativeTurn(providerKey, ref, r.output())), usageOf(r), stop, status)
+    Completion(messageText(r), toolCalls, Some(NativeTurn(providerKey, ref, output)), usageOf(r), stop, status)
 
   def complete(
     system: SystemPrompt,
@@ -188,19 +188,19 @@ class OpenAIResponsesModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
           if cancelled() then throw CancelledException()
           acc.accumulate(ev)
           ev.outputItemAdded().toScala.foreach: added =>
-            val item = added.item()
+            val item = added.itemOrThrow()
             if item.isWebSearchCall then sink.note("web search")
             else if item.isMessage then
               newBlock = true
               sink.note("")
-          ev.outputTextDelta().toScala.map(_.delta()).filter(_.nonEmpty).foreach: chunk =>
+          ev.outputTextDelta().toScala.map(_.deltaOrThrow()).filter(_.nonEmpty).foreach: chunk =>
             appendStreamed(chunk)
             sink.text(chunk)
-          ev.refusalDelta().toScala.map(_.delta()).filter(_.nonEmpty).foreach: chunk =>
+          ev.refusalDelta().toScala.map(_.deltaOrThrow()).filter(_.nonEmpty).foreach: chunk =>
             appendStreamed(chunk)
             sink.text(chunk)
-          ev.reasoningTextDelta().toScala.map(_.delta()).filter(_.nonEmpty).foreach(sink.thinking)
-          ev.reasoningSummaryTextDelta().toScala.map(_.delta()).filter(_.nonEmpty).foreach: chunk =>
+          ev.reasoningTextDelta().toScala.map(_.deltaOrThrow()).filter(_.nonEmpty).foreach(sink.thinking)
+          ev.reasoningSummaryTextDelta().toScala.map(_.deltaOrThrow()).filter(_.nonEmpty).foreach: chunk =>
             summaryStreamed = true
             sink.thinking(chunk)
           ev.reasoningSummaryPartDone().toScala.foreach: _ =>
@@ -216,7 +216,7 @@ class OpenAIResponsesModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
         case None => Completion.incomplete(streamed.toString)
         case Some(r) =>
           Debug.log:
-            val kinds = r.output().asScala.map: i =>
+            val kinds = r.outputOrThrow().asScala.map: i =>
               if i.isMessage then "message"
               else if i.isFunctionCall then "function_call"
               else if i.isWebSearchCall then "web_search"
@@ -232,9 +232,8 @@ class OpenAIResponsesModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
 
   private def usageOf(r: Response): TokenUsage =
     r.usage().toScala.fold(TokenUsage()): u =>
-      // `input_tokens_details` is optional on the wire (the SDK throws when it is absent).
-      val cached = Try(u.inputTokensDetails().cachedTokens()).getOrElse(0L)
-      TokenUsage(u.inputTokens(), u.outputTokens(), cached)
+      val cached = u.inputTokensDetails().toScala.flatMap(_.cachedTokens().toScala).map(_.longValue).getOrElse(0L)
+      TokenUsage(u.inputTokensOrThrow(), u.outputTokensOrThrow(), cached)
 
   def simple(system: Option[String], prompt: String, thinking: Boolean): Reply =
     def request(reasoning: Option[Reasoning]): Response =
@@ -259,10 +258,10 @@ class OpenAIResponsesModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
 object OpenAIResponsesModel:
   /** Throw the failure a stream event reports: an `error` event, or a `response.failed`. */
   def failOn(ev: ResponseStreamEvent): Unit =
-    ev.error().toScala.foreach(e => throw IOException(s"OpenAI stream error: ${e.message()}"))
-    ev.failed().toScala.foreach(f => throw IOException(s"OpenAI response failed: ${failure(f.response())}"))
+    ev.error().toScala.foreach(e => throw IOException(s"OpenAI stream error: ${e.messageOrThrow()}"))
+    ev.failed().toScala.foreach(f => throw IOException(s"OpenAI response failed: ${failure(f.responseOrThrow())}"))
 
-  private def failure(r: Response): String = r.error().toScala.map(_.message()).getOrElse("unknown")
+  private def failure(r: Response): String = r.error().toScala.flatMap(_.message().toScala).getOrElse("unknown")
 
   /** The SDK's accumulator, keeping the finished output items as well: the
     * ChatGPT backend streams them but ends with a `response.completed` whose
@@ -273,8 +272,8 @@ object OpenAIResponsesModel:
 
     def accumulate(ev: ResponseStreamEvent): Unit =
       acc.accumulate(ev)
-      ev.outputItemDone().toScala.foreach(d => done(d.outputIndex()) = d.item())
+      ev.outputItemDone().toScala.foreach(d => done(d.outputIndexOrThrow()) = d.itemOrThrow())
 
     def response(): Response =
       val r = acc.response()
-      if !r.output().isEmpty || done.isEmpty then r else r.toBuilder().output(done.values.toList.asJava).build()
+      if !r.outputOrThrow().isEmpty || done.isEmpty then r else r.toBuilder().output(done.values.toList.asJava).build()

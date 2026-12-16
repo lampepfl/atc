@@ -135,12 +135,14 @@ final class OpenAIChatModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
     answer(msg.flatMap(m => m.content().toScala.filter(_.nonEmpty).orElse(m.refusal().toScala)).getOrElse(""))
 
   private def extract(c: ChatCompletion, extras: Map[Long, JsonValue]): Completion =
-    val choice = c.choices().asScala.headOption
-    val msg = choice.map(_.message())
+    val choice = c.choicesOrThrow().asScala.headOption
+    val msg = choice.map(_.messageOrThrow())
     val text = messageText(msg)
     val calls = msg.flatMap(_.toolCalls().toScala).map(_.asScala.toList).getOrElse(Nil).flatMap: tc =>
-      tc.function().toScala.map(f => ToolCall(f.id(), f.function().name(), f.function().arguments()))
-    val stop = choice.map(_.finishReason().toString.toLowerCase(Locale.ROOT)).getOrElse("stop")
+      tc.function().toScala.map: f =>
+        val function = f.functionOrThrow()
+        ToolCall(f.idOrThrow(), function.nameOrThrow(), function.argumentsOrThrow())
+    val stop = choice.map(_.finishReasonOrThrow().toString.toLowerCase(Locale.ROOT)).getOrElse("stop")
     val native = msg.map(m => NativeTurn(providerKey, ref, OpenAIChatModel.replayable(m.toParam(), text, extras)))
     Completion(text, calls, native, usageOf(c), stop, CompletionStop.fromReason(stop))
 
@@ -161,8 +163,8 @@ final class OpenAIChatModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
         val subscribed = stream.subscribe: chunk =>
           if cancelled() then throw CancelledException()
           if feed.accumulate(chunk) then
-            chunk.choices().asScala.headOption.foreach: choice =>
-              val delta = choice.delta()
+            chunk.choicesOrThrow().asScala.headOption.foreach: choice =>
+              val delta = choice.deltaOrThrow()
               // Reasoning is not part of the official schema: DeepSeek sends `reasoning_content`,
               // OpenRouter `reasoning`. A mixed chunk ends reasoning before starting the answer.
               OpenAIChatModel.reasoningDelta(delta).foreach(sink.thinking)
@@ -187,7 +189,7 @@ final class OpenAIChatModel(spec: ModelSpec) extends OpenAIShapedModel(spec):
       configure(b, thinking, fragment, effort)
       client.chat().completions().create(b.build())
     val c = withEffortFallback(thinking, initialEffort)(request)
-    Reply(messageText(c.choices().asScala.headOption.map(_.message())), usageOf(c))
+    Reply(messageText(c.choicesOrThrow().asScala.headOption.map(_.messageOrThrow())), usageOf(c))
 
 object OpenAIChatModel:
   private val ReasoningFields = List("reasoning_content", "reasoning")
@@ -233,7 +235,7 @@ object OpenAIChatModel:
   private def usageOf(usage: Option[CompletionUsage]): TokenUsage =
     usage.fold(TokenUsage()): u =>
       val cached = u.promptTokensDetails().toScala.flatMap(_.cachedTokens().toScala).map(_.longValue).getOrElse(0L)
-      TokenUsage(u.promptTokens(), u.completionTokens(), cached)
+      TokenUsage(u.promptTokensOrThrow(), u.completionTokensOrThrow(), cached)
 
   /** Splits streamed text into reasoning, between `open` and `close`, and answer. A tag
     * may arrive split across chunks, so a tail that could begin one waits for the next. */
@@ -298,19 +300,19 @@ object OpenAIChatModel:
     def accumulate(chunk: ChatCompletionChunk): Boolean =
       val reported = chunk.usage().toScala
       reported.foreach(u => usage = Some(u))
-      if !chunk.choices().isEmpty && !finished then
+      val choices = chunk.choicesOrThrow().asScala
+      if choices.nonEmpty && !finished then
         last = Some(chunk)
-        chunk.choices().asScala.headOption.foreach: choice =>
-          val delta = choice.delta()
-          delta.content().toScala.foreach(text.append(_))
-          delta.refusal().toScala.foreach(text.append(_))
+        val delta = choices.head.deltaOrThrow()
+        delta.content().toScala.foreach(text.append(_))
+        delta.refusal().toScala.foreach(text.append(_))
         // The usage is fed to the accumulator once, after the choices; a chunk without it is passed as it is.
         val fragments = numbered(chunk)
         acc.accumulate(
           if reported.isEmpty then fragments
           else fragments.toBuilder().usage(java.util.Optional.empty[CompletionUsage]()).build()
         )
-        finished = chunk.choices().asScala.exists(_.finishReason().isPresent)
+        finished = choices.exists(_.finishReason().isPresent)
         true
       else false
 
@@ -318,11 +320,11 @@ object OpenAIChatModel:
       * next call when it has an id, and continues the last one otherwise. Each call's
       * `extra_content` is kept on the way ([[toolExtras]]). */
     private def numbered(chunk: ChatCompletionChunk): ChatCompletionChunk =
-      val rawChoices = chunk.choices()
+      val rawChoices = chunk.choicesOrThrow()
       var hasToolCalls = false
       var idx = 0
       while idx < rawChoices.size() && !hasToolCalls do
-        val tc = rawChoices.get(idx).delta().toolCalls()
+        val tc = rawChoices.get(idx).deltaOrThrow().toolCalls()
         if tc.isPresent && !tc.get().isEmpty then hasToolCalls = true
         idx += 1
       if !hasToolCalls then chunk
@@ -331,7 +333,8 @@ object OpenAIChatModel:
         def index(f: ChatCompletionChunk.Choice.Delta.ToolCall) = f._index().asKnown().toScala
         val choices = rawChoices.asScala.toList
         val renumbered = choices.map: choice =>
-          val fragments = choice.delta().toolCalls().toScala.map(_.asScala.toList).getOrElse(Nil)
+          val delta = choice.deltaOrThrow()
+          val fragments = delta.toolCalls().toScala.map(_.asScala.toList).getOrElse(Nil)
           val fixed = fragments.map: f =>
             val (i, numberedFragment) = index(f) match
               case Some(i) => (i.longValue, f)
@@ -342,7 +345,7 @@ object OpenAIChatModel:
             Option(f._allProperties().get("extra_content")).filterNot(_.isNull).foreach(extra => extras(i) = extra)
             numberedFragment
           if fragments.lazyZip(fixed).forall(_ eq _) then choice
-          else choice.toBuilder().delta(choice.delta().toBuilder().toolCalls(fixed.asJava).build()).build()
+          else choice.toBuilder().delta(delta.toBuilder().toolCalls(fixed.asJava).build()).build()
         if choices.lazyZip(renumbered).forall(_ eq _) then chunk
         else chunk.toBuilder().choices(renumbered.asJava).build()
 
