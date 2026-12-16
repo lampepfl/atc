@@ -41,7 +41,7 @@ object AgentMessages:
     val keptPart = if keptMessages > 0 then s", kept ${atc.ui.Format.plural(keptMessages, "recent message")}" else ""
     s"Conversation compacted (${atc.ui.Format.plural(compactedMessages, "message")} summarized$keptPart: " +
       s"~${atc.ui.Format.count(tokensBefore)} -> ~${atc.ui.Format.count(tokensAfter)} tokens)."
-  val compactionNotSmallerWarning: String = "Context compaction produced no smaller summary; history unchanged."
+  val compactionNotSmallerWarning: String = "Context compaction did not reduce context size; history unchanged."
   def compactionFailedWarning(detail: String): String = s"Context compaction failed ($detail); history unchanged."
 
   val truncationContinuation: String =
@@ -131,7 +131,7 @@ object AgentMessages:
     s"The model blocked this request (stop_reason=$stopReason)."
 
   def resumeExhaustedWarning(modelAlias: String, maxResumes: Int): String =
-    s"$modelAlias remained unfinished after $maxResumes resume attempts"
+    s"$modelAlias did not finish after $maxResumes continuation attempts"
 
   def toolBudgetExhausted(maxToolCalls: Int): String =
     s"Tool budget of $maxToolCalls calls per turn exhausted; answer the user now."
@@ -144,7 +144,7 @@ object AgentMessages:
       "if you need something from them, ask the user or read it again."
 
   def contextDroppedWarning(modelAlias: String, window: Int, dropped: Int): String =
-    s"context window of $modelAlias ($window tokens): the oldest $dropped messages were dropped from what the model sees"
+    s"context window of $modelAlias ($window tokens): the oldest $dropped messages were omitted from model context"
 
   enum ContextOverflowCause:
     case FixedPrompt, RetainedExchange
@@ -159,13 +159,13 @@ object AgentMessages:
     maxOutputTokens: Option[Int],
   ): String =
     val causeText = cause match
-      case ContextOverflowCause.FixedPrompt => "the system prompt and tool schema alone"
-      case ContextOverflowCause.RetainedExchange => "the latest retained exchange (which cannot be dropped)"
+      case ContextOverflowCause.FixedPrompt => "the system prompt and tool schema alone require"
+      case ContextOverflowCause.RetainedExchange => "the latest retained exchange (which cannot be dropped) requires"
     val reserveWhy = maxOutputTokens match
       case Some(n) if n.toLong >= window.toLong / ContextManager.OutputReserveDivisor =>
         s"$reserve tokens reserved for configured maxTokens=$n"
       case _ => s"$reserve tokens reserved for the answer and estimation slack"
-    s"context window of $modelAlias ($window tokens): $causeText needs an estimated $estimatedInput input tokens, " +
+    s"context window of $modelAlias ($window tokens): $causeText an estimated $estimatedInput input tokens, " +
       s"but only ${availableInput.max(0L)} remain with $reserveWhy; the provider may reject this request. " +
       "Shorten the request or configure a larger contextWindow/maxTokens combination."
 

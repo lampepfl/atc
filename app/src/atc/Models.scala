@@ -89,8 +89,10 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
       if effort == ModelConfig.DefaultEffort then model.effort = None
       else if model.efforts.contains(effort) then model.effort = Some(effort)
       else
-        val takes = if model.efforts.isEmpty then "no effort" else model.efforts.mkString(" | ")
-        warn(s"Ignoring effort in ${settingFile("effort", cfg)}: ${model.ref} takes $takes, not '$effort'")
+        val reason =
+          if model.efforts.isEmpty then "does not support reasoning effort"
+          else s"supports ${model.efforts.mkString(" | ")}, not '$effort'"
+        warn(s"Ignoring effort in ${settingFile("effort", cfg)}: ${model.ref} $reason")
     // A key variable that nothing binds leaves the request without the key, and the provider's
     // "401" does not say which variable to set.
     for

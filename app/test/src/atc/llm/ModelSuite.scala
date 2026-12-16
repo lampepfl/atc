@@ -393,7 +393,7 @@ class ModelSuite extends munit.FunSuite:
     val (kept, warnings) = start("""{ "effort": "max" }""")
     assertEquals(kept.effort, Some("low"))
     assertEquals(warnings.size, 1, warnings)
-    assert(warnings.head.contains("p/a takes low | high, not 'max'"), warnings.head)
+    assert(warnings.head.contains("p/a supports low | high, not 'max'"), warnings.head)
 
   // ── Anthropic prompt caching ────────────────────────────────────
 

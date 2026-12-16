@@ -3,7 +3,7 @@ package atc.ui
 import Ansi.{Bold, Cyan, Dim, Green, Italic, Red, Yellow}
 import Tui.{BannerRow, BannerTone}
 
-/** The start-up banner: an 8-line heavy architectural ATC tower beside the title,
+/** The startup banner: an 8-line heavy architectural ATC tower beside the title,
   * semantically colored metadata rows, and key hints. */
 private[ui] object Banner:
   private val Indent = "  "

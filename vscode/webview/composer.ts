@@ -8,26 +8,13 @@ import {
   WebviewToHostMessage,
   WorkspaceFileMatch,
 } from '../src/protocol';
+import { ComposerImageAttachments } from './composer/images';
 import { isImeComposing, WebviewDom } from './dom';
 import { escapeHtml } from './highlight';
 import { SheetKind } from './sheets';
-import { isSafeImageDataUri } from './timeline';
 
 const DEFAULT_PLACEHOLDER = 'Ask ATC… (/ commands, @ files, paste or drop images)';
 const BUSY_PLACEHOLDER = 'Steer ATC mid-turn, or Esc to stop…';
-const DEFAULT_MAX_PENDING_IMAGES = 10;
-const DEFAULT_MAX_IMAGE_BYTES = 25 * 1024 * 1024;
-const DEFAULT_MAX_TOTAL_RAW_BYTES = 45 * 1024 * 1024;
-const DOWNSCALE_MAX_DIM = 2048;
-
-interface PendingImage {
-  id: string;
-  mediaType: string;
-  data: string;
-  dataUri: string;
-  label: string;
-  rawBytes: number;
-}
 
 type PopupKind = 'slash' | 'file' | null;
 
@@ -35,56 +22,6 @@ interface PopupCandidate {
   label: string;
   description: string;
   insert: string;
-}
-
-function estimateBase64Bytes(base64: string): number {
-  const trimmed = base64.replace(/\s+/g, '');
-  const padding = trimmed.endsWith('==') ? 2 : trimmed.endsWith('=') ? 1 : 0;
-  return Math.max(0, Math.floor((trimmed.length * 3) / 4) - padding);
-}
-
-/** Attempt to downscale an oversized raster image blob via `<canvas>` to fit within byte limits. */
-async function tryDownscaleImageBlob(blob: Blob, maxBytes: number): Promise<{ mediaType: string; data: string } | undefined> {
-  if (typeof createImageBitmap !== 'function' && typeof Image !== 'function') {
-    return undefined;
-  }
-  const url = URL.createObjectURL(blob);
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('Image decode failed'));
-      el.src = url;
-    });
-    const maxSide = Math.max(img.naturalWidth, img.naturalHeight);
-    if (!maxSide) {
-      return undefined;
-    }
-    const scale = Math.min(1, DOWNSCALE_MAX_DIM / maxSide);
-    const width = Math.max(1, Math.round(img.naturalWidth * scale));
-    const height = Math.max(1, Math.round(img.naturalHeight * scale));
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) {
-      return undefined;
-    }
-    ctx.drawImage(img, 0, 0, width, height);
-
-    for (const quality of [0.85, 0.7, 0.55]) {
-      const dataUrl = canvas.toDataURL('image/jpeg', quality);
-      const match = /^data:(image\/jpeg);base64,(.+)$/i.exec(dataUrl);
-      if (match && match[1] && match[2] && estimateBase64Bytes(match[2]) <= maxBytes) {
-        return { mediaType: match[1], data: match[2] };
-      }
-    }
-    return undefined;
-  } catch {
-    return undefined;
-  } finally {
-    URL.revokeObjectURL(url);
-  }
 }
 
 export interface ComposerHost {
@@ -101,19 +38,14 @@ export interface ComposerHost {
 }
 
 /**
- * Manages the floating composer input, prompt history, predictions, pending image attachments
- * (with aggregate payload budget and canvas downscaling), `/` and `@` popups, and `+` quick menu.
+ * Manages the floating composer input, prompt history, predictions, pending image attachments,
+ * `/` and `@` popups, and `+` quick menu.
  */
 export class ComposerController {
-  private readonly pendingImages: PendingImage[] = [];
-  private pendingImageSeq = 0;
-
-  private maxPendingImages = DEFAULT_MAX_PENDING_IMAGES;
-  private maxImageBytes = DEFAULT_MAX_IMAGE_BYTES;
-  private maxTotalRawBytes = DEFAULT_MAX_TOTAL_RAW_BYTES;
-
+  private readonly images: ComposerImageAttachments;
   private currentSuggestion: string | null = null;
   private isBusy = false;
+  private streamSpeedTimer: number | undefined;
 
   private readonly promptHistory: string[] = [];
   private historyIndex = -1;
@@ -130,6 +62,11 @@ export class ComposerController {
     private readonly dom: WebviewDom,
     private readonly host: ComposerHost
   ) {
+    this.images = new ComposerImageAttachments(
+      this.dom.composerImagesEl,
+      (message) => this.host.appendNotice('warn', message),
+      () => this.syncComposerButtons()
+    );
     this.wireEvents();
     this.syncComposerButtons();
     this.syncPlaceholderAndSuggestion();
@@ -144,18 +81,7 @@ export class ComposerController {
   }
 
   setImageLimits(limits?: ImageLimitsInfo): void {
-    if (!limits) {
-      return;
-    }
-    if (limits.maxImagesPerMessage > 0) {
-      this.maxPendingImages = limits.maxImagesPerMessage;
-    }
-    if (limits.maxRawBytesPerImage > 0) {
-      this.maxImageBytes = limits.maxRawBytesPerImage;
-    }
-    if (limits.maxTotalRawBytes && limits.maxTotalRawBytes > 0) {
-      this.maxTotalRawBytes = limits.maxTotalRawBytes;
-    }
+    this.images.setLimits(limits);
   }
 
   setSuggestion(text: string | null): void {
@@ -167,17 +93,29 @@ export class ComposerController {
     this.isBusy = busy;
     if (busy) {
       this.setSuggestion(null);
+    } else {
+      this.setStreamSpeed();
     }
     this.syncPlaceholderAndSuggestion();
     this.syncComposerButtons();
   }
 
-  clearPendingImages(): void {
-    if (this.pendingImages.length > 0) {
-      this.pendingImages.length = 0;
-      this.renderPendingImages();
-      this.syncComposerButtons();
+  setStreamSpeed(tokensPerSecond?: number): void {
+    window.clearTimeout(this.streamSpeedTimer);
+    const speed = this.dom.streamSpeed;
+    if (tokensPerSecond === undefined) {
+      speed.classList.add('hidden');
+      speed.textContent = '';
+      return;
     }
+    speed.textContent = `${tokensPerSecond} tok/s`;
+    speed.classList.remove('hidden');
+    // Expire stalled streams with the backend's two-second sampling window.
+    this.streamSpeedTimer = window.setTimeout(() => this.setStreamSpeed(), 2000);
+  }
+
+  clearPendingImages(): void {
+    this.images.clear();
   }
 
   insertText(text: string, submit = false): void {
@@ -238,50 +176,7 @@ export class ComposerController {
   }
 
   addPendingImage(input: ImageAttachmentInput): void {
-    if (this.pendingImages.length >= this.maxPendingImages) {
-      this.host.appendNotice('warn', `At most ${this.maxPendingImages} images may be attached to one message.`);
-      return;
-    }
-    const cleanData = input.data.replace(/^data:[^;]+;base64,/i, '');
-    const rawBytes = estimateBase64Bytes(cleanData);
-    const label = input.label || `image-${this.pendingImageSeq + 1}.${(input.mediaType || 'image/png').split('/')[1] || 'png'}`;
-
-    if (rawBytes > this.maxImageBytes) {
-      this.host.appendNotice(
-        'warn',
-        `Image "${label}" exceeds the ${Math.round(this.maxImageBytes / (1024 * 1024))} MB limit.`
-      );
-      return;
-    }
-    const currentTotal = this.getTotalPendingRawBytes();
-    if (currentTotal + rawBytes > this.maxTotalRawBytes) {
-      this.host.appendNotice(
-        'warn',
-        `Could not attach "${label}": total images would exceed the ${Math.round(this.maxTotalRawBytes / (1024 * 1024))} MB payload limit.`
-      );
-      return;
-    }
-
-    const mediaType = input.mediaType || 'image/png';
-    const dataUri = `data:${mediaType};base64,${cleanData}`;
-    this.pendingImages.push({
-      id: `img-${++this.pendingImageSeq}`,
-      mediaType,
-      data: cleanData,
-      dataUri,
-      label,
-      rawBytes,
-    });
-    this.renderPendingImages();
-    this.syncComposerButtons();
-  }
-
-  private getTotalPendingRawBytes(): number {
-    let total = 0;
-    for (const img of this.pendingImages) {
-      total += img.rawBytes;
-    }
-    return total;
+    this.images.add(input);
   }
 
   private autoResizeInput(): void {
@@ -289,92 +184,8 @@ export class ComposerController {
     this.dom.promptInput.style.height = `${Math.min(this.dom.promptInput.scrollHeight, 144)}px`;
   }
 
-  private renderPendingImages(): void {
-    this.dom.composerImagesEl.innerHTML = '';
-    if (this.pendingImages.length === 0) {
-      this.dom.composerImagesEl.classList.add('hidden');
-      return;
-    }
-    this.dom.composerImagesEl.classList.remove('hidden');
-    for (const img of this.pendingImages) {
-      const chip = document.createElement('div');
-      chip.className = 'composer-img-chip';
-      chip.dataset.tip = img.label || 'Attached image';
-      chip.dataset.tipSub = 'Included with your next message';
-
-      const thumb = document.createElement('img');
-      thumb.className = 'composer-img-thumb';
-      thumb.alt = img.label || 'Attached image';
-      if (isSafeImageDataUri(img.dataUri)) {
-        thumb.src = img.dataUri;
-      }
-      chip.appendChild(thumb);
-
-      const name = document.createElement('span');
-      name.className = 'composer-img-name';
-      name.textContent = img.label || 'image';
-      chip.appendChild(name);
-
-      const rm = document.createElement('button');
-      rm.type = 'button';
-      rm.className = 'composer-img-remove';
-      rm.setAttribute('aria-label', `Remove ${img.label || 'image'}`);
-      rm.textContent = '×';
-      rm.addEventListener('click', () => {
-        const idx = this.pendingImages.findIndex((item) => item.id === img.id);
-        if (idx >= 0) {
-          this.pendingImages.splice(idx, 1);
-          this.renderPendingImages();
-          this.syncComposerButtons();
-        }
-      });
-      chip.appendChild(rm);
-      this.dom.composerImagesEl.appendChild(chip);
-    }
-  }
-
-  private readImageBlob(blob: Blob, label: string): void {
-    const remainingBudget = Math.max(0, this.maxTotalRawBytes - this.getTotalPendingRawBytes());
-    const allowedBytes = Math.min(this.maxImageBytes, remainingBudget);
-
-    if (blob.size > allowedBytes) {
-      if (allowedBytes <= 0) {
-        this.host.appendNotice(
-          'warn',
-          `Total attached images already reached the ${Math.round(this.maxTotalRawBytes / (1024 * 1024))} MB payload limit.`
-        );
-        return;
-      }
-      void tryDownscaleImageBlob(blob, allowedBytes).then((scaled) => {
-        if (scaled) {
-          this.addPendingImage({ mediaType: scaled.mediaType, data: scaled.data, label });
-        } else {
-          this.host.appendNotice(
-            'warn',
-            `Image "${label}" exceeds the ${Math.round(allowedBytes / (1024 * 1024))} MB limit.`
-          );
-        }
-      });
-      return;
-    }
-
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      const match = /^data:(image\/[^;]+);base64,(.+)$/i.exec(result);
-      const mediaType = match?.[1];
-      const data = match?.[2];
-      if (!mediaType || !data) {
-        this.host.appendNotice('warn', `Unsupported image format for "${label}".`);
-        return;
-      }
-      this.addPendingImage({ mediaType: mediaType.toLowerCase(), data, label });
-    };
-    reader.readAsDataURL(blob);
-  }
-
   private syncComposerButtons(): void {
-    const hasContent = this.dom.promptInput.value.trim().length > 0 || this.pendingImages.length > 0;
+    const hasContent = this.dom.promptInput.value.trim().length > 0 || this.images.count > 0;
     this.dom.stopBtn.classList.toggle('hidden', !this.isBusy);
     if (this.isBusy) {
       this.dom.sendBtn.classList.toggle('hidden', !hasContent);
@@ -549,11 +360,7 @@ export class ComposerController {
 
   submitComposer(): void {
     const text = this.dom.promptInput.value.trim();
-    const images: ImageAttachmentInput[] = this.pendingImages.map((img) => ({
-      mediaType: img.mediaType,
-      data: img.data,
-      label: img.label,
-    }));
+    const images = this.images.toInputs();
     if (!text && images.length === 0) {
       return;
     }
@@ -585,8 +392,7 @@ export class ComposerController {
     this.closePlusMenu();
     this.host.setActiveSheet(null);
     this.dom.promptInput.value = '';
-    this.pendingImages.length = 0;
-    this.renderPendingImages();
+    this.images.clear();
     this.autoResizeInput();
     this.setSuggestion(null);
     this.syncComposerButtons();
@@ -614,7 +420,7 @@ export class ComposerController {
             handled = true;
             const ext = (file.type.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '');
             const label = file.name && file.name !== 'image.png' ? file.name : `clipboard.${ext}`;
-            this.readImageBlob(file, label);
+            this.images.readBlob(file, label);
           }
         }
       }
@@ -653,7 +459,7 @@ export class ComposerController {
       if (files.length > 0) {
         e.preventDefault();
         for (const file of files) {
-          this.readImageBlob(file, file.name || 'dropped-image.png');
+          this.images.readBlob(file, file.name || 'dropped-image.png');
         }
         return;
       }

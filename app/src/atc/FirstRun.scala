@@ -36,12 +36,12 @@ object FirstRun:
     CustomServer(
       "Custom OpenAI-compatible server (Ollama, vLLM, LM Studio, a gateway, …)",
       "openai",
-      "the address its /chat/completions and /models go under, such as http://localhost:11434/v1 for Ollama",
+      "prefix for /chat/completions and /models, e.g. http://localhost:11434/v1 for Ollama",
     ),
     CustomServer(
       "Custom Anthropic-compatible server",
       "anthropic",
-      "the address its /v1/messages and /v1/models go under, such as https://gateway.example.com/anthropic",
+      "prefix for /v1/messages and /v1/models, e.g. https://gateway.example.com/anthropic",
     ),
   )
 
@@ -55,12 +55,12 @@ object FirstRun:
       models: List[ModelSpec],
       model: ModelSpec
     )
-    /** Write the starting config with every provider and let the user edit it. */
+    /** Write the starter config with every provider and let the user edit it. */
     case ConfigureYourself
     /** Write nothing and run on the built-in defaults. */
     case NotNow
 
-  val ConfigureYourselfLabel = "Configure providers myself (write a starting config and exit)"
+  val ConfigureYourselfLabel = "Configure providers myself (write a starter config and exit)"
   val NotNowLabel = "Not now (use the built-in defaults for this run)"
 
   /** Ask until the user sets up a provider or chooses one of the other two ways.
@@ -109,7 +109,7 @@ object FirstRun:
           case None => provider(ui, preset.copy(key = None), keys, list)
 
   @tailrec private def askName(ui: Ui, taken: Set[String]): Option[String] =
-    ui.askText("A name for it, used in model references such as name/model") match
+    ui.askText("Provider name (used in model references like name/model)") match
       case None => None
       case Some(typed) =>
         ProviderEdits.validateProviderName(typed, taken) match
@@ -119,7 +119,7 @@ object FirstRun:
             askName(ui, taken)
 
   @tailrec private def askAddress(ui: Ui, server: CustomServer): Option[String] =
-    ui.askText(s"Its base URL: ${server.address}") match
+    ui.askText(s"Base URL (${server.address})") match
       case None => None
       case Some(typed) =>
         ProviderEdits.validateHttpUrl(typed) match
@@ -154,7 +154,7 @@ object FirstRun:
             case Some(key) => attempt(Some(key))
         case Some(spec) =>
           if typed.isEmpty then preset.keyVariable.foreach(name => ui.info(s"Using $name, which is already set."))
-          ui.info(s"Fetching the models of ${preset.label}...")
+          ui.info(s"Fetching models from ${preset.label}...")
           val fetched =
             try Right(list(spec))
             catch case NonFatal(e) => Left(reasons(e))
@@ -164,7 +164,7 @@ object FirstRun:
               None
             case Right(models) => chooseModel(ui, models).map(Outcome.Ready(preset, typed, spec, models, _))
             case Left(why) =>
-              ui.error(s"Could not list the models of ${preset.label}: $why")
+              ui.error(s"Could not list models from ${preset.label}: $why")
               // A saved ChatGPT sign-in the backend no longer accepts is replaced by signing in again.
               if chatgpt then
                 ui.choose("Sign in to ChatGPT again?", List(SignInAgainLabel, CancelLabel)) match
@@ -212,7 +212,7 @@ object FirstRun:
         ui.info(s"Signed in to ChatGPT${tokens.email.fold("")(e => s" as $e")}.")
         true
       case Some(Left(why)) if pasted.isDefined && !login.isDone =>
-        ui.error(s"Could not use that address: $why")
+        ui.error(s"Could not use that callback URL: $why")
         ui.choose("Keep waiting for the browser or paste again?", List(KeepWaitingLabel, CancelLabel)) match
           case Some(KeepWaitingLabel) => awaitSignIn(ui, login)
           case _ => false

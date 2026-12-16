@@ -279,10 +279,10 @@ again, which replaces a sign-in the backend no longer accepts. `Setup.load` then
 writes a global config naming only that provider, binds the key in
 `~/.atc/keys.properties` (`KeyBindings.bind`, owner-only, other lines kept), stores the
 list and records the model as the last one, so the session starts without another fetch.
-*Configure providers myself* writes the starting config with every preset and exits;
-*Not now* or Esc runs on the built-in starting config, whose providers that need no key (a
+*Configure providers myself* writes the starter config with every preset and exits;
+*Not now* or Esc runs on the built-in starter config, whose providers that need no key (a
 ChatGPT sign-in, a signed-in Claude Code or Antigravity CLI) are then the ones in use. `-p` runs never ask, and a
-terminal without menus is asked only whether to write the starting config.
+terminal without menus is asked only whether to write the starter config.
 
 The first run and `/providers` → *Add a provider* also offer a custom OpenAI-compatible
 (`api` `openai`, Chat Completions) or Anthropic-compatible server (`FirstRun.custom`): a name

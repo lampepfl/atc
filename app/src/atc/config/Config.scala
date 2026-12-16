@@ -372,7 +372,7 @@ object Config:
 
   /** Load every layer and combine them: `~/.atc/config.json` ← the project's
     * `.atc/config.json` ← `-c <file>`. See [[Configuration.combine]] for what
-    * "later" means per setting. With `bundledGlobal`, the starting config stands
+    * "later" means per setting. With `bundledGlobal`, the starter config stands
     * in for a missing `~/.atc/config.json` (the user declined to write it), as a
     * layer with no path. */
   def load(cwd: Path, explicit: Option[Path], bundledGlobal: Boolean, trustProject: Boolean): Configuration =
@@ -522,7 +522,7 @@ object Config:
   def globalTemplateWith(providers: List[ProviderPreset]): String =
     val template = resource("/atc/config-template.json")
     val slot = "\"providers\": {}"
-    require(template.contains(slot), s"the starting config template has no $slot to fill in")
+    require(template.contains(slot), s"the starter config template has no $slot to fill in")
     val eol = TextFiles.lineEnding(template)
     val rendered = ujson.write(ujson.Obj.from(providers.map(p => p.name -> writeJs(p.config))), indent = 2)
     template.replace(slot, "\"providers\": " + rendered.linesIterator.mkString(eol + "  "))

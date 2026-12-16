@@ -37,11 +37,11 @@ This installs `atc` to `%USERPROFILE%\.atc\bin` and adds it to your user `Path`.
 2. Click the **ATC** tower icon in the Activity Bar (or press `Cmd+Alt+A` on macOS / `Ctrl+Alt+A` on Windows and Linux).
 3. On first launch, follow the built-in onboarding in the sidebar to connect an LLM provider (or sign in via ChatGPT OAuth, Claude Code, or Antigravity) and optionally generate a starter `.atc/config.json`.
 
-In **Providers**, select **Refresh All Models** to update the model picker without restarting ATC.
-Open a provider and select **Refresh Models** to fetch only that provider's list using its saved
-settings. The panel reports the model counts and any providers that could not be refreshed.
-An **Unavailable** badge indicates a missing key, a failed listing, or a model ID absent from
-the provider's latest list. Cached models remain selectable while you retry.
+## Managing Providers & Status
+
+- **Refreshing models:** In **Providers**, select **Refresh All Models** to update the model picker without restarting ATC, or open a provider and select **Refresh Models** to fetch only its list using its saved settings. The panel reports model counts and any providers that failed to refresh.
+- **Unavailable models:** An **Unavailable** badge marks a missing key, a failed listing, or a model ID absent from the provider's latest list. Cached models remain selectable while you retry.
+- **Streaming speed:** While the model streams reasoning or reply text, its estimated throughput in tokens per second (e.g., `120 tok/s`) appears on the right above the input box.
 
 ## Settings
 

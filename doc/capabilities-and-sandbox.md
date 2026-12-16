@@ -530,7 +530,7 @@ read-only, and command execution, which needs `FileSystem^`, still compiles only
 and full mode. `requestExec` widens only `Exec^`; a command that also needs a file permission
 that is not configured needs a nested `requestFiles` block. The result of a request tells the
 agent what the user decided, so "once" needs another request next time while "for the session"
-and "always in this project" do not. In the pop-up, **Tell the agent what to change** sends
+and "always in this project" do not. In the popup, **Tell the agent what to change** sends
 the typed text back instead of a grant: the original request receives nothing and the
 remaining tool calls of that batch are skipped. Empty or cancelled feedback returns to the
 menu. Without a menu-capable terminal the prompt accepts exact `y`/`yes`, `s`/`session`,

@@ -582,7 +582,7 @@ class LayerSuite extends munit.FunSuite:
     val pending = ProjectTrust.pending(w.cwd, atcDir).get
     assertEquals(
       pending.grants.describe,
-      List("turns on the provider's web search, which the allowed hosts do not limit")
+      List("enables provider web search (not restricted by allowed hosts)")
     )
     ProjectTrust.trust(pending, atcDir)
     val trusted = Config.load(w.cwd, None, w.globalPath)
@@ -770,7 +770,7 @@ class LayerSuite extends munit.FunSuite:
           Plain(s" in $keysDisplay"),
         ),
         List(
-          Removed("turns on the provider's web search, which the allowed hosts do not limit"),
+          Removed("enables provider web search (not restricted by allowed hosts)"),
           Plain(s" (in $config)"),
         ),
       ),

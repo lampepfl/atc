@@ -214,7 +214,7 @@ object ProjectTrust:
     case Single(prefix: String, fromSnapshot: Snapshot => Option[String])
     case Flag(text: String, fromSnapshot: Snapshot => Boolean)
 
-  private val WebSearchText = "turns on the provider's web search, which the allowed hosts do not limit"
+  private val WebSearchText = "enables provider web search (not restricted by allowed hosts)"
 
   private val GrantRows: List[GrantRow] = List(
     GrantRow.Items("pre-approves the commands ", "", (config, _) => s" (in $config)", _.commands),

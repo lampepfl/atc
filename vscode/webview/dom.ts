@@ -79,6 +79,7 @@ export interface WebviewDom {
   liveTray: HTMLDivElement;
   statusChip: HTMLSpanElement;
   statusText: HTMLSpanElement;
+  streamSpeed: HTMLSpanElement;
   todosChip: HTMLButtonElement;
   bgChip: HTMLButtonElement;
   grantsBadge: HTMLButtonElement;
@@ -157,6 +158,7 @@ export function getWebviewDom(): WebviewDom {
     liveTray: mustGetEl<HTMLDivElement>('live-tray'),
     statusChip: mustGetEl<HTMLSpanElement>('status-chip'),
     statusText: mustGetEl<HTMLSpanElement>('status-text'),
+    streamSpeed: mustGetEl<HTMLSpanElement>('stream-speed'),
     todosChip: mustGetEl<HTMLButtonElement>('todos-chip'),
     bgChip: mustGetEl<HTMLButtonElement>('bg-chip'),
     grantsBadge: mustGetEl<HTMLButtonElement>('grants-badge'),

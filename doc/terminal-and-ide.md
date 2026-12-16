@@ -5,11 +5,11 @@ Back to [Development guide](development.md).
 ## The terminal
 
 `Tui` implements `AgentUI` and coordinates turn lifecycle, prose rendering, input, and
-pop-up framing across focused components under `app/src/atc/ui/`:
+popup framing across focused components under `app/src/atc/ui/`:
 
 - `Screen` — line-boundary tracking (`markNewline`), ANSI styles, terminal width caching,
   `LiveRegion`, and the spinner; its monitor is the TUI's lock.
-- `Banner` — start-up ATC tower emblem, title, aligned metadata rows, and key hints
+- `Banner` — startup ATC tower emblem, title, aligned metadata rows, and key hints
   (stacking on narrow terminals).
 - `StatusLine` & `TmuxWindow` — reserved footer row, window title (OSC 0), tmux window name,
   and Program Status Protocol (OSC 7501).
@@ -107,14 +107,21 @@ During a turn, Enter submits a steering message while unsent text previews in th
 line. Bracketed pastes preserve newlines without submitting individual lines, and the footer
 refreshes when the paste finishes or pauses rather than on every byte. `StatusLine` uses
 JLine `Status` to reserve a terminal row for the active operation, elapsed time, mode, model,
-directory, live spawned process/monitor counts, expanded badge, and right-aligned context
-usage. The host pushes count updates through `HostOutput.backgroundChanged` after releasing
+directory, live spawned process/monitor counts, expanded badge, streaming speed, and right-aligned
+context usage. The host pushes count updates through `HostOutput.backgroundChanged` after releasing
 its locks to prevent lock-order deadlock; while the prompt reads, `Tui.backgroundChanged`
 updates the footer inside `PromptReader.whileReading` (`callWidget`). Every footer update
 flows through `StatusLine.draw`, which flushes the terminal writer after `Status.update` so
 JLine's closing synchronized-output sequence (`ESC[?2026l`) is never left buffered. Before
 clearing the screen (`/new`, Ctrl-L), `Screen.beforeClear` resets the footer's scroll region
 and clears its row so terminals move the entire viewport into scrollback.
+
+`StreamRate` estimates output tokens per second from the character count of streamed reasoning
+and reply text, using the same four characters per token as `ContextManager`. The first chunk
+sets the baseline. Samples cover the last two seconds and update at most four times a second.
+The IDE sends fresh samples in the optional `tokensPerSecond` field on `thinking` and `delta`
+events. The footer and the sidebar clear the reading on a search, a stall or the end of a
+response. Provider-reported usage and cost accounting are unchanged.
 
 Resize signals update the footer even while a menu has paused the turn's key reader. `Screen`
 caches terminal dimensions per resize. Streaming text flushes once per incoming update.
@@ -166,13 +173,15 @@ The IDE backend under `app/src/atc/ide/` is split into focused modules sharing
   ChatGPT OAuth sign-in.
 - `IdeProviderEdits` — origin checks shared by probing and saving, validation of provider
   changes, and translation of partial model settings into configuration edits.
-- `IdeSession` — active session loop, slash-command handlers, and serialized state publishing
-  with monotonic state revisions (preventing out-of-order `busy` snapshots) and cached static
-  metadata.
-- `IdeProtocol` — typed JSON codecs for client commands, server events, permission requests
-  (including `file`, `memory`, `exec`, `net`), session grants (files, memory, commands,
-  hosts), `memoryRules`, `classifiedMemoryPatterns`, `settingSpecs`, reasoning efforts, and
-  attachment limits.
+- `IdeSession` — active session lifecycle, turn/REPL execution, and session persistence,
+  delegating to `IdeStatePublisher` (monotonic state revisions, static metadata cache, and
+  coalescing background emission), `IdeModelActions` (mode/model/effort/provider updates),
+  `IdeCommands` (slash commands and grant/skill/memory/process/monitor control), and
+  `IdeAgentUi` (`AgentUI` event bridge).
+- `IdeProtocol` & `IdeStateJson` — JSONL codecs for client commands, server events,
+  blocking prompts, and structured state fragments (`policy`, `sessionGrants`, `skills`,
+  `settingSpecs`, reasoning efforts, attachment limits), verified against `vscode/src/protocol.ts`
+  by `vscode/test/unit.test.mjs`.
 
 All security boundaries match the terminal UI: untrusted project configs emit `trust_request`
 before `ready` and fail closed unless explicitly trusted (or `--approve-all`); permission
@@ -187,15 +196,17 @@ The TypeScript VS Code extension lives in `vscode/`:
   `atcClient.ts` (typed `AtcClientEvents`, 64 MiB JSONL buffer, POSIX process-group kill,
   protocol-version mismatch stop), `launcher.ts` (matching JVM flags/Java 23–24 options and
   strict Windows `.cmd`/`.bat` quoting), `chatViewProvider.ts` (strict nonce CSP, external
-  `webview/index.html`, turn-boundary-aware event replay), `commands.ts` (every editor-content
+  `webview/index.html`, delegating pre-mount replay to `pendingEventQueue.ts` and workspace
+  file/image operations to `workspaceContext.ts`), `commands.ts` (every editor-content
   command including `runSelectionInRepl` and `fixDiagnostics` guarded by
   `confirmEditorContentAccess` / `pathPolicyGuard.ts`), `hostSecurity.ts`, and `protocol.ts`.
 - **Webview (`vscode/webview/`, compiled with `tsconfig.webview.json` and esbuild CSS
-  bundling):** modular feature modules (`index.ts`, `dom.ts`, `composer.ts`, `timeline.ts`,
-  `prompts.ts`, `events.ts`, `markdown.ts`, `highlight.ts`, `settingsUi.ts` and sheets,
-  modular CSS partials under `styles/`), featuring incremental finalized-block Markdown
-  rendering, `requestAnimationFrame`-batched streaming output, form-preserving settings
-  updates, IME `isComposing` guards, and exhaustive `assertNever` event handling.
+  bundling):** modular feature controllers and pure render helpers (`index.ts`, `dom.ts`,
+  `composer.ts` + `composer/`, `timeline.ts` + `timeline/`, `prompts.ts` + `prompts/`,
+  `events.ts`, `markdown.ts`, `highlight.ts`, `settingsUi.ts` + `settings/`, `sheets.ts` +
+  `sheets/`, modular CSS partials under `styles/`), featuring incremental finalized-block
+  Markdown rendering, `requestAnimationFrame`-batched streaming output, form-preserving
+  settings updates, IME `isComposing` guards, and exhaustive `assertNever` event handling.
 - **Configuration schema (`vscode/schemas/atc-config.schema.json`):** JSON Schema for
   `.atc/config.json`, kept in verified parity with Scala's `Config`, `Access`, `Mode`,
   `ProviderConfig.Apis`, and `ModelConfig.ReasoningEfforts` by `ConfigSuite`.

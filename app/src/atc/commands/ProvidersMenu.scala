@@ -92,7 +92,7 @@ final class ProvidersMenu(app: App, modelCommands: ModelCommands):
               .providerEditFiles(models.configuration.layers, edits, Config.globalPath)
               .keys.toList.map(PlatformPath.display).sorted.mkString(" and ")
             val entriesLabel = Format.plural(p.models.size, "model entry", "model entries")
-            val question = s"Drop the $entriesLabel of $name and their settings from $files?"
+            val question = s"Remove $name's $entriesLabel (and their settings) from $files?"
             unused() && tui.chooseOrBack(question, List("Drop them")).isDefined &&
             applyEdits(edits, s"$name offers every model it lists")
           )
@@ -102,7 +102,7 @@ final class ProvidersMenu(app: App, modelCommands: ModelCommands):
             if signedIn then modelCommands.reload()
             signedIn
           )
-        val offered = List(toggle, "Choose its models" -> (() => chooseModels(name, p))) ++
+        val offered = List(toggle, "Select models" -> (() => chooseModels(name, p))) ++
           Option.when(models.catalog.refreshable.exists(_.provider == name))("Refresh models" ->
             (() =>
               refresh(name)
@@ -120,7 +120,7 @@ final class ProvidersMenu(app: App, modelCommands: ModelCommands):
   private def chooseModels(name: String, p: ProviderConfig): Boolean =
     import ProviderEdits.Choice
     val listed = ModelCatalog.endpoint(name, p, models.configuration.keys).fold(Nil): spec =>
-      tui.info(s"Fetching the models of $name...")
+      tui.info(s"Fetching models from $name...")
       try
         val fetched = ChatModel.listModels(spec, models.configuration.hiddenEnvironmentVariables)
         models.lists.save(spec, fetched)
@@ -129,7 +129,7 @@ final class ProvidersMenu(app: App, modelCommands: ModelCommands):
       catch
         case NonFatal(e) =>
           models.catalog.recordListing(name, None)
-          tui.error(s"Could not list the models of $name; showing its configured ones (${Debug.message(e)})")
+          tui.error(s"Could not list models from $name; showing its configured ones (${Debug.message(e)})")
           Nil
     val choices = ProviderEdits.choices(p, listed)
     val used = modelCommands.inUse.filter(_._1.provider == name)
@@ -148,7 +148,7 @@ final class ProvidersMenu(app: App, modelCommands: ModelCommands):
       tui.error(s"$name has no models to choose from")
       false
     else
-      tui.chooseMany(s"Models $name offers", labels, checked).exists: ticked =>
+      tui.chooseMany(s"Models for $name", labels, checked).exists: ticked =>
         val chosen = ticked.map(choices)
         val droppedUsed = used.find((m, _) => !chosen.exists(_.matches(m)))
         droppedUsed match

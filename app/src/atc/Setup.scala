@@ -72,7 +72,7 @@ object Setup:
           // Only the user's own keys: a project's key file is not trusted yet.
           val keys = KeyBindings.load(List(globalKeysPath))
           FirstRun.run(firstRunUi(tui), ProviderPreset.all, keys, ChatModel.listModels(_, keys.names.toSet), signIn)
-        else if tui.confirm("Write the starting config and key bindings there?") then
+        else if tui.confirm("Write the starter config and key bindings there?") then
           FirstRun.Outcome.ConfigureYourself
         else FirstRun.Outcome.NotNow
     firstRun match
@@ -98,7 +98,7 @@ object Setup:
         false
       case FirstRun.Outcome.NotNow =>
         if globalMissing then
-          tui.info("Using the built-in starting config for this run (`atc --init-global` writes it).")
+          tui.info("Using the built-in starter config for this run (`atc --init-global` writes it).")
         globalMissing
 
   private def offerProjectConfig(
@@ -121,7 +121,7 @@ object Setup:
       )
       val accepted =
         tui.confirm(
-          "Write a starting project config to .atc/config.json here? It opens this directory to the agent, " +
+          "Write a starter project config to .atc/config.json here? It opens this directory to the agent, " +
             "with read-only git commands, documentation hosts and the provider's web search."
         )
       if !accepted then current
@@ -146,7 +146,7 @@ object Setup:
       case Some(pending) =>
         val summary = ProjectTrust.promptSummary(pending)
         val config = PlatformPath.display(summary.file)
-        val state = if summary.changed then "has changed since you trusted it" else "is not one you have trusted"
+        val state = if summary.changed then "has changed since you trusted it" else "is not yet trusted"
         def showRow(row: List[ProjectTrust.DiffPart]): Unit =
           tui.diffLine(row.map:
             case ProjectTrust.DiffPart.Plain(v) => Tui.DiffSpan.Plain(v)
@@ -154,12 +154,12 @@ object Setup:
             case ProjectTrust.DiffPart.Removed(v) => Tui.DiffSpan.Removed(v))
         def showNotes(): Unit = summary.notes.foreach(tui.info)
         if !interactive then
-          tui.warn(s"$config $state, so this run goes without what it adds (--approve-all takes it):")
+          tui.warn(s"$config $state, so its extra grants are skipped for this run (pass --approve-all to apply them):")
           summary.rows.foreach(showRow)
           showNotes()
           current
         else
-          tui.warn(s"The ${summary.what} $config $state. It:")
+          tui.warn(s"The ${summary.what} $config $state. This file:")
           summary.rows.foreach(showRow)
           showNotes()
           val trustIt = "Trust it"
@@ -176,7 +176,7 @@ object Setup:
               loadConfig()
             case Some("Quit") => throw SessionCore.Exit(0)
             case _ =>
-              tui.info("Running without them; the agent asks for the commands and hosts it needs.")
+              tui.info("Running without untrusted project grants; the agent will ask for commands and hosts as needed.")
               current
 
   /** Save what setting up a provider produced besides its config entry: the key

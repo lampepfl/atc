@@ -22,7 +22,10 @@ import {
 } from '../dist/test-lib/src/hostSecurity.js';
 import { buildLaunchSpec, hasApproveAllArg, resolveAtcExecutable } from '../dist/test-lib/src/launcher.js';
 import { checkEditorContentAccess } from '../dist/test-lib/src/pathPolicyCore.js';
+import { PendingEventQueue } from '../dist/test-lib/src/pendingEventQueue.js';
 import { createBackendLifecycle } from '../dist/test-lib/src/starter.js';
+import { ComposerController } from '../dist/test-lib/webview/composer.js';
+import { dispatchServerEvent } from '../dist/test-lib/webview/events.js';
 import { highlightScala, parseDiffStartLine, renderDiffHtml } from '../dist/test-lib/webview/highlight.js';
 import { parseMonitorMessage, renderMarkdown, splitMarkdownTail } from '../dist/test-lib/webview/markdown.js';
 import { PromptCardsController } from '../dist/test-lib/webview/prompts.js';
@@ -508,6 +511,54 @@ describe('createBackendLifecycle', () => {
     confirmed = true;
     await lifecycle.ensureStarted();
     assert.equal(startCount, 1);
+  });
+});
+
+describe('streaming speed above the composer', () => {
+  it('keeps the latest sample across deltas and clears it on pauses, completion and disconnect', () => {
+    const original = globalThis.window;
+    let expire;
+    globalThis.window = {
+      setTimeout(callback) { expire = callback; return 1; },
+      clearTimeout() { expire = undefined; },
+    };
+    const classes = new Set(['hidden']);
+    const streamSpeed = { classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c) } };
+    const composer = Object.assign(Object.create(ComposerController.prototype), {
+      dom: { streamSpeed },
+      syncPlaceholderAndSuggestion() {},
+      syncComposerButtons() {},
+    });
+    const timeline = {
+      appendThinkingDelta() {}, finishThinking() {}, appendAssistantDelta() {}, appendNote() {}, finishAssistantStep() {},
+    };
+    const send = (event) => dispatchServerEvent(event, { composer, timeline, setLiveStatus() {} });
+    try {
+      send({ type: 'delta', text: 'first' });
+      assert.ok(classes.has('hidden'));
+      send({ type: 'thinking', delta: 'reasoning', tokensPerSecond: 120 });
+      send({ type: 'note', text: '' });
+      send({ type: 'delta', text: 'answer' });
+      assert.ok(!classes.has('hidden'));
+      assert.equal(streamSpeed.textContent, '120 tok/s');
+      const sample = { type: 'delta', text: 'more', tokensPerSecond: 95 };
+      send(sample);
+      assert.equal(streamSpeed.textContent, '95 tok/s');
+      expire();
+      assert.ok(classes.has('hidden'));
+      send(sample);
+      send({ type: 'note', text: 'web search' });
+      assert.ok(classes.has('hidden'));
+      send(sample);
+      send({ type: 'assistant_end' });
+      assert.ok(classes.has('hidden'));
+      assert.equal(expire, undefined);
+      send(sample);
+      composer.setBusy(false);
+      assert.ok(classes.has('hidden'));
+    } finally {
+      globalThis.window = original;
+    }
   });
 });
 
@@ -1119,5 +1170,123 @@ describe('markdown and highlight', () => {
     assert.equal(parsedErr.monitorId, 'm3');
     assert.equal(parsedErr.isFailure, true);
     assert.equal(parsedErr.body, '[run 1 failed] Connection refused');
+  });
+});
+
+describe('IDE protocol Scala <-> TypeScript parity', () => {
+  it('keeps ServerEvent and ClientMessage discriminators in sync across IdeProtocol/IdeTransport and protocol.ts', () => {
+    const repoRoot = path.resolve(__dirname, '..', '..');
+    const protocolTs = fs.readFileSync(path.resolve(__dirname, '..', 'src', 'protocol.ts'), 'utf8');
+    const ideProtocolScala = fs.readFileSync(
+      path.join(repoRoot, 'app', 'src', 'atc', 'ide', 'IdeProtocol.scala'),
+      'utf8'
+    );
+    const ideTransportScala = fs.readFileSync(
+      path.join(repoRoot, 'app', 'src', 'atc', 'ide', 'IdeTransport.scala'),
+      'utf8'
+    );
+
+    // 1. ServerEvent types in TypeScript vs IdeProtocol.scala
+    const serverBlock = protocolTs.match(/export type ServerEvent =([\s\S]*?);\n\nexport type ClientMessage/)?.[1];
+    assert.ok(serverBlock, 'Expected ServerEvent union in protocol.ts');
+
+    const tsServerTypes = new Set();
+    for (const m of serverBlock.matchAll(/type:\s*'([^']+)'/g)) {
+      tsServerTypes.add(m[1]);
+    }
+    for (const m of serverBlock.matchAll(/\|\s*([A-Z][A-Za-z0-9]+Event)\b/g)) {
+      const ifaceMatch = protocolTs.match(
+        new RegExp(`export interface ${m[1]}\\s*\\{[\\s\\S]*?\\btype:\\s*'([^']+)'`)
+      );
+      assert.ok(ifaceMatch?.[1], `Expected interface ${m[1]} to declare a literal type discriminator`);
+      tsServerTypes.add(ifaceMatch[1]);
+    }
+
+    const scalaServerTypes = new Set();
+    for (const m of ideProtocolScala.matchAll(/"type"\s*->\s*(?:ujson\.Str\()?"([a-z0-9_]+)"/g)) {
+      scalaServerTypes.add(m[1]);
+    }
+    assert.deepEqual([...scalaServerTypes].sort(), [...tsServerTypes].sort());
+
+    // 2. ClientMessage types in TypeScript vs IdeTransport.scala
+    const clientBlock = protocolTs.match(/export type ClientMessage =([\s\S]*?);\n\nexport type ConnectionStatus/)?.[1];
+    assert.ok(clientBlock, 'Expected ClientMessage union in protocol.ts');
+    const tsClientTypes = new Set([...clientBlock.matchAll(/type:\s*'([^']+)'/g)].map((m) => m[1]));
+
+    const msgMatchBlock = ideTransportScala.match(/msgType match([\s\S]*?)case other =>/)?.[1];
+    assert.ok(msgMatchBlock, 'Expected msgType match in IdeTransport.scala');
+    const scalaClientTypes = new Set();
+    for (const line of msgMatchBlock.split('\n')) {
+      const caseMatch = line.match(/^\s*case\s+(.+?)\s*=>/);
+      if (caseMatch?.[1]) {
+        for (const lit of caseMatch[1].matchAll(/"([a-z0-9_]+)"/g)) {
+          scalaClientTypes.add(lit[1]);
+        }
+      }
+    }
+    assert.deepEqual([...scalaClientTypes].sort(), [...tsClientTypes].sort());
+  });
+});
+
+describe('PendingEventQueue', () => {
+  it('coalesces adjacent stream chunks, supersedes status/todos, and resets on session clear', () => {
+    const q = new PendingEventQueue(10);
+    q.enqueue({ type: 'ready', protocolVersion: 1, version: '0.3.0', cwd: '.', state: {} });
+    assert.equal(q.length, 0);
+
+    q.enqueue({ type: 'turn_start', input: 'hi', source: 'user' });
+    q.enqueue({ type: 'delta', text: 'Hel' });
+    q.enqueue({ type: 'delta', text: 'lo' });
+    q.enqueue({ type: 'thinking', delta: 'a' });
+    q.enqueue({ type: 'thinking', delta: 'b' });
+    q.enqueue({ type: 'tool_print', text: 'plain1', classified: false });
+    q.enqueue({ type: 'tool_print', text: 'plain2', classified: false });
+    q.enqueue({ type: 'tool_print', text: 'secret', classified: true });
+    q.enqueue({ type: 'status', text: 'old' });
+    q.enqueue({ type: 'status', text: 'new' });
+
+    const drained = q.drain();
+    assert.deepEqual(
+      drained.map((e) => e.type),
+      ['turn_start', 'delta', 'thinking', 'tool_print', 'tool_print', 'status']
+    );
+    assert.equal(drained[1].text, 'Hello');
+    assert.equal(drained[2].delta, 'ab');
+    assert.equal(drained[3].text, 'plain1plain2');
+    assert.equal(drained[4].classified, true);
+    assert.equal(drained[5].text, 'new');
+
+    q.enqueue({ type: 'info', message: 'before' });
+    q.enqueue({ type: 'session_cleared' });
+    assert.deepEqual(q.drain(), [{ type: 'session_cleared' }]);
+  });
+
+  it('evicts completed turns before an active turn and preserves active turn_start under cap', () => {
+    const q = new PendingEventQueue(4);
+    q.enqueue({ type: 'turn_start', input: 't1', source: 'user' });
+    q.enqueue({ type: 'delta', text: 'r1' });
+    q.enqueue({ type: 'turn_end', outcome: 'finished', label: 'ok', exitCode: 0, durationSeconds: 1, toolCalls: 0, usage: { input: 0, output: 0, cacheRead: 0 }, context: { tokens: 0 } });
+    q.enqueue({ type: 'turn_start', input: 't2', source: 'user' });
+    q.enqueue({ type: 'info', message: 'm1' });
+
+    const firstDrain = q.drain();
+    assert.equal(firstDrain[0].type, 'turn_start');
+    assert.equal(firstDrain[0].input, 't2');
+    assert.equal(firstDrain[1].type, 'info');
+
+    // Active turn exceeding cap keeps its opening turn_start and drops completed inner blocks first.
+    q.enqueue({ type: 'turn_start', input: 'big', source: 'user' });
+    q.enqueue({ type: 'tool_start', id: 1, title: 'run_scala', code: '1', texts: [] });
+    q.enqueue({ type: 'tool_end', id: 1, success: true, millis: 1, output: '1' });
+    q.enqueue({ type: 'info', message: 'keep-a' });
+    q.enqueue({ type: 'info', message: 'keep-b' });
+
+    const bigDrain = q.drain();
+    assert.equal(bigDrain[0].type, 'turn_start');
+    assert.equal(bigDrain[0].input, 'big');
+    assert.deepEqual(
+      bigDrain.slice(1).map((e) => e.message),
+      ['keep-a', 'keep-b']
+    );
   });
 });
