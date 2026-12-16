@@ -76,16 +76,15 @@ final class Agent(
 
   def snapshot: SessionSnapshot =
     val (notes, todos) = taskState()
-    SessionSnapshot(history, conversation.notes, conversation.userRequests, notes, todos, model.ref)
+    // Resume adds these notices again. They must not consume the saved session's pending-note budget.
+    val pending = conversation.notes.filterNot(AgentMessages.resumeNotices.contains)
+    SessionSnapshot(history, pending, conversation.userRequests, notes, todos, model.ref)
 
   def restore(saved: SessionSnapshot): Unit =
     clear()
-    conversation.restore(saved.history, saved.pendingNotes, saved.userRequests)
-    val restartNote =
-      AgentMessages.sandboxRestarted("a saved conversation was resumed; previous tool calls were not replayed")
-    if !conversation.notes.contains(restartNote) then conversation.queueNote(restartNote)
-    if !conversation.notes.contains(AgentMessages.grantsNotRestored) then
-      conversation.queueNote(AgentMessages.grantsNotRestored)
+    val notices = AgentMessages.resumeNotices
+    val pending = saved.pendingNotes.filterNot(notices.contains) ++ notices
+    conversation.restore(saved.history, pending, saved.userRequests)
 
   def clear(): Unit =
     conversation.clear()

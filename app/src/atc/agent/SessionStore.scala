@@ -27,9 +27,11 @@ private[atc] final case class SessionSnapshot(
   todos: List[Todo],
   model: String,
   cwd: Option[String] = None,
+  title: Option[String] = None,
 ):
   def nonEmpty: Boolean =
-    history.nonEmpty || pendingNotes.nonEmpty || userRequests.nonEmpty || task != TaskNotes() || todos.nonEmpty
+    history.nonEmpty || pendingNotes.nonEmpty || userRequests.nonEmpty || task != TaskNotes() || todos.nonEmpty ||
+      title.exists(_.nonEmpty)
 
 private[atc] object SessionStore:
   private val MaxBytes = 8 * 1024 * 1024
@@ -49,9 +51,10 @@ private[atc] object SessionStore:
     messages: Int,
     goal: String,
     lastRequest: String,
+    title: Option[String] = None,
   ):
     def preview: String =
-      val raw = if goal.nonEmpty then goal else lastRequest
+      val raw = title.getOrElse(if goal.nonEmpty then goal else lastRequest)
       TextFiles.collapseWhitespace(raw)
 
   /** Strip one layer of matching outer quotes from a `/save` or `/resume` path argument. */
@@ -106,6 +109,7 @@ private[atc] object SessionStore:
               messages = snap.history.size,
               goal = snap.task.goal,
               lastRequest = snap.userRequests.lastOption.getOrElse(""),
+              title = snap.title,
             ))
           catch case NonFatal(_) => None
         .take(limit)
@@ -185,6 +189,7 @@ private[atc] object SessionStore:
         ujson.Arr.from(session.todos.map(todo => ujson.Obj("text" -> todo.text, "status" -> todo.status.toString))),
     )
     session.cwd.foreach(dir => obj("cwd") = dir)
+    session.title.foreach(title => obj("title") = title)
     ujson.write(obj, indent = 2)
 
   /** Every batch of tool calls has distinct IDs and is answered by the next message, one
@@ -244,6 +249,7 @@ private[atc] object SessionStore:
       data("todos").arr.toList.map(t => Todo(t("text").str, TodoStatus.valueOf(t("status").str))),
       data("model").str,
       data.obj.get("cwd").flatMap(_.strOpt).filter(_.nonEmpty),
+      data.obj.get("title").flatMap(_.strOpt).map(_.trim).filter(_.nonEmpty),
     )
     validate(session)
     session

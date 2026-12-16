@@ -85,6 +85,7 @@ export class AtcChatViewProvider implements vscode.WebviewViewProvider, vscode.D
 
   private view: vscode.WebviewView | undefined;
   private webviewReady = false;
+  private connectionMessage: string | undefined;
   private readonly pendingMessages: HostToWebviewMessage[] = [];
   private readonly pendingEvents: ServerEvent[] = [];
   private readonly openPrompts = new Map<string, BlockingPromptEvent>();
@@ -105,12 +106,16 @@ export class AtcChatViewProvider implements vscode.WebviewViewProvider, vscode.D
     private readonly callbacks?: ChatViewCallbacks
   ) {
     const onStatus = (status: ConnectionStatus, message?: string) => {
+      this.connectionMessage = message;
       if (status === 'stopped' || status === 'error' || status === 'starting') {
         this.openPrompts.clear();
         this.pendingEvents.length = 0;
         this.approvedChangedFiles.clear();
         this.awaitingChatGptLogin = false;
       }
+      // Hydration sends the latest status first. Replaying an earlier 'starting' afterwards
+      // would clear the restored conversation or the pending startup question.
+      if (!this.webviewReady) return;
       this.postToWebview({
         type: 'connection',
         status,
@@ -334,9 +339,12 @@ export class AtcChatViewProvider implements vscode.WebviewViewProvider, vscode.D
   }
 
   private handleServerEvent(event: ServerEvent): void {
-    // Update the view title badge when ATC sets a custom session title.
-    if (event.type === 'title' && this.view) {
-      this.view.title = sanitizeUiText(event.title, 80);
+    if (event.type === 'session_cleared' || event.type === 'history_restored') {
+      this.approvedChangedFiles.clear();
+    }
+    if (this.view && (event.type === 'title' || event.type === 'ready')) {
+      const title = event.type === 'title' ? event.title : event.state.title;
+      this.view.title = title ? sanitizeUiText(title, 80) : undefined;
     }
 
     if (event.type === 'file_changed' && event.path) {
@@ -430,9 +438,13 @@ export class AtcChatViewProvider implements vscode.WebviewViewProvider, vscode.D
         this.postToWebview({
           type: 'connection',
           status: this.client.status,
+          message: this.connectionMessage,
           launchInfo: this.client.launchDescription,
         });
         if (this.client.state) {
+          if (this.view && this.client.state.title) {
+            this.view.title = sanitizeUiText(this.client.state.title, 80);
+          }
           const caps = this.client.readyCapabilities;
           const hydratedState: StateEvent = caps
             ? {

@@ -51,19 +51,22 @@ private[ui] final class MenuState(
   val multi: Boolean,
   initial: Int,
   ticked: Set[Int],
+  val toggleLast: Boolean = false,
 ):
+  /** The checkbox is independent of the action selected with the arrow keys. */
+  val actionCount: Int = if toggleLast then labels.size - 1 else labels.size
   /** A list longer than a window is filtered by typing. */
-  val filterable: Boolean = labels.size > MenuState.MaxRows
+  val filterable: Boolean = actionCount > MenuState.MaxRows
   /** Short single-choice menus expose 1..N number hotkeys. */
   val numbered: Boolean = !multi && !filterable && labels.size >= 2 && labels.size <= 9
   private val lowerLabels: IndexedSeq[String] = labels.map(_.toLowerCase(Locale.ROOT))
   private val validTicked: Set[Int] = ticked.filter(labels.indices.contains)
   private val order: IndexedSeq[Int] =
-    if multi then labels.indices.filter(validTicked) ++ labels.indices.filterNot(validTicked) else labels.indices
+    if multi then labels.indices.filter(validTicked) ++ labels.indices.filterNot(validTicked) else 0 until actionCount
   private var query = ""
   private var shown: IndexedSeq[Int] = order
   /** The cursor, as a position in `shown`. */
-  private var at = initial.max(0).min((labels.size - 1).max(0))
+  private var at = initial.max(0).min((actionCount - 1).max(0))
   /** First index in the visible window; `-1` until the initial layout centers the cursor. */
   private var first = -1
   var checked: Set[Int] = validTicked
@@ -72,9 +75,9 @@ private[ui] final class MenuState(
   def matches: IndexedSeq[Int] = shown
   /** The item under the cursor, if any matches. */
   def current: Option[Int] = shown.lift(at)
-  /** Item index selected by single-digit hotkey `text`, if applicable. */
+  /** The checkbox keeps its numeric shortcut even though it isn't a selectable action. */
   def hotkey(text: String): Option[Int] =
-    if numbered && text.length == 1 && text.head >= '1' && text.head <= '9' then shown.lift(text.head - '1')
+    if numbered && text.length == 1 && text.head >= '1' && text.head <= '9' then labels.indices.lift(text.head - '1')
     else None
 
   /** Act on `key`, with `page` rows in view. */
@@ -87,6 +90,12 @@ private[ui] final class MenuState(
     def filterBy(text: String): MenuState.Outcome =
       if filterable then refilter(text)
       Continue
+    def toggle(item: Int): MenuState.Outcome =
+      checked = if checked(item) then checked - item else checked + item
+      Continue
+    def select(item: Int): MenuState.Outcome =
+      if toggleLast then Chosen(item :: checked.toList)
+      else Chosen(List(item))
     key match
       case Up => move(if at > 0 then at - 1 else shown.size - 1)
       case Down => move(if at < shown.size - 1 then at + 1 else 0)
@@ -94,14 +103,14 @@ private[ui] final class MenuState(
       case PageDown => move(at + page.max(1))
       case Home => move(0)
       case End => move(shown.size - 1)
-      case Enter => if multi then Chosen(checked.toList.sorted) else current.fold(Continue)(i => Chosen(List(i)))
-      case Space if multi =>
-        current.foreach(i => checked = if checked(i) then checked - i else checked + i)
-        Continue
+      case Enter => if multi then Chosen(checked.toList.sorted) else current.fold(Continue)(select)
+      case Space if multi => current.fold(Continue)(toggle)
+      case Space if toggleLast => toggle(actionCount)
       case Space => filterBy(query + " ")
       case Text(text) =>
         hotkey(text) match
-          case Some(item) => Chosen(List(item))
+          case Some(item) if item == actionCount => toggle(item)
+          case Some(item) => select(item)
           case None => filterBy(query + text)
       case Backspace =>
         val drop = if query.length >= 2 && query.last.isLowSurrogate then 2 else 1
@@ -165,10 +174,11 @@ private[ui] final class ListMenu(
     checked: Set[Int],
     escape: String,
     indent: String = "",
+    toggleLast: Boolean = false,
   ): Option[List[Int]] =
     if labels.isEmpty then None
     else
-      val state = MenuState(labels.toIndexedSeq, multi, initial, checked)
+      val state = MenuState(labels.toIndexedSeq, multi, initial, checked, toggleLast)
       val keys = ListMenu.hint(state, escape, screen.g.dot)
       val region = screen.withLock:
         screen.stopSpinner()
@@ -262,6 +272,9 @@ private[ui] final class ListMenu(
             case MenuKey.Text(_) | MenuKey.Backspace if !state.filterable =>
               alerts.touch()
               quietSince = clock()
+            case MenuKey.Space if state.toggleLast =>
+              alerts.touch()
+              if confirmReady() then dispatch(MenuKey.Space)
             case MenuKey.Space if !state.filterable && !state.multi =>
               alerts.touch()
               quietSince = clock()
@@ -280,6 +293,8 @@ private[ui] object ListMenu:
   def hint(state: MenuState, escape: String, dot: String): String =
     val choose =
       if state.multi then s"Space tick $dot Enter save"
+      else if state.toggleLast && state.numbered then s"Space or ${state.labels.size} toggle $dot Enter choose"
+      else if state.toggleLast then s"Space toggle $dot Enter choose"
       else if state.numbered then s"1..${state.labels.size} / Enter choose"
       else "Enter choose"
     val filter = if state.filterable then s" $dot type to filter" else ""
@@ -297,7 +312,7 @@ private[ui] object ListMenu:
     indent: String = "",
   ): (List[String], Int) =
     import screen.{g, styled}
-    val total = state.labels.size
+    val total = state.actionCount
     val shown = state.matches
     val ticked = Option.when(state.multi)(s"${g.dot} ${state.checked.size} of $total ticked")
     val head =
@@ -307,10 +322,13 @@ private[ui] object ListMenu:
     val filterLine = Option.when(state.filterable):
       if state.filter.isEmpty then styled(s"  Type to filter ${g.dot} $total items", Dim)
       else "  Filter: " + styled(Ansi.sanitize(state.filter), Cyan) + styled(s"  ${g.dot} ${shown.size} of $total", Dim)
-    // The rows besides the items: the title, the filter line, the keys and the two rows out of view.
-    val fixed = head.size + filterLine.size + (if keysInMenu then 1 else 0) + 2
+    val toggle = Option.when(state.toggleLast):
+      val box = if state.checked(total) then styled("[x]", Cyan, Bold) else styled("[ ]", Dim)
+      s"  $box " + Ansi.sanitizeInline(state.labels.last)
+    val fixed = head.size + filterLine.size + toggle.size + (if keysInMenu then 1 else 0) + 2
+    val gap = Option.when(toggle.isDefined && screen.height >= fixed + total + 4)("")
     // The footer, the line under the menu and a margin stay free.
-    val rows = (screen.height - fixed - 3).min(MenuState.MaxRows).max(1)
+    val rows = (screen.height - fixed - gap.size - 3).min(MenuState.MaxRows).max(1)
     val (from, until) = state.window(rows)
     val scrolls = shown.size > rows
     val above = Option.when(scrolls)(
@@ -326,13 +344,17 @@ private[ui] object ListMenu:
           val item = shown(position)
           val here = state.current.contains(item)
           val pointer = if here then styled(g.pointer, Cyan, Bold) else " " * Screen.displayWidth(g.pointer)
-          val number = if state.numbered then styled(s"${position + 1}. ", if here then Cyan else Dim) else ""
+          val number =
+            if state.numbered then
+              val padding = if state.toggleLast then "  " else " "
+              styled(s"${position + 1}.$padding", if here then Cyan else Dim)
+            else ""
           val box =
             if !state.multi then ""
             else (if state.checked(item) then styled(g.ticked, Cyan) else g.unticked) + " "
           val label = Ansi.sanitize(state.labels(item))
           s"$pointer $number$box" + (if here then styled(label, Cyan, Bold) else label)
     val lines =
-      head.toList ++ filterLine.toList ++ above.toList ++ items ++ below.toList ++
+      head.toList ++ filterLine.toList ++ above.toList ++ items ++ below.toList ++ gap.toList ++ toggle.toList ++
         Option.when(keysInMenu)(styled(s"  $keys", Dim)).toList
     (lines.map(line => if line.isEmpty then line else indent + line), rows)

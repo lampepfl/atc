@@ -40,7 +40,7 @@ object ProjectRules:
     * config so the normal permission prompt still opens. */
   def plan(cwd: Path, request: PermissionRequest, globalDir: Path = Config.globalDir): Option[Plan] =
     try
-      targetRoot(cwd, globalDir).flatMap: root =>
+      ConfigEdits.projectTargetRoot(cwd, globalDir).flatMap: root =>
         val config = Config.projectPath(root)
         if ConfigEdits.checkWritableProjectConfig(root).isLeft then None
         else
@@ -59,7 +59,7 @@ object ProjectRules:
     * and hosts were trusted stays trusted with the addition; an untrusted one stays untrusted. */
   def save(cwd: Path, request: PermissionRequest, globalDir: Path = Config.globalDir): String =
     saveLock.withLock:
-      val root = targetRoot(cwd, globalDir).getOrElse(
+      val root = ConfigEdits.projectTargetRoot(cwd, globalDir).getOrElse(
         throw IllegalStateException("this grant cannot be saved to the project config")
       )
       ConfigEdits.checkWritableProjectConfig(root).left.foreach(reason => throw IllegalArgumentException(reason))
@@ -106,21 +106,6 @@ object ProjectRules:
   private def trustNotice(verb: String, shown: String, trusted: Boolean, key: String): String =
     if trusted || key == "files" || key == "memory" then s"$verb $shown"
     else s"$verb $shown; its commands and hosts apply in later sessions once you trust the project"
-
-  /** Resolve the project root for saving grants: prefers an enclosing project config distinct
-    * from `globalDir`, falling back to `cwd`. Returns `None` in the home directory (whose
-    * `.atc` is the global config) and anywhere inside `globalDir`. */
-  private def targetRoot(cwd: Path, globalDir: Path): Option[Path] =
-    val candidate = Config.nonGlobalProjectRoot(cwd, globalDir).getOrElse(cwd)
-    val root = PlatformPath.canonical(candidate)
-    val atc = root / ".atc"
-    val config = Config.projectPath(root)
-    val canonicalGlobal = PlatformPath.canonical(globalDir)
-    val isGlobal =
-      Config.samePath(atc, globalDir) ||
-        Config.samePath(config, globalDir / "config.json") ||
-        PlatformPath.within(root, canonicalGlobal)
-    Option.when(!isGlobal)(root)
 
   private def evaluate(root: Path, config: Path, existing: ujson.Obj, request: PermissionRequest): Outcome =
     def strings(key: String, values: List[String]): Outcome =

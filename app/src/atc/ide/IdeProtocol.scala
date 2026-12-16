@@ -1,8 +1,8 @@
 package atc.ide
 
 import atc.TextFiles
-import atc.agent.{ContextManager, SessionSnapshot, SessionStore, TurnOutcome}
-import atc.commands.{ConfigCommands, SlashCommand}
+import atc.agent.{AgentMessages, ContextManager, ScalaToolRunner, SessionSnapshot, SessionStore, TurnOutcome}
+import atc.commands.{ConfigCommands, SessionCommands, SlashCommand}
 import atc.config.{
   KeyBindings,
   ModelCatalog,
@@ -15,7 +15,7 @@ import atc.config.{
 }
 import atc.host.FileChange
 import atc.lib.{MonitorInfo, TaskNotes, Todo}
-import atc.llm.{ChatModel, ImageInput, Images, Msg, SdkJson, TokenUsage}
+import atc.llm.{ChatModel, ImageInput, Images, Msg, TokenUsage}
 import atc.perms.{
   Decision, ExecRequest, FileRequest, MemoryRequest, NetRequest, PermissionRequest, Policy, SessionGrant
 }
@@ -197,13 +197,16 @@ private[atc] object IdeProtocol:
   def assistantEnd(): ujson.Obj =
     ujson.Obj("type" -> "assistant_end")
 
+  private def toolTexts(texts: List[(String, String)]): ujson.Arr =
+    ujson.Arr.from(texts.map((name, value) => ujson.Obj("name" -> name, "chars" -> value.length)))
+
   def toolStart(id: Int, title: String, code: String, texts: List[(String, String)]): ujson.Obj =
     ujson.Obj(
       "type" -> "tool_start",
       "id" -> id,
       "title" -> title,
       "code" -> code,
-      "texts" -> ujson.Arr.from(texts.map((name, value) => ujson.Obj("name" -> name, "chars" -> value.length))),
+      "texts" -> toolTexts(texts),
     )
 
   def toolPrint(text: String, classified: Boolean): ujson.Obj =
@@ -345,7 +348,8 @@ private[atc] object IdeProtocol:
   /** Serialize restored conversation messages for display in the IDE after `/resume`. */
   def historyRestored(snapshot: SessionSnapshot): ujson.Obj =
     val entries = snapshot.history.map:
-      case Msg.User(text, images) =>
+      case Msg.User(raw, images) =>
+        val text = AgentMessages.displayedInput(raw)
         val (cleanText, labels) =
           if images.nonEmpty then (text, images.map(imagePlaceholderLabel))
           else extractSavedImagePlaceholders(text)
@@ -358,9 +362,8 @@ private[atc] object IdeProtocol:
       case Msg.Monitor(text) => ujson.Obj("role" -> "monitor", "text" -> text)
       case Msg.Assistant(text, calls, _) =>
         val callObjs = calls.map: c =>
-          val args = SdkJson.parseObject(c.arguments)
-          val code = args.value.get("code").flatMap(_.strOpt).getOrElse(c.arguments)
-          ujson.Obj("id" -> c.id, "name" -> c.name, "code" -> code)
+          val (code, texts) = ScalaToolRunner.displayInput(c)
+          ujson.Obj("id" -> c.id, "name" -> c.name, "code" -> code, "texts" -> toolTexts(texts))
         ujson.Obj("role" -> "assistant", "text" -> text, "calls" -> ujson.Arr.from(callObjs))
       case Msg.ToolResults(results) =>
         val resObjs = results.map: r =>
@@ -444,6 +447,11 @@ private[atc] object IdeProtocol:
       "options" -> ujson.Arr.from(options.map(PermissionRequest.visible)),
       "multiple" -> multiple,
     )
+
+  def startupRequest(id: String, rememberLabel: String): ujson.Obj =
+    val request = askRequest(id, SessionCommands.ResumeQuestion, SessionCommands.ResumeOptions, multiple = false)
+    request("startupRememberLabel") = PermissionRequest.visible(rememberLabel)
+    request
 
   def skillRequest(id: String, preview: SkillWritePreview): ujson.Obj =
     val files = preview.files.map: f =>

@@ -1,11 +1,11 @@
 package atc.ide
 
 import atc.{Cli, ProcessFixture, ScalaSource, SessionCore, TestEnv, TestImages, TestPipe}
-import atc.agent.{SessionSnapshot, SessionStore}
+import atc.agent.{AgentMessages, SessionSnapshot, SessionStore}
 import atc.commands.ConfigCommands
 import atc.config.{ModelConfig, ModelSpec, ProviderEdits}
-import atc.lib.TaskNotes
-import atc.llm.{ImageInput, Images, LocalServer, Msg}
+import atc.lib.{TaskNotes, Todo, TodoStatus}
+import atc.llm.{ImageInput, Images, LocalServer, Msg, ToolCall, ToolResult}
 import atc.perms.{Access, Decision, ExecRequest, FileRequest, MemoryRequest, NetRequest, Perm, PermissionRequest}
 import atc.skills.{DiffLineKind, SkillDiffLine, SkillFileAction, SkillFilePreview, SkillWritePreview}
 
@@ -142,6 +142,7 @@ class IdeServerSuite extends munit.FunSuite:
     assert(encoded("reason").str.contains("\\u202e"))
 
     val askEnc = IdeProtocol.askRequest("req-ask", "Pick\u202eone\nnow", List("opt\u202e1"), multiple = false)
+    assert(!askEnc.value.contains("startupRememberLabel"))
     assert(!askEnc("question").str.contains('\u202e'))
     assert(!askEnc("options").arr.head.str.contains('\u202e'))
 
@@ -198,8 +199,15 @@ class IdeServerSuite extends munit.FunSuite:
   test("startup choices persist across IDE launches and never replay a saved turn"):
     val (project, globalDir) = setupEchoProject()
     val file = SessionStore.autoSavePath(globalDir.getParent.nn, project)
-    val saved =
-      SessionSnapshot(List(Msg.User("run: 1 + 1")), Nil, Nil, TaskNotes(goal = "saved goal"), Nil, "echo/echo")
+    val saved = SessionSnapshot(
+      List(Msg.User("run: 1 + 1"), Msg.Assistant("Previous reply", Nil, None)),
+      List("saved note"),
+      List("run: 1 + 1"),
+      TaskNotes("saved goal", List("keep it small"), List("read"), List("verify")),
+      List(Todo("verify", TodoStatus.InProgress)),
+      "echo/echo",
+      title = Some("Previous work"),
+    )
     SessionStore.checkpoint(file, saved)
 
     def launch(expected: String)(run: IdeHarness => Unit): Unit =
@@ -212,10 +220,13 @@ class IdeServerSuite extends munit.FunSuite:
         run(harness)
       finally harness.close()
 
-    def choose(h: IdeHarness, answer: String): Unit =
+    def choose(h: IdeHarness, answer: String, remember: Boolean = false): Unit =
       val question = h.collectUntil(_("type").str == "ask_request", 10).last
-      assert(question("options").arr.exists(_.str == answer))
-      h.send(ujson.Obj("type" -> "ask_response", "id" -> question("id"), "answer" -> answer))
+      assertEquals(question("options").arr.map(_.str).toList, List("Resume last session", "Start fresh"))
+      assertEquals(question("startupRememberLabel").str, "Don't ask again for this project")
+      val reply = ujson.Obj("type" -> "ask_response", "id" -> question("id"), "answer" -> answer)
+      if remember then reply("remember") = true
+      h.send(reply)
 
     def set(h: IdeHarness, value: String, scope: String): Unit =
       h.send(ujson.Obj("type" -> "command", "line" -> s"/config startup $value $scope"))
@@ -225,18 +236,36 @@ class IdeServerSuite extends munit.FunSuite:
     def checkRestored(h: IdeHarness): Unit =
       val events = h.collectUntil(e => e("type").str == "state" && e("task")("goal").str == "saved goal", 10)
       assertEquals(events.count(_("type").str == "history_restored"), 1)
+      val history = events.find(_("type").str == "history_restored").get
+      assertEquals(history("messages").arr.map(_("text").str).toList, List("run: 1 + 1", "Previous reply"))
+      assert(events.exists(e => e("type").str == "title" && e("title").str == "Previous work"))
+      assertEquals(events.last("title").str, "Previous work")
+      assertEquals(events.last("task"), IdeProtocol.taskJson(saved.task))
+      assertEquals(events.last("todos"), IdeProtocol.todosJson(saved.todos))
       assert(!events.exists(e => Set("ask_request", "turn_start", "tool_start").contains(e("type").str)))
       assert(events.last("sessionGrants").arr.isEmpty)
 
+    val globalBefore = Files.readString(globalDir.resolve("config.json"))
+    launch("ask"): h =>
+      choose(h, "invalid custom answer", remember = true)
+      h.send(ujson.Obj("type" -> "get_state"))
+      val events = h.collectUntil(_("type").str == "state", 10)
+      assertEquals(events.last("settings")("startup").str, "ask")
+      assert(!events.exists(_("type").str == "history_restored"))
     launch("ask"): h =>
       choose(h, "Start fresh")
       h.send(ujson.Obj("type" -> "command", "line" -> "/config startup fresh session"))
       assert(h.collectUntil(_("type").str == "error", 10).last("message").str.contains("global"))
-      set(h, "resume", "global")
+    launch("ask"): h =>
+      choose(h, "Start fresh", remember = true)
+      h.collectUntil(e => e("type").str == "state" && e("settings")("startup").str == "fresh", 10)
+    launch("fresh"): h =>
+      set(h, "resume", "project")
     assertEquals(SessionStore.read(file), saved)
     launch("resume"): h =>
       checkRestored(h)
       set(h, "fresh", "project")
+    assertEquals(SessionStore.read(file).title, saved.title)
     launch("fresh"): h =>
       h.send(ujson.Obj("type" -> "get_state"))
       val events = h.collectUntil(_("type").str == "state", 10)
@@ -246,8 +275,22 @@ class IdeServerSuite extends munit.FunSuite:
       checkRestored(h)
       set(h, "ask", "project")
     launch("ask"): h =>
-      choose(h, "Resume last session")
+      choose(h, "Resume last session", remember = true)
       checkRestored(h)
+      h.collectUntil(e => e("type").str == "state" && e("settings")("startup").str == "resume", 10)
+    launch("resume"): h =>
+      checkRestored(h)
+      set(h, "ask", "project")
+    launch("ask"): h =>
+      choose(h, "Start fresh", remember = true)
+      val events = h.collectUntil(e => e("type").str == "state" && e("settings")("startup").str == "fresh", 10)
+      assert(!events.exists(_("type").str == "history_restored"))
+    launch("fresh"): h =>
+      h.send(ujson.Obj("type" -> "get_state"))
+      val events = h.collectUntil(_("type").str == "state", 10)
+      assert(!events.exists(e => Set("ask_request", "history_restored").contains(e("type").str)))
+    assertEquals(SessionStore.read(file).title, saved.title)
+    assertEquals(Files.readString(globalDir.resolve("config.json")), globalBefore)
 
   test("end-to-end IDE session runs REPL turns, permissions, askUser, classified print, mode switch, and resume"):
     val (project, globalDir) = setupEchoProject()
@@ -350,20 +393,29 @@ class IdeServerSuite extends munit.FunSuite:
       assertEquals(roEnd("success").bool, false)
 
       // 6. Save, clear, and resume session.
+      harness.send(ujson.Obj("type" -> "command", "line" -> "/title Saved work"))
+      harness.collectUntil(e => e("type").str == "title" && e("title").str == "Saved work")
       val saveFile = project.resolve("saved-session.json").toString
       harness.send(ujson.Obj("type" -> "save_session", "path" -> saveFile))
       harness.collectUntil(e => e("type").str == "success" && e("message").str.contains("Saved conversation"))
 
       harness.send(ujson.Obj("type" -> "new_session"))
-      harness.collectUntil(_("type").str == "session_cleared")
+      val cleared = harness.collectUntil(_("type").str == "session_cleared")
+      assert(cleared.exists(e => e("type").str == "title" && e("title").str != "Saved work"))
 
       harness.send(ujson.Obj("type" -> "resume_session", "path" -> saveFile))
       val resumed = harness.collectUntil(_("type").str == "history_restored").last
       assert(resumed("messages").arr.nonEmpty, "Expected restored messages")
+      val state = harness.collectUntil(_("type").str == "state").last
+      assertEquals(state("title").str, "Saved work")
+      assertEquals(state("mode").str, "read-only")
+      assert(state("sessionGrants").arr.isEmpty)
     finally harness.close()
 
   test("untrusted project grants trigger trust_request and fail closed when declined"):
     val (project, globalDir) = setupEchoProject("""  "commands": ["echo *"]""")
+    val file = SessionStore.autoSavePath(globalDir.getParent.nn, project)
+    SessionStore.checkpoint(file, SessionSnapshot(List(Msg.User("saved")), Nil, Nil, TaskNotes(), Nil, "echo/echo"))
     val harness = IdeHarness(Cli.Args(cwd = project, ide = true), globalDir)
     try
       val trustReq = harness.collectUntil(_("type").str == "trust_request").last
@@ -374,15 +426,27 @@ class IdeServerSuite extends munit.FunSuite:
       harness.send(ujson.Obj("type" -> "trust_response", "id" -> trustReq("id").str, "choice" -> "without"))
       val ready = harness.collectUntil(_("type").str == "ready").last
       assert(!ready("state")("policySummary").str.contains("echo *"))
+      val question = harness.collectUntil(_("type").str == "ask_request").last
+      harness.send(ujson.Obj(
+        "type" -> "ask_response",
+        "id" -> question("id"),
+        "answer" -> "Resume last session",
+        "remember" -> true,
+      ))
+      val resumed = harness.collectUntil(e => e("type").str == "warn" && e("message").str.contains("project trust"), 10)
+      assert(resumed.exists(_("type").str == "history_restored"))
+      assertEquals(ujson.read(Files.readString(project.resolve(".atc/config.json")).nn)("startup").str, "resume")
     finally harness.close()
 
     // Second run: explicitly trust -> grants load and subsequent run no longer prompts.
     val harness2 = IdeHarness(Cli.Args(cwd = project, ide = true), globalDir)
     try
       val trustReq2 = harness2.collectUntil(_("type").str == "trust_request").last
+      assertEquals(trustReq2("changed").bool, false)
       harness2.send(ujson.Obj("type" -> "trust_response", "id" -> trustReq2("id").str, "choice" -> "trust"))
       val ready2 = harness2.collectUntil(_("type").str == "ready").last
       assert(ready2("state")("policySummary").str.contains("echo *"))
+      assertEquals(ready2("state")("settings")("startup").str, "resume")
     finally harness2.close()
 
   test("first-run setup_required transitions seamlessly into a ready session with provider and project init"):
@@ -1107,6 +1171,23 @@ class IdeServerSuite extends munit.FunSuite:
       assert(writtenEvt.get("path").str.endsWith("config.json"), writtenEvt.get("path").str)
       assert(Files.isRegularFile(globalDir.resolve("config.json")))
     finally harness.close()
+
+  test("historyRestored shows the original prompt and the same code and text labels as a live tool"):
+    val input = AgentMessages.userMessage(AgentMessages.resumeNotices, "continue")
+    val call = ToolCall("a", "run_scala", """{"code":"1 + 1","texts":{"sample":"example"}}""")
+    val history = List(
+      Msg.User(input),
+      Msg.Assistant("**Checking**", List(call), None),
+      Msg.ToolResults(List(ToolResult("a", "2", false))),
+    )
+    val session = SessionSnapshot(history, Nil, Nil, TaskNotes(), Nil, "echo/echo")
+    val messages = IdeProtocol.historyRestored(session)("messages").arr
+    assertEquals(messages.head("text").str, "continue")
+    assertEquals(messages(1)("text").str, "**Checking**")
+    val saved = messages(1)("calls")(0)
+    val live = IdeProtocol.toolStart(1, "run_scala", "1 + 1", List("sample" -> "example"))
+    assertEquals(saved("code"), live("code"))
+    assertEquals(saved("texts"), live("texts"))
 
   test("historyRestored preserves user image metadata placeholders for both live and saved sessions"):
     val liveImg = ImageInput("image/png", "AAAA", label = "diagram.png", width = 640, height = 480, byteSize = 1234)

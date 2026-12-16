@@ -128,7 +128,6 @@ prompts = new PromptCardsController(dom.promptOverlay, {
   sendAtc,
   getConnectionStatus: () => lastConnectionStatus,
   isOnboardingVisible: () => settingsUi.isOnboardingVisible,
-  hideEmptyState: () => timeline.hideEmptyState(),
   mountInRailOrTimeline: (card) => {
     if (!timeline.mountPromptStepInRail(card)) {
       timeline.appendCardToTimeline(card);
@@ -296,9 +295,8 @@ function applyConnection(status: ConnectionStatus, message?: string, launchInfo?
     dom.connectionBanner.classList.add('hidden');
     settingsUi.setLaunchError(undefined);
   } else if (status === 'starting') {
-    if (hasConnectedOnce) {
-      timeline.clearTimeline();
-    }
+    timeline.clearTimeline();
+    composer.setSuggestion(null);
     dom.connectionBanner.classList.remove('hidden', 'is-error');
     dom.connectionBannerText.textContent = message ?? `Starting ATC${launchInfo ? ` (${launchInfo})` : ''}…`;
     dom.connActionBtn.classList.add('hidden');

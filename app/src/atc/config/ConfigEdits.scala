@@ -1,5 +1,6 @@
 package atc.config
 
+import atc.TextFiles
 import atc.platform.{OwnerOnlyFiles, PlatformPath}
 import atc.platform.PlatformPath./
 
@@ -13,6 +14,48 @@ private[atc] object ConfigEdits:
 
   /** A path under `cwd` relative to it, others as [[PlatformPath.display]] shows them. */
   def display(cwd: Path, path: Path): String = PlatformPath.displayRelative(cwd, path)
+
+  /** Use the enclosing project or start one in cwd. Never write a project setting to the global config. */
+  def projectTargetRoot(cwd: Path, globalDir: Path): Option[Path] =
+    val root = PlatformPath.canonical(Config.nonGlobalProjectRoot(cwd, globalDir).getOrElse(cwd))
+    val isGlobal =
+      Config.samePath(root / ".atc", globalDir) ||
+        Config.samePath(Config.projectPath(root), globalDir / "config.json") ||
+        PlatformPath.within(root, PlatformPath.canonical(globalDir))
+    Option.when(!isGlobal)(root)
+
+  /** The startup prompt saves only this setting, even when creating a project config.
+    * Automatic resume is a grant. Carry forward trust only for the exact config and keys
+    * already approved, plus the user's choice. Never approve other pending grants. */
+  def saveProjectStartup(cwd: Path, globalDir: Path, startup: String)(reload: => Unit): Path =
+    val root = projectTargetRoot(cwd, globalDir).getOrElse(
+      throw IllegalArgumentException("This directory has no separate project config.")
+    )
+    checkWritableProjectConfig(root).left.foreach(reason => throw IllegalArgumentException(reason))
+    val path = Config.projectPath(root)
+    val original = Option.when(Files.exists(path, LinkOption.NOFOLLOW_LINKS))(ConfigLayer.readText(path))
+    val text = original.getOrElse("{}\n")
+    val updated = ObjectText.withTopLevel(text, "startup", ujson.Str(startup), where = path.toString)
+    val before = ConfigLayer.parse(text, path.toString)
+    val after = ConfigLayer.parse(updated, path.toString)
+    val keys = ProjectTrust.readKeys(root, globalDir)
+    val trusted = ProjectTrust.pending(root, before, keys, globalDir).isEmpty
+    writeProjectConfig(
+      root,
+      original.isDefined,
+      Files.exists(root / ".atc", LinkOption.NOFOLLOW_LINKS),
+      original.map(TextFiles.strictUtf8),
+      TextFiles.strictUtf8(updated),
+    ):
+      if trusted && startup == "resume" then
+        ProjectTrust.trust(root, after, keys, globalDir)
+        try reload
+        catch
+          case NonFatal(error) =>
+            ProjectTrust.trust(root, before, keys, globalDir)
+            throw error
+      else reload
+    path
 
   /** Refuse symlinked, non-regular, or foreign-owned non-global config files and their parent directory. */
   def checkWritableFile(path: Path): Either[String, Unit] =

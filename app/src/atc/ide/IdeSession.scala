@@ -373,11 +373,22 @@ private[ide] final class IdeSession(
           .getOrElse(false)
     emitReady()
     refreshCatalogsAsync()
-    val previous =
-      SessionCommands.startupSession(autoSaveFile, config.startup, msg => transport.emit(IdeProtocol.warn(msg))): _ =>
-        frontend.askUser(SessionCommands.ResumeQuestion, SessionCommands.ResumeOptions, multiple = false)
-          .contains(SessionCommands.ResumeLabel)
-    previous.foreach(restoreSession)
+    SessionCommands.startInteractive(
+      autoSaveFile,
+      cwd,
+      globalDir,
+      models,
+      restoreSession,
+      msg => transport.emit(IdeProtocol.warn(msg)),
+      msg =>
+        transport.emit(IdeProtocol.success(msg))
+        emitState(),
+    ): (_, rememberLabel) =>
+      transport.requestPopup("ask_response", Some(transport.activeGeneration))(id =>
+        IdeProtocol.startupRequest(id, rememberLabel)
+      ).flatMap: reply =>
+        reply.value.get("answer").flatMap(_.strOpt).map: answer =>
+          (answer, reply.value.get("remember").flatMap(_.boolOpt).contains(true))
     sandbox.warm()
     SessionCore.warnIfCwdUnreadable(
       policy,
@@ -785,8 +796,7 @@ private[ide] final class IdeSession(
               if host.currentTodos.isEmpty then transport.emit(IdeProtocol.info("No TODO items tracked."))
               else transport.emit(IdeProtocol.info(s"${host.currentTodos.size} TODO item(s) tracked."))
             case Cmd.Title =>
-              customTitle = Some(Notifier.clean(arg)).filter(_.nonEmpty)
-              transport.emit(IdeProtocol.title(effectiveTitle))
+              frontend.onTitleChanged(arg)
               transport.emit(IdeProtocol.info(s"title: $effectiveTitle"))
               emitState()
             case Cmd.Ps => transport.emit(IdeProtocol.outputBlock("Background Processes", host.processSummary))
@@ -1048,6 +1058,7 @@ private[ide] final class IdeSession(
 
   private def newSession(): Unit =
     if startOver() then
+      frontend.onTitleChanged("")
       try Files.deleteIfExists(autoSaveFile)
       catch case NonFatal(e) => Debug.trace(e)
       refreshSkills()
@@ -1093,10 +1104,10 @@ private[ide] final class IdeSession(
         if finished && !hasPendingInput && !transport.isClosing then predictor.start()
 
   private def checkpoint(): Boolean =
-    SessionCommands.checkpoint(autoSaveFile, agent, cwd, msg => transport.emit(IdeProtocol.error(msg)))
+    SessionCommands.checkpoint(autoSaveFile, agent, cwd, msg => transport.emit(IdeProtocol.error(msg)), customTitle)
 
   private def saveSession(arg: String): Unit =
-    SessionCommands.save(autoSaveFile, cwd, agent, arg) match
+    SessionCommands.save(autoSaveFile, cwd, agent, arg, customTitle) match
       case Right(msg) => transport.emit(IdeProtocol.success(msg))
       case Left(err) => transport.emit(IdeProtocol.error(err))
 
@@ -1125,6 +1136,7 @@ private[ide] final class IdeSession(
       refreshSkills()
       val (modelHint, msg) = SessionCommands.restoreInto(saved, models, agent, host)
       transport.emit(IdeProtocol.historyRestored(saved))
+      frontend.onTitleChanged(saved.title.getOrElse(""))
       transport.emit(IdeProtocol.todos(saved.todos))
       modelHint.foreach(h => transport.emit(IdeProtocol.info(h)))
       transport.emit(IdeProtocol.success(msg))

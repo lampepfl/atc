@@ -369,6 +369,8 @@ export interface AskRequestEvent {
   question: string;
   options: string[];
   multiple: boolean;
+  /** Startup has two fixed choices and an optional preference to save. */
+  startupRememberLabel?: string;
 }
 
 export interface SkillDiffLine {
@@ -467,7 +469,7 @@ export interface RestoredMessage {
   images?: ImageAttachmentInfo[];
   imageLabels?: string[];
   imageCount?: number;
-  calls?: Array<{ id: string; name: string; code: string }>;
+  calls?: Array<{ id: string; name: string; code: string; texts?: Array<{ name: string; chars: number }> }>;
   results?: Array<{ callId: string; output: string; isError: boolean }>;
 }
 
@@ -549,7 +551,7 @@ export type ClientMessage =
       decision: 'allow_once' | 'allow_session' | 'allow_always' | 'deny' | 'revise';
       instructions?: string;
     }
-  | { type: 'ask_response'; id: string; answer: string | null }
+  | { type: 'ask_response'; id: string; answer: string | null; remember?: boolean }
   | {
       type: 'skill_response';
       id: string;

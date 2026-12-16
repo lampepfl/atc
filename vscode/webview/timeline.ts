@@ -197,7 +197,8 @@ export class TimelineController {
     return this.activeTurnRail;
   }
 
-  hideEmptyState(): void {
+  /** Only a conversation turn replaces the welcome page. Notices and prompts can accompany it. */
+  private hideEmptyState(): void {
     this.emptyState.classList.add('hidden');
   }
 
@@ -356,6 +357,7 @@ export class TimelineController {
 
   private ensureTurnRail(): HTMLDivElement {
     if (!this.activeTurnRail) {
+      this.hideEmptyState();
       this.activeTurnRail = document.createElement('div');
       this.activeTurnRail.className = 'turn-rail';
       this.timeline.appendChild(this.activeTurnRail);
@@ -424,9 +426,10 @@ export class TimelineController {
 
   appendUserMessage(
     text: string,
-    tag?: 'monitor' | 'steer' | 'skill' | 'run' | 'continuation',
+    tag?: 'monitor' | 'steer' | 'skill' | 'run',
     images?: ImageAttachmentInfo[],
-    imagePlaceholders?: string[]
+    imagePlaceholders?: string[],
+    timeStr = formatTime(new Date())
   ): void {
     const hasImages = Boolean(images && images.length > 0);
     const hasPlaceholders = Boolean(imagePlaceholders && imagePlaceholders.length > 0);
@@ -441,21 +444,17 @@ export class TimelineController {
     wrap.className = 'user-turn';
 
     const meta = document.createElement('div');
-    const timeStr = formatTime(new Date());
     if (tag === 'monitor') {
       meta.className = 'turn-meta-row';
       meta.innerHTML = `<span class="turn-tag is-monitor">Monitor update</span><span>${escapeHtml(timeStr)}</span>`;
     } else if (tag === 'steer') {
       meta.className = 'turn-meta-row';
       meta.innerHTML = `<span class="turn-tag is-steer">Steered</span><span>${escapeHtml(timeStr)}</span>`;
-    } else if (tag === 'continuation') {
-      meta.className = 'turn-meta-row';
-      meta.innerHTML = `<span class="turn-tag">Context continuation</span><span>${escapeHtml(timeStr)}</span>`;
     } else {
       meta.className = 'turn-meta-row is-right';
       meta.textContent = timeStr;
     }
-    wrap.appendChild(meta);
+    if (timeStr || tag) wrap.appendChild(meta);
 
     const box = document.createElement('div');
     box.className = `msg-user-box${tag === 'monitor' ? ' is-monitor' : tag === 'steer' ? ' is-steer' : ''}`;
@@ -476,7 +475,7 @@ export class TimelineController {
     this.scrollToBottomNow(true);
   }
 
-  appendMonitorMessage(raw: string): void {
+  appendMonitorMessage(raw: string, timeStr = formatTime(new Date())): void {
     if (!raw.trim()) {
       return;
     }
@@ -485,8 +484,6 @@ export class TimelineController {
     this.activeTurnRail = undefined;
 
     const parsed = parseMonitorMessage(raw);
-    const timeStr = formatTime(new Date());
-
     const card = document.createElement('div');
     card.className = `monitor-card${this.expandedView ? '' : ' collapsed'}${parsed.isFailure ? ' is-failure' : ''}`;
 
@@ -508,7 +505,7 @@ export class TimelineController {
     if (parsed.lineCount > 1) {
       metaParts.push(`${parsed.lineCount}L`);
     }
-    metaParts.push(timeStr);
+    if (timeStr) metaParts.push(timeStr);
 
     header.innerHTML = `
       <span class="monitor-header-left">
@@ -556,7 +553,6 @@ export class TimelineController {
   }
 
   appendNotice(kind: 'info' | 'success' | 'warn' | 'error', message: string): void {
-    this.hideEmptyState();
     const el = document.createElement('div');
     el.className = `notice notice-${kind}`;
     el.textContent = message;
@@ -594,7 +590,6 @@ export class TimelineController {
       this.appendCommandRunning(text);
       return;
     }
-    this.hideEmptyState();
     const strip = document.createElement('div');
     strip.className = 'process-strip';
     strip.textContent = text;
@@ -603,7 +598,6 @@ export class TimelineController {
   }
 
   appendThinkingDelta(delta: string): void {
-    this.hideEmptyState();
     if (!this.activeThinking) {
       const rail = this.ensureTurnRail();
       const step = document.createElement('div');
@@ -652,17 +646,18 @@ export class TimelineController {
     }
   }
 
-  appendAssistantDelta(text: string): void {
-    this.hideEmptyState();
+  appendAssistantDelta(text: string, timeStr?: string): void {
     if (!this.activeAssistant) {
       const rail = this.ensureTurnRail();
       const step = document.createElement('div');
       step.className = 'rail-step assistant-step';
 
-      const head = document.createElement('div');
-      head.className = 'assistant-head';
-      head.textContent = formatTime(new Date());
-      step.appendChild(head);
+      if (timeStr !== '') {
+        const head = document.createElement('div');
+        head.className = 'assistant-head';
+        head.textContent = timeStr ?? formatTime(new Date());
+        step.appendChild(head);
+      }
 
       const bodyWrap = document.createElement('div');
       bodyWrap.className = 'assistant-body-wrap';
@@ -708,7 +703,6 @@ export class TimelineController {
     code: string,
     texts: Array<{ name: string; chars: number }>
   ): void {
-    this.hideEmptyState();
     this.finishAssistantStep();
     this.flushLiveOutput();
 
@@ -817,7 +811,6 @@ export class TimelineController {
     const tool = this.activeTool;
     if (!tool) {
       if (classified) {
-        this.hideEmptyState();
         const pre = document.createElement('pre');
         pre.className = 'tool-output tool-live-pre';
         this.rawOutputText.set(pre, text);
@@ -907,7 +900,6 @@ export class TimelineController {
       this.activeTool.diffRow.classList.remove('hidden');
       this.activeTool.diffContainer.appendChild(item);
     } else {
-      this.hideEmptyState();
       const wrap = document.createElement('div');
       wrap.className = 'tool-io-card is-standalone-diff';
       wrap.appendChild(item);
@@ -1003,7 +995,6 @@ export class TimelineController {
   }
 
   appendOutputBlock(title: string, content: string, language: 'text' | 'scala' | 'markdown'): void {
-    this.hideEmptyState();
     const foldByDefault = title === 'Usage & Context';
     const summary = summarizeOutputBlock(title, content);
 
@@ -1079,6 +1070,11 @@ export class TimelineController {
   }
 
   appendCardToTimeline(card: HTMLDivElement): void {
+    if (card.classList.contains('kind-startup') && !this.emptyState.classList.contains('hidden')) {
+      this.emptyState.insertBefore(card, this.emptyState.querySelector('.quick-prompts'));
+      card.scrollIntoView({ block: 'nearest' });
+      return;
+    }
     this.timeline.appendChild(card);
     this.scrollToBottomNow(true);
   }
@@ -1110,6 +1106,7 @@ export class TimelineController {
       }
     }
     this.emptyState.classList.remove('hidden');
+    this.timeline.scrollTop = 0;
   }
 
   renderRestoredHistory(messages: RestoredMessage[]): void {
@@ -1117,18 +1114,10 @@ export class TimelineController {
     if (messages.length === 0) {
       return;
     }
-    this.hideEmptyState();
-    const resultsByCallId = new Map<string, { output: string; isError: boolean }>();
-    for (const m of messages) {
-      if (m.role === 'tools' && m.results) {
-        for (const r of m.results) {
-          resultsByCallId.set(r.callId, { output: r.output, isError: r.isError });
-        }
-      }
-    }
-
+    // Snapshots don't store per-message timestamps. Omit the time and internal continuation prompts.
+    const noTime = '';
     let syntheticId = 10000;
-    for (const m of messages) {
+    for (const [index, m] of messages.entries()) {
       if (m.role === 'user') {
         const placeholders =
           !m.images?.length && m.imageLabels && m.imageLabels.length > 0
@@ -1137,23 +1126,24 @@ export class TimelineController {
               ? Array.from({ length: m.imageCount }, (_, idx) => `attached image ${idx + 1}`)
               : undefined;
         if (m.text || m.images?.length || placeholders?.length) {
-          this.appendUserMessage(m.text ?? '', undefined, m.images, placeholders);
+          this.appendUserMessage(m.text ?? '', undefined, m.images, placeholders, noTime);
         }
-      } else if (m.role === 'continuation' && m.text) {
-        this.appendUserMessage(m.text, 'continuation');
       } else if (m.role === 'monitor' && m.text) {
-        this.appendMonitorMessage(m.text);
+        this.appendMonitorMessage(m.text, noTime);
       } else if (m.role === 'assistant') {
         // Render assistant prose BEFORE its tool calls to preserve natural chronological order.
         if (m.text && m.text.trim().length > 0) {
-          this.appendAssistantDelta(m.text);
-          this.flushAssistantMarkdown(true);
-          this.activeAssistant = undefined;
+          this.appendAssistantDelta(m.text, noTime);
+          this.finishAssistantStep();
         }
         if (m.calls && m.calls.length > 0) {
+          // IDs may recur on another turn. Only the immediately following batch answers these calls.
+          const next = messages[index + 1];
+          const results = next?.role === 'tools' ? next.results : undefined;
+          const resultsByCallId = new Map(results?.map((r) => [r.callId, r]));
           for (const call of m.calls) {
             const id = syntheticId++;
-            this.startToolStep(id, call.name, call.code, []);
+            this.startToolStep(id, call.name, call.code, call.texts ?? []);
             const res = resultsByCallId.get(call.id);
             this.finishToolStep(!(res?.isError ?? false), 0, res?.output ?? '', res?.isError ? res.output : undefined);
           }

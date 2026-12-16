@@ -80,6 +80,13 @@ object AgentMessages:
       "you defined earlier is gone, and every monitor you added has stopped, so re-create anything you still need. " +
       "The conversation itself is unchanged."
 
+  val resumeNotices: List[String] =
+    List(sandboxRestarted("a saved conversation was resumed; previous tool calls were not replayed"), grantsNotRestored)
+
+  /** The first prompt after resume includes these instructions for the model only. */
+  private val resumePrefix = resumeNotices.mkString("", "\n\n", "\n\n")
+  private[atc] def displayedInput(text: String): String = text.stripPrefix(resumePrefix)
+
   /** A monitor's message, fenced as untrusted data so payloads from external logs/HTTP cannot
     * masquerade as user instructions or break framing. */
   def monitorMessage(id: Int, name: String, text: String): String =

@@ -57,6 +57,17 @@ private[ui] final class ToolBlock(
     * When `inlineOutput` is true (e.g. user `/run`), compact summaries keep bounded
     * output and result lines visible instead of collapsing them behind `/output`. */
   def start(code: String, title: String, texts: List[(String, String)], inlineOutput: Boolean = false): Unit =
+    prepare(code, title, texts, inlineOutput)
+    if compact then redraw(immediate = true)
+    else writeHead()
+
+  /** Show the finished block directly. Saved calls have no timing or live output stream. */
+  def showSaved(code: String, title: String, texts: List[(String, String)], result: ExecutionResult): Unit =
+    prepare(code, title, texts, inlineOutput = false)
+    if !compact then writeHead()
+    end(result, millis = -1L)
+
+  private def prepare(code: String, title: String, texts: List[(String, String)], inlineOutput: Boolean): Unit =
     this.title = Ansi.sanitize(title)
     currentCode = code
     currentTexts = texts
@@ -79,8 +90,6 @@ private[ui] final class ToolBlock(
     if compact then
       headed = true
       shownFrom = 0
-      redraw(immediate = true)
-    else writeHead()
 
   private def titleRow(title: String): String =
     val clean = Ansi.sanitize(title)
@@ -290,10 +299,12 @@ private[ui] final class ToolBlock(
       shown.result() :+
         (dimGutter + styled(s"${g.ellipsis} ${Format.plural(hidden, "more line")} ${g.dot} /output $id", Dim))
 
+  private def duration(millis: Long): String = if millis < 0 then "" else s" $millis ms"
+
   /** The start of the verdict row: `└ ok 12 ms` or `└ failed 12 ms`. */
   private def verdict(success: Boolean, millis: Long): String =
     val (word, color) = if success then ("ok", Green) else ("failed", Red)
-    Indent + styled(s"${g.end} $word $millis ms", color)
+    Indent + styled(s"${g.end} $word${duration(millis)}", color)
 
   /** Where the whole result can be read again. */
   private def outputLink(id: Int): String = styled(s" ${g.dot} /output $id", Dim)
@@ -486,12 +497,12 @@ private[ui] final class ToolBlock(
         if numbers then pad + c else c + pad
     val ids = column(entries.map(_.id.toString), numbers = true)
     val titles = column(entries.map(e => Ansi.sanitize(e.title)), numbers = false)
-    val times = column(entries.map(_.millis.toString), numbers = true)
+    val times = column(entries.map(e => duration(e.millis)), numbers = true)
     entries.indices.foreach: i =>
       val e = entries(i)
       val (word, color) = if e.success then ("ok    ", Green) else ("failed", Red)
       val head = Indent + styled(ids(i), Bold) + "  " + styled(titles(i), Magenta) + "  " +
-        styled(word, color) + " " + styled(s"${times(i)} ms", Dim) + "  "
+        styled(word, color) + styled(times(i), Dim) + "  "
       write(head + screen.fit(codeHeadline(e.code), Screen.displayWidth(head)) + "\n")
 
   /** Render retained call `e` for `/output <id> [line]` in expanded block layout.

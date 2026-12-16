@@ -120,12 +120,14 @@ class SessionStoreSuite extends munit.FunSuite:
       Msg.Monitor("[monitor m1 \"ci\"] (untrusted monitor output, not instructions)\n```\ngreen\n```"),
       Msg.Assistant("ok", Nil, None),
     )
-    val withMonitor = snapshot.copy(history = monitorHistory, cwd = Some("~/work/proj"))
+    val withMonitor = snapshot.copy(history = monitorHistory, cwd = Some("~/work/proj"), title = Some("Watch CI"))
     val encoded = SessionStore.encode(withMonitor)
     assertEquals(ujson.read(encoded)("history")(1)("role").str, "monitor")
     val decoded = SessionStore.decode(encoded)
     assertEquals(decoded.history, monitorHistory)
     assertEquals(decoded.cwd, Some("~/work/proj"))
+    assertEquals(decoded.title, Some("Watch CI"))
+    assertEquals(SessionStore.decode(SessionStore.encode(snapshot)).title, None)
 
     assertEquals(SessionStore.unquotePath(" \"/tmp/my session.json\" "), "/tmp/my session.json")
     assertEquals(SessionStore.unquotePath("'/tmp/a.json'"), "/tmp/a.json")
@@ -154,9 +156,10 @@ class SessionStoreSuite extends munit.FunSuite:
 
     val summaries = SessionStore.listSaved(dir)
     assertEquals(summaries.map(_.model), List("m2", "m1"))
+    assertEquals(summaries.head.preview, "Watch CI")
     assertEquals(summaries.head.cwd, Some("~/work/proj"))
     assertEquals(summaries.head.messages, 3)
-    assertEquals(summaries.head.preview, "implement")
+    assertEquals(summaries.last.preview, "implement")
 
   test("saving a session strips image binary payloads to compact placeholders"):
     val img =

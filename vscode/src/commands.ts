@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { AtcClient } from './atcClient';
 import { AtcChatViewProvider, BackendStarter } from './chatViewProvider';
+import { sanitizeUiText } from './hostSecurity';
 import { buildLaunchSpec, LaunchOptions } from './launcher';
 import { confirmEditorContentAccess } from './pathPolicyGuard';
 import { ModeArg, SavedSessionSummary, ServerEvent } from './protocol';
@@ -30,7 +31,7 @@ export async function showSavedSessionsQuickPick(
 
   const picked = await vscode.window.showQuickPick(
     sessions.map((s) => ({
-      label: `${s.isCurrentDirectory ? '$(folder-active) [this workspace] ' : ''}${s.preview || '(no request)'}`,
+      label: `${s.isCurrentDirectory ? '$(folder-active) [this workspace] ' : ''}${sanitizeUiText(s.preview) || '(no request)'}`,
       description: `${s.age} · ${s.messages} msgs · ${s.model}`,
       detail: s.cwd ?? s.path,
       rawPath: s.rawPath,

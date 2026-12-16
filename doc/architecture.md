@@ -222,17 +222,18 @@ next round can accept it first.
 
 ### Sessions
 
-`SessionStore` writes versioned JSON snapshots with neutral messages, pending notes, task
-state and TODOs. It excludes SDK replay payloads, REPL definitions and permission grants.
-Files are limited to 8 MiB, created exclusively and owner-only on POSIX systems. `listSaved`
+`SessionStore` writes versioned JSON snapshots with neutral messages, an optional custom
+title, pending notes, task notes and TODOs. It excludes SDK replay payloads, REPL definitions
+and permission grants. Files are limited to 8 MiB, created exclusively and owner-only
+on POSIX systems. `listSaved`
 sorts session files by modification time before parsing so listing scales with the displayed
 top 20 rather than every historical save. `/save [file]` writes a new file and never
 overwrites one; without a name it writes beside the automatic saves, outside the project,
 where a transcript cannot be committed with the repository. `/resume [file]` validates the
-file before clearing current state, checks tool-call/result pairing, creates fresh permission
-and REPL state, and adds explicit notices about lost definitions and grants. It retains the
-currently selected model and never executes saved tool calls; restored state waits for a new
-user request before any model or tool runs.
+file before clearing current state and checks tool-call/result pairing. Both frontends show
+the saved conversation, title, task notes and TODOs. A missing title resets the display to
+the directory name. Resume keeps the current model, mode and configured permissions, clears
+temporary grants and starts a fresh REPL. It never executes saved tool calls.
 
 Interactive terminal sessions save after every turn and again when the session ends, by
 `/quit`, its aliases, Ctrl-D or an error, so a closed terminal or a signal loses at most the
@@ -241,14 +242,17 @@ SHA-256 to select a checkpoint under `~/.atc/sessions/`. This works with read-on
 directories and keeps different working directories separate. Both frontends use
 `SessionCommands.startupSession` to decide whether to restore that checkpoint.
 `startup` defaults to `ask`, which offers a choice only for a valid, non-empty save.
+“Don't ask again” saves the choice in the project's `.atc/config.json`. If needed, ATC
+creates a file containing only `startup`. Pending project grants remain unapproved,
+and automatic resume still requires project trust.
 `resume` restores it automatically and `fresh` skips reading it. A missing or invalid save
 leaves the session empty. Bare `/resume` opens an interactive picker over saved sessions in
 `~/.atc/sessions/` (with this directory's checkpoint first, or restores it directly when
 menus are unavailable). Empty sessions leave it unchanged, so declining
 the startup offer and immediately quitting does not erase previous work; `/new` deletes it,
 so the next start does not offer the conversation the user discarded. Conversation
-messages, pending notes from `/run`, task notes or TODOs make a session non-empty. Scripted
-runs and redirected input neither save nor offer to resume.
+messages, a custom title, pending notes from `/run`, task notes or TODOs make a session
+non-empty. Scripted runs and redirected input neither save nor offer to resume.
 
 `SessionStore.checkpoint` writes an exclusive temporary file with the usual size limit and
 permissions, then replaces the previous save with an atomic move, or a replacement move where

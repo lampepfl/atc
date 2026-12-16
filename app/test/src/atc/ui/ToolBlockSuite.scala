@@ -62,6 +62,19 @@ class ToolBlockSuite extends munit.FunSuite:
       List("● run_scala  val xs = 1 to 30 …", "  └ ok 12 ms · 30 lines of output · /output 1"),
     )
 
+  test("saved tools use the completed compact or expanded block without a fabricated duration"):
+    for expanded <- List(false, true) do
+      val (screen, tool, out) = block(expanded)
+      val args = List("input" -> "text")
+      val result = ExecutionResult(true, "result line")
+      screen.frame(tool.showSaved("1 + 1", "run_scala", args, result))
+      val (liveScreen, live, liveOut) = block(expanded)
+      liveScreen.frame:
+        live.start("1 + 1", "run_scala", args)
+        live.end(result, 12)
+      assertEquals(rows(out), rows(liveOut).map(_.replace(" 12 ms", "")))
+      assertEquals(tool.history.latest.map(_.texts), Some(args))
+
   test("a summary longer than the width is cut to one row, styles and all"):
     val (screen, tool, out) = block(expanded = false)
     val code = "grep(\"app/src/atc/agent/ToolRunner.scala\", \"^(final class|object)\").foreach(m => println(m.line))"

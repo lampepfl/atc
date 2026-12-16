@@ -25,6 +25,9 @@ import { checkEditorContentAccess } from '../dist/test-lib/src/pathPolicyCore.js
 import { createBackendLifecycle } from '../dist/test-lib/src/starter.js';
 import { highlightScala, parseDiffStartLine, renderDiffHtml } from '../dist/test-lib/webview/highlight.js';
 import { parseMonitorMessage, renderMarkdown, splitMarkdownTail } from '../dist/test-lib/webview/markdown.js';
+import { PromptCardsController } from '../dist/test-lib/webview/prompts.js';
+import { TimelineController } from '../dist/test-lib/webview/timeline.js';
+import { SheetsController } from '../dist/test-lib/webview/sheets.js';
 import { renderProviderFooterHtml, renderProvidersListHtml } from '../dist/test-lib/webview/settings/providerDetail.js';
 import { renderModelQuickListHtml } from '../dist/test-lib/webview/settings/quickPickers.js';
 import { renderModelsTabListHtml } from '../dist/test-lib/webview/settings/modelEditor.js';
@@ -508,7 +511,131 @@ describe('createBackendLifecycle', () => {
   });
 });
 
+describe('restored session', () => {
+  it('renders completed messages without artificial timestamps and pairs tool results within each turn', () => {
+    const timeline = new TimelineController({ addEventListener() {} }, {}, {});
+    const seen = [];
+    timeline.clearTimeline = timeline.scrollToBottomNow = () => {};
+    timeline.appendUserMessage = (text, _tag, _images, _labels, time) => seen.push([text, time]);
+    timeline.appendAssistantDelta = (text, time) => seen.push([text, time]);
+    timeline.finishAssistantStep = () => seen.push('end');
+    timeline.startToolStep = (_, name, code, texts) => seen.push([name, code, texts]);
+    timeline.finishToolStep = (ok, _, output) => seen.push([ok, output]);
+    const turn = (id, isError, texts) => [
+      { role: 'user', text: 'question ' + id },
+      { role: 'assistant', text: 'reply ' + id, calls: [{ id: 'reused', name: 'run_scala', code: id, texts }] },
+      { role: 'tools', results: [{ callId: 'reused', output: 'result ' + id, isError }] },
+    ];
+    const texts = [{ name: 'file', chars: 12 }];
+    timeline.renderRestoredHistory([
+      ...turn('a', false, texts),
+      { role: 'continuation', text: 'Internal provider instruction' },
+      ...turn('b', true),
+    ]);
+    assert.deepEqual(seen, [
+      ['question a', ''], ['reply a', ''], 'end', ['run_scala', 'a', texts], [true, 'result a'],
+      ['question b', ''], ['reply b', ''], 'end', ['run_scala', 'b', []], [false, 'result b'],
+    ]);
+  });
+
+  it('displays task notes with or without a checklist and clears stale state', () => {
+    const dom = { todosChip: { classList: { add() {}, remove() {} }, dataset: {} }, todosProgress: {}, todosList: {} };
+    const render = SheetsController.prototype.renderTodos.bind({ dom, host: { syncTrayVisibility() {} } });
+    const notes = { goal: '<check>', constraints: ['offline'], completed: ['review'], remaining: ['tests'] };
+    render([], notes);
+    assert.equal(dom.todosChip.innerHTML, 'Task notes');
+    assert.match(dom.todosList.innerHTML, /&lt;check&gt;/);
+    render([{ status: 'Done', text: 'first item' }], notes);
+    assert.equal(dom.todosProgress.textContent, '1/1');
+    assert.match(dom.todosList.innerHTML, /first item.*offline.*review.*tests/s);
+    render([], { goal: '', constraints: [], completed: [], remaining: [] });
+    assert.equal(dom.todosList.innerHTML, '');
+    assert.equal(dom.todosProgress.textContent, '');
+  });
+});
+
 describe('startup preference', () => {
+  it('keeps the welcome page through notices and empty restores, then resets it on a new session', () => {
+    const original = globalThis.document;
+    const classes = new Set();
+    const welcome = { classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c) } };
+    const root = {
+      children: [welcome],
+      addEventListener() {},
+      appendChild(child) { this.children.push(child); },
+    };
+    const timeline = new TimelineController(root, welcome, { expireTurnPrompts() {} });
+    timeline.scheduleScroll = timeline.scrollToBottomNow = () => {};
+    globalThis.document = {
+      createElement: () => ({ appendChild() {}, remove() { root.children.splice(root.children.indexOf(this), 1); } }),
+    };
+    try {
+      timeline.appendNotice('info', 'Ready');
+      assert.ok(!classes.has('hidden'));
+      timeline.renderRestoredHistory([{ role: 'user', text: 'Previous request' }]);
+      assert.ok(classes.has('hidden'));
+      timeline.clearTimeline();
+      timeline.appendNotice('success', 'New session');
+      assert.ok(!classes.has('hidden'));
+      timeline.appendUserMessage('Hello');
+      assert.ok(classes.has('hidden'));
+      timeline.renderRestoredHistory([]);
+      assert.deepEqual(root.children, [welcome]);
+      assert.ok(!classes.has('hidden'));
+    } finally {
+      if (original === undefined) delete globalThis.document;
+      else globalThis.document = original;
+    }
+  });
+
+  it('puts the checkbox below both startup actions and sends it with the chosen answer', () => {
+    const sent = [];
+    const mounted = [];
+    const prompts = new PromptCardsController({}, {
+      isOnboardingVisible: () => false,
+      getConnectionStatus: () => 'ready',
+      mountInRailOrTimeline: (card) => mounted.push(card),
+      sendAtc: (message) => sent.push(message),
+    });
+    const question = { type: 'ask_request', question: 'Continue?', multiple: false, options: ['Resume', 'Fresh'] };
+    const original = globalThis.document;
+    globalThis.document = {
+      createElement: (tag) => ({
+        tag, children: [], checked: false, classList: { add() {} }, remove() { this.removed = true; }, querySelector: () => null,
+        appendChild(child) { this.children.push(child); },
+        append(...children) { this.children.push(...children); },
+        addEventListener(name, fn) { this[name] = fn; },
+      }),
+    };
+    const elements = (root) => [root, ...root.children.filter((c) => c.tag).flatMap(elements)];
+    try {
+      for (const remember of [false, true]) {
+        const id = String(remember);
+        prompts.renderAskCard({ ...question, id, startupRememberLabel: "Don't ask again" });
+        const card = mounted.pop();
+        const controls = elements(card);
+        assert.ok(!controls.some((c) => c.tag === 'textarea'));
+        const buttons = controls.filter((c) => c.tag === 'button');
+        assert.equal(buttons.length, 2);
+        const checkbox = controls.find((c) => c.type === 'checkbox');
+        assert.ok(controls.indexOf(checkbox) > controls.indexOf(buttons[1]));
+        assert.equal(checkbox.checked, false);
+        checkbox.checked = remember;
+        const choice = remember ? 0 : 1;
+        buttons[choice].click();
+        assert.equal(card.removed, true);
+        assert.deepEqual(sent.pop(), { type: 'ask_response', id, answer: question.options[choice], remember });
+      }
+      prompts.renderAskCard({ ...question, id: 'ordinary' });
+      const ordinary = elements(mounted.pop());
+      assert.ok(ordinary.some((c) => c.tag === 'textarea'));
+      assert.ok(!ordinary.some((c) => c.type === 'checkbox'));
+    } finally {
+      if (original === undefined) delete globalThis.document;
+      else globalThis.document = original;
+    }
+  });
+
   it('shows the three startup choices and only enables editing for persistent scopes', () => {
     const spec = { key: 'startup', help: 'On next launch', kind: 'select', choices: ['resume', 'fresh', 'ask'] };
     const render = (configScope, startup = 'ask') => renderGeneralTabHtml({

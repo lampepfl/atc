@@ -36,6 +36,60 @@ class ConfigCommandsSuite extends munit.FunSuite:
     assertEquals(named("AUTOCOMPACTTHRESHOLD"), Some(AutoCompactThreshold))
     assertEquals(named("maxToolCalls"), None)
 
+  test("remembering startup creates only the project setting and respects the enclosing project"):
+    val home = TestEnv.tempDir("atc-home")
+    val globalDir = Files.createDirectory(home.resolve(".atc")).nn
+    val global = globalDir.resolve("config.json").nn
+    Files.writeString(global, """{"startup":"ask"}""")
+    val project = TestEnv.tempDir("atc-project").toRealPath().nn
+    val nested = Files.createDirectory(project.resolve("src")).nn
+    val file = Config.projectPath(project)
+    assertEquals(ConfigEdits.saveProjectStartup(project, globalDir, "resume")(()), file)
+    assertEquals(ujson.read(Files.readString(file).nn), ujson.Obj("startup" -> "resume"))
+    assertEquals(Config.load(nested, None, global).settings.startup, "resume")
+    assertEquals(ConfigEdits.saveProjectStartup(nested, globalDir, "fresh")(()), file)
+    assertEquals(Config.load(nested, None, global).settings.startup, "fresh")
+    assert(!Files.exists(Config.projectPath(nested)))
+    intercept[IllegalArgumentException](ConfigEdits.saveProjectStartup(home, globalDir, "fresh")(()))
+    assertEquals(Files.readString(global), """{"startup":"ask"}""")
+
+  test("remembering startup never approves pending commands, hosts or keys, including a keys-only project"):
+    val globalDir = TestEnv.tempDir("atc-home")
+    val global = globalDir.resolve("config.json").nn
+    Files.writeString(global, "{}")
+    for existing <- List(false, true) do
+      val project = TestEnv.tempDir("atc-project")
+      Files.createDirectories(project.resolve(".atc"))
+      Files.writeString(Config.keysPath(project), "TEST_KEY=fixture")
+      if existing then
+        Files.writeString(Config.projectPath(project), """{"commands":["echo *"],"hosts":["example.test"]}""")
+      for choice <- List("resume", "fresh") do
+        val file = ConfigEdits.saveProjectStartup(project, globalDir, choice)(())
+        assertEquals(ujson.read(Files.readString(file).nn)("startup").str, choice)
+        val pending = ProjectTrust.pending(project, globalDir).get
+        assertEquals(pending.changed, false)
+        assertEquals(pending.grants.keys, List("TEST_KEY"))
+        assertEquals(pending.grants.autoResume, choice == "resume")
+        val loaded = Config.load(project, None, global)
+        assertEquals(loaded.settings.commands, Nil)
+        assertEquals(loaded.settings.hosts, Nil)
+        assertEquals(loaded.settings.startup, if choice == "resume" then "ask" else "fresh")
+        assert(!Files.exists(globalDir.resolve(ProjectTrust.StoreFile)))
+    assertEquals(Files.readString(global), "{}")
+
+  test("remembering startup rolls back a failed reload and refuses linked project configs"):
+    val globalDir = TestEnv.tempDir("atc-home")
+    val project = TestEnv.tempDir("atc-project")
+    intercept[IllegalStateException]:
+      ConfigEdits.saveProjectStartup(project, globalDir, "resume")(throw IllegalStateException("reload failed"))
+    assert(!Files.exists(project.resolve(".atc")))
+    Files.createDirectory(project.resolve(".atc"))
+    val global = globalDir.resolve("config.json").nn
+    Files.writeString(global, "{}")
+    assume(TestEnv.trySymbolicLink(Config.projectPath(project), global), "symbolic links are unavailable")
+    intercept[IllegalArgumentException](ConfigEdits.saveProjectStartup(project, globalDir, "resume")(()))
+    assertEquals(Files.readString(global), "{}")
+
   test("a project config that is a link, or lies in a linked .atc, is not written"):
     // A repository can ship either, pointing the write at a file of the user's.
     val atcDir = TestEnv.tempDir("atc-home")

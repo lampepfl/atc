@@ -29,6 +29,10 @@ private[ui] final class Dialogs(
   def menuIndex(message: String, labels: List[String], escape: String, initial: Int): Option[Int] =
     menus.run(message, labels, multi = false, initial, Set.empty, escape).flatMap(_.headOption)
 
+  def menuWithToggle(message: String, labels: List[String], toggle: String): Option[(String, Boolean)] =
+    menus.run(message, labels :+ toggle, multi = false, 0, Set.empty, "cancel", toggleLast = true)
+      .collect { case index :: ticks => (labels(index), ticks.contains(labels.size)) }
+
   /** A multi-choice menu with the `checked` options ticked at first: the ticked indices. */
   def checkboxIndices(message: String, labels: List[String], checked: Set[Int], escape: String): Option[List[Int]] =
     menus.run(message, labels, multi = true, 0, checked, escape)

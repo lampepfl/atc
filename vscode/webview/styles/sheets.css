@@ -240,6 +240,19 @@
   margin: 0;
 }
 
+.task-notes {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.task-notes strong {
+  color: var(--atc-muted);
+}
+
 .todo-item {
   display: flex;
   align-items: flex-start;
