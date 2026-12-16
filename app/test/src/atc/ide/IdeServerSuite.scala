@@ -5,7 +5,7 @@ import atc.agent.SessionSnapshot
 import atc.commands.ConfigCommands
 import atc.config.{ModelConfig, ModelSpec, ProviderEdits}
 import atc.lib.TaskNotes
-import atc.llm.{ImageInput, Images, Msg}
+import atc.llm.{ImageInput, Images, LocalServer, Msg}
 import atc.perms.{Access, Decision, ExecRequest, FileRequest, MemoryRequest, NetRequest, Perm, PermissionRequest}
 import atc.skills.{DiffLineKind, SkillDiffLine, SkillFileAction, SkillFilePreview, SkillWritePreview}
 
@@ -368,6 +368,98 @@ class IdeServerSuite extends munit.FunSuite:
       assert(Files.isRegularFile(globalDir.resolve("config.json")))
       assert(Files.isRegularFile(project.resolve(".atc/config.json")))
     finally harness.close()
+
+  test("a failed startup listing marks cached models unavailable until the next successful refresh"):
+    val attempts = java.util.concurrent.atomic.AtomicInteger()
+    LocalServer.withServer { _ =>
+      if attempts.incrementAndGet() == 1 then
+        (401, "application/json", """{"error":{"message":"private provider response"}}""")
+      else (200, "application/json", """{"object":"list","data":[{"id":"cached","object":"model"}]}""")
+    } { (url, _) =>
+      val (project, globalDir) = setupEchoProject()
+      val config = globalDir.resolve("config.json").nn
+      val json = ujson.read(Files.readString(config).nn)
+      json("providers")("remote") = ujson.Obj("api" -> "openai", "url" -> url)
+      Files.writeString(config, ujson.write(json))
+      val endpoint = ModelSpec("remote", "", "openai", "", Some(url), None, ModelConfig())
+      atc.config.ModelListStore.in(globalDir).save(endpoint, List(endpoint.listed("cached", ModelConfig())))
+      val harness = IdeHarness(Cli.Args(cwd = project, ide = true), globalDir)
+      try
+        def provider(state: ujson.Value) = state("providers").arr.find(_("name").str == "remote").get
+        def model(state: ujson.Value) = state("models").arr.find(_("ref").str == "remote/cached").get
+        val ready = harness.collectUntil(_("type").str == "ready").last("state")
+        val failed =
+          if provider(ready).obj.contains("unavailableReason") then ready
+          else
+            harness.collectUntil(
+              e => e("type").str == "state" && provider(e).obj.contains("unavailableReason"),
+              15
+            ).last
+        assertEquals(provider(failed)("unavailableReason").str, "model list failed")
+        assertEquals(model(failed)("unavailableReason").str, "model list failed")
+        assert(!ujson.write(failed).contains("private provider response"))
+        harness.send(ujson.Obj("type" -> "command", "line" -> "/providers refresh remote"))
+        val recovered = harness.collectUntil(
+          e =>
+            e("type").str == "state" && e.obj.get("modelRefresh").exists(r => !r("running").bool),
+          15
+        ).last
+        assert(!provider(recovered).obj.contains("unavailableReason"))
+        assert(!model(recovered).obj.contains("unavailableReason"))
+        assertEquals(attempts.get(), 2)
+      finally harness.close()
+    }
+
+  test("provider refresh updates live and classified model metadata without changing the shortlist or config"):
+    val version = java.util.concurrent.atomic.AtomicInteger()
+    LocalServer.withServer { _ =>
+      val n = version.incrementAndGet()
+      val id = if n == 3 then "replacement" else "remote"
+      val body =
+        s"""{"object":"list","data":[
+           |{"id":"$id","object":"model","name":"Version $n","context_length":${n * 32000}},
+           |{"id":"other","object":"model"}]}""".stripMargin
+      (200, "application/json", body)
+    } { (url, requests) =>
+      val (project, globalDir) = setupEchoProject()
+      val config = globalDir.resolve("config.json").nn
+      val before =
+        s"""{"providers":{"local":{"api":"openai","url":"$url","models":{"mine":{"name":"remote"}}}},
+           |"model":"local/mine","predictInput":false}""".stripMargin
+      Files.writeString(config, before)
+      val harness = IdeHarness(Cli.Args(cwd = project, ide = true), globalDir)
+      try
+        harness.collectUntil(_("type").str == "ready")
+        assertEquals(requests().size, 0)
+        for (command, n) <- List("/providers refresh" -> 1, "/providers refresh local" -> 2) do
+          harness.send(ujson.Obj("type" -> "command", "line" -> command))
+          def status(event: ujson.Obj, running: Boolean): Boolean =
+            event("type").str == "state" && event.obj.get("modelRefresh").exists(_("running").bool == running)
+          harness.collectUntil(status(_, true), 15)
+          val state = harness.collectUntil(status(_, false), 15).last
+          assert(!state("modelRefresh")("warning").bool)
+          assert(state("providers").arr.head("canRefresh").bool)
+          assertEquals(state("model")("ref").str, "local/mine")
+          assertEquals(state("model")("displayName").str, s"Version $n")
+          for field <- List("models", "classifiedModels") do
+            val rows = state(field).arr.toList
+            assertEquals(rows.map(_("ref").str), List("local/mine"))
+            assertEquals(rows.head("contextWindow").str, s"${n * 32}k")
+        harness.send(ujson.Obj("type" -> "command", "line" -> "/providers refresh local"))
+        val missing = harness.collectUntil(
+          e =>
+            e("type").str == "state" && e("model").obj.contains("unavailableReason"),
+          15
+        ).last
+        val provider = missing("providers").arr.head
+        assert(!provider.obj.contains("unavailableReason"))
+        assertEquals(provider("models").arr.head("unavailableReason").str, "not listed by provider")
+        assertEquals(missing("model")("ref").str, "local/mine")
+        assertEquals(missing("models").arr.head("unavailableReason").str, "not listed by provider")
+        assertEquals(requests().map(_.path), List.fill(3)("/models"))
+        assertEquals(Files.readString(config).nn, before)
+      finally harness.close()
+    }
 
   test("in-session provider, model, key, and scoped effort configuration never leaks API keys"):
     val (project, globalDir) = setupEchoProject()

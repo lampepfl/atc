@@ -83,6 +83,7 @@ private[ide] final class IdeOnboarding(
     lists: ModelListStore,
     inUseProviders: Set[String],
     email: Option[String],
+    catalog: Option[ModelCatalog] = None,
   ): ujson.Arr =
     val settings = configuration.settings
     val names = settings.providers.keys.toList.sorted
@@ -96,7 +97,15 @@ private[ide] final class IdeOnboarding(
         if !p.enabled then "disabled"
         else if p.models.isEmpty then "all listed"
         else ProviderEdits.offered(p, storedByProvider.getOrElse(name, Nil))
-      IdeProtocol.providerSummaryJson(name, p, configuration.keys, inUseProviders.contains(name), offered, email))
+      IdeProtocol.providerSummaryJson(
+        name,
+        p,
+        configuration.keys,
+        inUseProviders.contains(name),
+        offered,
+        email,
+        catalog
+      ))
 
   def parentProjectConfigDisplay: Option[String] =
     Config.projectRoot(cwd)
@@ -271,6 +280,7 @@ private[ide] final class IdeOnboarding(
     configuration: Configuration,
     lists: Option[ModelListStore],
     inUseSpecs: List[ModelSpec],
+    catalog: Option[ModelCatalog] = None,
     onModelsListUpdated: () => Unit = () => (),
   ): Unit =
     if !transport.isClosing then
@@ -295,6 +305,9 @@ private[ide] final class IdeOnboarding(
             ProviderConfig(api = Some(probe.api.trimmedOption.getOrElse("openai")))
           val url = providerUrl(base, requested, typedKey).fold(msg => throw IllegalArgumentException(msg), identity)
           val sameServer = sameOrigin(base.url, url)
+          // An unsaved URL or credential must never change the saved provider's availability.
+          val saved = catalog.filter(_ => existingOpt.isDefined && typedKey.isEmpty && url == base.url)
+          def stillCurrent = !transport.isClosing && Option(probeGeneration.get(probeKeyName)).contains(seq)
           val effectiveProvider =
             if typedKey.isDefined then base.copy(url = url, key = None, keyEnv = None)
             else base.copy(url = url)
@@ -308,12 +321,19 @@ private[ide] final class IdeOnboarding(
                 val varHint = keyVar.fold("API key")(v => s"API key ($v)")
                 throw IllegalArgumentException(s"Enter an $varHint to fetch models for $providerName.")
             case Some(spec) =>
-              val fetched = ChatModel.listModels(spec, configuration.hiddenEnvironmentVariables)
-              val stillCurrent =
-                !transport.isClosing && Option(probeGeneration.get(probeKeyName)).contains(seq)
+              val fetched =
+                try ChatModel.listModels(spec, configuration.hiddenEnvironmentVariables)
+                catch
+                  case NonFatal(e) =>
+                    if stillCurrent then
+                      saved.foreach: cat =>
+                        cat.recordListing(providerName, None)
+                        onModelsListUpdated()
+                    throw e
               if stillCurrent then
                 if existingOpt.isDefined && sameServer then
                   lists.foreach(_.save(spec, fetched))
+                  saved.foreach(_.recordListing(providerName, Some(fetched)))
                   onModelsListUpdated()
                 else if fetched.nonEmpty then
                   val key = ProbeKey(providerName.toLowerCase(Locale.ROOT), normalizedOrigin(spec.baseUrl))
@@ -325,7 +345,13 @@ private[ide] final class IdeOnboarding(
           val choices = ProviderEdits.choices(effectiveProvider, listed)
           val usedForProvider = inUseSpecs.filter(_.provider == providerName)
           val jsonChoices = ujson.Arr.from(choices.map: choice =>
-            IdeProtocol.providerChoiceJson(choice, usedForProvider.exists(choice.matches)))
+            val obj = IdeProtocol.providerChoiceJson(choice, usedForProvider.exists(choice.matches))
+            choice match
+              case ProviderEdits.Choice.Configured(alias, cfg) =>
+                saved.flatMap(_.modelUnavailable(providerName, cfg.name.getOrElse(alias)))
+                  .foreach(reason => obj("unavailableReason") = reason)
+              case _ => ()
+            obj)
           transport.emit(
             IdeProtocol.providerModelsResult(probe.requestId, providerName, ok = true, choices = jsonChoices)
           )

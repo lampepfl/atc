@@ -154,7 +154,8 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
   def updateStatus(): Unit =
     val directory = Option(cwd.getFileName).fold(PlatformPath.display(cwd))(_.toString)
     val effort = agent.model.effort.fold("")(e => s" ($e)")
-    tui.setContext(policy.mode.label, models.label(agent.model) + effort, directory)
+    val warning = models.unavailable(agent.model).fold("")(_ => " [unavailable]")
+    tui.setContext(policy.mode.label, models.label(agent.model) + effort + warning, directory)
     val ctx = agent.contextUsage
     tui.setContextUsage(ctx.tokens, ctx.window)
 

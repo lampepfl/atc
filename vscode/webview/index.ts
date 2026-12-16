@@ -181,9 +181,9 @@ function applyState(state: StateEvent): void {
   dom.modePill.dataset.tipSub = `${state.modeDescription} · Click to choose · Shift+Tab to cycle`;
 
   const modelName = state.model.displayName ?? state.model.label;
-  dom.modelBtn.textContent = modelName;
+  dom.modelBtn.textContent = state.model.unavailableReason ? `${modelName} · Unavailable` : modelName;
   dom.modelBtn.dataset.tip = `Model: ${state.model.ref}`;
-  dom.modelBtn.dataset.tipSub = `${state.model.description} · Click to switch (/model)`;
+  dom.modelBtn.dataset.tipSub = `${state.model.unavailableReason ?? state.model.description} · Click to switch (/model)`;
 
   if (state.model.efforts.length > 0) {
     dom.effortBtn.textContent = state.model.effort || 'default';

@@ -25,6 +25,9 @@ import { checkEditorContentAccess } from '../dist/test-lib/src/pathPolicyCore.js
 import { createBackendLifecycle } from '../dist/test-lib/src/starter.js';
 import { highlightScala, parseDiffStartLine, renderDiffHtml } from '../dist/test-lib/webview/highlight.js';
 import { parseMonitorMessage, renderMarkdown, splitMarkdownTail } from '../dist/test-lib/webview/markdown.js';
+import { renderProviderFooterHtml, renderProvidersListHtml } from '../dist/test-lib/webview/settings/providerDetail.js';
+import { renderModelQuickListHtml } from '../dist/test-lib/webview/settings/quickPickers.js';
+import { renderModelsTabListHtml } from '../dist/test-lib/webview/settings/modelEditor.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const extensionPkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8'));
@@ -501,6 +504,53 @@ describe('createBackendLifecycle', () => {
     confirmed = true;
     await lifecycle.ensureStarted();
     assert.equal(startCount, 1);
+  });
+});
+
+describe('provider refresh', () => {
+  const providers = [
+    { name: 'local', canRefresh: true },
+    { name: 'off', canRefresh: false },
+  ];
+
+  it('offers refresh for all providers and for an enabled saved endpoint', () => {
+    const all = renderProviderFooterHtml({ providers });
+    assert.match(all, /data-prov-refresh=""/);
+    assert.match(all, /Refresh All Models/);
+    assert.match(all, /data-prov-start-add/);
+    assert.doesNotMatch(all, /disabled/);
+    const one = renderProviderFooterHtml({ providers }, 'local');
+    assert.match(one, /data-prov-refresh="local"/);
+    assert.doesNotMatch(one, /disabled|data-prov-start-add/);
+    assert.match(renderProviderFooterHtml({ providers }, 'off'), /disabled/);
+  });
+
+  it('disables duplicate refreshes and escapes feedback from the backend', () => {
+    const modelRefresh = { running: true, message: 'Fetching <local>' };
+    const pending = renderProviderFooterHtml({ providers, modelRefresh });
+    assert.match(pending, /disabled/);
+    assert.match(pending, /Fetching &lt;local&gt;/);
+    const failed = renderProviderFooterHtml({ providers, modelRefresh: { ...modelRefresh, running: false, warning: true } });
+    assert.match(failed, /is-warn/);
+    assert.doesNotMatch(failed, /disabled/);
+  });
+
+  it('distinguishes unavailable providers from disabled ones and keeps marked models selectable', () => {
+    const provider = {
+      name: 'sample', enabled: true, canonicalApi: 'openai', offeredSummary: 'all listed',
+      unavailableReason: 'model list failed',
+    };
+    const html = renderProvidersListHtml([provider, { ...provider, name: 'off', enabled: false }]);
+    assert.match(html, /Unavailable/);
+    assert.match(html, />Off</);
+    const model = { ref: 'sample/alias', alias: 'alias', provider: 'sample', modelId: 'remote' };
+    for (const render of [renderModelQuickListHtml, renderModelsTabListHtml]) {
+      const marked = render({ models: [{ ...model, unavailableReason: 'not listed by provider' }], model }, '');
+      assert.match(marked, /Unavailable/);
+      assert.match(marked, /not listed by provider/);
+      assert.doesNotMatch(marked, /disabled/);
+      assert.doesNotMatch(render({ models: [model], model }, ''), /Unavailable/);
+    }
   });
 });
 

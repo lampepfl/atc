@@ -2,6 +2,7 @@ package atc.ide
 
 import atc.{Debug, Threads}
 import atc.concurrent.Locks.{withInterruptibleLock, withLock}
+import atc.config.ModelCatalog
 import atc.llm.ImageInput
 import atc.platform.PlatformPath
 import atc.platform.PlatformPath./
@@ -34,6 +35,7 @@ private[ide] enum IdeAction:
   case SetModel(ref: String, scope: String)
   case SetEffort(effort: String, scope: String)
   case SetClassifiedModel(ref: String)
+  case ModelsRefreshed(catalog: ModelCatalog, result: ModelCatalog.RefreshResult)
   case ProbeProvider(
     requestId: String,
     name: String,

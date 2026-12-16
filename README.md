@@ -549,6 +549,16 @@ A provider defines an endpoint (`api`, optional `url`, and `key`) along with its
 providers and models, `/model` to select a model, and `/effort` to adjust reasoning effort (both
 persisted in the project config). `webSearch` enables provider-hosted web search where supported.
 
+Choose **Refresh all models** in `/providers` or run `/providers refresh` to fetch the latest lists
+and model details from enabled providers. Use `/providers refresh <name>` for one provider.
+The VS Code **Providers** tab has the same controls. Refresh keeps your shortlist, aliases, and
+explicit settings. If a provider fails, ATC keeps its last successful list.
+
+Interactive ATC and VS Code refresh automatically discovered lists in the background at startup.
+Providers with explicit model entries are checked on manual refresh. **Unavailable** means the
+configured key is missing, the list request failed, or the provider omitted the model ID.
+This is a warning. You can still select the model, or turn it off in `/providers` to hide it.
+
 - **Keep real API keys out of config files:** Reference variables such as
   `"key": "${DEEPSEEK_API_KEY}"` from `.atc/keys.properties` or the environment, reserving literal
   keys for local placeholders like Ollama.

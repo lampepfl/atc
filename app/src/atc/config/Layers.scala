@@ -207,8 +207,12 @@ final case class Configuration(
 
   /** As [[catalog]], with the providers that configure no models listed by `discover`
     * and their lists kept in `store` between sessions. */
-  def catalog(discover: ModelSpec => List[ModelSpec], store: ModelListStore): ModelCatalog =
-    ModelCatalog.from(settings, keys, Some(discover), Some(store), presets)
+  def catalog(
+    discover: ModelSpec => List[ModelSpec],
+    store: ModelListStore,
+    listings: ModelCatalog.Listings = ModelCatalog.Listings(),
+  ): ModelCatalog =
+    ModelCatalog.from(settings, keys, Some(discover), Some(store), presets, listings)
 
   /** The preset model catalog: the one shipped with the release, with the
     * user's own `~/.atc/models.json` layered over it. */

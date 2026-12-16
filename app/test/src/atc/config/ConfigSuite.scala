@@ -1072,6 +1072,104 @@ class ConfigSuite extends munit.FunSuite:
     assertEquals(store.load(open).map(_.map(_.modelId)), Some(List("new")), "the fetched list is stored")
     assertEquals(store.load(open.copy(baseUrl = Some("http://elsewhere"))), None, "only for the same endpoint")
 
+  test("manual refresh bypasses completed requests and keeps explicit models and overrides"):
+    val store = ModelListStore.in(tempDir())
+    val config = listing.copy(providers =
+      listing.providers ++ Map(
+        "disabled" -> ProviderConfig(api = Some("openai"), enabled = false),
+        "fixed" -> ProviderConfig(
+          api = Some("openai"),
+          models = Map(
+            "a" -> ModelConfig(name = Some("model-a"), displayName = Some("My alias"), webSearch = Some(false)),
+            "b" -> ModelConfig(enabled = false),
+          )
+        ),
+      )
+    )
+    val calls = java.util.concurrent.atomic.AtomicInteger()
+    def discover(p: ModelSpec): List[ModelSpec] = p.provider match
+      case "open" => listed(p, s"version-${calls.incrementAndGet()}")
+      case "fixed" =>
+        val details = ModelConfig(
+          displayName = Some("Remote"),
+          contextWindow = Some(Tokens(32000)),
+          webSearch = Some(true),
+          temperature = Some(0.8)
+        )
+        List(p.listed("model-a", details), p.listed("b", details), p.listed("hidden", details))
+      case _ => fail("unexpected request")
+    val catalog = ModelCatalog.from(config, discover = Some(discover), store = Some(store))
+    assertEquals(catalog.models.map(_.ref), List("fixed/a", "open/version-1"))
+    assertEquals(catalog.refreshable.map(_.provider), List("fixed", "open"))
+    assertEquals(catalog.providerUnavailable("keyed"), Some("missing key"))
+    assertEquals(catalog.providerUnavailable("disabled"), None)
+    assertEquals(catalog.providerUnavailable("echo"), None)
+    val report = catalog.refetch("").fold(fail(_), identity).get(5, java.util.concurrent.TimeUnit.SECONDS).nn
+    assertEquals(report.counts, List("fixed" -> Some(3), "open" -> Some(1)))
+    assertEquals(catalog.models.map(_.ref), List("fixed/a", "open/version-2"))
+    assertEquals(catalog.find("a").settings.contextWindow, Some(Tokens(32000)))
+    assertEquals(catalog.find("a").displayName, Some("My alias"))
+    assertEquals(catalog.unavailable(catalog.find("a")), None)
+    assertEquals(catalog.find("a").settings.webSearch, Some(false))
+    assertEquals(catalog.find("a").settings.temperature, None)
+    val restored = ModelCatalog.from(config, store = Some(store))
+    assertEquals(restored.find("a").settings, catalog.find("a").settings)
+    assertEquals(restored.labels, List("a", "open/version-2"))
+    assert(catalog.refetch("disabled").isLeft && catalog.refetch("keyed").isLeft && catalog.refetch("echo").isLeft)
+    catalog.refetch("OPEN").fold(fail(_), identity).get(5, java.util.concurrent.TimeUnit.SECONDS)
+    assertEquals(catalog.labels, List("a", "open/version-3"))
+
+  test("concurrent refreshes share pending discovery and a partial failure preserves the last good list"):
+    val release = java.util.concurrent.CountDownLatch(1)
+    val started = java.util.concurrent.CountDownLatch(1)
+    val calls = java.util.concurrent.atomic.AtomicInteger()
+    def discover(p: ModelSpec): List[ModelSpec] =
+      if p.provider == "open" && calls.incrementAndGet() == 2 then
+        started.countDown()
+        release.await()
+        throw RuntimeException("private response")
+      listed(p, "known")
+    val shared = ModelCatalog.Listings()
+    val catalog = ModelCatalog.from(listing, discover = Some(discover), listings = shared)
+    val granting =
+      ModelCatalog.from(listing.copy(webSearch = Some(false)), discover = Some(discover), listings = shared)
+    assertEquals(catalog.models.map(_.ref), List("fixed/a", "open/known"))
+    val pending = catalog.refetch("").fold(fail(_), identity)
+    try
+      assert(started.await(5, java.util.concurrent.TimeUnit.SECONDS))
+      assertEquals(catalog.find("known").ref, "open/known")
+      assertEquals(catalog.unavailable(catalog.find("known")), None)
+      assertEquals(granting.find("known").settings.webSearch, Some(false))
+      assert(!granting.refetch("open").fold(fail(_), identity).isDone)
+    finally release.countDown()
+    val report = pending.get(5, java.util.concurrent.TimeUnit.SECONDS).nn
+    assertEquals(report.failed, List("open"))
+    assert(!report.message.contains("private response"))
+    assertEquals(calls.get(), 2)
+    assertEquals(catalog.labels, List("a", "open/known"))
+    assertEquals(catalog.providerUnavailable("open"), Some("model list failed"))
+    assertEquals(granting.unavailable(granting.find("known")), Some("model list failed"))
+    assertEquals(catalog.providerUnavailable("fixed"), None)
+    assertEquals(catalog.unavailable(catalog.find("a")), Some("not listed by provider"))
+    catalog.refetch("open").fold(fail(_), identity).get(5, java.util.concurrent.TimeUnit.SECONDS)
+    assertEquals(catalog.providerUnavailable("open"), None)
+    assertEquals(granting.unavailable(granting.find("known")), None)
+
+  test("only a live listing marks a configured ID absent and a later match clears the warning"):
+    val store = ModelListStore.in(tempDir())
+    val provider = ModelCatalog.from(listing).refreshable.find(_.provider == "fixed").get
+    store.save(provider, listed(provider, "other"))
+    val current = java.util.concurrent.atomic.AtomicReference("other")
+    val catalog = ModelCatalog.from(listing, discover = Some(p => listed(p, current.get())), store = Some(store))
+    def warning = catalog.unavailable(catalog.find("a"))
+    def refresh() = catalog.refetch("fixed").fold(fail(_), identity).get(5, java.util.concurrent.TimeUnit.SECONDS)
+    assertEquals(warning, None)
+    refresh()
+    assertEquals(warning, Some("not listed by provider"))
+    current.set("MODEL-A")
+    refresh()
+    assertEquals(warning, None)
+
   test("provider names reject slashes and case-insensitive duplicates fail even when disabled"):
     val slash = loadError("""{ "providers": { "a/b": { "api": "echo", "models": { "m": {} } } } }""")
     assert(slash.contains("must not contain '/'"), slash)

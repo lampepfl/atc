@@ -1,6 +1,6 @@
 import { ConfigScope, ModelSpecInfo, StateEvent } from '../../src/protocol';
 import { escapeHtml } from '../highlight';
-import { renderScopeGroupHtml } from './types';
+import { renderScopeGroupHtml, unavailableBadge } from './types';
 
 export function renderModelQuickListHtml(state: StateEvent, filter: string): string {
   const q = filter.trim().toLowerCase();
@@ -43,6 +43,7 @@ export function renderModelQuickListHtml(state: StateEvent, filter: string): str
             <span class="picker-label">${escapeHtml(label)}</span>
             ${sub ? `<span class="picker-sub">${escapeHtml(sub)}</span>` : ''}
           </span>
+          ${unavailableBadge(m.unavailableReason)}
           ${metaParts.length > 0 ? `<span class="picker-meta">${escapeHtml(metaParts.join(' · '))}</span>` : ''}
         </button>`;
       })

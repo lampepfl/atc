@@ -1,11 +1,10 @@
 package atc.config
 
 import atc.{Debug, Threads}
-import atc.concurrent.StateRef
 
 import java.time.Duration
 import java.util.Locale
-import java.util.concurrent.{CompletableFuture, ExecutionException, TimeUnit, TimeoutException}
+import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, ExecutionException, TimeUnit, TimeoutException}
 import scala.util.control.NonFatal
 
 /** One model resolved against its provider: everything a client adapter needs
@@ -51,8 +50,8 @@ final case class ModelSpec(
   * A listed model is named `provider/model-id`; [[find]] also accepts its bare
   * id when no configured alias and no other listed model has it.
   *
-  * A provider's list is fetched by `discover` at most once per catalog: by
-  * [[refresh]] in the background, or when [[models]] needs it. A lookup never
+  * Automatic discovery runs once per provider. [[refetch]] explicitly requests a fresh
+  * listing, including for providers with configured models. A lookup never
   * fetches: until a list arrives it uses the list `store` kept from an earlier
   * session, and takes a `provider/model-id` it does not know as given; so do
   * lookups after a failed fetch, which is otherwise ignored: the provider keeps
@@ -76,7 +75,12 @@ final class ModelCatalog(
     * provider itself said, so a corrected preset takes effect at once instead
     * of staying frozen in the cache of an earlier session. */
   presets: ModelPresets = ModelPresets.none,
+  configuredEndpoints: List[ModelSpec] = Nil,
+  listings: ModelCatalog.Listings = ModelCatalog.Listings(),
+  missingKeys: Set[String] = Set.empty,
 ):
+  import ModelCatalog.{Listing, RefreshResult}
+
   private def lower(s: String) = s.toLowerCase(Locale.ROOT)
 
   private val providers: Set[String] = providerNames ++ configured.map(_.provider) ++ discoverable.map(_.provider)
@@ -86,61 +90,91 @@ final class ModelCatalog(
   private lazy val aliasCount: Map[String, Int] =
     configured.groupMapReduce(m => lower(m.alias))(_ => 1)(_ + _)
 
-  /** The lists kept from earlier sessions, read once. */
-  private lazy val stored: Map[String, List[ModelSpec]] = store.fold(Map.empty)(_.load(discoverable))
+  /** Manual refresh also updates the metadata behind an explicit shortlist. */
+  val refreshable: List[ModelSpec] = (discoverable ++ configuredEndpoints).sortBy(_.provider)
 
-  /** This session's fetches by provider name, `None` for one that failed. */
-  private val fetches = StateRef(Map.empty[String, CompletableFuture[Option[List[ModelSpec]]]])
+  /** Availability is advisory. Cached data alone says nothing about the current session. */
+  def providerUnavailable(name: String): Option[String] =
+    if missingKeys.contains(name) then Some("missing key")
+    else Option.when(listings.failed.contains(name))("model list failed")
 
-  private def fetching(provider: ModelSpec): Option[CompletableFuture[Option[List[ModelSpec]]]] =
+  def modelUnavailable(provider: String, modelId: String): Option[String] =
+    providerUnavailable(provider).orElse:
+      Option(listings.latest.get(provider)).collect:
+        case listing if !listing.ids.contains(lower(modelId)) => "not listed by provider"
+
+  def unavailable(spec: ModelSpec): Option[String] = modelUnavailable(spec.provider, spec.modelId)
+
+  /** Keep the last successful list through a failed request and while a retry is running. */
+  private[atc] def recordListing(name: String, result: Option[List[ModelSpec]]): Unit = result match
+    case Some(models) =>
+      listings.latest.put(name, Listing(models))
+      listings.failed.remove(name)
+    case None => listings.failed.add(name)
+
+  private lazy val stored = store.fold(Map.empty[String, Listing]): cache =>
+    cache.load(refreshable).map((name, models) => name -> Listing(models))
+
+  private def fetching(provider: ModelSpec, force: Boolean = false): Option[CompletableFuture[Option[Int]]] =
     discover.map: list =>
-      def fetch(): Option[List[ModelSpec]] =
+      def fetch(): Option[Int] =
         try
           val models = list(provider)
           store.foreach(_.save(provider, models))
-          Some(models)
+          recordListing(provider.provider, Some(models))
+          Some(models.size)
         catch
           case NonFatal(e) =>
+            recordListing(provider.provider, None)
             Debug.log(s"could not list the models of ${provider.provider}: ${Debug.describe(e)}")
             None
-      val (future, shouldLaunch) = fetches.modify: current =>
-        current.get(provider.provider) match
-          case Some(existing) => (current, (existing, false))
-          case None =>
-            val created = CompletableFuture[Option[List[ModelSpec]]]()
-            (current.updated(provider.provider, created), (created, true))
-      if shouldLaunch then
-        ModelCatalog.Listing.execute: () =>
-          try future.complete(fetch())
-          catch
-            case NonFatal(e) => future.completeExceptionally(e)
-            case e: InterruptedException =>
-              future.completeExceptionally(e)
-              Thread.currentThread().interrupt()
-            case e: scala.util.control.ControlThrowable =>
-              future.completeExceptionally(e)
-              throw e
-            case e: Error =>
-              future.completeExceptionally(e)
-              throw e
-      future
 
-  /** The finished fetch of `provider`, if any (ignoring exceptionally completed futures). */
-  private def fetched(provider: ModelSpec): Option[Option[List[ModelSpec]]] =
-    fetches.get.get(provider.provider).filter(f => f.isDone && !f.isCompletedExceptionally).map(_.join())
+      listings.fetches.compute(
+        provider.provider,
+        (_, previous) =>
+          if previous != null && (!force || !previous.isDone) then previous
+          else CompletableFuture.supplyAsync(() => fetch(), ModelCatalog.ListingExecutor)
+      ).nn
 
-  /** The newest list of `provider` known without waiting: this session's, else the stored one. */
-  private def known(provider: ModelSpec): Option[List[ModelSpec]] =
-    fetched(provider).flatten.orElse(stored.get(provider.provider))
+  private def latest(name: String): Option[Listing] =
+    Option(listings.latest.get(name)).orElse(stored.get(name))
+
+  /** Project and granting catalogs share discovery, but each retains its own web-search policy. */
+  private def known(provider: ModelSpec): List[ModelSpec] =
+    latest(provider.provider).fold(Nil): listing =>
+      listing.models.mapConserve: model =>
+        if model.settings.webSearch == provider.settings.webSearch then model
+        else model.copy(settings = model.settings.copy(webSearch = provider.settings.webSearch))
+
+  /** Keep aliases and user settings. Only fill missing facts about a configured model. */
+  private def enriched(spec: ModelSpec): ModelSpec =
+    val metadata =
+      if configuredRefs.contains(spec.ref) then latest(spec.provider).flatMap(_.byId.get(spec.modelId))
+      else None
+    presets(metadata.fold(spec)(m => spec.copy(settings = ModelPresets.fill(spec.settings, m))))
+
+  /** Reuse a pending request, but never a completed one. Failed requests leave the last good list in place. */
+  def refetch(name: String = ""): Either[String, CompletableFuture[RefreshResult]] =
+    val targets = refreshable.filter(p => name.isEmpty || p.provider.equalsIgnoreCase(name))
+    val pending = targets.flatMap(p => fetching(p, force = true).map(p.provider -> _))
+    if pending.isEmpty then
+      if name.isEmpty then Left("No enabled providers are available to refresh.")
+      else Left(s"Cannot refresh '$name'. Check the provider name, enabled status and credentials.")
+    else
+      val complete = CompletableFuture.allOf(pending.map(_._2)*).nn
+      val report = complete.handle[RefreshResult]: (_, _) =>
+        val counts = pending.map: (provider, future) =>
+          provider -> (if future.isCompletedExceptionally then None else future.join())
+        RefreshResult(counts)
+      Right(report.nn)
 
   /** Start fetching every provider's list in the background; returns at once. */
-  def refresh(): Unit = discoverable.foreach(fetching)
+  def refresh(): Unit = discoverable.foreach(p => fetching(p))
 
-  /** Start fetching every provider's list in the background and invoke `onDone` once when all finish. */
-  def refreshAsync(onDone: () => Unit): Unit =
-    val pending = discoverable.flatMap(fetching)
-    if pending.nonEmpty then
-      val _ = CompletableFuture.allOf(pending*).whenComplete((_, _) => onDone())
+  /** Publish each provider as it finishes, so a slow CLI cannot delay other availability updates. */
+  def refreshAsync(onUpdate: () => Unit): Unit =
+    discoverable.flatMap(p => fetching(p)).foreach: pending =>
+      val _ = pending.whenComplete((_, _) => onUpdate())
 
   /** Every model known without waiting for network discovery: configured models plus each
     * provider's newest fetched or previously cached list. */
@@ -149,7 +183,7 @@ final class ModelCatalog(
   /** Every model, waiting up to `listWait` for the fetches of this session. A fetch that failed
     * or has not finished by then leaves the stored list; one that finishes later is used from then on. */
   def models: List[ModelSpec] =
-    val pending = discoverable.flatMap(fetching)
+    val pending = discoverable.flatMap(p => fetching(p))
     try CompletableFuture.allOf(pending*).get(listWait.toMillis, TimeUnit.MILLISECONDS)
     catch
       case _: TimeoutException => Debug.log(s"model lists still loading after ${listWait.toSeconds} s")
@@ -160,11 +194,11 @@ final class ModelCatalog(
   /** Every model known without waiting: the configured ones, then each provider's newest list,
     * before preset metadata enrichment. */
   private def rawAvailable: List[ModelSpec] =
-    configured ++ discoverable.flatMap(known(_).getOrElse(Nil))
+    configured ++ discoverable.flatMap(known)
 
   /** Every model known without waiting, enriched with preset metadata. */
   private def available: List[ModelSpec] =
-    rawAvailable.map(presets.apply)
+    rawAvailable.map(enriched)
 
   /** The shortest name that identifies `m` on its own. */
   def label(m: ModelSpec): String =
@@ -178,7 +212,7 @@ final class ModelCatalog(
     * naming the configured models when it matches none, or both candidates when a name is
     * ambiguous. A reference that starts with a provider's name and `/` names a model of that
     * provider only, never a listed id of another one. */
-  def find(reference: String): ModelSpec = presets(found(reference))
+  def find(reference: String): ModelSpec = enriched(found(reference))
 
   private def found(reference: String): ModelSpec =
     val trimmed = reference.trim
@@ -187,14 +221,14 @@ final class ModelCatalog(
     findConfigured(reference, wanted).getOrElse {
       provided(wanted) match
         case Some((provider, id)) =>
-          known(provider).flatMap(_.find(m => lower(m.alias) == id)).getOrElse {
-            if fetched(provider).exists(_.isDefined) then throw unknown(reference)
+          known(provider).find(m => lower(m.alias) == id).getOrElse {
+            if listings.latest.containsKey(provider.provider) then throw unknown(reference)
             val rawId = trimmed.drop(trimmed.indexOf('/') + 1).trim
             provider.listed(rawId, provider.settings)
           }
         case None if providers.exists(p => wanted.startsWith(lower(p) + "/")) => throw unknown(reference)
         case None =>
-          discoverable.flatMap(known(_).getOrElse(Nil)).filter(m => lower(m.alias) == wanted) match
+          discoverable.flatMap(known).filter(m => lower(m.alias) == wanted) match
             case one :: Nil => one
             case Nil => throw unknown(reference)
             case many => throw ambiguous(reference, many)
@@ -231,7 +265,7 @@ final class ModelCatalog(
 
   /** The model used when the config and the command line name none. */
   def default: ModelSpec =
-    rawAvailable.headOption.map(presets.apply).orElse(models.headOption).getOrElse(
+    rawAvailable.headOption.map(enriched).orElse(models.headOption).getOrElse(
       throw IllegalArgumentException(
         "No model is available. Set up a provider: start atc in a terminal while there is no " +
           "~/.atc/config.json, or add one under \"providers\" in that file."
@@ -244,7 +278,25 @@ object ModelCatalog:
 
   /** Where the fetches run: virtual threads let every provider listing block on HTTP or
     * a CLI without holding platform threads. */
-  private val Listing = Threads.virtualExecutor("atc-model-list")
+  private val ListingExecutor = Threads.virtualExecutor("atc-model-list")
+
+  private final case class Listing(models: List[ModelSpec]):
+    lazy val byId: Map[String, ModelConfig] = models.iterator.map(m => m.modelId -> m.settings).toMap
+    lazy val ids: Set[String] = byId.keysIterator.map(_.toLowerCase(Locale.ROOT)).toSet
+
+  /** Shared only by the two catalogs of one configuration snapshot. Project layers cannot change endpoints. */
+  final class Listings:
+    private[ModelCatalog] val fetches = ConcurrentHashMap[String, CompletableFuture[Option[Int]]]()
+    private[ModelCatalog] val latest = ConcurrentHashMap[String, Listing]()
+    private[ModelCatalog] val failed: java.util.Set[String] = ConcurrentHashMap.newKeySet[String]().nn
+
+  final case class RefreshResult(counts: List[(String, Option[Int])]):
+    val failed: List[String] = counts.collect { case (provider, None) => provider }
+    def message: String =
+      val refreshed = counts.collect { case (provider, Some(n)) => s"$provider ($n)" }
+      val success = Option.when(refreshed.nonEmpty)(s"Refreshed models: ${refreshed.mkString(", ")}.")
+      val failure = Option.when(failed.nonEmpty)(s"Could not refresh ${failed.mkString(", ")}. Kept previous lists.")
+      List(success, failure).flatten.mkString(" ")
 
   /** Resolve every model of every provider. A provider's `${VAR}` key is
     * resolved through `keys` (a project's `.atc/keys.properties`, then the global one)
@@ -257,6 +309,7 @@ object ModelCatalog:
     discover: Option[ModelSpec => List[ModelSpec]] = None,
     store: Option[ModelListStore] = None,
     presets: ModelPresets = ModelPresets.builtin,
+    listings: Listings = Listings(),
   ): ModelCatalog =
     val defaults = ModelConfig(webSearch = config.webSearch)
     val providers = config.providers.toList.sortBy(_._1).filter(_._2.enabled).map: (name, p) =>
@@ -271,27 +324,31 @@ object ModelCatalog:
           modelId = m.name.getOrElse(alias),
           settings = m.copy(webSearch = m.webSearch.orElse(config.webSearch))
         )
-    val discoverable = providers.collect:
-      case (p, endpoint)
-          if p.models.isEmpty && !ProviderConfig.canonicalApi(endpoint.api).contains("echo") &&
-            (endpoint.apiKey.isDefined || (p.key.isEmpty && p.keyEnv.isEmpty)) => endpoint
+    val (listable, skipped) = providers.partition((p, spec) => canList(p, spec.apiKey))
+    val missingKeys = skipped.collect:
+      case (_, spec) if !ProviderConfig.canonicalApi(spec.api).contains("echo") => spec.provider
+    val (automatic, manual) = listable.partition(_._1.models.isEmpty)
     ModelCatalog(
       configured,
-      discoverable,
+      automatic.map(_._2),
       discover,
       store,
       providerNames = config.providers.keySet,
       presets = presets,
+      configuredEndpoints = manual.map(_._2),
+      listings = listings,
+      missingKeys = missingKeys.toSet,
     )
+
+  private[atc] def canList(provider: ProviderConfig, apiKey: Option[String]): Boolean =
+    !provider.api.flatMap(ProviderConfig.canonicalApi).contains("echo") &&
+      (apiKey.isDefined || (provider.key.isEmpty && provider.keyEnv.isEmpty))
 
   /** The provider `name` as an endpoint whose models can be listed, whatever models it
     * configures and whether it is on; `None` when its key is not bound. */
   def endpoint(name: String, provider: ProviderConfig, keys: KeyBindings): Option[ModelSpec] =
     val api = provider.api.getOrElse("")
     val apiKey = keys.apiKey(provider)
-    Option.when(
-      !ProviderConfig.canonicalApi(api).contains("echo") &&
-        (apiKey.isDefined || (provider.key.isEmpty && provider.keyEnv.isEmpty))
-    )(
+    Option.when(canList(provider, apiKey))(
       ModelSpec(name, "", api, "", provider.url, apiKey, ModelConfig(), keys.headers(provider), provider.reasoningStyle)
     )

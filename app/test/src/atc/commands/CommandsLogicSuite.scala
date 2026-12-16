@@ -111,6 +111,15 @@ class CommandsLogicSuite extends munit.FunSuite:
       spec("alias", "underlying-id"),
     )
     val normal = ModelCommands.formatRows(specs, agentRef = "p/fast", classifiedRef = Some("p/fast"))
+    val marked = ModelCommands.formatRows(
+      specs,
+      "p/fast",
+      None,
+      unavailable = m =>
+        Option.when(m.alias == "fast")("not listed by provider")
+    )
+    assert(marked.head.endsWith("[agent, unavailable (not listed by provider)]"))
+    assertEquals(marked.tail, normal.tail)
     assertEquals(
       normal,
       List(

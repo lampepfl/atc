@@ -37,6 +37,7 @@ export interface TaskNotes {
 
 export interface ModelSpecInfo {
   ref: string;
+  unavailableReason?: string;
   label: string;
   provider: string;
   alias: string;
@@ -50,6 +51,7 @@ export interface ModelSpecInfo {
 
 export interface ConfiguredModelEntry {
   alias: string;
+  unavailableReason?: string;
   modelId: string;
   enabled: boolean;
   displayName?: string;
@@ -76,6 +78,8 @@ export interface ProviderPresetInfo {
 
 export interface ProviderSummary {
   name: string;
+  unavailableReason?: string;
+  canRefresh?: boolean;
   api: string;
   canonicalApi: string;
   url?: string;
@@ -94,6 +98,7 @@ export interface ProviderSummary {
 
 export interface ProviderModelChoice {
   id: string;
+  unavailableReason?: string;
   alias: string;
   modelId: string;
   displayName?: string;
@@ -108,6 +113,7 @@ export interface ProviderModelChoice {
 
 export interface ActiveModelInfo {
   ref: string;
+  unavailableReason?: string;
   label: string;
   description: string;
   modelId: string;
@@ -223,6 +229,7 @@ export interface StateEvent {
   models: ModelSpecInfo[];
   classifiedModels: ModelSpecInfo[];
   providers?: ProviderSummary[];
+  modelRefresh?: { running: boolean; message: string; warning: boolean };
   providerPresets?: ProviderPresetInfo[];
   globalConfigExists?: boolean;
   defaultModel?: string;

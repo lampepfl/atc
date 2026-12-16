@@ -184,6 +184,9 @@ export function providerStatusBadge(p: ProviderSummary): { text: string; cls: st
   if (!p.enabled) {
     return { text: 'Off', cls: '' };
   }
+  if (p.unavailableReason) {
+    return { text: 'Unavailable', cls: 'is-warn' };
+  }
   if (p.isChatGPT) {
     return p.chatGPTEmail ? { text: 'Signed in', cls: 'is-ok' } : { text: 'Sign in needed', cls: 'is-warn' };
   }
@@ -191,6 +194,12 @@ export function providerStatusBadge(p: ProviderSummary): { text: string; cls: st
     return p.keyBound ? { text: 'Key set', cls: 'is-ok' } : { text: 'Missing key', cls: 'is-warn' };
   }
   return { text: 'Ready', cls: 'is-ok' };
+}
+
+export function unavailableBadge(reason?: string): string {
+  return reason
+    ? `<span class="status-pill is-warn" title="${escapeHtml(reason)}">Unavailable</span>`
+    : '';
 }
 
 export function defaultEffortOptions(choice?: ProviderModelChoice): string[] {

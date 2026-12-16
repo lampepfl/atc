@@ -5,6 +5,7 @@ import atc.agent.{ContextManager, SessionSnapshot, SessionStore, TurnOutcome}
 import atc.commands.{ConfigCommands, SlashCommand}
 import atc.config.{
   KeyBindings,
+  ModelCatalog,
   ModelConfig,
   ModelSpec,
   ProjectTrust,
@@ -546,17 +547,19 @@ private[atc] object IdeProtocol:
     settings.webSearch.foreach(ws => obj("webSearch") = ws)
     obj
 
-  def modelSpecJson(spec: ModelSpec, label: String): ujson.Obj =
-    appendModelSettings(
+  def modelSpecJson(spec: ModelSpec, catalog: ModelCatalog): ujson.Obj =
+    val obj = appendModelSettings(
       ujson.Obj(
         "ref" -> spec.ref,
-        "label" -> label,
+        "label" -> catalog.label(spec),
         "provider" -> spec.provider,
         "alias" -> spec.alias,
         "modelId" -> spec.modelId,
       ),
       spec.settings,
     )
+    catalog.unavailable(spec).foreach(reason => obj("unavailableReason") = reason)
+    obj
 
   def providerPresetJson(
     preset: ProviderPreset,
@@ -600,6 +603,7 @@ private[atc] object IdeProtocol:
     inUse: Boolean,
     offeredSummary: String,
     chatGptEmail: Option[String],
+    catalog: Option[ModelCatalog],
   ): ujson.Obj =
     val api = provider.api.getOrElse("")
     val canonical = ProviderConfig.canonicalApi(api).getOrElse(api)
@@ -607,12 +611,14 @@ private[atc] object IdeProtocol:
     val preset = ProviderPreset.all.find(_.name == name)
     val keyVar =
       provider.key.flatMap(KeyBindings.envRefName).orElse(provider.keyEnv).orElse(preset.flatMap(_.keyVariable))
-    val keyBound = keys.apiKey(provider).isDefined || keyVar.exists(keys.get(_).isDefined)
+    val apiKey = keys.apiKey(provider)
+    val keyBound = apiKey.isDefined || keyVar.exists(keys.get(_).isDefined)
     val obj = ujson.Obj(
       "name" -> name,
       "api" -> api,
       "canonicalApi" -> canonical,
       "enabled" -> provider.enabled,
+      "canRefresh" -> (provider.enabled && ModelCatalog.canList(provider, apiKey)),
       "keyBound" -> keyBound,
       "requiresKey" -> (provider.key.isDefined || provider.keyEnv.isDefined || preset.exists(_.keyVariable.isDefined)),
       "isChatGPT" -> isChatGpt,
@@ -620,9 +626,16 @@ private[atc] object IdeProtocol:
       "offeredSummary" -> offeredSummary,
       "hasExplicitModels" -> provider.models.nonEmpty,
       "models" -> ujson.Arr.from(
-        provider.models.toList.sortBy(_._1).map((alias, cfg) => configuredModelJson(alias, cfg))
+        provider.models.toList.sortBy(_._1).map: (alias, cfg) =>
+          val entry = configuredModelJson(alias, cfg)
+          if provider.enabled && cfg.enabled then
+            catalog.flatMap(_.modelUnavailable(name, cfg.name.getOrElse(alias)))
+              .foreach(reason => entry("unavailableReason") = reason)
+          entry
       ),
     )
+    if provider.enabled then
+      catalog.flatMap(_.providerUnavailable(name)).foreach(reason => obj("unavailableReason") = reason)
     provider.url.foreach(u => obj("url") = u)
     keyVar.foreach(v => obj("keyVariable") = v)
     preset.flatMap(_.keyUrl).foreach(u => obj("keyUrl") = u)

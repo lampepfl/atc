@@ -13,6 +13,7 @@ import { renderGeneralTabHtml } from './settings/generalTab';
 import { renderModelsTabHtml, renderModelsTabListHtml } from './settings/modelEditor';
 import {
   renderProviderDetailHtml,
+  renderProviderFooterHtml,
   renderProvidersListHtml,
   renderShortlistItemsHtml,
 } from './settings/providerDetail';
@@ -391,7 +392,9 @@ export class SettingsUiController {
       if (!target) {
         this.providerDetail = undefined;
       } else {
-        this.els.configFooter.classList.add('hidden');
+        this.els.configFooter.classList.toggle('hidden', this.providerDetail.subview !== 'main');
+        this.els.configFooter.classList.add('is-single');
+        this.els.configFooter.innerHTML = renderProviderFooterHtml(state, target.name);
         this.els.configBody.innerHTML = renderProviderDetailHtml({
           provider: target,
           detail: this.providerDetail,
@@ -404,10 +407,8 @@ export class SettingsUiController {
     }
 
     this.els.configBody.innerHTML = renderProvidersListHtml(providers);
-    this.els.configFooter.classList.remove('hidden');
-    this.els.configFooter.classList.add('is-single');
-    this.els.configFooter.innerHTML =
-      '<button type="button" class="btn btn-primary btn-xs" data-prov-start-add>+ Add Provider</button>';
+    this.els.configFooter.classList.remove('hidden', 'is-single');
+    this.els.configFooter.innerHTML = renderProviderFooterHtml(state);
   }
 
   private createEmptyWizard(mode: 'onboarding' | 'add', initProject: boolean): ProviderWizardState {
@@ -447,6 +448,9 @@ export class SettingsUiController {
   private renderVisibleSheets(preserveEditingForms: boolean): void {
     if (!this.els.configPanel.classList.contains('hidden')) {
       if (preserveEditingForms && this.hasActiveConfigForm()) {
+        if (this.activeTab === 'providers' && this.providerDetail?.subview === 'main' && this.state) {
+          this.els.configFooter.innerHTML = renderProviderFooterHtml(this.state, this.providerDetail.name);
+        }
         // Keep the user's in-progress form DOM intact; only refresh filterable model lists if active.
         if (this.activeTab === 'models' && !this.editingModel && this.state) {
           const list = this.els.configBody.querySelector<HTMLElement>('.picker-list');
@@ -1008,6 +1012,12 @@ export class SettingsUiController {
     }
 
     // Providers tab actions
+    const refresh = target.closest<HTMLButtonElement>('[data-prov-refresh]');
+    if (refresh && !refresh.disabled) {
+      const name = refresh.dataset.provRefresh;
+      this.host.sendAtc({ type: 'command', line: name ? `/providers refresh ${name}` : '/providers refresh' });
+      return;
+    }
     if (target.closest('[data-prov-start-add]')) {
       this.addProviderWizard = this.createEmptyWizard('add', false);
       this.renderConfigSheet();

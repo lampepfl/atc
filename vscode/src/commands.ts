@@ -250,6 +250,7 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
           m.displayName ?? (m.modelId !== m.alias ? m.modelId : ''),
           m.ref === state.model.ref ? '• active' : '',
           state.classifiedModel?.ref === m.ref ? '• classified' : '',
+          m.unavailableReason ? `• unavailable (${m.unavailableReason})` : '',
         ]
           .filter(Boolean)
           .join(' '),
@@ -308,6 +309,7 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
           description: [
             m.displayName ?? (m.modelId !== m.alias ? m.modelId : ''),
             state.classifiedModel?.ref === m.ref ? '• active' : '',
+            m.unavailableReason ? `• unavailable (${m.unavailableReason})` : '',
           ]
             .filter(Boolean)
             .join(' '),

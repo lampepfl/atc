@@ -25,8 +25,8 @@ enum SlashCommand(
   case Models extends SlashCommand("/models", "list configured models", SlashCommand.Section.ModelsConfig)
   case Providers
       extends SlashCommand(
-        "/providers",
-        "turn providers and models on or off, or add a provider",
+        "/providers [refresh [name]]",
+        "manage providers or refresh model lists and metadata",
         SlashCommand.Section.ModelsConfig,
       )
   case Effort

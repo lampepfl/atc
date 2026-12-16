@@ -328,6 +328,21 @@ private[atc] object SessionCore:
       settings.model.flatMap(spec).map(_ -> "the config's model") ++
       settings.classifiedModel.flatMap(spec).map(_ -> "the config's classified model")
 
+  /** Pick up changed metadata without switching models or saving a new default. A provider
+    * may temporarily omit the active model, in which case its current client stays usable. */
+  def applyModelRefresh(models: Models, agent: Agent, result: ModelCatalog.RefreshResult): Unit =
+    val refreshed = result.counts.collect { case (name, Some(_)) => name }.toSet
+    def update(current: ChatModel, catalog: ModelCatalog): ChatModel =
+      if !refreshed.contains(current.ref.takeWhile(_ != '/')) then current
+      else
+        Try(catalog.find(current.ref)).toOption.filter(_.modelId == current.modelId).fold(current): spec =>
+          val fresh = models.client(spec)
+          if (fresh ne current) && current.effort.forall(fresh.efforts.contains) then fresh.effort = current.effort
+          fresh
+    val next = update(agent.model, models.catalog)
+    if next ne agent.model then agent.model = next
+    agent.classifiedModel = agent.classifiedModel.map(update(_, models.grantingCatalog))
+
   /** Reload `models` from disk and update `agent.model` and `agent.classifiedModel` when
     * a model's transport changed or its alias was renamed. */
   def reloadModels(models: Models, agent: Agent): Unit =
