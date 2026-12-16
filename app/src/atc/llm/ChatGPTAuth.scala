@@ -2,7 +2,9 @@ package atc.llm
 
 import atc.{Debug, TextFiles, Threads}
 import atc.config.Config
-import atc.platform.{OwnerOnlyFiles, PlatformPath}
+import atc.concurrent.Locks.withLock
+import atc.llm.SdkJson.{field, numField, strField}
+import atc.platform.OwnerOnlyFiles
 import atc.platform.PlatformPath./
 
 import com.sun.net.httpserver.{HttpExchange, HttpServer}
@@ -11,13 +13,12 @@ import upickle.default.*
 import java.io.IOException
 import java.net.{BindException, InetAddress, InetSocketAddress, URLDecoder, URLEncoder}
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{Files, Path, StandardOpenOption}
+import java.nio.file.{Files, Path}
 import java.security.{MessageDigest, SecureRandom}
 import java.time.Duration
 import java.util.{Base64, Locale}
 import java.util.concurrent.{
   CompletableFuture,
-  ConcurrentHashMap,
   ExecutionException,
   TimeUnit,
   TimeoutException,
@@ -42,10 +43,6 @@ final class ChatGPTAuth(file: Path, issuer: String = ChatGPTAuth.Issuer, ports: 
   import ChatGPTAuth.*
 
   private val authLock = ReentrantLock()
-  private inline def withAuthLock[A](inline body: => A): A =
-    authLock.lock()
-    try body
-    finally authLock.unlock()
 
   private val http = Providers.LazyClient(
     () => Providers.httpClient(Timeout, Timeout, Timeout, Timeout),
@@ -61,12 +58,12 @@ final class ChatGPTAuth(file: Path, issuer: String = ChatGPTAuth.Issuer, ports: 
 
   /** The sign-in for a request: the saved one, refreshed first when it expires soon. When the
     * refresh fails without a refusal, the saved one serves until it expires. */
-  def current(): SignIn = withAuthLock:
+  def current(): SignIn = authLock.withLock:
     def fresh(t: SignIn) = t.expiresAt - System.currentTimeMillis() > RefreshMargin.toMillis
     val saved = signedIn()
     if fresh(saved) then saved
     else
-      locked:
+      OwnerOnlyFiles.withFileLock(file):
         // Another process may have refreshed while this one waited for the lock.
         val latest = signedIn()
         if fresh(latest) then latest
@@ -79,8 +76,8 @@ final class ChatGPTAuth(file: Path, issuer: String = ChatGPTAuth.Issuer, ports: 
               latest
 
   /** A new sign-in after the backend rejected `stale`. Another process may have refreshed already. */
-  def renewed(stale: SignIn): SignIn = withAuthLock:
-    locked:
+  def renewed(stale: SignIn): SignIn = authLock.withLock:
+    OwnerOnlyFiles.withFileLock(file):
       val saved = signedIn()
       if saved.access != stale.access then saved else refresh(saved)
 
@@ -92,26 +89,14 @@ final class ChatGPTAuth(file: Path, issuer: String = ChatGPTAuth.Issuer, ports: 
   /** Check that `t` may carry `conversation`: refused when the conversation was sent to another
     * account (including switching between a workspace and a personal account), as after signing in
     * to another workspace in another atc. Otherwise `conversation` now belongs to `t`'s account. */
-  def keepAccount(conversation: String, t: SignIn): Unit = withAuthLock:
+  def keepAccount(conversation: String, t: SignIn): Unit = authLock.withLock:
     conversationAccount match
       case Some((c, account)) if c == conversation && account != t.accountId => throw AccountChanged()
       case _ => conversationAccount = Some(conversation -> t.accountId)
 
-  /** Run `step` holding a JVM lock and an OS file lock on `<file>.lock`, preventing
-    * both threads in this JVM and separate atc processes from reusing the same single-use refresh token. */
-  private def locked[T](step: => T): T =
-    val path = file.toAbsolutePath.nn.resolveSibling(s"${file.getFileName}.lock").nn
-    Option(path.getParent).foreach(OwnerOnlyFiles.createDirectories)
-    val key = PlatformPath.canonical(path)
-    val jvmLock = JvmLocks.computeIfAbsent(key, _ => ReentrantLock()).nn
-    jvmLock.lock()
-    try
-      val channel = OwnerOnlyFiles.open(path, StandardOpenOption.CREATE, StandardOpenOption.WRITE)
-      Using.resource(channel)(c => Using.resource(c.lock().nn)(_ => step))
-    finally jvmLock.unlock()
-
   /** Save a new sign-in, under the same locks as a refresh. */
-  private def commit(t: SignIn): SignIn = withAuthLock(locked(save(t)))
+  private def commit(t: SignIn): SignIn = authLock.withLock:
+    OwnerOnlyFiles.withFileLock(file)(save(t))
 
   private def refresh(saved: SignIn): SignIn =
     val body = ujson.Obj("grant_type" -> "refresh_token", "client_id" -> ClientId, "refresh_token" -> saved.refresh)
@@ -223,8 +208,7 @@ final class ChatGPTAuth(file: Path, issuer: String = ChatGPTAuth.Issuer, ports: 
       finally call.close()
 
     private def accept(params: Map[String, String], fromCallback: Boolean): Either[String, SignIn] =
-      acceptLock.lock()
-      try
+      acceptLock.withLock:
         val validState = params.get("state").exists(s => MessageDigest.isEqual(s.getBytes(UTF_8), expectedState))
         if !validState then Left("The sign-in does not belong to this attempt (state mismatch)")
         else
@@ -248,7 +232,6 @@ final class ChatGPTAuth(file: Path, issuer: String = ChatGPTAuth.Issuer, ports: 
                 done.completeExceptionally(RuntimeException(why))
               case Left(_) => () // A truncated manual paste leaves `done` open so the user can retry.
             outcome
-      finally acceptLock.unlock()
 
     private def exchange(code: String): ujson.Value =
       val body = List(
@@ -275,20 +258,20 @@ final class ChatGPTAuth(file: Path, issuer: String = ChatGPTAuth.Issuer, ports: 
   private def tokens(json: ujson.Value, previous: Option[SignIn]): SignIn =
     if json.objOpt.isEmpty then
       throw TokenRejected("the token endpoint returned an invalid response", refused = false)
-    def field(name: String) = SdkJson.strField(json, name).filter(_.nonEmpty)
-    val access = field("access_token").getOrElse(throw TokenRejected("the answer has no access token", refused = false))
-    val refresh = field("refresh_token").orElse(previous.map(_.refresh))
+    def token(name: String) = json.strField(name).filter(_.nonEmpty)
+    val access = token("access_token").getOrElse(throw TokenRejected("the answer has no access token", refused = false))
+    val refresh = token("refresh_token").orElse(previous.map(_.refresh))
       .getOrElse(throw TokenRejected("the answer has no refresh token", refused = false))
-    val idClaims = field("id_token").flatMap(claims)
+    val idClaims = token("id_token").flatMap(claims)
     val accessClaims = claims(access)
     def account(claims: ujson.Value) =
-      SdkJson.field(claims, "https://api.openai.com/auth").flatMap(SdkJson.strField(_, "chatgpt_account_id"))
+      claims.field("https://api.openai.com/auth").flatMap(_.strField("chatgpt_account_id"))
     val accountId = (idClaims.toList ++ accessClaims).flatMap(account).headOption.orElse(previous.flatMap(_.accountId))
     val now = System.currentTimeMillis()
-    val expiresAt = accessClaims.flatMap(SdkJson.numField(_, "exp")).map(s => (s * 1000).toLong)
-      .orElse(SdkJson.numField(json, "expires_in").map(s => now + (s * 1000).toLong))
+    val expiresAt = accessClaims.flatMap(_.numField("exp")).map(s => (s * 1000).toLong)
+      .orElse(json.numField("expires_in").map(s => now + (s * 1000).toLong))
       .getOrElse(now + Duration.ofHours(1).toMillis)
-    val email = idClaims.flatMap(SdkJson.strField(_, "email")).orElse(previous.flatMap(_.email))
+    val email = idClaims.flatMap(_.strField("email")).orElse(previous.flatMap(_.email))
     SignIn(access, refresh, accountId, expiresAt, email)
 
   /** Replace the file atomically, readable by its owner only. */
@@ -309,7 +292,6 @@ object ChatGPTAuth:
   private val JsonType = okhttp3.MediaType.get("application/json")
   private val FormType = okhttp3.MediaType.get("application/x-www-form-urlencoded")
   private val UrlBase64 = Base64.getUrlEncoder.nn.withoutPadding().nn
-  private val JvmLocks = ConcurrentHashMap[Path, ReentrantLock]()
 
   @volatile private var defaultOpened = false
 
@@ -386,9 +368,9 @@ object ChatGPTAuth:
   private def errorOf(text: String): Option[String] =
     try
       val json = ujson.read(text)
-      SdkJson.field(json, "error_description").orElse(SdkJson.field(json, "error")).flatMap:
+      json.field("error_description").orElse(json.field("error")).flatMap:
         case ujson.Str(s) => Some(s)
-        case o: ujson.Obj => SdkJson.strField(o, "message").orElse(SdkJson.strField(o, "code"))
+        case o: ujson.Obj => o.strField("message").orElse(o.strField("code"))
         case _ => None
     catch case NonFatal(_) => None
 

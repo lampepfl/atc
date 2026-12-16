@@ -1,7 +1,8 @@
 package atc.ide
 
 import atc.{Debug, Threads}
-import atc.concurrent.Locks.withLock
+import atc.concurrent.Locks.{withInterruptibleLock, withLock}
+import atc.config.ModelCatalog
 import atc.llm.ImageInput
 import atc.platform.PlatformPath
 import atc.platform.PlatformPath./
@@ -34,6 +35,7 @@ private[ide] enum IdeAction:
   case SetModel(ref: String, scope: String)
   case SetEffort(effort: String, scope: String)
   case SetClassifiedModel(ref: String)
+  case ModelsRefreshed(catalog: ModelCatalog, result: ModelCatalog.RefreshResult)
   case ProbeProvider(
     requestId: String,
     name: String,
@@ -236,9 +238,8 @@ private[ide] final class IdeTransport(
     expectedResponseType: String,
     generation: Option[Long] = None,
   )(payload: String => ujson.Obj): Option[ujson.Obj] =
-    popupLock.lockInterruptibly()
-    try requestBlocking(expectedResponseType, generation)(payload)
-    finally popupLock.unlock()
+    popupLock.withInterruptibleLock:
+      requestBlocking(expectedResponseType, generation)(payload)
 
   /** Send a blocking client prompt and wait until the matching `expectedResponseType` arrives,
     * or return `None` if cancelled or closed. */
@@ -475,9 +476,9 @@ private[ide] final class IdeTransport(
           case None =>
             val within =
               try
-                val p = PlatformPath.parse(path.trim)
-                val resolved = (if p.isAbsolute then p else cwd / p).normalize.nn
-                PlatformPath.within(PlatformPath.canonical(resolved), PlatformPath.canonical(cwd))
+                val p = PlatformPath.parse(path)
+                if PlatformPath.isUnc(p) && p.getRoot != cwd.getRoot then false
+                else PlatformPath.within(PlatformPath.canonical(cwd / p), PlatformPath.canonical(cwd))
               catch case NonFatal(_) => false
             emit(IdeProtocol.pathPolicyResult(reqId, path, classified = false, access = "none", locked = false, within))
       case "toggle_skill" =>

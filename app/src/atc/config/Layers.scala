@@ -207,8 +207,12 @@ final case class Configuration(
 
   /** As [[catalog]], with the providers that configure no models listed by `discover`
     * and their lists kept in `store` between sessions. */
-  def catalog(discover: ModelSpec => List[ModelSpec], store: ModelListStore): ModelCatalog =
-    ModelCatalog.from(settings, keys, Some(discover), Some(store), presets)
+  def catalog(
+    discover: ModelSpec => List[ModelSpec],
+    store: ModelListStore,
+    listings: ModelCatalog.Listings = ModelCatalog.Listings(),
+  ): ModelCatalog =
+    ModelCatalog.from(settings, keys, Some(discover), Some(store), presets, listings)
 
   /** The preset model catalog: the one shipped with the release, with the
     * user's own `~/.atc/models.json` layered over it. */
@@ -335,7 +339,8 @@ object Configuration:
     * towards "stricter" or stays put, so this can never widen the policy. */
   private def tighten(base: Config, layer: ConfigLayer): Config =
     val n = layer.config
-    def onlyIfSet[T](key: String)(stricter: => T)(keep: => T): T = if layer.defines(key) then stricter else keep
+    inline def onlyIfSet[T](key: String)(inline stricter: T)(inline keep: T): T =
+      if layer.defines(key) then stricter else keep
     base.copy(
       mode = onlyIfSet("mode")(stricterMode(base.mode, n.mode))(base.mode),
       safeMode = base.safeMode || (layer.defines("safeMode") && n.safeMode),

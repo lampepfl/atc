@@ -1,9 +1,10 @@
 package atc.commands
 
 import atc.{App, Cli, TestEnv, TestImages}
-import atc.agent.SessionStore
+import atc.agent.{SessionSnapshot, SessionStore}
 import atc.config.{ConfigEdits, ModelConfig, ModelSpec}
-import atc.llm.{ImageInput, Images}
+import atc.lib.{TaskNotes, Todo, TodoStatus}
+import atc.llm.{ImageInput, Images, Msg, ToolCall, ToolResult}
 import atc.perms.{ScopeId, SessionGrant}
 import atc.skills.Skill
 import atc.ui.{Ansi, TestTerminal, Tui}
@@ -111,6 +112,15 @@ class CommandsLogicSuite extends munit.FunSuite:
       spec("alias", "underlying-id"),
     )
     val normal = ModelCommands.formatRows(specs, agentRef = "p/fast", classifiedRef = Some("p/fast"))
+    val marked = ModelCommands.formatRows(
+      specs,
+      "p/fast",
+      None,
+      unavailable = m =>
+        Option.when(m.alias == "fast")("not listed by provider")
+    )
+    assert(marked.head.endsWith("[agent, unavailable (not listed by provider)]"))
+    assertEquals(marked.tail, normal.tail)
     assertEquals(
       normal,
       List(
@@ -164,6 +174,101 @@ class CommandsLogicSuite extends munit.FunSuite:
     val listText = SkillCommands.formatList(all, cwd)
     assert(listText.contains("/review") && listText.contains("[manual only]"), listText)
     assertEquals(SkillCommands.formatList(Nil, cwd), SkillCommands.EmptyMessage)
+
+  test("manual resume displays saved turns and replaces the title, tasks and temporary permissions"):
+    withTestApp(): (app, out) =>
+      val cmds = Commands(app)
+      val saved = app.cwd.resolve("saved.json").nn
+      val notes = TaskNotes("Finish the review", List("Keep it small"), List("Read the code"), List("Test it"))
+      val todos = List(Todo("Review", TodoStatus.Done), Todo("Run tests", TodoStatus.InProgress))
+      def turn(question: String, answer: String, result: String) = List(
+        Msg.User(question),
+        Msg.Assistant(answer, List(ToolCall("same", "run_scala", """{"code":"1 + 1"}""")), None),
+        Msg.ToolResults(List(ToolResult("same", result, false))),
+      )
+      val history = turn("First question", "First reply", "First result") ++
+        turn("Second question", "Second reply", "Second result") :+ Msg.Assistant("Done\u001b[2J", Nil, None)
+      // A full set of pending notes must still fit after ATC adds its own restart reminders.
+      val pending = List.tabulate(200)(i => s"saved note $i")
+      val session = SessionSnapshot(
+        history,
+        pending,
+        Nil,
+        notes,
+        todos,
+        app.agent.model.ref,
+        title = Some("Review session")
+      )
+      SessionStore.write(saved, session)
+      cmds.run("/title Old title")
+      app.host.restoreTaskState(TaskNotes(goal = "old goal"), List(Todo("old item")))
+      val scope = app.policy.requestExec(ScopeId.Base, List("echo hi"), "run echo")
+      assert(app.policy.sessionGrants.nonEmpty)
+      val configured = app.policy.configPerm(app.cwd)
+      out.reset()
+      cmds.run(s"/resume $saved")
+      val shown = Ansi.Sgr.replaceAllIn(out.toString(UTF_8), "")
+      val ordered = List(
+        "> First question",
+        "First reply",
+        "/output 1",
+        "> Second question",
+        "Second reply",
+        "/output 2",
+        "Finish the review",
+        "Run tests"
+      )
+      val positions = ordered.map(shown.indexOf(_))
+      assert(positions.forall(_ >= 0) && positions == positions.sorted, shown)
+      assert(shown.replace("\r\n", "\n").endsWith("replayed.\n\n"), shown)
+      assert(!shown.contains("\u001b[2J"), "saved control sequences must not reach the terminal")
+      assertEquals(app.tui.customTitle, session.title)
+      assertEquals(app.host.currentTaskState, (notes, todos))
+      assertEquals(app.agent.history, history)
+      assertEquals(app.agent.snapshot.pendingNotes, pending)
+      assertEquals(app.policy.sessionGrants, Nil)
+      assertEquals(app.policy.configPerm(app.cwd), configured)
+      intercept[SecurityException](app.policy.requireScopeOpen(scope))
+      out.reset()
+      cmds.run("/output 1")
+      assert(out.toString(UTF_8).contains("First result"))
+      out.reset()
+      cmds.run("/output last")
+      assert(out.toString(UTF_8).contains("Second result"))
+      val copy = app.cwd.resolve("copy.json").nn
+      cmds.run(s"/save $copy")
+      val resaved = SessionStore.read(copy)
+      assertEquals(resaved.title, session.title)
+      assertEquals(resaved.pendingNotes, pending)
+      val legacy = app.cwd.resolve("legacy.json").nn
+      SessionStore.write(legacy, session.copy(title = None, task = TaskNotes(), todos = Nil))
+      cmds.run(s"/resume $legacy")
+      assertEquals(app.tui.customTitle, None)
+      assertEquals(app.host.currentTaskState, (TaskNotes(), Nil))
+
+  test("startup only prompts for a usable checkpoint and a fresh start preserves it"):
+    val path = TestEnv.tempDir("atc-startup").resolve("last.json").nn
+    val warnings = scala.collection.mutable.ListBuffer.empty[String]
+    def load(mode: String, answer: => Boolean = fail("unexpected prompt")) =
+      SessionCommands.startupSession(path, mode, msg => warnings += msg)(_ => answer)
+    assertEquals(load("resume"), None)
+    assertEquals(load("ask"), None)
+    val empty = atc.agent.SessionSnapshot(Nil, Nil, Nil, atc.lib.TaskNotes(), Nil, "echo/echo")
+    SessionStore.checkpoint(path, empty)
+    assertEquals(load("ask"), None)
+    assertEquals(load("resume"), None)
+    val saved = empty.copy(history = List(atc.llm.Msg.User("continue this")))
+    SessionStore.checkpoint(path, saved)
+    assertEquals(load("RESUME"), Some(saved))
+    assertEquals(load("ask", true), Some(saved))
+    assertEquals(load("ask", false), None)
+    assertEquals(load("fresh"), None)
+    assertEquals(SessionStore.read(path), saved)
+    Files.writeString(path, "broken")
+    assertEquals(load("fresh"), None)
+    assert(warnings.isEmpty)
+    assertEquals(load("resume"), None)
+    assertEquals(warnings.size, 1)
 
   test("SessionCommands.formatEntry handles empty previews and surrogate-safe truncation"):
     val now = Instant.parse("2026-12-01T12:00:00Z").nn

@@ -46,6 +46,7 @@ class SlashCommandSuite extends munit.FunSuite:
       labels = () => List("a", "p/b"),
       efforts = () => List("low", "high"),
       classifiedLabels = () => List("a", "p/b"),
+      providerNames = () => List("open", "fixed"),
     )
     def complete(words: String*) = Commands.complete(words.toList, source)
     assertEquals(complete("/mo"), names)
@@ -53,9 +54,13 @@ class SlashCommandSuite extends munit.FunSuite:
     assert(complete("/ap").contains("/api"))
     assertEquals(complete("/classified", ""), List("none", "a", "p/b"))
     assertEquals(complete("/MODEL", "p"), List("a", "p/b"))
+    assertEquals(complete("/providers", ""), List("refresh"))
+    assertEquals(complete("/providers", "REFRESH", ""), List("open", "fixed"))
     assertEquals(complete("/effort", ""), List("low", "high"))
     assertEquals(complete("/permissions", ""), List("revoke"))
     assertEquals(complete("/config", "notifications", ""), List("auto", "system", "terminal", "bell", "off"))
+    assertEquals(complete("/config", "startup", ""), List("resume", "fresh", "ask"))
+    assertEquals(complete("/config", "startup", "fresh", ""), List("global", "project"))
     assertEquals(complete("/model", "a", ""), Nil)
     assertEquals(complete("/bogus", ""), Nil)
 

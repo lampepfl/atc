@@ -20,18 +20,21 @@ object Tokens:
     if n < 1 then throw IllegalArgumentException(s"Token count out of range: $n")
     n
 
-  /** Convert a provider-reported count when positive and within `Int` range; `None` otherwise. */
+  /** Convert a positive provider-reported count that fits in an `Int`. */
   def from(n: Long): Option[Tokens] = Option.when(n >= 1 && n <= Int.MaxValue)(n.toInt)
 
-  extension (t: Tokens) inline def toInt: Int = t
+  extension (t: Tokens)
+    inline def toInt: Int = t
 
-  /** Human-readable compact form (`1m`, `200k`, or the raw decimal count). */
-  def format(t: Tokens): String =
-    if t % 1000000 == 0 then s"${t / 1000000}m" else if t % 1000 == 0 then s"${t / 1000}k" else t.toString
+    /** Human-readable compact form (`1m`, `200k`, or the raw decimal count). */
+    def format: String =
+      if t % 1000000 == 0 then s"${t / 1000000}m"
+      else if t % 1000 == 0 then s"${t / 1000}k"
+      else t.toString
 
-  /** Compact JSON representation (`"200k"` or `"1m"` for exact multiples; numeric otherwise). */
-  def toJson(t: Tokens): ujson.Value =
-    if t % 1000 == 0 then ujson.Str(format(t)) else ujson.Num(t.toInt)
+    /** Use a suffixed string for exact multiples of 1,000 and a number otherwise. */
+    def toJson: ujson.Value =
+      if t % 1000 == 0 then ujson.Str(t.format) else ujson.Num(t)
 
   private val Form = raw"(?i)\s*(\d+(?:\.\d+)?)\s*([km]?)\s*".r
 

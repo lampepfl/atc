@@ -62,8 +62,8 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
 
   private def canPredict: Boolean = tui.suggestionsAvailable && args.prompt.isEmpty
 
-  private def onTerminal(action: => Unit): Unit = if json.isEmpty then action
-  private def emitProcessEvent(text: String): Unit = onTerminal(tui.processEvent(text))
+  private inline def onTerminal(inline action: Unit): Unit = if json.isEmpty then action
+  private inline def emitProcessEvent(inline text: String): Unit = onTerminal(tui.processEvent(text))
 
   private def askPermission(request: PermissionRequest): Decision =
     SessionCore.askAndPersist(
@@ -154,7 +154,8 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
   def updateStatus(): Unit =
     val directory = Option(cwd.getFileName).fold(PlatformPath.display(cwd))(_.toString)
     val effort = agent.model.effort.fold("")(e => s" ($e)")
-    tui.setContext(policy.mode.label, models.label(agent.model) + effort, directory)
+    val warning = models.unavailable(agent.model).fold("")(_ => " [unavailable]")
+    tui.setContext(policy.mode.label, models.label(agent.model) + effort + warning, directory)
     val ctx = agent.contextUsage
     tui.setContextUsage(ctx.tokens, ctx.window)
 
@@ -211,9 +212,9 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
         case None =>
           warnIfCwdUnreadable()
           banner()
-          if args.images.nonEmpty then commands.imageCommands.stageCliImages(args.images)
           models.catalog.refresh()
           if tui.menusAvailable then commands.sessionCommands.offerResume()
+          if args.images.nonEmpty then commands.imageCommands.stageCliImages(args.images)
           sandbox.warm() // after the resume offer: restoring would only discard it
           try interactive()
           finally if tui.menusAvailable then commands.sessionCommands.saveOnExit()

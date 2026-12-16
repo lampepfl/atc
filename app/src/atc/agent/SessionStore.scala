@@ -27,9 +27,11 @@ private[atc] final case class SessionSnapshot(
   todos: List[Todo],
   model: String,
   cwd: Option[String] = None,
+  title: Option[String] = None,
 ):
   def nonEmpty: Boolean =
-    history.nonEmpty || pendingNotes.nonEmpty || userRequests.nonEmpty || task != TaskNotes() || todos.nonEmpty
+    history.nonEmpty || pendingNotes.nonEmpty || userRequests.nonEmpty || task != TaskNotes() || todos.nonEmpty ||
+      title.exists(_.nonEmpty)
 
 private[atc] object SessionStore:
   private val MaxBytes = 8 * 1024 * 1024
@@ -49,9 +51,10 @@ private[atc] object SessionStore:
     messages: Int,
     goal: String,
     lastRequest: String,
+    title: Option[String] = None,
   ):
     def preview: String =
-      val raw = if goal.nonEmpty then goal else lastRequest
+      val raw = title.getOrElse(if goal.nonEmpty then goal else lastRequest)
       TextFiles.collapseWhitespace(raw)
 
   /** Strip one layer of matching outer quotes from a `/save` or `/resume` path argument. */
@@ -106,6 +109,7 @@ private[atc] object SessionStore:
               messages = snap.history.size,
               goal = snap.task.goal,
               lastRequest = snap.userRequests.lastOption.getOrElse(""),
+              title = snap.title,
             ))
           catch case NonFatal(_) => None
         .take(limit)
@@ -132,7 +136,7 @@ private[atc] object SessionStore:
 
   /** Refuses what [[read]] would refuse, so that a save never replaces one that can be resumed. */
   private def encodeWithinLimit(session: SessionSnapshot): Array[Byte] =
-    requirePairedCalls(session.history)
+    validate(session)
     val bytes = encode(session).getBytes(UTF_8)
     if bytes.length > MaxBytes then throw IllegalArgumentException("Saved session exceeds the 8 MiB limit")
     bytes
@@ -185,6 +189,7 @@ private[atc] object SessionStore:
         ujson.Arr.from(session.todos.map(todo => ujson.Obj("text" -> todo.text, "status" -> todo.status.toString))),
     )
     session.cwd.foreach(dir => obj("cwd") = dir)
+    session.title.foreach(title => obj("title") = title)
     ujson.write(obj, indent = 2)
 
   /** Every batch of tool calls has distinct IDs and is answered by the next message, one
@@ -206,6 +211,18 @@ private[atc] object SessionStore:
             case _ => Set.empty
     if remaining.nonEmpty then throw IllegalArgumentException("The session has unanswered tool calls")
 
+  private def validate(session: SessionSnapshot): Unit =
+    requirePairedCalls(session.history)
+    if HostInteraction.length(session.task) > HostInteraction.MaxTaskNotesChars then
+      throw IllegalArgumentException(s"Saved task notes exceed ${HostInteraction.MaxTaskNotesChars} characters")
+    val requests = session.userRequests
+    if requests.size > Conversation.RecentRequests + 1 || requests.exists(_.length > Conversation.MaxRequestChars) then
+      throw IllegalArgumentException("Saved user request history exceeds its limit")
+    if session.pendingNotes.size > MaxPendingNotes then
+      throw IllegalArgumentException(s"Saved pending notes exceed $MaxPendingNotes entries")
+    if session.todos.size > MaxTodos || session.todos.exists(_.text.length > MaxTodoChars) then
+      throw IllegalArgumentException(s"Saved TODOs exceed $MaxTodos items or $MaxTodoChars characters")
+
   private[atc] def decode(text: String): SessionSnapshot =
     TextFiles.checkJsonDepth(text, MaxJsonDepth, "Saved session JSON")
     val data = ujson.read(text)
@@ -223,28 +240,16 @@ private[atc] object SessionStore:
           val results = value("results").arr.toList.map(r => ToolResult(r("id").str, r("output").str, r("error").bool))
           Msg.ToolResults(results)
         case other => throw IllegalArgumentException(s"Unknown saved message role: $other")
-    requirePairedCalls(history)
     val task = data("task")
-    val notes =
-      TaskNotes(task("goal").str, strings(task("constraints")), strings(task("completed")), strings(task("remaining")))
-    if HostInteraction.length(notes) > HostInteraction.MaxTaskNotesChars then
-      throw IllegalArgumentException(s"Saved task notes exceed ${HostInteraction.MaxTaskNotesChars} characters")
-    val requests = strings(data("userRequests"))
-    if requests.size > Conversation.RecentRequests + 1 || requests.exists(_.length > Conversation.MaxRequestChars) then
-      throw IllegalArgumentException("Saved user request history exceeds its limit")
-    val pendingNotes = strings(data("pendingNotes"))
-    if pendingNotes.size > MaxPendingNotes then
-      throw IllegalArgumentException(s"Saved pending notes exceed $MaxPendingNotes entries")
-    val todos = data("todos").arr.toList.map(t => Todo(t("text").str, TodoStatus.valueOf(t("status").str)))
-    if todos.size > MaxTodos || todos.exists(_.text.length > MaxTodoChars) then
-      throw IllegalArgumentException(s"Saved TODOs exceed $MaxTodos items or $MaxTodoChars characters")
-    val cwd = data.obj.get("cwd").flatMap(_.strOpt).filter(_.nonEmpty)
-    SessionSnapshot(
+    val session = SessionSnapshot(
       history,
-      pendingNotes,
-      requests,
-      notes,
-      todos,
+      strings(data("pendingNotes")),
+      strings(data("userRequests")),
+      TaskNotes(task("goal").str, strings(task("constraints")), strings(task("completed")), strings(task("remaining"))),
+      data("todos").arr.toList.map(t => Todo(t("text").str, TodoStatus.valueOf(t("status").str))),
       data("model").str,
-      cwd,
+      data.obj.get("cwd").flatMap(_.strOpt).filter(_.nonEmpty),
+      data.obj.get("title").flatMap(_.strOpt).map(_.trim).filter(_.nonEmpty),
     )
+    validate(session)
+    session

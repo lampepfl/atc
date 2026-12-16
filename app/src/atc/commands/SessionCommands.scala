@@ -2,7 +2,7 @@ package atc.commands
 
 import atc.{App, Debug, Models, SandboxRepl, SessionCore, TextFiles}
 import atc.agent.{Agent, AgentMessages, InputPredictor, ScalaToolRunner, SessionSnapshot, SessionStore}
-import atc.config.Config
+import atc.config.{Config, ConfigEdits, ProjectTrust}
 import atc.host.Host
 import atc.llm.CancelledException
 import atc.perms.{Mode, Policy}
@@ -44,6 +44,7 @@ final class SessionCommands(app: App):
       // The next start must not offer the conversation the user just discarded.
       try Files.deleteIfExists(autoSaveFile)
       catch case NonFatal(error) => Debug.trace(error)
+      tui.nameTab("")
       app.updateStatus()
       tui.clearScreen()
       tui.success("new session: conversation, task notes and session grants cleared")
@@ -130,7 +131,7 @@ final class SessionCommands(app: App):
   /** `/save`. A bare `/save` writes beside the automatic saves, outside the project, where a
     * transcript cannot be committed with the repository or follow a symlink the repository planted. */
   def save(arg: String): Unit =
-    SessionCommands.save(autoSaveFile, cwd, agent, arg) match
+    SessionCommands.save(autoSaveFile, cwd, agent, arg, tui.customTitle) match
       case Right(msg) => tui.success(msg)
       case Left(err) => tui.error(err)
 
@@ -151,33 +152,23 @@ final class SessionCommands(app: App):
         tui.chooseIndex("Resume a saved session", labels).flatMap(ordered.lift).foreach: (selected, _) =>
           restore(SessionStore.read(selected.path))
 
-  /** At the start: offer to continue the conversation saved in this directory. */
+  /** Apply this directory's startup preference before warming the REPL. */
   def offerResume(): Unit =
-    try
-      if Files.exists(autoSaveFile) then
-        val saved = SessionStore.read(autoSaveFile)
-        if saved.nonEmpty then
-          val age = SessionStore.formatRelativeAge(Files.getLastModifiedTime(autoSaveFile).nn.toInstant.nn)
-          val meta = s"Saved $age · ${Format.plural(saved.history.size, "message")} · ${saved.model}"
-          val snippet =
-            if saved.task.goal.nonEmpty then s"Goal: ${saved.task.goal}"
-            else saved.userRequests.lastOption.fold("")(text => s"Last request: $text")
-          tui.preview(if snippet.isEmpty then meta else s"$meta — $snippet")
-          tui.choose(
-            "Continue your last session in this directory?",
-            List("Resume last session", "Start a new session")
-          ) match
-            case Some("Resume last session") => restore(saved)
-            case _ => ()
-    catch
-      case NonFatal(error) =>
-        tui.warn(s"Could not load the previous session: ${Debug.describe(error)}")
-        Debug.trace(error)
+    SessionCommands.startInteractive(autoSaveFile, cwd, Config.globalDir, app.models, restore, tui.warn, tui.success):
+      (saved, rememberLabel) =>
+        val age = SessionStore.formatRelativeAge(Files.getLastModifiedTime(autoSaveFile).nn.toInstant.nn)
+        val title = saved.title.fold("")(t => s"$t · ")
+        val meta = s"${title}Saved $age · ${Format.plural(saved.history.size, "message")} · ${saved.model}"
+        val snippet =
+          if saved.task.goal.nonEmpty then s"Goal: ${saved.task.goal}"
+          else saved.userRequests.lastOption.fold("")(text => s"Last request: $text")
+        tui.preview(if snippet.isEmpty then meta else s"$meta — $snippet")
+        tui.chooseWithToggle(SessionCommands.ResumeQuestion, SessionCommands.ResumeOptions, rememberLabel)
 
   /** After a turn: keep the conversation for [[offerResume]]. An empty conversation
     * leaves the previous save in place. True when the conversation was written. */
   def checkpoint(): Boolean =
-    SessionCommands.checkpoint(autoSaveFile, agent, cwd, tui.error)
+    SessionCommands.checkpoint(autoSaveFile, agent, cwd, tui.error, tui.customTitle)
 
   /** At the end: save once more and say where the conversation is kept. */
   def saveOnExit(): Unit =
@@ -186,13 +177,67 @@ final class SessionCommands(app: App):
   private def restore(saved: SessionSnapshot): Unit =
     if startOver() then
       val (modelHint, successMsg) = SessionCommands.restoreInto(saved, app.models, agent, host)
-      tui.resetTodos(saved.todos)
+      tui.nameTab(saved.title.getOrElse(""))
+      tui.showHistory(saved.history)
+      StatusCommands.formatTask(saved.task, saved.todos.size, includeTodosHint = false).foreach(tui.println)
+      if saved.todos.nonEmpty then tui.showTodosNow(saved.todos)
       app.updateStatus()
       modelHint.foreach(tui.info)
       tui.success(successMsg)
 
 object SessionCommands:
   private val PreviewMaxChars = 48
+  private[atc] val ResumeQuestion = "How would you like to start?"
+  private[atc] val ResumeLabel = "Resume last session"
+  private[atc] val ResumeOptions = List(ResumeLabel, "Start fresh")
+
+  /** Report the project preference after restoring, since the IDE replaces its timeline on resume. */
+  private[atc] def startInteractive(
+    path: => Path,
+    cwd: Path,
+    globalDir: Path,
+    models: Models,
+    restore: SessionSnapshot => Unit,
+    warn: String => Unit,
+    onSaved: String => Unit,
+  )(ask: (SessionSnapshot, String) => Option[(String, Boolean)]): Unit =
+    var remember = false
+    val previous = startupSession(path, models.configuration.settings.startup, warn): saved =>
+      ask(saved, "Don't ask again for this project") match
+        case Some((answer, checked)) if ResumeOptions.contains(answer) =>
+          remember = checked
+          answer == ResumeLabel
+        case _ => false
+    previous.foreach(restore)
+    if remember then
+      val value = if previous.isDefined then "resume" else "fresh"
+      try
+        val target = ConfigEdits.saveProjectStartup(cwd, globalDir, value)(models.reload())
+        val message = s"Saved startup preference to ${ConfigEdits.display(cwd, target)}."
+        if models.configuration.settings.startup.equalsIgnoreCase(value) then onSaved(message)
+        else if value == "resume" && ProjectTrust.pending(cwd, globalDir).isDefined then
+          warn(s"$message Automatic resume requires project trust.")
+        else warn(s"$message An explicit config overrides it.")
+      catch case NonFatal(error) => warn(s"Could not save the startup preference: ${Debug.message(error)}")
+
+  /** Fresh startup skips the checkpoint entirely. Keep it available for a later manual resume. */
+  private[atc] def startupSession(
+    path: => Path,
+    startup: String,
+    warn: String => Unit,
+  )(ask: SessionSnapshot => Boolean): Option[SessionSnapshot] =
+    if startup.equalsIgnoreCase("fresh") then None
+    else
+      try
+        val file = path
+        Option.when(Files.exists(file))(SessionStore.read(file))
+          .filter(_.nonEmpty)
+          .filter(saved => startup.equalsIgnoreCase("resume") || ask(saved))
+      catch
+        case NonFatal(error) =>
+          warn(s"Could not load the previous session: ${Debug.describe(error)}")
+          Debug.trace(error)
+          None
 
   /** Outcome of switching sandbox modes via `/mode`. */
   enum ModeResult:
@@ -261,12 +306,12 @@ object SessionCommands:
     (if path.isAbsolute then path else cwd / path).normalize.nn
 
   /** Capture the current session snapshot tagged with the display form of `cwd`. */
-  def currentSnapshot(agent: Agent, cwd: Path): SessionSnapshot =
-    agent.snapshot.copy(cwd = Some(PlatformPath.display(cwd)))
+  def currentSnapshot(agent: Agent, cwd: Path, title: Option[String]): SessionSnapshot =
+    agent.snapshot.copy(cwd = Some(PlatformPath.display(cwd)), title = title)
 
   /** Checkpoint `agent`'s non-empty session to `autoSaveFile`, reporting failures via `onError`. */
-  def checkpoint(autoSaveFile: Path, agent: Agent, cwd: Path, onError: String => Unit): Boolean =
-    val saved = currentSnapshot(agent, cwd)
+  def checkpoint(autoSaveFile: Path, agent: Agent, cwd: Path, onError: String => Unit, title: Option[String]): Boolean =
+    val saved = currentSnapshot(agent, cwd, title)
     if !saved.nonEmpty then false
     else
       try
@@ -279,12 +324,12 @@ object SessionCommands:
           false
 
   /** Write a new session snapshot to `arg` (or a timestamped sibling when blank). */
-  def save(autoSaveFile: Path, cwd: Path, agent: Agent, arg: String): Either[String, String] =
+  def save(autoSaveFile: Path, cwd: Path, agent: Agent, arg: String, title: Option[String]): Either[String, String] =
     try
       val cleaned = SessionStore.unquotePath(arg)
       val path = if cleaned.isEmpty then nextAutoSaveSibling(autoSaveFile) else sessionPath(cwd, cleaned)
       try
-        SessionStore.write(path, currentSnapshot(agent, cwd))
+        SessionStore.write(path, currentSnapshot(agent, cwd, title))
         Right(s"Saved conversation to ${PlatformPath.display(path)}")
       catch
         case _: FileAlreadyExistsException =>

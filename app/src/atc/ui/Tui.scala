@@ -1,11 +1,11 @@
 package atc.ui
 
 import atc.{Debug, ProcessEnvironment, TextFiles}
-import atc.agent.{AgentUI, ContextManager, TurnOutcome}
-import atc.concurrent.Locks.withLock
+import atc.agent.{AgentMessages, AgentUI, ContextManager, ScalaToolRunner, TurnOutcome}
+import atc.concurrent.Locks.{withInterruptibleLock, withLock}
 import atc.host.FileChange
 import atc.lib.Todo
-import atc.llm.{ImageInput, TokenUsage}
+import atc.llm.{ImageInput, Msg, TokenUsage}
 import atc.perms.*
 import atc.platform.OwnerOnlyFiles
 import atc.sandbox.ExecutionResult
@@ -188,6 +188,7 @@ final class Tui private (
     * or give it its own name back (empty). The name in use, on one line; `None` when this
     * terminal's tab is not named. */
   def nameTab(name: String): Option[String] = statusLine.nameTab(name)
+  private[atc] def customTitle: Option[String] = statusLine.customTitle
 
   override def inputAccepted(text: String): Unit = frame:
     beginBlock()
@@ -297,6 +298,45 @@ final class Tui private (
     val lines = if screen.colors > 0 then Highlight.scala(clean) else clean.split("\n", -1).toList
     renderedLine(lines.mkString("\n"))
 
+  /** Draw the saved transcript without starting a turn, replaying tools or triggering notifications. */
+  private[atc] def showHistory(history: List[Msg]): Unit = frame:
+    if history.nonEmpty || customTitle.nonEmpty then
+      beginBlock()
+      info("Saved conversation" + customTitle.fold("")(title => s" ${g.dot} $title"))
+    val messages = history.iterator.buffered
+    while messages.hasNext do
+      messages.next() match
+        case Msg.User(text, images) =>
+          val input = ImageInput.withPlaceholders(AgentMessages.displayedInput(text), images)
+          beginBlock()
+          Ansi.sanitize(input).linesIterator.zipWithIndex.foreach: (line, index) =>
+            write(styled(if index == 0 then "> " else "| ", Cyan, Bold) + line + "\n")
+        case _: Msg.Continuation => () // internal provider prompt
+        case Msg.Monitor(text) => monitorMessage(text)
+        case Msg.Assistant(text, calls, _) =>
+          val clean = Ansi.sanitize(text).dropWhile(_ == '\n')
+          if clean.nonEmpty then
+            beginProse() match
+              case Some(md) =>
+                clean.linesWithSeparators.foreach(line => writeGuttered(md.push(line), Indent))
+                writeGuttered(md.finish(), Indent)
+              case None => writeGuttered(clean, Indent)
+            ensureNewline()
+          if calls.nonEmpty then
+            // IDs need only be unique within one batch. The session reader validates the pairing.
+            val results = messages.headOption.collect:
+              case Msg.ToolResults(items) => items.map(r => r.callId -> r).toMap
+            for
+              call <- calls
+              result <- results.flatMap(_.get(call.id))
+            do
+              val (code, texts) = ScalaToolRunner.displayInput(call)
+              val output = ImageInput.withPlaceholders(result.output, result.images)
+              beginBlock()
+              tool.showSaved(code, Notifier.clean(call.name), texts, ExecutionResult(!result.isError, output))
+        case _: Msg.ToolResults => () // displayed beside their calls
+    blankLine()
+
   /** Print an indented line whose added and removed spans are colored green and red;
     * their `+ ` / `- ` prefixes stay visible on terminals without color. */
   def diffLine(spans: List[Tui.DiffSpan]): Unit =
@@ -307,7 +347,9 @@ final class Tui private (
   def preview(s: String): Unit = frame:
     blankLine()
     info(screen.fit(Ansi.sanitize(s), 0))
-  def success(s: String): Unit = renderedLine(styled(Ansi.sanitize(s), Green))
+  def success(s: String): Unit = frame:
+    renderedLine(styled(Ansi.sanitize(s), Green))
+    blankLine()
   def warn(s: String): Unit = renderedLine(styled(s"${g.warn} ${Ansi.sanitize(s)}", Yellow))
   def error(s: String): Unit =
     if busy then alerts.turnError(s)
@@ -386,6 +428,17 @@ final class Tui private (
     statusLine.setOperation("reasoning")
     thinking.delta(Ansi.sanitize(text))
 
+  /** Live and saved replies use the same bullet, Markdown styles, highlighting and wrapping. */
+  private def beginProse(): Option[MarkdownStream] =
+    beginBlock()
+    write(styled(g.bullet, Bold) + " ")
+    Option.when(screen.colors > 0):
+      MarkdownStream(
+        MarkdownStream.Glyphs(g.bullet2, g.quote, g.rule, styled(g.bar, Blue) + " ", g.bar, g.junction),
+        Highlight.scalaTail,
+        () => width - Indent.length - 1,
+      )
+
   def assistantDelta(text: String): Unit = frame:
     statusLine.setOperation("responding")
     screen.stopSpinner()
@@ -397,15 +450,8 @@ final class Tui private (
       val t = clean.dropWhile(_ == '\n')
       if t.nonEmpty then
         alerts.proseDelta(t, newBlock = true)
-        beginBlock()
-        write(styled(g.bullet, Bold) + " ")
+        markdown = beginProse()
         proseOpen = true
-        markdown = Option.when(screen.colors > 0):
-          MarkdownStream(
-            MarkdownStream.Glyphs(g.bullet2, g.quote, g.rule, styled(g.bar, Blue) + " ", g.bar, g.junction),
-            Highlight.scalaTail,
-            () => width - Indent.length - 1,
-          )
         writeGuttered(markdown.fold(t)(_.push(t)), Indent, isAnswer = true)
 
   /** Stop the spinner and end the reasoning and prose blocks; the Markdown renderer
@@ -526,8 +572,7 @@ final class Tui private (
     * During a turn the program status is `blocked` on `kind` (`permission`,
     * `question` or `auth`), with `message` saying what the pop-up asks. */
   private def popupBlock[T](kind: String, message: String)(body: => T): T =
-    popupLock.lockInterruptibly()
-    try
+    popupLock.withInterruptibleLock:
       keys.withPaused:
         val outer = statusLine.waitingFor
         frame:
@@ -549,7 +594,6 @@ final class Tui private (
             if popupDepth == 0 then
               tool.release()
               processLog.flush()
-    finally popupLock.unlock()
 
   /** A single-choice pop-up for a slash command (`/model`, `/classifiedmodel`).
     * `None` when there is no terminal for menus, no options, or the user
@@ -559,6 +603,11 @@ final class Tui private (
   /** As [[choose]], the menu opening on the option at `initial` (the value in use). */
   def choose(title: String, options: List[String], initial: Int): Option[String] =
     chooseIndex(title, options, initial).flatMap(options.lift)
+
+  /** Choose one action, optionally ticking the checkbox below the actions. */
+  def chooseWithToggle(title: String, options: List[String], toggle: String): Option[(String, Boolean)] =
+    if plain || options.isEmpty then None
+    else popupBlock("question", title)(dialogs.menuWithToggle(title, options, toggle))
 
   /** A sub-menu: `options` and a last Back row. The chosen index; `None` for Back,
     * Esc or no menus, which return to the menu that opened it. */

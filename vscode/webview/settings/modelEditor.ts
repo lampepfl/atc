@@ -1,6 +1,6 @@
 import { ConfigScope, StateEvent } from '../../src/protocol';
 import { escapeHtml } from '../highlight';
-import { DEFAULT_EFFORTS, ModelEditState, renderScopeGroupHtml } from './types';
+import { DEFAULT_EFFORTS, ModelEditState, renderScopeGroupHtml, unavailableBadge } from './types';
 
 export function renderModelsTabListHtml(state: StateEvent, filter: string): string {
   const q = filter.trim().toLowerCase();
@@ -37,6 +37,7 @@ export function renderModelsTabListHtml(state: StateEvent, filter: string): stri
             <span class="picker-label">${escapeHtml(label)}</span>
             <span class="picker-sub">${escapeHtml(meta.join(' · '))}</span>
           </span>
+          ${unavailableBadge(m.unavailableReason)}
         </button>
         <button type="button" class="code-action-btn" data-models-tab-edit="${escapeHtml(m.ref)}"
           data-tip="Configure model defaults"
@@ -83,7 +84,7 @@ export function renderModelsTabHtml(params: {
           <span class="config-title">${escapeHtml(state.model.displayName ?? state.model.label)}</span>
           <span class="config-key-tag">${escapeHtml(state.model.ref)}</span>
         </div>
-        <span class="status-pill is-ok">active</span>
+        ${unavailableBadge(state.model.unavailableReason) || '<span class="status-pill is-ok">active</span>'}
       </div>
       ${effortStrip}
     </div>

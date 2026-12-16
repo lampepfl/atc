@@ -16,11 +16,11 @@ final class ModelCommands(app: App):
   /** Model labels offered for `/classifiedmodel` Tab completion. */
   def classifiedLabels: List[String] = models.grantingCatalog.labels
 
-  private def rows(all: List[ModelSpec], showModelId: Boolean = false): List[String] =
-    ModelCommands.formatRows(all, agent.model.ref, agent.classifiedModel.map(_.ref), showModelId)
+  private def rows(catalog: ModelCatalog, all: List[ModelSpec], showModelId: Boolean = false): List[String] =
+    ModelCommands.formatRows(all, agent.model.ref, agent.classifiedModel.map(_.ref), showModelId, catalog.unavailable)
 
   /** `/models`. */
-  def show(): Unit = rows(models.catalog.models).foreach(r => tui.println("  " + r))
+  def show(): Unit = rows(models.catalog, models.catalog.models).foreach(r => tui.println("  " + r))
 
   /** Pick a model from `catalog`, after the `none` row when there is one: `Some(None)`
     * when that was chosen. The menu opens on the model `inUse` (the `none` row when there
@@ -34,7 +34,7 @@ final class ModelCommands(app: App):
     showModelId: Boolean = false,
   ): Option[Option[ModelSpec]] =
     val all = catalog.models
-    val listed = rows(all, showModelId)
+    val listed = rows(catalog, all, showModelId)
     val initial = inUse.map(ref => all.indexWhere(_.ref == ref)).filter(_ >= 0).fold(0)(_ + none.size)
     tui.chooseIndex(title, none.toList ++ listed, initial) match
       case Some(0) if none.isDefined => Some(None)
@@ -219,12 +219,14 @@ object ModelCommands:
     agentRef: String,
     classifiedRef: Option[String],
     showModelId: Boolean = false,
+    unavailable: ModelSpec => Option[String] = _ => None,
   ): List[String] =
     val width = all.map(_.ref.length).maxOption.getOrElse(0)
     all.map: spec =>
       val marks = List(
         Option.when(agentRef == spec.ref)("agent"),
         Option.when(classifiedRef.contains(spec.ref))("classified"),
+        unavailable(spec).map(reason => s"unavailable ($reason)"),
       ).flatten
       val role = if marks.isEmpty then "" else s"  [${marks.mkString(", ")}]"
       val detail =

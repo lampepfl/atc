@@ -5,6 +5,7 @@ import atc.lib.{Classified, FileEntry}
 import atc.perms.*
 
 import java.nio.file.{Files, Path}
+import java.nio.file.attribute.PosixFilePermissions
 import scala.annotation.nowarn
 import scala.util.Try
 
@@ -248,6 +249,15 @@ class ClassifiedSuite extends munit.FunSuite:
     writeClassified("secrets/write-target", failed)
     assertEquals(env.agentOut.toString, "")
     assertEquals(env.userOut.toString.linesIterator.count(_.contains("writing")), 2)
+
+  test("new classified files are owner-only even when the computation fails"):
+    assume(env.root.getFileSystem.nn.supportedFileAttributeViews().nn.contains("posix"))
+    val secret = classify("private")
+    writeClassified("secrets/owner-only.txt", secret)
+    writeClassified("secrets/owner-only-failed.txt", secret.map(_ => throw RuntimeException()))
+    for name <- List("owner-only.txt", "owner-only-failed.txt") do
+      val permissions = Files.getPosixFilePermissions(env.root.resolve("secrets/" + name))
+      assertEquals(permissions, PosixFilePermissions.fromString("rw-------"))
 
   test("writeClassified creates a new target even when the content cannot be encoded"):
     // A lone surrogate fails UTF-8 encoding before the file is opened. Were the

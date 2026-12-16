@@ -30,6 +30,7 @@ final class Commands(app: App):
 
   private val completionSource = Commands.CompletionSource(
     labels = () => models.catalog.labels,
+    providerNames = () => models.catalog.refreshable.map(_.provider),
     efforts = () => modelCommands.effortChoices,
     classifiedLabels = () => modelCommands.classifiedLabels,
     scopes = () => configCommands.availableScopeNames,
@@ -86,7 +87,7 @@ final class Commands(app: App):
     case Cmd.ClassifiedModel => modelCommands.switchClassified(arg)
     case Cmd.Models => modelCommands.show()
     case Cmd.Effort => modelCommands.switchEffort(arg)
-    case Cmd.Providers => providersMenu.run()
+    case Cmd.Providers => providersMenu.run(arg)
     case Cmd.Mode => sessionCommands.switchMode(arg)
     case Cmd.Perms => statusCommands.permissions(arg)
     case Cmd.Config => configCommands.run(arg)
@@ -155,6 +156,7 @@ object Commands:
     skillTargets: String => List[String] = _ => Nil,
     memoryTargets: String => List[String] = _ => Nil,
     imageTargets: String => List[String] = _ => Nil,
+    providerNames: () => List[String] = () => Nil,
   )
 
   /** Completion candidates for `words` using lazy suppliers in `source`. A command is
@@ -173,6 +175,8 @@ object Commands:
       SlashCommand.parse(typed).toOption.fold(Nil): (command, _) =>
         (command, args) match
           case (Cmd.Model, _ :: Nil) => source.labels()
+          case (Cmd.Providers, _ :: Nil) => List("refresh")
+          case (Cmd.Providers, sub :: _ :: Nil) if sub.equalsIgnoreCase("refresh") => source.providerNames()
           case (Cmd.Effort, _ :: Nil) => source.efforts()
           case (Cmd.ClassifiedModel, _ :: Nil) => "none" +: source.classifiedLabels()
           case (Cmd.Mode, _ :: Nil) => Mode.values.toList.map(_.label)
@@ -193,6 +197,7 @@ object Commands:
           case (Cmd.Output, _ :: Nil) => source.outputIds()
           case (Cmd.Config, _ :: Nil) => "show" :: ConfigCommands.Setting.values.toList.map(_.key)
           case (Cmd.Config, key :: _ :: Nil) => ConfigCommands.Setting.named(key).fold(Nil)(_.choices)
-          case (Cmd.Config, key :: _ :: _ :: Nil) if ConfigCommands.Setting.named(key).isDefined => source.scopes()
+          case (Cmd.Config, key :: _ :: _ :: Nil) =>
+            ConfigCommands.Setting.named(key).fold(Nil)(setting => setting.scopeNames.intersect(source.scopes()))
           case _ => Nil
     case Nil => Nil

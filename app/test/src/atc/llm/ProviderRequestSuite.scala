@@ -60,6 +60,16 @@ class ProviderRequestSuite extends munit.FunSuite:
         assertEquals(request()("temperature").num, 0.25)
         assert(!request().obj.contains("stream_options"))
 
+  test("Responses keeps token counts when cache details are omitted"):
+    for cached <- List(None, Some(17)) do
+      val usage = ujson.Obj("input_tokens" -> 42, "output_tokens" -> 2, "total_tokens" -> 44)
+      cached.foreach(n => usage("input_tokens_details") = ujson.Obj("cached_tokens" -> n))
+      val reply = ujson.Obj("status" -> "completed", "output" -> ujson.Arr(), "usage" -> usage)
+      withServer(_ => (200, "application/json", ujson.write(reply))): (url, _) =>
+        val model = ChatModel.create(endpoint("openai-responses", url).copy(alias = "m", modelId = "m"))
+        try assertEquals(model.simple(None, "hi").usage, TokenUsage(42, 2, cached.getOrElse(0).toLong))
+        finally model.close()
+
   private def chunk(delta: ujson.Obj, finish: ujson.Value = ujson.Null): String = ujson.write(ujson.Obj(
     "id" -> "one",
     "object" -> "chat.completion.chunk",

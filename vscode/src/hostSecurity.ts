@@ -8,7 +8,7 @@ export const ALLOWED_WEBVIEW_COMMANDS: ReadonlySet<string> = new Set([
   'atc.switchClassifiedModel',
 ]);
 
-const ALLOWED_CHATGPT_OAUTH_HOSTS: ReadonlySet<string> = new Set(['auth.openai.com', 'chatgpt.com']);
+const ALLOWED_CHATGPT_OAUTH_ORIGINS = new Set(['https://auth.openai.com', 'https://chatgpt.com']);
 
 export function isAllowedWebviewCommand(command: unknown): command is string {
   return typeof command === 'string' && ALLOWED_WEBVIEW_COMMANDS.has(command);
@@ -21,7 +21,12 @@ export function isAllowedChatGptLoginUrl(rawUrl: unknown): boolean {
   }
   try {
     const parsed = new URL(rawUrl);
-    return parsed.protocol === 'https:' && ALLOWED_CHATGPT_OAUTH_HOSTS.has(parsed.hostname.toLowerCase());
+    return (
+      parsed.protocol === 'https:' &&
+      !parsed.username &&
+      !parsed.password &&
+      ALLOWED_CHATGPT_OAUTH_ORIGINS.has(parsed.origin)
+    );
   } catch {
     return false;
   }
@@ -104,5 +109,5 @@ export function isLikelySensitiveFile(filePath: string): boolean {
   if (SENSITIVE_NAME_PATTERNS.some((re) => re.test(base))) {
     return true;
   }
-  return parts.some((seg) => seg === '.atc' || seg === '.ssh' || seg === '.aws' || seg.toLowerCase() === 'secrets');
+  return parts.some((seg) => /^(?:\.atc|\.ssh|\.aws|secrets)$/i.test(seg));
 }

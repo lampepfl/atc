@@ -28,7 +28,6 @@ export interface PromptCardsHost {
   sendAtc(payload: ClientMessage): void;
   getConnectionStatus(): ConnectionStatus;
   isOnboardingVisible(): boolean;
-  hideEmptyState(): void;
   mountInRailOrTimeline(card: HTMLDivElement): void;
 }
 
@@ -137,7 +136,6 @@ export class PromptCardsController {
     if (this.openPromptCards.has(ev.id)) {
       return;
     }
-    this.host.hideEmptyState();
     const card = document.createElement('div');
     card.className = `prompt-card kind-permission${ev.kind === 'memory' ? ' is-memory-perm' : ''}`;
 
@@ -344,13 +342,12 @@ export class PromptCardsController {
     if (this.openPromptCards.has(ev.id)) {
       return;
     }
-    this.host.hideEmptyState();
     const card = document.createElement('div');
     card.className = 'prompt-card kind-ask';
 
     const header = document.createElement('div');
     header.className = 'prompt-card-header';
-    const headerTitle = ev.multiple ? 'Question · Select one or more' : 'Question';
+    const headerTitle = ev.startupRememberLabel ? 'Startup' : ev.multiple ? 'Question · Select one or more' : 'Question';
     header.innerHTML =
       `<span class="prompt-card-title"><span class="ask-header-dot" aria-hidden="true">?</span>${headerTitle}</span>` +
       '<span class="prompt-resolved-badge"></span>';
@@ -366,6 +363,9 @@ export class PromptCardsController {
 
     const controls = document.createElement('div');
     controls.className = 'ask-controls';
+    body.appendChild(controls);
+    card.appendChild(body);
+    let remember: HTMLInputElement | undefined;
 
     const selected = new Set<string>();
     let settled = false;
@@ -375,6 +375,11 @@ export class PromptCardsController {
       }
       settled = true;
       this.openPromptCards.delete(ev.id);
+      if (remember) {
+        this.finishPromptOverlayCard(card);
+        card.remove();
+        return;
+      }
       if (expired) {
         card.classList.add('is-expired');
       }
@@ -390,7 +395,7 @@ export class PromptCardsController {
       if (settled || this.host.getConnectionStatus() !== 'ready') {
         return;
       }
-      this.host.sendAtc({ type: 'ask_response', id: ev.id, answer });
+      this.host.sendAtc({ type: 'ask_response', id: ev.id, answer, remember: remember?.checked });
       if (answer !== null) {
         finalizeCard('Answered', 'revise', answer);
       } else {
@@ -448,6 +453,18 @@ export class PromptCardsController {
       controls.appendChild(optsWrap);
     }
 
+    if (ev.startupRememberLabel) {
+      card.classList.add('kind-startup');
+      remember = document.createElement('input');
+      remember.type = 'checkbox';
+      const label = document.createElement('label');
+      label.className = 'ask-remember';
+      label.append(remember, ev.startupRememberLabel);
+      controls.appendChild(label);
+      this.mountPromptCard(card);
+      return;
+    }
+
     const customRow = document.createElement('div');
     customRow.className = 'ask-custom-row';
     const input = document.createElement('textarea');
@@ -497,8 +514,6 @@ export class PromptCardsController {
     skipRow.appendChild(skipBtn);
     controls.appendChild(skipRow);
 
-    body.appendChild(controls);
-    card.appendChild(body);
     this.mountPromptCard(card);
     if (ev.options.length === 0) {
       input.focus();
@@ -509,7 +524,6 @@ export class PromptCardsController {
     if (this.openPromptCards.has(ev.id)) {
       return;
     }
-    this.host.hideEmptyState();
     const card = document.createElement('div');
     card.className = 'prompt-card kind-skill';
 
@@ -691,7 +705,6 @@ export class PromptCardsController {
     if (this.openPromptCards.has(ev.id)) {
       return;
     }
-    this.host.hideEmptyState();
     const card = document.createElement('div');
     card.className = 'prompt-card kind-permission';
 
@@ -757,7 +770,6 @@ export class PromptCardsController {
     if (this.openPromptCards.has(ev.id)) {
       return;
     }
-    this.host.hideEmptyState();
     const card = document.createElement('div');
     card.className = 'prompt-card kind-trust';
 

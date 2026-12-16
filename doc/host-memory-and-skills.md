@@ -40,7 +40,8 @@ Successful unclassified file operations report `FileChange` through `HostOutput`
 cover files of at most 64000 bytes; binary and larger files get a summary without a text
 preview. The preview uses common line prefixes and suffixes and one replacement block,
 capped at 40 lines. Classified writes and deletions never enter this preview path, and
-changes made by external commands are not captured.
+changes made by external commands are not captured. New classified files are owner-only
+on POSIX filesystems. Rewriting an existing file retains its permissions.
 
 `CommandLine` parses quoted arguments, pipelines, `<`, `>`, `>>` and `2>&1`. It rejects shell
 control operators and does not expand variables or globs. Explicit argument sequences are
@@ -51,13 +52,10 @@ read access to the directory it runs in and to an input file, and write access t
 file, and none of them may be classified. `WindowsExecutable` resolves bare commands from
 absolute PATH entries and validates batch arguments before launch.
 
-Commands do not inherit the variables that hold provider keys (`Configuration.keyVariables`:
-the `${VAR}`s of `key` and `headers`, `keyEnv`, and the secrets the SDK reads from the
-environment for a provider without a `url`, whatever spelling of its `api` it uses), since a
-command that prints its environment would hand them to the model. They lose the SDK
-variables even when a key is configured, because a key whose variable is unset lets the SDK
-read them. They also lose the `ATC_INTERNAL_*` variables in which the Windows wrapper passes
-the original command line.
+Agent commands and CLI-backed providers share the same child environment filtering.
+`ProcessEnvironment.configureChild` removes configured `key` and `headers` variable references,
+`keyEnv`, names bound in key files, known SDK and preset credentials, and the
+`ATC_INTERNAL_*` variables used by the Windows launcher. Windows names match regardless of case.
 
 `withEnv` hands its block an `ExecImpl` with the parent's scope and the merged variables, and
 `requestExec` passes them on to its child capability. It opens no scope: every command is

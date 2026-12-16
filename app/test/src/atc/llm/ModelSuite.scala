@@ -447,8 +447,8 @@ class ModelSuite extends munit.FunSuite:
       val f = OpenAIChatModel.ChunkFeed()
       chunks.foreach(f.accumulate)
       f.completion()
-    def text(c: ChatCompletion) = c.choices().get(0).message().content().get
-    def total(c: ChatCompletion) = c.usage().get.totalTokens()
+    def text(c: ChatCompletion) = c.choicesOrThrow().get(0).messageOrThrow().contentOrThrow()
+    def total(c: ChatCompletion) = c.usageOrThrow().totalTokensOrThrow()
     // OpenAI's shape: finish chunk, then a choice-less usage chunk
     val openai = feed(chunk("po", false, None), chunk("ng", true, None), usageOnly(67))
     assertEquals(text(openai), "pong")

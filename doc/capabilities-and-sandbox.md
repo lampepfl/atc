@@ -432,8 +432,9 @@ could remain usable under a locked read rule.
 ### Scope lifecycle
 
 A `request*` call opens a child scope, and its capability carries that scope's ID. Closing
-the block closes the scope and kills processes owned by it. Process handles require an
-open originating scope; `runningProcesses` filters by scope visibility.
+the block closes the scope and kills processes owned by it. A nested scope is valid only
+while all its ancestors remain open. If an outer block ends first, cleanup includes the
+nested processes. `runningProcesses` filters by scope visibility.
 
 At runtime, a request resolves its parent scope, checks mode and deny restrictions, and
 asks only for permissions not already held. The child scope holds only what the prompt

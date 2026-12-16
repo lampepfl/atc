@@ -9,9 +9,8 @@ import java.util.Locale
 import scala.annotation.tailrec
 import scala.util.control.NonFatal
 
-/** `/config`: show the configuration, and change the settings that leave the
-  * sandbox as it is. A change applies to the running session at once, and is
-  * saved to the project or the global config when asked. */
+/** Show the configuration and change settings that leave the sandbox as it is.
+  * Startup preferences apply on the next launch. Other changes take effect immediately. */
 final class ConfigCommands(app: App):
   import app.{models, tui}
   import ConfigCommands.*
@@ -34,7 +33,7 @@ final class ConfigCommands(app: App):
                 tui.info(s"${setting.key}: $current (${setting.choices.mkString(" | ")})")
               case value :: Nil => set(setting, value, None)
               case value :: scope :: Nil => set(setting, value, Some(scope))
-              case _ => tui.error(s"Usage: /config ${setting.key} <value> [${ScopeNames.mkString("|")}]")
+              case _ => tui.error(setting.usage)
 
   /** The layers, the key bindings and the scalar settings in force. */
   def show(): Unit =
@@ -62,33 +61,32 @@ final class ConfigCommands(app: App):
           case None => edit(setting)
 
   private def pickScope(setting: Setting, text: String): Option[Scope] =
-    val scopes = available
+    val scopes = available(setting)
     tui.chooseOrBack(s"Keep ${setting.key} = $text", scopes.map(_.label)).map(scopes)
 
-  /** Set `setting` to the typed `text` where `scope` names, or where the user
-    * picks (this session only without menus). */
+  /** Without a menu or an explicit scope, use the setting's first available scope. */
   private def set(setting: Setting, text: String, scope: Option[String]): Unit =
     setting.parse(text) match
       case Left(problem) => tui.error(problem)
       case Right(value) =>
         val target = scope match
           case Some(name) =>
-            val scopes = available
+            val scopes = available(setting)
             val found = scopes.find(_.name == name.toLowerCase(Locale.ROOT))
             if found.isEmpty then
               tui.error(s"'$name' is not where a setting can be saved here (${scopes.map(_.name).mkString("|")})")
             found
           case None if tui.menusAvailable => pickScope(setting, text.trim)
-          case None => available.headOption
+          case None => available(setting).headOption
         target.foreach(apply(setting, value, _))
 
   /** Scope names available in this working directory (omitting `project` when no project config is active). */
-  def availableScopeNames: List[String] = available.map(_.name)
+  def availableScopeNames: List[String] = availableScopes(models.configuration, app.cwd, Config.globalPath).map(_.name)
 
-  private def available: List[Scope] = availableScopes(models.configuration, app.cwd, Config.globalPath)
+  private def available(setting: Setting): List[Scope] =
+    setting.scopes(models.configuration, app.cwd, Config.globalPath)
 
-  /** Write the file of `scope`, if it has one, and use the value in this session
-    * too. On failure the file is restored and nothing changes. */
+  /** Write the file of `scope`, if it has one, and refresh the effective settings. */
   private def apply(setting: Setting, value: ujson.Value, scope: Scope): Unit =
     applySetting(app.cwd, Config.globalDir, models, setting, value, scope.path) { next =>
       app.useSettings(next)
@@ -131,8 +129,7 @@ object ConfigCommands:
       )
     lines.mkString("\n")
 
-  /** Write `setting` to `scopePath` (when defined), apply it for the session, invoke
-    * `onApplied`, and return the confirmation message or rollback error. */
+  /** Write `setting` to `scopePath` (when defined) and return a confirmation or rollback error. */
   private[atc] def applySetting(
     cwd: Path,
     globalDir: Path,
@@ -145,17 +142,20 @@ object ConfigCommands:
       def write(): Unit = scopePath.foreach(Config.setTopLevel(_, setting.key, value))
       Right:
         ConfigEdits.editConfigs(cwd, globalDir, scopePath.toList)(write()):
-          models.setForSession(setting.key, value)
+          if setting == Setting.Startup then models.reload()
+          else models.setForSession(setting.key, value)
           val next = models.configuration.settings
           onApplied(next)
           val shown = setting.current(next)
           val where =
             scopePath.fold(" (this session only)")(ConfigEdits.saved(models.configuration, cwd, setting.key, _))
-          s"${setting.key} -> $shown$where"
+          if setting == Setting.Startup then s"startup = ${value.str}$where. Next launch uses $shown."
+          else s"${setting.key} -> $shown$where"
     catch case NonFatal(e) => Left(s"Nothing changed: ${Debug.message(e)}")
 
   /** A setting `/config` changes: none of them loosens the sandbox. */
   enum Setting(val key: String, val help: String, val choices: List[String]):
+    case Startup extends Setting("startup", "what to do with the last session on startup", Config.StartupChoices)
     case PredictInput extends Setting("predictInput", "suggest the next request after each turn", List("true", "false"))
     case Notifications
         extends Setting(
@@ -180,7 +180,17 @@ object ConfigCommands:
     case ApiReference
         extends Setting("apiReference", "how much API documentation the system prompt holds", List("compact", "full"))
 
+    /** A session-only startup preference would expire before it could take effect. */
+    def scopeNames: List[String] = if this == Startup then List("global", "project") else ScopeNames
+
+    private[atc] def scopes(configuration: Configuration, cwd: Path, globalPath: Path): List[Scope] =
+      val available = availableScopes(configuration, cwd, globalPath)
+      scopeNames.flatMap(name => available.find(_.name == name))
+
+    def usage: String = s"Usage: /config $key <value> [${scopeNames.mkString("|")}]"
+
     def current(config: Config): String = this match
+      case Startup => config.startup.toLowerCase(Locale.ROOT)
       case PredictInput => config.predictInput.toString
       case Notifications => config.notifications
       case WebSearch => config.webSearch.contains(true).toString
@@ -197,7 +207,7 @@ object ConfigCommands:
             case "true" | "on" => Right(ujson.True)
             case "false" | "off" => Right(ujson.False)
             case _ => Left(s"$key is true or false, not '${text.trim}'")
-        case Notifications | ApiReference =>
+        case Startup | Notifications | ApiReference =>
           if choices.contains(typed) then Right(ujson.Str(typed))
           else Left(s"$key is one of ${choices.mkString(" | ")}, not '${text.trim}'")
         case AutoCompactThreshold | CompactKeepRatio =>

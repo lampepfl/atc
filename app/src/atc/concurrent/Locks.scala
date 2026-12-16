@@ -10,3 +10,9 @@ private[atc] object Locks:
       lock.lock()
       try body
       finally lock.unlock()
+
+    /** A cancelled waiter must not run the body or release another thread's lock. */
+    inline def withInterruptibleLock[A](inline body: A): A =
+      lock.lockInterruptibly()
+      try body
+      finally lock.unlock()

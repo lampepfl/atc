@@ -174,6 +174,8 @@ export function dispatchServerEvent(ev: ServerEvent, ctx: EventDispatchContext):
       ctx.composer.clearPendingImages();
       break;
     case 'history_restored':
+      ctx.composer.setSuggestion(null);
+      ctx.composer.clearPendingImages();
       ctx.timeline.renderRestoredHistory(ev.messages);
       break;
     case 'permission_request':

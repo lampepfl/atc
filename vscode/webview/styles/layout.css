@@ -99,6 +99,13 @@
   line-height: 1.48;
 }
 
+.empty-state > .kind-startup {
+  width: 100%;
+  max-width: 310px;
+  margin-top: 8px;
+  text-align: left;
+}
+
 .quick-prompts {
   display: flex;
   flex-direction: column;

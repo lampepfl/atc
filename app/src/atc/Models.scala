@@ -43,14 +43,16 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
   @volatile private var networkMode = true
 
   private def buildSnapshot(cfg: Configuration): Models.Snapshot =
-    val cat = cfg.catalog(ChatModel.listModels, lists)
+    def discover(spec: ModelSpec) = ChatModel.listModels(spec, cfg.hiddenEnvironmentVariables)
+    val listings = ModelCatalog.Listings()
+    val cat = cfg.catalog(discover, lists, listings)
     val granting =
       if cfg.layers.forall(_.origin.grants) then cat
-      else cfg.granting.catalog(ChatModel.listModels, lists)
+      else cfg.granting.catalog(discover, lists, listings)
     Models.Snapshot(cfg, cat, granting)
 
   private def createClient(spec: ModelSpec): ChatModel =
-    val model = ChatModel.create(spec)
+    val model = ChatModel.create(spec, configuration.hiddenEnvironmentVariables)
     if !networkMode then model.useWebSearch(false)
     model
 
@@ -153,6 +155,9 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
     * Falls back to `model.modelId` when the active model was removed from disk before reload. */
   def describe(m: ChatModel): String =
     findSpec(catalog, m.ref).fold(Models.describe(m, None))(spec => Models.describe(m, Some(spec)))
+
+  /** A model can stay active after its provider stops listing it. */
+  def unavailable(m: ChatModel): Option[String] = catalog.modelUnavailable(m.ref.takeWhile(_ != '/'), m.modelId)
 
   /** Short label for the status bar, falling back to `m.ref` if the model was removed from the catalog. */
   def label(m: ChatModel): String =

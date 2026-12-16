@@ -1,5 +1,5 @@
 import * as path from 'node:path';
-import { isLikelySensitiveFile, isWithinDirectory } from './hostSecurity';
+import { canonicalizePath, isLikelySensitiveFile, isWithinDirectory, sanitizeUiText } from './hostSecurity';
 import { ClientMessage, PathPolicyEvent, ServerEvent } from './protocol';
 
 export interface PathPolicyClient {
@@ -62,27 +62,30 @@ export async function checkEditorContentAccess(params: {
   timeoutMs?: number;
 }): Promise<boolean> {
   const { client, workspaceRoot, documentUri, actionLabel, confirm, timeoutMs } = params;
-  if (documentUri.scheme !== 'file') {
+  if (documentUri.scheme !== 'file' && documentUri.scheme !== 'git') {
     return true;
   }
   const fsPath = documentUri.fsPath;
   const displayPath = workspaceRoot ? path.relative(workspaceRoot, fsPath).replace(/\\/g, '/') : fsPath;
 
+  const wasRunning = client.isRunning;
   const backendPolicy = await queryBackendPathPolicy(client, fsPath, timeoutMs);
   const reasons: string[] = [];
 
-  if (backendPolicy) {
+  if (backendPolicy && backendPolicy.path === fsPath) {
     if (backendPolicy.classified) {
       reasons.push('it is marked classified by ATC policy');
     }
-    if (backendPolicy.access === 'none') {
+    if (backendPolicy.access !== 'read' && backendPolicy.access !== 'write') {
       reasons.push('ATC policy does not grant read access to it');
     }
     if (!backendPolicy.withinWorkspace) {
       reasons.push('it is outside the active ATC workspace');
     }
+  } else if (wasRunning) {
+    reasons.push('ATC could not verify the file policy');
   } else {
-    if (isLikelySensitiveFile(fsPath)) {
+    if (isLikelySensitiveFile(fsPath) || isLikelySensitiveFile(canonicalizePath(fsPath))) {
       reasons.push('its path matches a sensitive or secret file pattern');
     }
     if (workspaceRoot && !isWithinDirectory(fsPath, workspaceRoot)) {
@@ -95,7 +98,7 @@ export async function checkEditorContentAccess(params: {
   }
 
   const detail =
-    `“${displayPath}” is protected (${reasons.join('; ')}).\n\n` +
-    'Copying raw text from this editor will expose it to the main agent model and saved conversation history.';
+    `“${sanitizeUiText(displayPath, displayPath.length)}” is protected (${reasons.join('; ')}).\n\n` +
+    'Sending this content will expose it to the main agent model and saved conversation history.';
   return confirm(`Confirm ${actionLabel}`, detail);
 }

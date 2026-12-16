@@ -1,5 +1,6 @@
 package atc.platform
 
+import atc.concurrent.Locks.withLock
 import atc.platform.PlatformPath./
 
 import java.io.IOException
@@ -14,9 +15,11 @@ import java.nio.file.{
   NoSuchFileException,
 }
 import java.nio.file.{OpenOption, Path, StandardCopyOption}
-import java.nio.file.StandardOpenOption.{CREATE_NEW, WRITE}
+import java.nio.file.StandardOpenOption.{CREATE, CREATE_NEW, WRITE}
 import java.nio.file.attribute.{PosixFileAttributeView, PosixFilePermissions, UserPrincipal}
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.ReentrantLock
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
 import scala.util.control.NonFatal
@@ -27,6 +30,17 @@ import scala.util.control.NonFatal
 private[atc] object OwnerOnlyFiles:
   private val OwnerOnly = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))
   private val OwnerOnlyDir = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
+  private val jvmLocks = ConcurrentHashMap[Path, ReentrantLock]()
+
+  /** Serialize updates across threads and processes. Lock a stable sibling because an
+    * atomic replacement changes the target file while the update is in progress. */
+  def withFileLock[A](target: Path)(body: => A): A =
+    val path = target.toAbsolutePath.nn.resolveSibling(s"${target.getFileName}.lock").nn
+    Option(path.getParent).foreach(createDirectories)
+    val lock = jvmLocks.computeIfAbsent(PlatformPath.canonical(path), _ => ReentrantLock()).nn
+    lock.withLock:
+      Using.resource(open(path, CREATE, WRITE)): channel =>
+        Using.resource(channel.lock().nn)(_ => body)
 
   /** Create `dir` (and any missing parents) as owner-only (`0700`) where POSIX permissions apply. */
   def createDirectories(dir: Path): Unit =

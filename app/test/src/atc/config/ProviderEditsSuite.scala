@@ -20,6 +20,7 @@ class ProviderEditsSuite extends munit.FunSuite:
       |    }
       |  }
       |}""".stripMargin
+  private val provider = upickle.default.read[Config](text).providers("p")
 
   private def apply(t: String, edits: Edit*) =
     edits.foldLeft(t)((acc, e) => ObjectText.withMember(acc, e.path, e.value))
@@ -59,7 +60,6 @@ class ProviderEditsSuite extends munit.FunSuite:
     val on = ObjectText.withMember(nested, List("providers", "p", "enabled"), None)
     assertEquals(on, """{ "providers": { "p": { "api": "echo" } } }""")
 
-  private val provider = upickle.default.read[Config](text).providers("p")
   private def listed(ids: String*) = ids.toList.map(id =>
     ModelSpec(
       "p",
@@ -71,6 +71,16 @@ class ProviderEditsSuite extends munit.FunSuite:
       ModelConfig(contextWindow = Some(Tokens(200000)), efforts = Some(List("low")), reasoning = Some("low"))
     )
   )
+
+  test("selection matches configured aliases and discovered provider IDs independently"):
+    val model = listed("vendor/big").head.copy(alias = "a")
+    val configured = Choice.Configured("a", provider.models("a"))
+    val discovered = Choice.Listed(model)
+    assertEquals(configured.id, "a")
+    assertEquals(discovered.id, "vendor/big")
+    assert(configured.matches(model) && discovered.matches(model))
+    assert(!configured.matches(model.copy(alias = "b")))
+    assert(!discovered.matches(model.copy(modelId = "other")))
 
   test("a shortlist switches configured entries and writes listed models as entries"):
     val choices = ProviderEdits.choices(provider, listed("model-a", "vendor/big", "small"))
@@ -149,9 +159,10 @@ class ProviderEditsSuite extends munit.FunSuite:
     assertEquals(catalog.discoverable, Nil)
 
   test("token counts are written the way a config would"):
-    assertEquals(Tokens.format(Tokens(1000000)), "1m")
-    assertEquals(Tokens.format(Tokens(200000)), "200k")
-    assertEquals(Tokens.format(Tokens(131072)), "131072")
+    assertEquals(Tokens(1000000).format, "1m")
+    assertEquals(Tokens(200000).format, "200k")
+    assertEquals(Tokens(131072).format, "131072")
+    assertEquals(Tokens(131072).toJson, ujson.Num(131072))
 
   test("a provider's row counts its models on out of every model it offers"):
     val provider = ProviderConfig(
@@ -176,3 +187,6 @@ class ProviderEditsSuite extends munit.FunSuite:
     assertEquals(ProviderEdits.validateHttpUrl("http://127.0.0.1:8080"), Right("http://127.0.0.1:8080"))
     assert(ProviderEdits.validateHttpUrl("ftp://example.com").isLeft)
     assert(ProviderEdits.validateHttpUrl("not a url").isLeft)
+    assert(ProviderEdits.validateHttpUrl("https://example.com:65536").isLeft)
+    val invalid = ProviderEdits.validateHttpUrl("https://user:private-token@example.com")
+    assert(invalid.isLeft && !invalid.toString.contains("private-token"))

@@ -84,6 +84,7 @@ private[ui] final class StatusLine(
     refresh()
 
   def currentDirectoryTitle: String = state.get.directoryTitle
+  def customTitle: Option[String] = state.get.givenTitle
 
   /** `/title` and the agent's `setTitle`: name the terminal tab `name` until the session ends,
     * or give it its own name back (empty). Returns the active title, or `None` when disabled. */

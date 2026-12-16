@@ -1,11 +1,10 @@
 package atc.llm
 
-import atc.{LauncherEnvironment, Threads}
+import atc.{ProcessEnvironment, Threads}
 import atc.concurrent.Locks.withLock
-import atc.config.KeyBindings
 import atc.platform.{ProcessTree, WindowsExecutable}
 
-import java.io.{BufferedReader, IOException, InputStream, InputStreamReader, OutputStream}
+import java.io.{IOException, InputStream, InputStreamReader, OutputStream}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
 import java.util.Comparator
@@ -39,7 +38,7 @@ private[atc] object CliProcess:
   def launch(
     dirPrefix: String,
     command: List[String],
-    removedEnv: Seq[String],
+    removedEnv: Set[String],
     extraEnv: Map[String, String],
     notFoundMessage: String,
     stderrThreadName: String,
@@ -54,11 +53,9 @@ private[atc] object CliProcess:
         prepareDir(dir)
         val builder = ProcessBuilder().directory(dir.toFile)
         val env = builder.environment().nn
-        env.keySet().nn.removeIf(LauncherEnvironment.isInternal)
-        (removedEnv ++ KeyBindings.KnownSecretVariables).foreach(env.remove)
-        extraEnv.foreach((k, v) => env.put(k, v))
+        ProcessEnvironment.configureChild(env, removedEnv, extraEnv)
         // Windows would otherwise search ATC's working directory, the project, before PATH.
-        try builder.command(WindowsExecutable.resolve(command, dir).asJava).nn.start().nn
+        try builder.command(WindowsExecutable.resolve(command, dir, env.asScala).asJava).nn.start().nn
         catch case e: IOException => throw IOException(notFoundMessage, e)
       catch
         case NonFatal(e) =>
@@ -73,11 +70,15 @@ private[atc] object CliProcess:
     val errors = StringBuilder()
     val drain = Threads.startVirtual(stderrThreadName): () =>
       try
-        Using.resource(BufferedReader(InputStreamReader(process.getErrorStream.nn, UTF_8))): in =>
-          Iterator.continually(in.readLine()).takeWhile(_ != null).foreach: line =>
+        Using.resource(InputStreamReader(process.getErrorStream.nn, UTF_8)): in =>
+          // A process can emit arbitrarily long lines. Bound each read as well as the retained tail.
+          val buffer = new Array[Char](4096)
+          var count = in.read(buffer)
+          while count >= 0 do
             errorsLock.withLock:
-              errors.append(line.nn).append('\n')
+              errors.appendAll(buffer, 0, count)
               if errors.length > MaxStderrChars then errors.delete(0, errors.length - MaxStderrChars)
+            count = in.read(buffer)
       catch case NonFatal(_) => ()
 
     def stopProcess(): Unit =

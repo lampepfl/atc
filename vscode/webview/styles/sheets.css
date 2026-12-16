@@ -138,6 +138,20 @@
   overflow: hidden;
 }
 
+.config-row-label.config-scope-hint {
+  flex-direction: column;
+  gap: 2px;
+}
+
+.config-scope-hint .config-key-tag {
+  white-space: normal;
+}
+
+.config-select:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
 .config-title {
   font-size: 12px;
   color: var(--atc-fg);
@@ -224,6 +238,19 @@
 .todos-list {
   list-style: none;
   margin: 0;
+}
+
+.task-notes {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.task-notes strong {
+  color: var(--atc-muted);
 }
 
 .todo-item {

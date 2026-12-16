@@ -9,6 +9,7 @@ import {
   SessionGrantKind,
   SkillInfo,
   StateEvent,
+  TaskNotes,
   TodoItem,
   WebviewToHostMessage,
 } from '../src/protocol';
@@ -121,6 +122,22 @@ function skillKey(skill: Pick<SkillInfo, 'source' | 'name'>): string {
   return `${skill.source}:${skill.name}`;
 }
 
+function renderTaskNotes(task?: TaskNotes): string {
+  if (!task) return '';
+  const sections: [string, string[]][] = [
+    ['Goal', task.goal ? [task.goal] : []],
+    ['Constraints', task.constraints],
+    ['Completed', task.completed],
+    ['Remaining', task.remaining],
+  ];
+  return sections
+    .filter(([, lines]) => lines.length > 0)
+    .map(([label, lines]) => `<li class="task-notes"><strong>${label}</strong>${
+      lines.map((text) => `<div>${escapeHtml(text)}</div>`).join('')
+    }</li>`)
+    .join('');
+}
+
 export interface SheetsHost {
   sendAtc(payload: ClientMessage): void;
   postHost(msg: WebviewToHostMessage): void;
@@ -222,7 +239,7 @@ export class SheetsController {
   }
 
   refreshForState(state: StateEvent): void {
-    this.renderTodos(state.todos);
+    this.renderTodos(state.todos, state.task);
     this.renderBackgroundPanel(state);
     if (this.activeSheet === 'cost') {
       this.renderCostSheet(state);
@@ -786,10 +803,12 @@ export class SheetsController {
     `;
   }
 
-  renderTodos(items: TodoItem[]): void {
-    if (!items || items.length === 0) {
+  renderTodos(items: TodoItem[], task = this.host.getState()?.task): void {
+    const notes = renderTaskNotes(task);
+    if (items.length === 0 && !notes) {
       this.dom.todosChip.classList.add('hidden');
       this.dom.todosList.innerHTML = '';
+      this.dom.todosProgress.textContent = '';
       if (this.activeSheet === 'todos') {
         this.setActiveSheet(null);
       }
@@ -799,18 +818,18 @@ export class SheetsController {
 
     const doneCount = items.filter((t) => t.status === 'Done').length;
     const activeTask = items.find((t) => t.status === 'InProgress');
-    this.dom.todosProgress.textContent = `${doneCount}/${items.length}`;
+    this.dom.todosProgress.textContent = items.length ? `${doneCount}/${items.length}` : '';
 
     const glyph = activeTask ? '◐' : doneCount === items.length ? '✓' : '○';
     const summaryHtml = activeTask
       ? `<span>${glyph} ${doneCount}/${items.length}</span><span class="tray-chip-text">· ${escapeHtml(activeTask.text)}</span>`
       : `<span>${glyph} ${doneCount}/${items.length} tasks</span>`;
-    this.dom.todosChip.innerHTML = summaryHtml;
+    this.dom.todosChip.innerHTML = items.length ? summaryHtml : 'Task notes';
     this.dom.todosChip.classList.remove('hidden');
-    this.dom.todosChip.dataset.tip = `Tasks: ${doneCount} of ${items.length} done`;
+    this.dom.todosChip.dataset.tip = items.length ? `Tasks: ${doneCount} of ${items.length} done` : 'Task notes';
     this.dom.todosChip.dataset.tipSub = activeTask
       ? `In progress: ${activeTask.text} · Click for full list`
-      : 'Click to view task checklist';
+      : notes ? 'Click to view task notes' : 'Click to view task checklist';
 
     this.dom.todosList.innerHTML = items
       .map((item) => {
@@ -818,7 +837,7 @@ export class SheetsController {
         const g = item.status === 'Done' ? '✓' : item.status === 'InProgress' ? '◐' : '○';
         return `<li class="todo-item ${cls}"><span class="todo-glyph">${g}</span><span>${escapeHtml(item.text)}</span></li>`;
       })
-      .join('');
+      .join('') + notes;
 
     this.host.syncTrayVisibility();
   }

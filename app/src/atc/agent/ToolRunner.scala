@@ -56,6 +56,12 @@ private[atc] final class ScalaToolRunner(
           )
 
 private[atc] object ScalaToolRunner:
+  /** Decode a saved call for display only, keeping malformed arguments visible. */
+  def displayInput(call: ToolCall): (String, List[(String, String)]) =
+    val args = SdkJson.parseObject(call.arguments)
+    val code = args.value.get("code").flatMap(_.strOpt).getOrElse(call.arguments)
+    (code, texts(args).getOrElse(Nil))
+
   /** The native Scala tool; other operations are library calls. */
   val tools: List[ToolSpec] =
     List(ToolSpec(Prompts.ToolName, Prompts.toolDescription, Prompts.toolParameters))

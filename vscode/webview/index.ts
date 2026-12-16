@@ -128,7 +128,6 @@ prompts = new PromptCardsController(dom.promptOverlay, {
   sendAtc,
   getConnectionStatus: () => lastConnectionStatus,
   isOnboardingVisible: () => settingsUi.isOnboardingVisible,
-  hideEmptyState: () => timeline.hideEmptyState(),
   mountInRailOrTimeline: (card) => {
     if (!timeline.mountPromptStepInRail(card)) {
       timeline.appendCardToTimeline(card);
@@ -181,9 +180,9 @@ function applyState(state: StateEvent): void {
   dom.modePill.dataset.tipSub = `${state.modeDescription} · Click to choose · Shift+Tab to cycle`;
 
   const modelName = state.model.displayName ?? state.model.label;
-  dom.modelBtn.textContent = modelName;
+  dom.modelBtn.textContent = state.model.unavailableReason ? `${modelName} · Unavailable` : modelName;
   dom.modelBtn.dataset.tip = `Model: ${state.model.ref}`;
-  dom.modelBtn.dataset.tipSub = `${state.model.description} · Click to switch (/model)`;
+  dom.modelBtn.dataset.tipSub = `${state.model.unavailableReason ?? state.model.description} · Click to switch (/model)`;
 
   if (state.model.efforts.length > 0) {
     dom.effortBtn.textContent = state.model.effort || 'default';
@@ -225,7 +224,8 @@ function applyState(state: StateEvent): void {
     dom.restartAfterInitBtn.classList.add('hidden');
   }
 
-  dom.resumeLastCard.classList.toggle('hidden', !state.hasAutoSave);
+  // Older backends rely on this card. Current ones handle the startup choice themselves.
+  dom.resumeLastCard.classList.toggle('hidden', !state.hasAutoSave || state.settings?.startup !== undefined);
 
   if (state.sessionGrants.length > 0) {
     dom.grantsBadge.textContent = `${state.sessionGrants.length} grant${state.sessionGrants.length === 1 ? '' : 's'}`;
@@ -295,6 +295,8 @@ function applyConnection(status: ConnectionStatus, message?: string, launchInfo?
     dom.connectionBanner.classList.add('hidden');
     settingsUi.setLaunchError(undefined);
   } else if (status === 'starting') {
+    timeline.clearTimeline();
+    composer.setSuggestion(null);
     dom.connectionBanner.classList.remove('hidden', 'is-error');
     dom.connectionBannerText.textContent = message ?? `Starting ATC${launchInfo ? ` (${launchInfo})` : ''}…`;
     dom.connActionBtn.classList.add('hidden');

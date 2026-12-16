@@ -45,16 +45,16 @@ object SdkJson:
         case _ => ujson.Obj()
     catch case NonFatal(_) => ujson.Obj()
 
-  private[llm] def field(v: ujson.Value, key: String): Option[ujson.Value] = v.objOpt.flatMap(_.get(key))
+  /** Provider responses may omit fields or give them an unexpected type. */
+  extension (json: ujson.Value)
+    private[llm] def field(key: String): Option[ujson.Value] = json.objOpt.flatMap(_.get(key))
 
-  private[llm] def strField(v: ujson.Value, key: String): Option[String] = field(v, key).flatMap(_.strOpt)
+    private[llm] def strField(key: String): Option[String] = json.field(key).flatMap(_.strOpt)
 
-  private[llm] def trimmedField(v: ujson.Value, key: String): Option[String] =
-    strField(v, key).map(_.trim).filter(_.nonEmpty)
+    private[llm] def trimmedField(key: String): Option[String] = json.strField(key).map(_.trim).filter(_.nonEmpty)
 
-  private[llm] def arrField(v: ujson.Value, key: String): Option[List[ujson.Value]] =
-    field(v, key).flatMap(_.arrOpt).map(_.toList)
+    private[llm] def arrField(key: String): Option[List[ujson.Value]] = json.field(key).flatMap(_.arrOpt).map(_.toList)
 
-  private[llm] def numField(v: ujson.Value, key: String): Option[Double] = field(v, key).flatMap(_.numOpt)
+    private[llm] def numField(key: String): Option[Double] = json.field(key).flatMap(_.numOpt)
 
-  private[llm] def boolField(v: ujson.Value, key: String): Option[Boolean] = field(v, key).flatMap(_.boolOpt)
+    private[llm] def boolField(key: String): Option[Boolean] = json.field(key).flatMap(_.boolOpt)

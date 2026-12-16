@@ -1,4 +1,4 @@
-import { ProviderSummary } from '../../src/protocol';
+import { ProviderSummary, StateEvent } from '../../src/protocol';
 import { escapeHtml } from '../highlight';
 import { renderModelEditorHtml } from './modelEditor';
 import {
@@ -7,7 +7,27 @@ import {
   ProviderDetailState,
   providerStatusBadge,
   renderChatGptOAuthBox,
+  unavailableBadge,
 } from './types';
+
+/** The list refreshes every enabled provider. A detail view refreshes its saved endpoint only. */
+export function renderProviderFooterHtml(state: StateEvent, provider?: string): string {
+  const refresh = state.modelRefresh;
+  const available = state.providers?.some((p) => (!provider || p.name === provider) && p.canRefresh);
+  const disabled = !available || state.busy || refresh?.running;
+  const label = refresh?.running ? 'Refreshing…' : provider ? 'Refresh Models' : 'Refresh All Models';
+  const hint = !available
+    ? 'No enabled providers with available credentials'
+    : provider ? 'Fetch models using the saved provider settings' : 'Fetch model lists and details from all enabled providers';
+  const status = refresh
+    ? `<div class="status-banner model-refresh-status${refresh.running ? '' : refresh.warning ? ' is-warn' : ' is-ok'}"
+           role="status">${escapeHtml(refresh.message)}</div>`
+    : '';
+  return `${status}
+    <button type="button" class="btn btn-secondary btn-xs" data-prov-refresh="${escapeHtml(provider ?? '')}"
+      title="${hint}" ${disabled ? 'disabled' : ''}>${label}</button>
+    ${provider ? '' : '<button type="button" class="btn btn-primary btn-xs" data-prov-start-add>+ Add Provider</button>'}`;
+}
 
 export function renderProvidersListHtml(providers: ProviderSummary[]): string {
   const listHtml =
@@ -23,7 +43,7 @@ export function renderProvidersListHtml(providers: ProviderSummary[]): string {
                   <span class="prov-name">${escapeHtml(p.name)}</span>
                   <span class="status-pill ${badge.cls}">${escapeHtml(badge.text)}</span>
                 </div>
-                <div class="prov-row-sub">${escapeHtml(p.canonicalApi)} · ${escapeHtml(p.offeredSummary)}</div>
+                <div class="prov-row-sub">${escapeHtml(p.canonicalApi)} · ${escapeHtml(p.unavailableReason ?? p.offeredSummary)}</div>
               </button>
               <div class="prov-row-right">
                 <button type="button" class="config-toggle${p.enabled ? ' is-on' : ''}" role="switch" aria-checked="${p.enabled}"
@@ -65,6 +85,7 @@ export function renderShortlistItemsHtml(detail: ProviderDetailState): string {
           <span class="picker-label">${escapeHtml(c.displayName ?? c.alias)}</span>
           ${c.displayName && c.displayName !== c.modelId ? `<span class="picker-sub">${escapeHtml(c.modelId)}</span>` : ''}
         </span>
+        ${unavailableBadge(c.unavailableReason)}
         ${c.inUse ? '<span class="status-pill is-ok">in use</span>' : ''}
       </label>`;
     })
@@ -147,7 +168,7 @@ export function renderProviderDetailHtml(params: {
         <span class="picker-row-main">
           <span class="picker-label">${escapeHtml(m.displayName ?? m.alias)}</span>
           ${m.reasoning ? `<span class="status-pill">${escapeHtml(m.reasoning)}</span>` : ''}
-          ${!m.enabled ? '<span class="status-pill">off</span>' : ''}
+          ${!m.enabled ? '<span class="status-pill">off</span>' : unavailableBadge(m.unavailableReason)}
         </span>
         <button type="button" class="code-action-btn" data-prov-edit-model="${escapeHtml(m.alias)}">Edit</button>
       </div>`
@@ -159,6 +180,7 @@ export function renderProviderDetailHtml(params: {
       <button type="button" class="text-link-btn" data-prov-back>← Providers</button>
       <span class="wiz-subhead-title">${escapeHtml(p.name)} <span class="status-pill ${badge.cls}">${escapeHtml(badge.text)}</span></span>
     </div>
+    ${p.unavailableReason ? `<div class="status-banner is-warn">Unavailable — ${escapeHtml(p.unavailableReason)}. Check the saved settings and refresh models.</div>` : ''}
     ${authHtml}
     <hr class="config-divider" />
     <div class="field-group">

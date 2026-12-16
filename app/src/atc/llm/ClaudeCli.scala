@@ -1,6 +1,7 @@
 package atc.llm
 
 import atc.concurrent.StateRef
+import atc.llm.SdkJson.{field, numField, strField}
 
 import ox.channels.{Channel, ChannelClosed}
 
@@ -46,7 +47,7 @@ private[atc] final class ClaudeCli private (process: CliProcess.Handle, tools: L
 
   /** The current model's context window as the CLI knows it (`get_context_usage`). */
   def contextWindow(): Option[Long] =
-    SdkJson.numField(request(ujson.Obj("subtype" -> "get_context_usage")), "rawMaxTokens").map(_.toLong)
+    request(ujson.Obj("subtype" -> "get_context_usage")).numField("rawMaxTokens").map(_.toLong)
 
   /** Switch the session to another model (`set_model`). */
   def setModel(model: String): Unit =
@@ -122,7 +123,7 @@ private[atc] final class ClaudeCli private (process: CliProcess.Handle, tools: L
     if rejected then throw exited()
     try
       send(ujson.Obj("type" -> "control_request", "request_id" -> id, "request" -> body))
-      val subtype = SdkJson.strField(body, "subtype").getOrElse("control")
+      val subtype = body.strField("subtype").getOrElse("control")
       NdjsonTransport.awaitReply(
         done,
         ClaudeCli.RequestTimeoutSeconds,
@@ -131,18 +132,18 @@ private[atc] final class ClaudeCli private (process: CliProcess.Handle, tools: L
     finally state.update(s => s.copy(replies = s.replies - id))
 
   private def send(message: ujson.Value): Unit =
-    NdjsonTransport.send(process.input, sendLock, message, () => exited())
+    NdjsonTransport.send(process.input, sendLock, message, exited())
 
   private def receive(message: ujson.Value): Unit =
-    SdkJson.strField(message, "type") match
+    message.strField("type") match
       case Some("control_request") =>
         for
-          id <- SdkJson.strField(message, "request_id")
-          request <- SdkJson.field(message, "request")
+          id <- message.strField("request_id")
+          request <- message.field("request")
         do
-          SdkJson.strField(request, "subtype") match
+          request.strField("subtype") match
             case Some("mcp_message") =>
-              SdkJson.field(request, "message").foreach(mcp(id, _))
+              request.field("message").foreach(mcp(id, _))
             case other => send(ujson.Obj(
                 "type" -> "control_response",
                 "response" -> ujson.Obj(
@@ -153,18 +154,18 @@ private[atc] final class ClaudeCli private (process: CliProcess.Handle, tools: L
               ))
       case Some("control_response") =>
         for
-          response <- SdkJson.field(message, "response")
-          requestId <- SdkJson.strField(response, "request_id")
+          response <- message.field("response")
+          requestId <- response.strField("request_id")
           done <- state.get.replies.get(requestId)
         do
-          if SdkJson.strField(response, "subtype").contains("success") then
-            done.complete(SdkJson.field(response, "response").getOrElse(ujson.Obj()))
+          if response.strField("subtype").contains("success") then
+            done.complete(response.field("response").getOrElse(ujson.Obj()))
           else
             done.completeExceptionally(
-              IOException(s"Claude Code: ${SdkJson.strField(response, "error").getOrElse("request failed")}")
+              IOException(s"Claude Code: ${response.strField("error").getOrElse("request failed")}")
             )
       case Some("control_cancel_request") =>
-        val requestId = SdkJson.strField(message, "request_id")
+        val requestId = message.strField("request_id")
         state.update: s =>
           val filtered = requestId.fold(s.calls)(reqId => s.calls.filterNot((_, pending) => pending._1 == reqId))
           s.copy(desynced = true, calls = filtered)
@@ -178,8 +179,8 @@ private[atc] final class ClaudeCli private (process: CliProcess.Handle, tools: L
 
   /** One JSON-RPC message for ATC's MCP server. Every message, notifications included, gets a response. */
   private def mcp(request: String, message: ujson.Value): Unit =
-    val id = SdkJson.field(message, "id").getOrElse(ujson.Num(0))
-    SdkJson.strField(message, "method") match
+    val id = message.field("id").getOrElse(ujson.Num(0))
+    message.strField("method") match
       case Some("initialize") =>
         reply(request, id, McpJson.initializeResult(message, ClaudeCli.McpVersion, ClaudeCli.Server))
       case Some("tools/list") =>
@@ -187,9 +188,9 @@ private[atc] final class ClaudeCli private (process: CliProcess.Handle, tools: L
       case Some("tools/call") =>
         val toolUse =
           for
-            params <- SdkJson.field(message, "params")
-            meta <- SdkJson.field(params, "_meta")
-            value <- SdkJson.strField(meta, "claudecode/toolUseId")
+            params <- message.field("params")
+            meta <- params.field("_meta")
+            value <- meta.strField("claudecode/toolUseId")
           yield value
         toolUse match
           case None => reply(request, id, McpJson.toolError("ATC runs its tools only within a model turn."))
@@ -261,11 +262,11 @@ private[atc] object ClaudeCli:
 
   /** Start `claude` with `args` in an empty temporary directory, so no project file of the
     * working directory can configure it. */
-  def launch(args: List[String]): CliProcess.Handle =
+  def launch(args: List[String], hiddenEnv: Set[String]): CliProcess.Handle =
     CliProcess.launch(
       dirPrefix = "atc-claude-code",
       command = "claude" :: args,
-      removedEnv = Removed,
+      removedEnv = hiddenEnv ++ Removed,
       extraEnv = Settings,
       notFoundMessage =
         "Claude Code (`claude`) is not on the PATH; install it from https://claude.com/claude-code and sign in",

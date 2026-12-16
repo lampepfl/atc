@@ -1,7 +1,7 @@
 package atc.ide
 
 import atc.{ApiReference, Cli, Debug, Main, Models, SandboxRepl, SessionCore, Threads}
-import atc.agent.{Agent, AgentUI, InputPredictor, ScalaToolRunner, SessionStore, TurnOutcome}
+import atc.agent.{Agent, AgentUI, InputPredictor, ScalaToolRunner, SessionSnapshot, SessionStore, TurnOutcome}
 import atc.commands.{
   ConfigCommands,
   MemoryCommands,
@@ -14,12 +14,12 @@ import atc.commands.{
 import atc.concurrent.Locks.withLock
 import atc.config.{Config, Configuration, ModelCatalog, ModelConfig, ProjectRules, ProviderEdits}
 import atc.host.{FileChange, Host}
+import atc.ide.IdeProviderEdits.modelEdit
 import atc.lib.Todo
 import atc.llm.{CancelledException, ChatModel, ImageInput, TokenUsage}
 import atc.memory.MemoryStore
 import atc.perms.{Decision, PermissionRequest, Policy, ScopeId, SessionGrant}
 import atc.platform.PlatformPath
-import atc.platform.PlatformPath./
 import atc.sandbox.ExecutionResult
 import atc.skills.{Skill, SkillManager, Skills, SkillWritePreview}
 import atc.ui.{Format, Notifier}
@@ -86,6 +86,8 @@ private[ide] final class IdeSession(
   private val statePublishLock = ReentrantLock()
   private val staticCacheLock = ReentrantLock()
   private val listVersion = AtomicLong(0L)
+  private final case class ModelRefresh(running: Boolean, message: String, warning: Boolean = false)
+  @volatile private var modelRefresh: Option[ModelRefresh] = None
   private var cachedStatic: Option[(StaticStateKey, CachedStaticState)] = None
   private var stateRevision: Long = 0L
   private val stateEmitPending = AtomicBoolean(false)
@@ -256,26 +258,53 @@ private[ide] final class IdeSession(
           globalConfigExists = globalExists,
           projectConfigExists = projectExists,
           parentProjectConfig = parentProject,
-          providersJson = onboarding.buildProvidersJson(cfg, models.lists, inUseProviders, email),
+          providersJson = onboarding.buildProvidersJson(cfg, models.lists, inUseProviders, email, Some(catalog)),
           presetsJson = onboarding.buildPresetsJson(cfg.keys, cfg.settings.providers.keySet, email),
           modelsJson = ujson.Arr.from(
-            catalog.knownModels.map(spec => IdeProtocol.modelSpecJson(spec, catalog.label(spec)))
+            catalog.knownModels.map(spec => IdeProtocol.modelSpecJson(spec, catalog))
           ),
           classifiedModelsJson = ujson.Arr.from(
-            granting.knownModels.map(spec => IdeProtocol.modelSpecJson(spec, granting.label(spec)))
+            granting.knownModels.map(spec => IdeProtocol.modelSpecJson(spec, granting))
           ),
         )
         cachedStatic = Some(key -> built)
         built
 
   private def refreshCatalogsAsync(): Unit =
-    def onDone(): Unit =
+    def onUpdate(): Unit =
       listVersion.incrementAndGet()
       scheduleStateEmit()
     val cat = models.catalog
     val granting = models.grantingCatalog
-    cat.refreshAsync(onDone)
-    if granting ne cat then granting.refreshAsync(onDone)
+    cat.refreshAsync(onUpdate)
+    if granting ne cat then granting.refreshAsync(onUpdate)
+
+  /** Run discovery off the session loop. Rebind active clients only between turns. */
+  private def refreshModels(name: String): Unit =
+    val catalog = models.catalog
+    if modelRefresh.exists(_.running) then transport.emit(IdeProtocol.info("Model refresh already in progress."))
+    else
+      catalog.refetch(name) match
+        case Left(reason) =>
+          modelRefresh = Some(ModelRefresh(false, reason, warning = true))
+          transport.emit(IdeProtocol.warn(reason))
+          emitState()
+        case Right(pending) =>
+          val message = if name.isEmpty then "Refreshing all provider models…" else s"Refreshing models for $name…"
+          modelRefresh = Some(ModelRefresh(true, message))
+          emitState()
+          val _ = pending.thenAccept(result => transport.offerAction(IdeAction.ModelsRefreshed(catalog, result)))
+
+  private def finishModelRefresh(catalog: ModelCatalog, result: ModelCatalog.RefreshResult): Unit =
+    val status =
+      if models.catalog ne catalog then ModelRefresh(false, "Providers changed during refresh. Refresh again.", true)
+      else
+        SessionCore.applyModelRefresh(models, agent, result)
+        ModelRefresh(false, result.message, result.failed.nonEmpty)
+    modelRefresh = Some(status)
+    listVersion.incrementAndGet()
+    transport.emit(if status.warning then IdeProtocol.warn(status.message) else IdeProtocol.success(status.message))
+    emitState()
 
   // ── IdeTransport.SessionControl ───────────────────────────────────
 
@@ -305,9 +334,7 @@ private[ide] final class IdeSession(
 
   def checkPathPolicy(requestId: String, rawPath: String): Unit =
     try
-      val parsed = PlatformPath.parse(rawPath.trim)
-      val resolved = (if parsed.isAbsolute then parsed else cwd / parsed).normalize.nn
-      val canonical = PlatformPath.canonical(resolved)
+      val canonical = host.canonical(rawPath)
       val perm = policy.effective(ScopeId.Base, canonical)
       val within = PlatformPath.within(canonical, PlatformPath.canonical(cwd))
       transport.emit(
@@ -344,9 +371,25 @@ private[ide] final class IdeSession(
         )
           .flatMap(_.value.get("allow").flatMap(_.boolOpt))
           .getOrElse(false)
-    refreshCatalogsAsync()
-    sandbox.warm()
     emitReady()
+    refreshCatalogsAsync()
+    SessionCommands.startInteractive(
+      autoSaveFile,
+      cwd,
+      globalDir,
+      models,
+      restoreSession,
+      msg => transport.emit(IdeProtocol.warn(msg)),
+      msg =>
+        transport.emit(IdeProtocol.success(msg))
+        emitState(),
+    ): (_, rememberLabel) =>
+      transport.requestPopup("ask_response", Some(transport.activeGeneration))(id =>
+        IdeProtocol.startupRequest(id, rememberLabel)
+      ).flatMap: reply =>
+        reply.value.get("answer").flatMap(_.strOpt).map: answer =>
+          (answer, reply.value.get("remember").flatMap(_.boolOpt).contains(true))
+    sandbox.warm()
     SessionCore.warnIfCwdUnreadable(
       policy,
       cwd,
@@ -384,13 +427,18 @@ private[ide] final class IdeSession(
               case IdeAction.SetModel(ref, scope) => switchModel(ref, scope)
               case IdeAction.SetEffort(effort, scope) => switchEffort(effort, scope)
               case IdeAction.SetClassifiedModel(ref) => switchClassified(ref)
+              case IdeAction.ModelsRefreshed(catalog, result) => finishModelRefresh(catalog, result)
               case probe: IdeAction.ProbeProvider =>
                 onboarding.handleProbeProvider(
                   probe,
                   models.configuration,
                   Some(models.lists),
                   SessionCore.modelsInUse(models, agent).map(_._1),
-                  onModelsListUpdated = () => { listVersion.incrementAndGet(); () },
+                  catalog = Some(models.catalog),
+                  onModelsListUpdated = () =>
+                    listVersion.incrementAndGet()
+                    scheduleStateEmit()
+                  ,
                 )
               case save: IdeAction.SaveProvider => saveProviderInSession(save)
               case IdeAction.ToggleProvider(name, enabled) => toggleProviderInSession(name, enabled)
@@ -492,6 +540,7 @@ private[ide] final class IdeSession(
       modelSpec.flatMap(_.displayName),
       ModelCommands.effortChoices(activeModel),
     )
+    models.unavailable(activeModel).foreach(reason => modelObj("unavailableReason") = reason)
 
     val classifiedObj: ujson.Value = agent.classifiedModel match
       case Some(m) =>
@@ -555,6 +604,12 @@ private[ide] final class IdeSession(
     )
     currentSettings.model.foreach(m => stateObj("defaultModel") = m)
     currentSettings.effort.foreach(e => stateObj("defaultEffort") = e)
+    modelRefresh.foreach: status =>
+      stateObj("modelRefresh") = ujson.Obj(
+        "running" -> status.running,
+        "message" -> status.message,
+        "warning" -> status.warning,
+      )
     static.parentProjectConfig.foreach(p => stateObj("parentProjectConfig") = p)
     stateObj
 
@@ -699,7 +754,11 @@ private[ide] final class IdeSession(
                 transport.emit(IdeProtocol.info(s"classified model: $cur"))
               else switchClassified(arg)
             case Cmd.Models => showModels()
-            case Cmd.Providers => transport.emit(IdeProtocol.openPanel("providers"))
+            case Cmd.Providers =>
+              val (sub, name) = SlashCommand.splitFirst(arg)
+              if sub.isEmpty then transport.emit(IdeProtocol.openPanel("providers"))
+              else if sub.equalsIgnoreCase("refresh") then refreshModels(name)
+              else transport.emit(IdeProtocol.error(s"Usage: ${cmd.usage}"))
             case Cmd.Effort =>
               if arg.isEmpty then
                 val choices = ModelCommands.effortChoices(agent.model)
@@ -737,8 +796,7 @@ private[ide] final class IdeSession(
               if host.currentTodos.isEmpty then transport.emit(IdeProtocol.info("No TODO items tracked."))
               else transport.emit(IdeProtocol.info(s"${host.currentTodos.size} TODO item(s) tracked."))
             case Cmd.Title =>
-              customTitle = Some(Notifier.clean(arg)).filter(_.nonEmpty)
-              transport.emit(IdeProtocol.title(effectiveTitle))
+              frontend.onTitleChanged(arg)
               transport.emit(IdeProtocol.info(s"title: $effectiveTitle"))
               emitState()
             case Cmd.Ps => transport.emit(IdeProtocol.outputBlock("Background Processes", host.processSummary))
@@ -778,7 +836,13 @@ private[ide] final class IdeSession(
     transport.emit(IdeProtocol.outputBlock("ATC Commands", sb.toString.trim, "markdown"))
 
   private def showModels(): Unit =
-    val lines = ModelCommands.formatRows(models.catalog.models, agent.model.ref, agent.classifiedModel.map(_.ref))
+    val catalog = models.catalog
+    val lines = ModelCommands.formatRows(
+      catalog.models,
+      agent.model.ref,
+      agent.classifiedModel.map(_.ref),
+      unavailable = catalog.unavailable
+    )
     transport.emit(IdeProtocol.outputBlock("Configured Models", lines.map("  " + _).mkString("\n")))
 
   private def switchMode(arg: String): Unit =
@@ -937,14 +1001,8 @@ private[ide] final class IdeSession(
             .flatMap(models.lists.load).getOrElse(Nil)
           val choices = ProviderEdits.choices(p, stored)
           val selectedSet = selectedIds.toSet
-          val chosen = choices.filter:
-            case ProviderEdits.Choice.Configured(alias, _) => selectedSet.contains(alias)
-            case ProviderEdits.Choice.Listed(spec) => selectedSet.contains(spec.modelId)
-          .toSet
-          val droppedUsed = used.find: (m, _) =>
-            !chosen.exists:
-              case ProviderEdits.Choice.Configured(alias, _) => m.alias == alias
-              case ProviderEdits.Choice.Listed(spec) => spec.modelId == m.modelId
+          val chosen = choices.filter(c => selectedSet.contains(c.id)).toSet
+          val droppedUsed = used.find((m, _) => !chosen.exists(_.matches(m)))
           droppedUsed match
             case Some((m, role)) =>
               transport.emit(IdeProtocol.error(s"${m.ref} is $role; switch to another model before turning it off."))
@@ -969,7 +1027,7 @@ private[ide] final class IdeSession(
             case Some((m, role)) =>
               transport.emit(IdeProtocol.error(s"${m.ref} is $role; switch to another model before disabling it."))
             case None =>
-              onboarding.buildModelConfigEdit(providerName, alias, p.models.get(alias), cfg) match
+              cfg.modelEdit(p.models.get(alias)) match
                 case Right(edit) => applyProviderEdit(List(edit), s"Saved model $providerName/$alias")
                 case Left(err) => transport.emit(IdeProtocol.error(err))
 
@@ -1000,6 +1058,7 @@ private[ide] final class IdeSession(
 
   private def newSession(): Unit =
     if startOver() then
+      frontend.onTitleChanged("")
       try Files.deleteIfExists(autoSaveFile)
       catch case NonFatal(e) => Debug.trace(e)
       refreshSkills()
@@ -1045,10 +1104,10 @@ private[ide] final class IdeSession(
         if finished && !hasPendingInput && !transport.isClosing then predictor.start()
 
   private def checkpoint(): Boolean =
-    SessionCommands.checkpoint(autoSaveFile, agent, cwd, msg => transport.emit(IdeProtocol.error(msg)))
+    SessionCommands.checkpoint(autoSaveFile, agent, cwd, msg => transport.emit(IdeProtocol.error(msg)), customTitle)
 
   private def saveSession(arg: String): Unit =
-    SessionCommands.save(autoSaveFile, cwd, agent, arg) match
+    SessionCommands.save(autoSaveFile, cwd, agent, arg, customTitle) match
       case Right(msg) => transport.emit(IdeProtocol.success(msg))
       case Left(err) => transport.emit(IdeProtocol.error(err))
 
@@ -1066,20 +1125,22 @@ private[ide] final class IdeSession(
             else s"Saved session not found: $cleaned"
           )
         )
-      else
-        val saved = SessionStore.read(target)
-        if startOver() then
-          refreshSkills()
-          val (modelHint, msg) = SessionCommands.restoreInto(saved, models, agent, host)
-          transport.emit(IdeProtocol.historyRestored(saved))
-          transport.emit(IdeProtocol.todos(saved.todos))
-          modelHint.foreach(h => transport.emit(IdeProtocol.info(h)))
-          transport.emit(IdeProtocol.success(msg))
-          emitState()
+      else restoreSession(SessionStore.read(target))
     catch
       case NonFatal(e) =>
         transport.emit(IdeProtocol.error(s"Could not resume session: ${Debug.describe(e)}"))
         Debug.trace(e)
+
+  private def restoreSession(saved: SessionSnapshot): Unit =
+    if startOver() then
+      refreshSkills()
+      val (modelHint, msg) = SessionCommands.restoreInto(saved, models, agent, host)
+      transport.emit(IdeProtocol.historyRestored(saved))
+      frontend.onTitleChanged(saved.title.getOrElse(""))
+      transport.emit(IdeProtocol.todos(saved.todos))
+      modelHint.foreach(h => transport.emit(IdeProtocol.info(h)))
+      transport.emit(IdeProtocol.success(msg))
+      emitState()
 
   private def runPermsCommand(arg: String): Unit =
     SlashCommand.words(arg) match
@@ -1242,12 +1303,14 @@ private[ide] final class IdeSession(
                 setting.parse(value) match
                   case Left(problem) => transport.emit(IdeProtocol.error(problem))
                   case Right(parsed) =>
-                    val scopeName = scopeOpt.headOption.getOrElse("session").toLowerCase(Locale.ROOT)
-                    ConfigCommands.availableScopes(models.configuration, cwd, globalPath).find(_.name ==
-                      scopeName) match
+                    val scopeName = scopeOpt.headOption.getOrElse(setting.scopeNames.head).toLowerCase(Locale.ROOT)
+                    val scopes = setting.scopes(models.configuration, cwd, globalPath)
+                    scopes.find(_.name == scopeName) match
                       case None =>
                         transport.emit(
-                          IdeProtocol.error(s"'$scopeName' is not a valid scope here (session|project|global)")
+                          IdeProtocol.error(
+                            s"'$scopeName' is not a valid scope here (${scopes.map(_.name).mkString("|")})"
+                          )
                         )
                       case Some(scope) =>
                         ConfigCommands.applySetting(cwd, globalDir, models, setting, parsed, scope.path)(next =>
@@ -1258,11 +1321,7 @@ private[ide] final class IdeSession(
                             emitState()
                           case Left(err) => transport.emit(IdeProtocol.error(err))
               case _ =>
-                transport.emit(
-                  IdeProtocol.error(
-                    s"Usage: /config ${setting.key} <value> [${ConfigCommands.ScopeNames.mkString("|")}]"
-                  )
-                )
+                transport.emit(IdeProtocol.error(setting.usage))
 
   private def showTask(): Unit =
     StatusCommands.formatTask(host.currentTaskNotes, host.currentTodos.size, includeTodosHint = false) match

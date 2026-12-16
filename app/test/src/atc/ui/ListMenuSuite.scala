@@ -58,6 +58,31 @@ class ListMenuSuite extends munit.FunSuite:
     assertEquals(menu.current, Some(2), "the cursor stays on its item")
     assertEquals(menu(Enter, 10), Chosen(List(2, 4)))
 
+  test("the optional checkbox toggles independently of the action and cancellation saves nothing"):
+    def menu = MenuState(Vector("Resume", "Fresh", "Don't ask again"), false, 0, Set.empty, toggleLast = true)
+    assertEquals(menu(Enter, 3), Chosen(List(0)))
+    val resume = menu
+    assertEquals(resume(Space, 3), Continue)
+    assertEquals(resume(Enter, 3), Chosen(List(0, 2)))
+    val fresh = menu
+    assertEquals(fresh(Text("3"), 3), Continue)
+    Using.resource(TestTerminal()): terminal =>
+      val screen = Screen(terminal, plain = false, Glyphs.unicode)
+      val hint = ListMenu.hint(fresh, "cancel", "·")
+      val (rows, _) = ListMenu.render(fresh, "", hint, keysInMenu = true, screen)
+      val shown = rows.map(Ansi.Sgr.replaceAllIn(_, ""))
+      assertEquals(shown.take(4), List("❯ 1.  Resume", "  2.  Fresh", "", "  [x] Don't ask again"))
+      assert(shown.last.contains("Space or 3 toggle"), shown)
+    assertEquals(fresh(Text("2"), 3), Chosen(List(1, 2)))
+    val navigate = menu
+    navigate(End, 3)
+    assertEquals(navigate.current, Some(1))
+    navigate(Space, 3)
+    assertEquals(navigate(Enter, 3), Chosen(List(1, 2)))
+    navigate(Down, 3)
+    assertEquals(navigate.current, Some(0))
+    assertEquals(navigate(Escape, 3), Cancelled)
+
   test("a filter matches every word; Backspace widens it; Esc leaves once it is empty"):
     val menu = MenuState(models, multi = false, 0, Set.empty)
     "2.5 pro".foreach(c => menu(if c == ' ' then Space else Text(c.toString), 10))

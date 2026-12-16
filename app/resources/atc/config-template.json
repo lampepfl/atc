@@ -46,6 +46,7 @@
   "maxToolCalls": 200,
   "maxToolOutputChars": 40000,
   "apiReference": "compact",
+  "startup": "ask",
   "autoCompactThreshold": 0.8,
   "compactKeepRatio": 0.2
 }

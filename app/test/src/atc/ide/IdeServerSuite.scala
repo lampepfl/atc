@@ -1,11 +1,11 @@
 package atc.ide
 
 import atc.{Cli, ProcessFixture, ScalaSource, SessionCore, TestEnv, TestImages, TestPipe}
-import atc.agent.SessionSnapshot
+import atc.agent.{AgentMessages, SessionSnapshot, SessionStore}
 import atc.commands.ConfigCommands
 import atc.config.{ModelConfig, ModelSpec, ProviderEdits}
-import atc.lib.TaskNotes
-import atc.llm.{ImageInput, Images, Msg}
+import atc.lib.{TaskNotes, Todo, TodoStatus}
+import atc.llm.{ImageInput, Images, LocalServer, Msg, ToolCall, ToolResult}
 import atc.perms.{Access, Decision, ExecRequest, FileRequest, MemoryRequest, NetRequest, Perm, PermissionRequest}
 import atc.skills.{DiffLineKind, SkillDiffLine, SkillFileAction, SkillFilePreview, SkillWritePreview}
 
@@ -142,6 +142,7 @@ class IdeServerSuite extends munit.FunSuite:
     assert(encoded("reason").str.contains("\\u202e"))
 
     val askEnc = IdeProtocol.askRequest("req-ask", "Pick\u202eone\nnow", List("opt\u202e1"), multiple = false)
+    assert(!askEnc.value.contains("startupRememberLabel"))
     assert(!askEnc("question").str.contains('\u202e'))
     assert(!askEnc("options").arr.head.str.contains('\u202e'))
 
@@ -194,6 +195,102 @@ class IdeServerSuite extends munit.FunSuite:
     // Skill approval never permits session-wide grants.
     assertEquals(IdeProtocol.parseSkillDecision(ujson.Obj("decision" -> "allow_session")), Decision.Deny)
     assertEquals(IdeProtocol.parseSkillDecision(ujson.Obj("decision" -> "allow_once")), Decision.AllowOnce)
+
+  test("startup choices persist across IDE launches and never replay a saved turn"):
+    val (project, globalDir) = setupEchoProject()
+    val file = SessionStore.autoSavePath(globalDir.getParent.nn, project)
+    val saved = SessionSnapshot(
+      List(Msg.User("run: 1 + 1"), Msg.Assistant("Previous reply", Nil, None)),
+      List("saved note"),
+      List("run: 1 + 1"),
+      TaskNotes("saved goal", List("keep it small"), List("read"), List("verify")),
+      List(Todo("verify", TodoStatus.InProgress)),
+      "echo/echo",
+      title = Some("Previous work"),
+    )
+    SessionStore.checkpoint(file, saved)
+
+    def launch(expected: String)(run: IdeHarness => Unit): Unit =
+      val harness = IdeHarness(Cli.Args(cwd = project, ide = true), globalDir)
+      try
+        val ready = harness.collectUntil(_("type").str == "ready", 15).last
+        assertEquals(ready("state")("settings")("startup").str, expected)
+        val spec = ready("settingSpecs").arr.find(_("key").str == "startup").get
+        assertEquals(spec("choices").arr.map(_.str).toList, List("resume", "fresh", "ask"))
+        run(harness)
+      finally harness.close()
+
+    def choose(h: IdeHarness, answer: String, remember: Boolean = false): Unit =
+      val question = h.collectUntil(_("type").str == "ask_request", 10).last
+      assertEquals(question("options").arr.map(_.str).toList, List("Resume last session", "Start fresh"))
+      assertEquals(question("startupRememberLabel").str, "Don't ask again for this project")
+      val reply = ujson.Obj("type" -> "ask_response", "id" -> question("id"), "answer" -> answer)
+      if remember then reply("remember") = true
+      h.send(reply)
+
+    def set(h: IdeHarness, value: String, scope: String): Unit =
+      h.send(ujson.Obj("type" -> "command", "line" -> s"/config startup $value $scope"))
+      val events = h.collectUntil(e => e("type").str == "state" && e("settings")("startup").str == value, 10)
+      assert(!events.exists(e => Set("ask_request", "history_restored", "session_cleared").contains(e("type").str)))
+
+    def checkRestored(h: IdeHarness): Unit =
+      val events = h.collectUntil(e => e("type").str == "state" && e("task")("goal").str == "saved goal", 10)
+      assertEquals(events.count(_("type").str == "history_restored"), 1)
+      val history = events.find(_("type").str == "history_restored").get
+      assertEquals(history("messages").arr.map(_("text").str).toList, List("run: 1 + 1", "Previous reply"))
+      assert(events.exists(e => e("type").str == "title" && e("title").str == "Previous work"))
+      assertEquals(events.last("title").str, "Previous work")
+      assertEquals(events.last("task"), IdeProtocol.taskJson(saved.task))
+      assertEquals(events.last("todos"), IdeProtocol.todosJson(saved.todos))
+      assert(!events.exists(e => Set("ask_request", "turn_start", "tool_start").contains(e("type").str)))
+      assert(events.last("sessionGrants").arr.isEmpty)
+
+    val globalBefore = Files.readString(globalDir.resolve("config.json"))
+    launch("ask"): h =>
+      choose(h, "invalid custom answer", remember = true)
+      h.send(ujson.Obj("type" -> "get_state"))
+      val events = h.collectUntil(_("type").str == "state", 10)
+      assertEquals(events.last("settings")("startup").str, "ask")
+      assert(!events.exists(_("type").str == "history_restored"))
+    launch("ask"): h =>
+      choose(h, "Start fresh")
+      h.send(ujson.Obj("type" -> "command", "line" -> "/config startup fresh session"))
+      assert(h.collectUntil(_("type").str == "error", 10).last("message").str.contains("global"))
+    launch("ask"): h =>
+      choose(h, "Start fresh", remember = true)
+      h.collectUntil(e => e("type").str == "state" && e("settings")("startup").str == "fresh", 10)
+    launch("fresh"): h =>
+      set(h, "resume", "project")
+    assertEquals(SessionStore.read(file), saved)
+    launch("resume"): h =>
+      checkRestored(h)
+      set(h, "fresh", "project")
+    assertEquals(SessionStore.read(file).title, saved.title)
+    launch("fresh"): h =>
+      h.send(ujson.Obj("type" -> "get_state"))
+      val events = h.collectUntil(_("type").str == "state", 10)
+      assert(!events.exists(e => Set("ask_request", "history_restored").contains(e("type").str)))
+      assertEquals(events.last("task")("goal").str, "")
+      h.send(ujson.Obj("type" -> "resume_session"))
+      checkRestored(h)
+      set(h, "ask", "project")
+    launch("ask"): h =>
+      choose(h, "Resume last session", remember = true)
+      checkRestored(h)
+      h.collectUntil(e => e("type").str == "state" && e("settings")("startup").str == "resume", 10)
+    launch("resume"): h =>
+      checkRestored(h)
+      set(h, "ask", "project")
+    launch("ask"): h =>
+      choose(h, "Start fresh", remember = true)
+      val events = h.collectUntil(e => e("type").str == "state" && e("settings")("startup").str == "fresh", 10)
+      assert(!events.exists(_("type").str == "history_restored"))
+    launch("fresh"): h =>
+      h.send(ujson.Obj("type" -> "get_state"))
+      val events = h.collectUntil(_("type").str == "state", 10)
+      assert(!events.exists(e => Set("ask_request", "history_restored").contains(e("type").str)))
+    assertEquals(SessionStore.read(file).title, saved.title)
+    assertEquals(Files.readString(globalDir.resolve("config.json")), globalBefore)
 
   test("end-to-end IDE session runs REPL turns, permissions, askUser, classified print, mode switch, and resume"):
     val (project, globalDir) = setupEchoProject()
@@ -296,20 +393,29 @@ class IdeServerSuite extends munit.FunSuite:
       assertEquals(roEnd("success").bool, false)
 
       // 6. Save, clear, and resume session.
+      harness.send(ujson.Obj("type" -> "command", "line" -> "/title Saved work"))
+      harness.collectUntil(e => e("type").str == "title" && e("title").str == "Saved work")
       val saveFile = project.resolve("saved-session.json").toString
       harness.send(ujson.Obj("type" -> "save_session", "path" -> saveFile))
       harness.collectUntil(e => e("type").str == "success" && e("message").str.contains("Saved conversation"))
 
       harness.send(ujson.Obj("type" -> "new_session"))
-      harness.collectUntil(_("type").str == "session_cleared")
+      val cleared = harness.collectUntil(_("type").str == "session_cleared")
+      assert(cleared.exists(e => e("type").str == "title" && e("title").str != "Saved work"))
 
       harness.send(ujson.Obj("type" -> "resume_session", "path" -> saveFile))
       val resumed = harness.collectUntil(_("type").str == "history_restored").last
       assert(resumed("messages").arr.nonEmpty, "Expected restored messages")
+      val state = harness.collectUntil(_("type").str == "state").last
+      assertEquals(state("title").str, "Saved work")
+      assertEquals(state("mode").str, "read-only")
+      assert(state("sessionGrants").arr.isEmpty)
     finally harness.close()
 
   test("untrusted project grants trigger trust_request and fail closed when declined"):
     val (project, globalDir) = setupEchoProject("""  "commands": ["echo *"]""")
+    val file = SessionStore.autoSavePath(globalDir.getParent.nn, project)
+    SessionStore.checkpoint(file, SessionSnapshot(List(Msg.User("saved")), Nil, Nil, TaskNotes(), Nil, "echo/echo"))
     val harness = IdeHarness(Cli.Args(cwd = project, ide = true), globalDir)
     try
       val trustReq = harness.collectUntil(_("type").str == "trust_request").last
@@ -320,15 +426,27 @@ class IdeServerSuite extends munit.FunSuite:
       harness.send(ujson.Obj("type" -> "trust_response", "id" -> trustReq("id").str, "choice" -> "without"))
       val ready = harness.collectUntil(_("type").str == "ready").last
       assert(!ready("state")("policySummary").str.contains("echo *"))
+      val question = harness.collectUntil(_("type").str == "ask_request").last
+      harness.send(ujson.Obj(
+        "type" -> "ask_response",
+        "id" -> question("id"),
+        "answer" -> "Resume last session",
+        "remember" -> true,
+      ))
+      val resumed = harness.collectUntil(e => e("type").str == "warn" && e("message").str.contains("project trust"), 10)
+      assert(resumed.exists(_("type").str == "history_restored"))
+      assertEquals(ujson.read(Files.readString(project.resolve(".atc/config.json")).nn)("startup").str, "resume")
     finally harness.close()
 
     // Second run: explicitly trust -> grants load and subsequent run no longer prompts.
     val harness2 = IdeHarness(Cli.Args(cwd = project, ide = true), globalDir)
     try
       val trustReq2 = harness2.collectUntil(_("type").str == "trust_request").last
+      assertEquals(trustReq2("changed").bool, false)
       harness2.send(ujson.Obj("type" -> "trust_response", "id" -> trustReq2("id").str, "choice" -> "trust"))
       val ready2 = harness2.collectUntil(_("type").str == "ready").last
       assert(ready2("state")("policySummary").str.contains("echo *"))
+      assertEquals(ready2("state")("settings")("startup").str, "resume")
     finally harness2.close()
 
   test("first-run setup_required transitions seamlessly into a ready session with provider and project init"):
@@ -368,6 +486,98 @@ class IdeServerSuite extends munit.FunSuite:
       assert(Files.isRegularFile(globalDir.resolve("config.json")))
       assert(Files.isRegularFile(project.resolve(".atc/config.json")))
     finally harness.close()
+
+  test("a failed startup listing marks cached models unavailable until the next successful refresh"):
+    val attempts = java.util.concurrent.atomic.AtomicInteger()
+    LocalServer.withServer { _ =>
+      if attempts.incrementAndGet() == 1 then
+        (401, "application/json", """{"error":{"message":"private provider response"}}""")
+      else (200, "application/json", """{"object":"list","data":[{"id":"cached","object":"model"}]}""")
+    } { (url, _) =>
+      val (project, globalDir) = setupEchoProject()
+      val config = globalDir.resolve("config.json").nn
+      val json = ujson.read(Files.readString(config).nn)
+      json("providers")("remote") = ujson.Obj("api" -> "openai", "url" -> url)
+      Files.writeString(config, ujson.write(json))
+      val endpoint = ModelSpec("remote", "", "openai", "", Some(url), None, ModelConfig())
+      atc.config.ModelListStore.in(globalDir).save(endpoint, List(endpoint.listed("cached", ModelConfig())))
+      val harness = IdeHarness(Cli.Args(cwd = project, ide = true), globalDir)
+      try
+        def provider(state: ujson.Value) = state("providers").arr.find(_("name").str == "remote").get
+        def model(state: ujson.Value) = state("models").arr.find(_("ref").str == "remote/cached").get
+        val ready = harness.collectUntil(_("type").str == "ready").last("state")
+        val failed =
+          if provider(ready).obj.contains("unavailableReason") then ready
+          else
+            harness.collectUntil(
+              e => e("type").str == "state" && provider(e).obj.contains("unavailableReason"),
+              15
+            ).last
+        assertEquals(provider(failed)("unavailableReason").str, "model list failed")
+        assertEquals(model(failed)("unavailableReason").str, "model list failed")
+        assert(!ujson.write(failed).contains("private provider response"))
+        harness.send(ujson.Obj("type" -> "command", "line" -> "/providers refresh remote"))
+        val recovered = harness.collectUntil(
+          e =>
+            e("type").str == "state" && e.obj.get("modelRefresh").exists(r => !r("running").bool),
+          15
+        ).last
+        assert(!provider(recovered).obj.contains("unavailableReason"))
+        assert(!model(recovered).obj.contains("unavailableReason"))
+        assertEquals(attempts.get(), 2)
+      finally harness.close()
+    }
+
+  test("provider refresh updates live and classified model metadata without changing the shortlist or config"):
+    val version = java.util.concurrent.atomic.AtomicInteger()
+    LocalServer.withServer { _ =>
+      val n = version.incrementAndGet()
+      val id = if n == 3 then "replacement" else "remote"
+      val body =
+        s"""{"object":"list","data":[
+           |{"id":"$id","object":"model","name":"Version $n","context_length":${n * 32000}},
+           |{"id":"other","object":"model"}]}""".stripMargin
+      (200, "application/json", body)
+    } { (url, requests) =>
+      val (project, globalDir) = setupEchoProject()
+      val config = globalDir.resolve("config.json").nn
+      val before =
+        s"""{"providers":{"local":{"api":"openai","url":"$url","models":{"mine":{"name":"remote"}}}},
+           |"model":"local/mine","predictInput":false}""".stripMargin
+      Files.writeString(config, before)
+      val harness = IdeHarness(Cli.Args(cwd = project, ide = true), globalDir)
+      try
+        harness.collectUntil(_("type").str == "ready")
+        assertEquals(requests().size, 0)
+        for (command, n) <- List("/providers refresh" -> 1, "/providers refresh local" -> 2) do
+          harness.send(ujson.Obj("type" -> "command", "line" -> command))
+          def status(event: ujson.Obj, running: Boolean): Boolean =
+            event("type").str == "state" && event.obj.get("modelRefresh").exists(_("running").bool == running)
+          harness.collectUntil(status(_, true), 15)
+          val state = harness.collectUntil(status(_, false), 15).last
+          assert(!state("modelRefresh")("warning").bool)
+          assert(state("providers").arr.head("canRefresh").bool)
+          assertEquals(state("model")("ref").str, "local/mine")
+          assertEquals(state("model")("displayName").str, s"Version $n")
+          for field <- List("models", "classifiedModels") do
+            val rows = state(field).arr.toList
+            assertEquals(rows.map(_("ref").str), List("local/mine"))
+            assertEquals(rows.head("contextWindow").str, s"${n * 32}k")
+        harness.send(ujson.Obj("type" -> "command", "line" -> "/providers refresh local"))
+        val missing = harness.collectUntil(
+          e =>
+            e("type").str == "state" && e("model").obj.contains("unavailableReason"),
+          15
+        ).last
+        val provider = missing("providers").arr.head
+        assert(!provider.obj.contains("unavailableReason"))
+        assertEquals(provider("models").arr.head("unavailableReason").str, "not listed by provider")
+        assertEquals(missing("model")("ref").str, "local/mine")
+        assertEquals(missing("models").arr.head("unavailableReason").str, "not listed by provider")
+        assertEquals(requests().map(_.path), List.fill(3)("/models"))
+        assertEquals(Files.readString(config).nn, before)
+      finally harness.close()
+    }
 
   test("in-session provider, model, key, and scoped effort configuration never leaks API keys"):
     val (project, globalDir) = setupEchoProject()
@@ -569,6 +779,14 @@ class IdeServerSuite extends munit.FunSuite:
       assertEquals(p1("classified").bool, true)
       assertEquals(p1("withinWorkspace").bool, true)
 
+      // Whitespace is part of a POSIX filename. Trimming this name would check the public file.
+      if !atc.platform.Platform.isWindows then
+        val link = project.resolve("readme.txt ").nn
+        Files.createSymbolicLink(link, project.resolve("secrets/token.txt"))
+        harness.send(ujson.Obj("type" -> "check_path_policy", "requestId" -> "link", "path" -> link.toString))
+        val result = harness.collectUntil(e => e("type").str == "path_policy" && e("requestId").str == "link").last
+        assert(result("classified").bool)
+
       harness.send(
         ujson.Obj("type" -> "check_path_policy", "requestId" -> "p2", "path" -> outsideA.resolve("o.txt").toString)
       )
@@ -619,8 +837,7 @@ class IdeServerSuite extends munit.FunSuite:
       assert(updatedCfg.contains("${LEGACY_API_KEY}"), s"Expected env ref in config.json: $updatedCfg")
       assert(Files.readString(globalDir.resolve("keys.properties")).nn.contains(rotatedSecret))
 
-      // 3. Probing a new custom server (`isNew = true`) under an existing provider's name with a different origin
-      //    must NOT inherit its stored credential (no key bound -> fails asking for key or connects without key).
+      // Neither probing nor saving a different port may reuse the existing key.
       harness.send(
         ujson.Obj(
           "type" -> "probe_provider",
@@ -633,6 +850,56 @@ class IdeServerSuite extends munit.FunSuite:
       val probeRes =
         harness.collectUntil(e => e("type").str == "provider_models" && e("requestId").str == "pr-origin").last
       assertEquals(probeRes("ok").bool, false)
+      assert(probeRes("error").str.contains("new server"))
+      def saveUrl(url: String): String =
+        harness.send(ujson.Obj("type" -> "save_provider", "name" -> "legacy", "url" -> url))
+        harness.collectUntil(e => Set("error", "provider_saved").contains(e("type").str)).last("type").str
+      assertEquals(saveUrl("http://127.0.0.1:10/v1"), "error")
+      assertEquals(Files.readString(globalDir.resolve("config.json")).nn, updatedCfg)
+      assertEquals(saveUrl("http://127.0.0.1:9/v2"), "provider_saved")
+      harness.send(ujson.Obj(
+        "type" -> "save_provider",
+        "name" -> "legacy",
+        "url" -> "http://127.0.0.1:10/v1",
+        "apiKey" -> "new-server-key",
+      ))
+      val changed = harness.collectUntil(e => Set("error", "provider_saved").contains(e("type").str)).last
+      assertEquals(changed("type").str, "provider_saved")
+      val keys = atc.config.KeyBindings.load(List(globalDir.resolve("keys.properties").nn))
+      assertEquals(keys.get("LEGACY_API_KEY"), Some(rotatedSecret))
+      assertEquals(keys.get("LEGACY_API_KEY_2"), Some("new-server-key"))
+    finally harness.close()
+
+  test("provider probes and saves keep stored headers and ChatGPT sign-in on the original server"):
+    val (project, globalDir) = setupEchoProject()
+    val config = globalDir.resolve("config.json").nn
+    val json = ujson.read(Files.readString(config).nn)
+    json("providers")("gateway") = ujson.Obj(
+      "api" -> "openai",
+      "url" -> "http://127.0.0.1:9/v1",
+      "headers" -> ujson.Obj("X-Token" -> "private-value"),
+      "models" -> ujson.Obj("m" -> ujson.Obj()),
+    )
+    val before = ujson.write(json)
+    Files.writeString(config, before)
+    val harness = IdeHarness(Cli.Args(cwd = project, ide = true), globalDir)
+    try
+      harness.collectUntil(_("type").str == "ready")
+      for name <- List("gateway", "chatgpt") do
+        val fields = ujson.Obj("name" -> name, "url" -> "http://127.0.0.1:10/v1", "apiKey" -> "replacement")
+        if name == "chatgpt" then fields("preset") = name
+        fields("type") = "probe_provider"
+        fields("requestId") = name
+        harness.send(fields)
+        val result = harness.collectUntil(_("type").str == "provider_models").last
+        assert(!result("ok").bool && result("error").str.contains("different server"))
+        fields("type") = "save_provider"
+        harness.send(fields)
+        val saved = harness.collectUntil(e => Set("error", "provider_saved").contains(e("type").str)).last
+        assertEquals(saved("type").str, "error")
+        assert(!ujson.write(saved).contains("private-value"))
+      assertEquals(Files.readString(config).nn, before)
+      assert(!Files.exists(globalDir.resolve("keys.properties")))
     finally harness.close()
 
   test("declining project trust during setup is remembered without re-prompting"):
@@ -904,6 +1171,23 @@ class IdeServerSuite extends munit.FunSuite:
       assert(writtenEvt.get("path").str.endsWith("config.json"), writtenEvt.get("path").str)
       assert(Files.isRegularFile(globalDir.resolve("config.json")))
     finally harness.close()
+
+  test("historyRestored shows the original prompt and the same code and text labels as a live tool"):
+    val input = AgentMessages.userMessage(AgentMessages.resumeNotices, "continue")
+    val call = ToolCall("a", "run_scala", """{"code":"1 + 1","texts":{"sample":"example"}}""")
+    val history = List(
+      Msg.User(input),
+      Msg.Assistant("**Checking**", List(call), None),
+      Msg.ToolResults(List(ToolResult("a", "2", false))),
+    )
+    val session = SessionSnapshot(history, Nil, Nil, TaskNotes(), Nil, "echo/echo")
+    val messages = IdeProtocol.historyRestored(session)("messages").arr
+    assertEquals(messages.head("text").str, "continue")
+    assertEquals(messages(1)("text").str, "**Checking**")
+    val saved = messages(1)("calls")(0)
+    val live = IdeProtocol.toolStart(1, "run_scala", "1 + 1", List("sample" -> "example"))
+    assertEquals(saved("code"), live("code"))
+    assertEquals(saved("texts"), live("texts"))
 
   test("historyRestored preserves user image metadata placeholders for both live and saved sessions"):
     val liveImg = ImageInput("image/png", "AAAA", label = "diagram.png", width = 640, height = 480, byteSize = 1234)

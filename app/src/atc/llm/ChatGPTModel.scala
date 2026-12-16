@@ -1,6 +1,7 @@
 package atc.llm
 
 import atc.config.{ModelSpec, Tokens}
+import atc.llm.SdkJson.{arrField, numField, strField, trimmedField}
 
 import com.openai.models.responses.{Response, ResponseCreateParams}
 
@@ -74,24 +75,24 @@ object ChatGPTModel:
 
   /** The models of a `GET /models` answer, as listed models of `spec`'s provider. */
   private[atc] def models(spec: ModelSpec, json: ujson.Value): List[ModelSpec] =
-    SdkJson.arrField(json, "models").getOrElse(Nil)
-      .filter(m => m.objOpt.isDefined && SdkJson.trimmedField(m, "visibility").forall(_ == "list"))
-      .sortBy(m => SdkJson.numField(m, "priority").getOrElse(0.0))
+    json.arrField("models").getOrElse(Nil)
+      .filter(m => m.objOpt.isDefined && m.trimmedField("visibility").forall(_ == "list"))
+      .sortBy(m => m.numField("priority").getOrElse(0.0))
       .flatMap: m =>
-        SdkJson.trimmedField(m, "slug").map: id =>
-          val rawEfforts = SdkJson.arrField(m, "supported_reasoning_levels").getOrElse(Nil)
-            .flatMap(SdkJson.trimmedField(_, "effort"))
+        m.trimmedField("slug").map: id =>
+          val rawEfforts = m.arrField("supported_reasoning_levels").getOrElse(Nil)
+            .flatMap(_.trimmedField("effort"))
           val efforts = Providers.validEfforts(rawEfforts, OpenAIShapedModel.AllowedEfforts)
           val reasoning = Providers.validDefaultEffort(
-            SdkJson.trimmedField(m, "default_reasoning_level"),
+            m.trimmedField("default_reasoning_level"),
             efforts,
             OpenAIShapedModel.AllowedEfforts,
           )
           spec.listed(
             id,
             spec.settings.copy(
-              contextWindow = SdkJson.numField(m, "context_window").flatMap(n => Tokens.from(n.toLong)),
-              displayName = SdkJson.strField(m, "display_name").flatMap(Providers.singleLine),
+              contextWindow = m.numField("context_window").flatMap(n => Tokens.from(n.toLong)),
+              displayName = m.strField("display_name").flatMap(Providers.singleLine),
               efforts = efforts,
               reasoning = reasoning,
             ),

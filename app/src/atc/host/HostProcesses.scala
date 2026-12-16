@@ -1,6 +1,6 @@
 package atc.host
 
-import atc.{LauncherEnvironment, ScalaSource, TextFiles}
+import atc.{ProcessEnvironment, ScalaSource, TextFiles}
 import atc.concurrent.Locks.withLock
 import atc.concurrent.StateRef
 import atc.lib.*
@@ -211,17 +211,7 @@ private[host] trait HostProcesses:
     pipeline.stages.map: stage =>
       val builder = ProcessBuilder(Nil.asJava).directory(dir.toFile).nn
       val environment = builder.environment().nn
-      // The Windows wrapper may carry the original command line (including a prompt)
-      // in these variables, and the key variables hold ATC's credentials. They belong
-      // to ATC, not to commands the agent starts, which could print them. Windows names
-      // ignore case, but this map's keys keep the system's spelling (`Path`, not `PATH`).
-      environment.keySet().nn.removeIf: name =>
-        LauncherEnvironment.isInternal(name) ||
-          keys.exists(key => if Platform.isWindows then key.equalsIgnoreCase(name) else key == name)
-      // The agent's own variables come last: a value it sets reveals nothing of what it
-      // replaces. On Windows an inherited `Path` must go before `PATH` is put beside it.
-      if Platform.isWindows then environment.keySet().nn.removeIf(name => env.keys.exists(_.equalsIgnoreCase(name)))
-      environment.putAll(env.asJava)
+      ProcessEnvironment.configureChild(environment, keys, env)
       HostProcesses.refuseImplicitBareRepositories(environment)
       val argv = WindowsExecutable.resolve(stage.argv, dir, environment.asScala)
       builder.command(argv.asJava)
@@ -334,11 +324,11 @@ private[host] trait HostProcesses:
       try Processes.ManagedProcess.killAll(processes.map(_.managed))
       catch case NonFatal(_) => ()
 
-  /** Kill the processes owned by a closing `request*` scope. */
-  private[host] def killProcessesInScope(id: ScopeId): Unit =
+  /** Include processes from nested scopes invalidated when their parent closed. */
+  private[host] def killClosedScopeProcesses(): Unit =
     val owned = spawnLock.withLock:
       registry.modify: r =>
-        val (matching, kept) = r.processes.partition((_, p) => p.scope == id)
+        val (matching, kept) = r.processes.partition((_, p) => !policy.isScopeOpen(p.scope))
         (r.copy(processes = kept), matching.values.toList)
     if owned.nonEmpty then
       killQuietly(owned)

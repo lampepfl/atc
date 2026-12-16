@@ -161,6 +161,11 @@ capability checks and security boundaries as the CLI.
   shared REPL, view live status in the status bar, and get JSON Schema validation for
   `.atc/config.json`.
 
+The extension asks before sharing protected editor content or sending a file whose
+policy a running ATC session cannot verify. If you change the server for a provider
+with a saved key, enter a key for the new server. For providers with custom headers
+or ChatGPT sign-in, add a separate provider for the new server.
+
 After [installing ATC](#quick-start), install the extension from the
 [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=noti0na1.atc-vscode)
 (search for **ATC — Agent with Tracked Capabilities**) or from the command line:
@@ -499,7 +504,7 @@ denies `rm -rf *`, `sudo`, and bare shells, and grants no files, commands, or ho
 Because a project config lives inside the repository, it can grant file access only within that
 repository, cannot relax global limits, and cannot alter a provider's endpoint or key. Grants
 extending beyond the repository's files—pre-approved commands and hosts, `env` rules, a classified
-model, provider web search, and project `.atc/keys.properties`—take effect only after ATC displays
+model, provider web search, automatic session resumption, and project `.atc/keys.properties`—take effect only after ATC displays
 them and you explicitly trust them; ATC re-prompts whenever those entries change. A project
 configuration owned by another user is ignored. Exact merge semantics are documented in
 [doc/configuration-and-providers.md](doc/configuration-and-providers.md#configuration-semantics).
@@ -543,6 +548,11 @@ A provider defines an endpoint (`api`, optional `url`, and `key`) along with its
 `models` to discover models directly from the provider. Use `/providers` to enable, disable, or add
 providers and models, `/model` to select a model, and `/effort` to adjust reasoning effort (both
 persisted in the project config). `webSearch` enables provider-hosted web search where supported.
+
+Interactive ATC and VS Code refresh automatically discovered lists in the background at startup.
+Providers with explicit model entries are checked on manual refresh. **Unavailable** means the
+configured key is missing, the list request failed, or the provider omitted the model ID.
+This is a warning. You can still select the model, or turn it off in `/providers` to hide it.
 
 - **Keep real API keys out of config files:** Reference variables such as
   `"key": "${DEEPSEEK_API_KEY}"` from `.atc/keys.properties` or the environment, reserving literal

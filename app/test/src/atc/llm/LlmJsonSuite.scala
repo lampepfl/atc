@@ -42,6 +42,19 @@ class LlmJsonSuite extends munit.FunSuite:
     assertEquals(SdkJson.parseObject("[1,2]").value.size, 0)
     assertEquals(SdkJson.parseObject("""{"code":"1 + 1"}""").value("code").str, "1 + 1")
 
+  test("provider fields preserve JSON null and ignore absent or mistyped values"):
+    import SdkJson.*
+    val json = ujson.read("""{"name":" x ","empty":" ","items":[1],"ok":false,"value":null}""")
+    assertEquals(json.strField("name"), Some(" x "))
+    assertEquals(json.trimmedField("name"), Some("x"))
+    assertEquals(json.trimmedField("empty"), None)
+    assertEquals(json.field("value"), Some(ujson.Null))
+    assertEquals(json.field("missing"), None)
+    assertEquals(json.numField("name"), None)
+    assertEquals(json.boolField("ok"), Some(false))
+    assertEquals(json.arrField("items"), Some(List(ujson.Num(1))))
+    assertEquals(ujson.Null.strField("name"), None)
+
   test("toJava keeps 2^63 as Double instead of clamping to Long.MaxValue"):
     val big = 9223372036854775808.0 // 2^63, exact in IEEE 754 Double but above Long.MaxValue
     assertEquals(SdkJson.toJava(ujson.Num(big)), java.lang.Double.valueOf(big))

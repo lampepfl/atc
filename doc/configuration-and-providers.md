@@ -27,8 +27,9 @@ wherever they match.
 | Mode and numeric limits | Granting layers set values; project layers may only tighten them |
 | Safe mode, gitignore visibility | Project layers may enable, but cannot disable, an enabled restriction |
 
-A project layer's `commands`, `hosts`, `env` and `classifiedModel`, a `webSearch: true` at its top
-level or on a model entry, and its `keys.properties` reach beyond its own files, and a cloned
+A project layer's `commands`, `hosts`, `env` and `classifiedModel`, automatic resumption
+(`"startup": "resume"`), a `webSearch: true` at its top level or on a model entry, and its
+`keys.properties` reach beyond its own files, and a cloned
 repository can ship them. Provider web search is an outbound channel that `hosts` and
 `denyHosts` do not govern. `ProjectTrust` records a SHA-256 fingerprint of exactly these per
 project root in `~/.atc/trusted-projects.json` (owner-only, serialized with file/process locking),
@@ -72,7 +73,12 @@ rules, provider and model settings, and case-insensitive uniqueness of provider 
 model aliases before startup; `model` and `classifiedModel` are resolved at startup (see
 [Models and providers](#models-and-providers)).
 
-`/config` (`ConfigCommands`) changes only `predictInput`, `notifications`, `webSearch`,
+`/config startup <resume|fresh|ask> [global|project]` selects how the next interactive
+terminal or IDE session handles the working directory's autosave. The default is `ask`.
+The terminal offers a scope picker. Without a picker or an explicit scope the setting
+is saved globally. The session scope expires before the next launch, so it is omitted.
+
+The other settings that `/config` (`ConfigCommands`) changes are `predictInput`, `notifications`, `webSearch`,
 `autoCompactThreshold`, `compactKeepRatio` and `apiReference`. They are outside `PolicyKeys`, so
 none can loosen the sandbox, and a project config may set them; one that turns `webSearch` on needs
 trust. A change goes into a `session` layer that `Models` keeps in memory and appends after
@@ -304,6 +310,20 @@ provider or model in use, by the session or as `model`/`classifiedModel`, cannot
 off, and a provider with a model in use keeps its entries. A `chatgpt` provider also offers
 *Sign in with ChatGPT*, which replaces the saved sign-in.
 
+**Refreshing model information.** `/providers refresh` and the VS Code **Refresh All Models**
+button fetch the model lists of enabled providers, including those with a shortlist. The echo
+provider and providers with unresolved key references are skipped. `/providers refresh <name>`
+and **Refresh Models** on a provider's detail page limit the request to that provider.
+The catalog matches configured models by provider model ID and fills missing display names,
+context windows, effort levels, and thinking support. Explicit settings take precedence.
+Refresh leaves config files and the selected model unchanged.
+
+Availability warnings are session-local. A missing key reference or failed listing marks the
+provider and its models unavailable. A successful listing clears the provider warning and checks
+configured models by their provider IDs, ignoring case. An absent ID marks just that model.
+Disk cache entries alone never establish that a model is absent. An unavailable model remains
+selectable because some providers accept requests for IDs that they omit from their lists.
+
 **Efforts.** `reasoning` is the effort a session starts with; `efforts` lists the ones the
 model accepts (by default every effort its api knows: `low` to `max` for Anthropic, `none`
 to `max` for OpenAI). `/effort [level]` switches the agent model's effort, and `default`
@@ -432,15 +452,18 @@ sometimes BOM-marked UTF-16 on Windows).
 ## Models and providers
 
 `ModelCatalog` resolves `provider/alias` or an unambiguous bare alias case-insensitively;
-`displayName` affects presentation only. A provider with no configured `models` discovers
-its models via `ChatModel.listModels` at most once per catalog, running concurrently
-across providers on dedicated daemon threads (`ModelCatalog.Listing`) because discovery
+`displayName` affects presentation only. Automatic discovery calls `ChatModel.listModels`
+once per provider with no configured `models`. Manual refresh starts a new request after
+a previous one finishes and shares any request already in progress. The session and
+granting catalogs share fetched lists within a configuration snapshot and apply their
+own web-search settings. Requests run concurrently on virtual threads because discovery
 blocks on HTTP or the Claude Code or Antigravity CLI. HTTP discovery uses
 `Providers.ListTimeout` (20 seconds); CLI discovery sends control/ACP requests, each with
 a 60-second timeout. `App` and `IdeSession` trigger `refresh()` after startup, and `models`
 (`/models`) waits up to 30 seconds (`ModelCatalog.ListWait`); providers whose fetch has not
-finished continue using their cached list. Failed fetches are logged only under `ATC_DEBUG`
-and preserve the cached list. Lookups and Tab completion (`labels`) never block: they consult
+finished continue using their cached list. Manual refresh reports failures by provider name
+and preserves the cached list. Error details are logged only under `ATC_DEBUG`.
+Lookups and Tab completion (`labels`) never block: they consult
 this session's discovered list if available, then `ModelListStore`
 (`~/.atc/model-lists.json`, reused only when provider name, `api`, and `url` match),
 falling back to treating an explicit `provider/model-id` as given (with an unknown context
@@ -605,7 +628,9 @@ Both CLI-backed adapters (`ClaudeCodeModel` and `AntigravityModel`) extend the s
 `CliSessionModel` base class, which manages session reuse across incremental turns,
 `NativeTurn` continuation matching, transcript fallback when history diverges (compaction,
 context cut, interrupt, model switch, or resume), cancellation teardown, and MCP tool-call
-handshakes.
+handshakes. `NdjsonTransport` reads and writes the CLI message stream. `McpJson` builds
+the shared MCP responses. The field accessors in `SdkJson` let the adapters handle
+missing or mistyped JSON fields as `None`.
 
 The `claude-code` api reaches the models of a Claude plan through the `claude` CLI the user
 installed and signed in to; ATC never reads its credentials. `ClaudeCli` starts `claude -p`

@@ -119,6 +119,13 @@
   grid-template-columns: 1fr;
 }
 
+.model-refresh-status {
+  grid-column: 1 / -1;
+  overflow-wrap: anywhere;
+  max-height: 6em;
+  overflow-y: auto;
+}
+
 .scope-bar-row {
   display: flex;
   align-items: center;

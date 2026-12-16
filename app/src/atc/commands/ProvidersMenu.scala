@@ -9,6 +9,7 @@ import atc.ui.Format
 import upickle.default.writeJs
 
 import java.nio.file.Path
+import java.util.concurrent.{TimeUnit, TimeoutException}
 import scala.annotation.tailrec
 import scala.util.control.NonFatal
 
@@ -16,13 +17,30 @@ import scala.util.control.NonFatal
   * user leaves it. A provider or model in use cannot be turned off, so the
   * session and the config never name one that is gone. */
 final class ProvidersMenu(app: App, modelCommands: ModelCommands):
-  import app.{models, tui}
+  import app.{agent, models, tui}
 
-  def run(): Unit =
-    if tui.menusAvailable then tui.menuLoop("Providers")(() => entries())
+  def run(arg: String): Unit =
+    if arg.nonEmpty then
+      val (sub, name) = SlashCommand.splitFirst(arg)
+      if sub.equalsIgnoreCase("refresh") then refresh(name)
+      else tui.error(s"Usage: ${SlashCommand.Providers.usage}")
+    else if tui.menusAvailable then tui.menuLoop("Providers")(() => entries())
     else entries().foreach((row, _) => tui.println("  " + row))
 
-  /** A row per provider, opening its actions, and one to add a provider. */
+  private def refresh(name: String): Unit =
+    models.catalog.refetch(name) match
+      case Left(reason) => tui.warn(reason)
+      case Right(pending) =>
+        tui.info(if name.isEmpty then "Refreshing all provider models…" else s"Refreshing models for $name…")
+        try
+          val result = pending.get(ModelCatalog.ListWait.toMillis, TimeUnit.MILLISECONDS).nn
+          SessionCore.applyModelRefresh(models, agent, result)
+          app.updateStatus()
+          if result.failed.isEmpty then tui.success(result.message) else tui.warn(result.message)
+        catch
+          case _: TimeoutException => tui.info("Some model lists are still refreshing in the background.")
+
+  /** A row per provider, followed by actions for the whole catalog. */
   private def entries(): List[(String, () => Unit)] =
     val settings = models.configuration.settings
     val names = settings.providers.keys.toList.sorted
@@ -36,9 +54,12 @@ final class ProvidersMenu(app: App, modelCommands: ModelCommands):
       val offered =
         if p.models.isEmpty then "offers every model it lists"
         else ProviderEdits.offered(p, storedByProvider.getOrElse(name, Nil))
-      s"${name.padTo(width, ' ')}  ${if p.enabled then "on " else "off"}  $offered" -> (() => actions(name))
+      val status =
+        if !p.enabled then "off"
+        else models.catalog.providerUnavailable(name).fold("on ")(reason => s"unavailable ($reason)")
+      s"${name.padTo(width, ' ')}  $status  $offered" -> (() => actions(name))
     val addable = ProviderPreset.all.filterNot(p => settings.providers.contains(p.name))
-    providers :+ ("Add a provider" -> (() => add(addable)))
+    providers ++ List("Refresh all models" -> (() => refresh("")), "Add a provider" -> (() => add(addable)))
 
   /** The actions on one provider, until one of them is carried out (back to the
     * provider list, which shows the change) or the user goes back. An action
@@ -82,6 +103,11 @@ final class ProvidersMenu(app: App, modelCommands: ModelCommands):
             signedIn
           )
         val offered = List(toggle, "Choose its models" -> (() => chooseModels(name, p))) ++
+          Option.when(models.catalog.refreshable.exists(_.provider == name))("Refresh models" ->
+            (() =>
+              refresh(name)
+              true
+            )) ++
           Option.when(p.models.nonEmpty)(showAll) ++
           Option.when(p.api.flatMap(ProviderConfig.canonicalApi).contains("chatgpt"))(signIn)
         tui.chooseOrBack(name, offered.map(_._1)) match
@@ -96,26 +122,27 @@ final class ProvidersMenu(app: App, modelCommands: ModelCommands):
     val listed = ModelCatalog.endpoint(name, p, models.configuration.keys).fold(Nil): spec =>
       tui.info(s"Fetching the models of $name...")
       try
-        val fetched = ChatModel.listModels(spec)
+        val fetched = ChatModel.listModels(spec, models.configuration.hiddenEnvironmentVariables)
         models.lists.save(spec, fetched)
+        models.catalog.recordListing(name, Some(fetched))
         fetched
       catch
         case NonFatal(e) =>
+          models.catalog.recordListing(name, None)
           tui.error(s"Could not list the models of $name; showing its configured ones (${Debug.message(e)})")
           Nil
     val choices = ProviderEdits.choices(p, listed)
     val used = modelCommands.inUse.filter(_._1.provider == name)
-    def matchesChoice(m: ModelSpec, c: Choice): Boolean = c match
-      case Choice.Configured(alias, _) => m.alias == alias
-      case Choice.Listed(spec) => spec.modelId == m.modelId
-    def isUsed(c: Choice): Boolean = used.exists((m, _) => matchesChoice(m, c))
     val labels = choices.map:
-      case Choice.Configured(alias, m) => s"$alias  ${m.displayName.orElse(m.name).getOrElse("")}".trim
+      case Choice.Configured(alias, m) =>
+        val label = s"$alias  ${m.displayName.orElse(m.name).getOrElse("")}".trim
+        val issue = models.catalog.modelUnavailable(name, m.name.getOrElse(alias))
+        issue.fold(label)(reason => s"$label  [unavailable ($reason)]")
       case Choice.Listed(spec) => spec.displayName.fold(spec.modelId)(n => s"$n  (${spec.modelId})")
     val checked = choices.indices.filter: i =>
       choices(i) match
         case Choice.Configured(_, m) => m.enabled
-        case c => isUsed(c)
+        case c => used.exists((model, _) => c.matches(model))
     .toSet
     if choices.isEmpty then
       tui.error(s"$name has no models to choose from")
@@ -123,7 +150,7 @@ final class ProvidersMenu(app: App, modelCommands: ModelCommands):
     else
       tui.chooseMany(s"Models $name offers", labels, checked).exists: ticked =>
         val chosen = ticked.map(choices)
-        val droppedUsed = used.find((m, _) => !chosen.exists(matchesChoice(m, _)))
+        val droppedUsed = used.find((m, _) => !chosen.exists(_.matches(m)))
         droppedUsed match
           case Some((m, role)) =>
             tui.error(s"${m.ref} is $role; switch to another model first")
@@ -142,11 +169,12 @@ final class ProvidersMenu(app: App, modelCommands: ModelCommands):
     tui.chooseOrBack("Add a provider", labels).foreach: index =>
       val ui = Setup.firstRunUi(tui)
       val keys = models.configuration.keys
+      def listModels(spec: ModelSpec) = ChatModel.listModels(spec, models.configuration.hiddenEnvironmentVariables)
       val outcome = addable.lift(index) match
-        case Some(preset) => FirstRun.provider(ui, preset, keys, ChatModel.listModels, Some(Setup.signIn))
+        case Some(preset) => FirstRun.provider(ui, preset, keys, listModels, Some(Setup.signIn))
         case None =>
           val taken = models.configuration.settings.providers.keySet ++ ProviderPreset.all.map(_.name)
-          FirstRun.custom(ui, FirstRun.CustomServers(index - addable.size), taken, keys, ChatModel.listModels)
+          FirstRun.custom(ui, FirstRun.CustomServers(index - addable.size), taken, keys, listModels)
       outcome match
         case Some(ready) =>
           // The key is bound first, since the reload builds the new model with it; a failed

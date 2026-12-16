@@ -1,6 +1,8 @@
 package atc.ui
 
 import atc.TestEnv
+import atc.agent.AgentMessages
+import atc.llm.Msg
 
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream, InputStream, PrintStream}
 import java.nio.charset.StandardCharsets
@@ -76,6 +78,27 @@ class TuiSuite extends munit.FunSuite:
       assert(!plainRendered.contains(Ansi.Esc), plainRendered)
       assert(plainRendered.contains("def read(path: String): String[31m"), plainRendered)
     finally plainTui.close()
+
+  test("resumed prompts and Markdown replies look like completed turns"):
+    val out = ByteArrayOutputStream()
+    val tui = Tui.onTerminal(TestTerminal(width = 44, output = out), TestEnv.tempDir("atc-tui").resolve("h").nn)
+    try
+      val reply = "## Result\n\n- **Bold** with `code` and enough text to wrap over a line.\n\n```scala\nval x = 1\n```"
+      tui.assistantDelta("") // let the footer update before capturing the reply
+      out.reset()
+      reply.grouped(7).foreach(tui.assistantDelta)
+      tui.assistantEnd()
+      val live = out.toString(StandardCharsets.UTF_8)
+      out.reset()
+      val input = AgentMessages.userMessage(AgentMessages.resumeNotices, "Show me\nthe result")
+      tui.showHistory(List(Msg.User(input), Msg.Assistant(reply, Nil, None), Msg.Continuation("internal")))
+      val restored = out.toString(StandardCharsets.UTF_8)
+      assert(restored.contains(live), restored)
+      val plain = Ansi.Sgr.replaceAllIn(restored, "")
+      assert(plain.contains("> Show me\n| the result"), plain)
+      for hidden <- List("Assistant", "**Bold**", "```", "[sandbox notice]", "[permissions]", "internal") do
+        assert(!plain.contains(hidden), plain)
+    finally tui.close()
 
   test("a scripted run writes the model's answer to standard output and the rest to standard error"):
     val (answer, rest) = (ByteArrayOutputStream(), ByteArrayOutputStream())
