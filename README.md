@@ -80,11 +80,12 @@ and offers to upgrade whenever a newer release is published. Run `atc help` to l
 nix run github:lampepfl/atc
 ```
 
-**Arch Linux:** Install the [`atc-git`](https://aur.archlinux.org/packages/atc-git) AUR package, which
-builds `main` from source (see [distributions/aur](./distributions/aur) for the PKGBUILD):
+**Arch Linux:** Install the [`atc`](https://aur.archlinux.org/packages/atc) AUR package, which builds
+the latest release from source, or [`atc-git`](https://aur.archlinux.org/packages/atc-git) to build
+`main` (see [distributions/aur](./distributions/aur) for the PKGBUILDs):
 
 ```bash
-yay -S atc-git
+yay -S atc
 ```
 
 <details>
