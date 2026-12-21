@@ -33,7 +33,7 @@ import { TimelineController } from '../dist/test-lib/webview/timeline.js';
 import { SheetsController } from '../dist/test-lib/webview/sheets.js';
 import { renderProviderFooterHtml, renderProvidersListHtml } from '../dist/test-lib/webview/settings/providerDetail.js';
 import { renderModelQuickListHtml } from '../dist/test-lib/webview/settings/quickPickers.js';
-import { renderModelsTabListHtml } from '../dist/test-lib/webview/settings/modelEditor.js';
+import { renderModelEditorHtml, renderModelsTabListHtml } from '../dist/test-lib/webview/settings/modelEditor.js';
 import { renderGeneralTabHtml } from '../dist/test-lib/webview/settings/generalTab.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -750,6 +750,30 @@ describe('provider refresh', () => {
       assert.doesNotMatch(marked, /disabled/);
       assert.doesNotMatch(render({ models: [model], model }, ''), /Unavailable/);
     }
+  });
+
+  it('offers model-specific unconventional efforts in the model editor', () => {
+    const html = renderModelEditorHtml(
+      {
+        provider: 'chatgpt',
+        alias: 'gpt-6.3-astra',
+        modelId: 'gpt-6.3-astra',
+        displayName: 'GPT-6.3 Astra',
+        reasoning: 'persistent',
+        efforts: ['low', 'max', 'ultra', 'persistent', 'deep'],
+        contextWindow: '272k',
+        webSearch: 'inherit',
+        enabled: true,
+        isNew: false,
+      },
+      '← Models',
+      'data-model-edit-cancel',
+      ['low', 'medium', 'high']
+    );
+    assert.match(html, /<option value="ultra">ultra<\/option>/);
+    assert.match(html, /<option value="persistent" selected>persistent<\/option>/);
+    assert.match(html, /<option value="deep">deep<\/option>/);
+    assert.match(html, /<option value="default">default \(provider default\)<\/option>/);
   });
 });
 

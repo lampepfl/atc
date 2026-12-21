@@ -113,7 +113,7 @@ final class ChatGPTAuth(file: Path, issuer: String = ChatGPTAuth.Issuer, ports: 
     val verifier = randomToken(64)
     val state = randomToken(32)
     val (server, port) = bind(ports)
-    val redirect = s"http://localhost:$port/auth/callback"
+    val redirect = s"http://127.0.0.1:$port/auth/callback"
     val query = List(
       "response_type" -> "code",
       "client_id" -> ClientId,
@@ -271,7 +271,9 @@ final class ChatGPTAuth(file: Path, issuer: String = ChatGPTAuth.Issuer, ports: 
     val expiresAt = accessClaims.flatMap(_.numField("exp")).map(s => (s * 1000).toLong)
       .orElse(json.numField("expires_in").map(s => now + (s * 1000).toLong))
       .getOrElse(now + Duration.ofHours(1).toMillis)
-    val email = idClaims.flatMap(_.strField("email")).orElse(previous.flatMap(_.email))
+    val email = idClaims.flatMap(c =>
+      c.strField("email").orElse(c.field("https://api.openai.com/profile").flatMap(_.strField("email")))
+    ).orElse(previous.flatMap(_.email))
     SignIn(access, refresh, accountId, expiresAt, email)
 
   /** Replace the file atomically, readable by its owner only. */
@@ -374,11 +376,13 @@ object ChatGPTAuth:
         case _ => None
     catch case NonFatal(_) => None
 
-  /** Listen on the first free port of `ports`, on the loopback interface only. */
+  private val LoopbackV4: InetAddress = InetAddress.getByAddress(Array(127, 0, 0, 1)).nn
+
+  /** Listen on the first free port of `ports`, on IPv4 loopback (`127.0.0.1`) to match `redirect_uri`. */
   private def bind(ports: List[Int]): (HttpServer, Int) =
     ports.iterator.flatMap { port =>
       try
-        val server = HttpServer.create(InetSocketAddress(InetAddress.getLoopbackAddress, port), 0).nn
+        val server = HttpServer.create(InetSocketAddress(LoopbackV4, port), 0).nn
         Some(server -> server.getAddress.nn.getPort)
       catch case _: BindException => None
     }.nextOption().getOrElse(

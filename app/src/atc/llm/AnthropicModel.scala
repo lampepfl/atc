@@ -297,8 +297,14 @@ final class AnthropicModel private[llm] (
               "high" -> optional(e.high()),
               "xhigh" -> optional(e.xhigh().toScala).flatten,
               "max" -> optional(e.max()),
-            )
-            levels.collect { case (level, Some(s)) if optional(s.supported()).getOrElse(false) => level }
+            ).collect { case (level, Some(s)) if optional(s.supported()).getOrElse(false) => level }
+            val extra = optional(e._additionalProperties().asScala.toList).getOrElse(Nil).collect {
+              case (key, value)
+                  if value.asObject().toScala.flatMap(o => Option(o.get("supported"))).flatMap(_.asBoolean().toScala)
+                    .contains(true) =>
+                key
+            }
+            Providers.validEfforts(levels ++ extra).getOrElse(Nil)
       val adaptive =
         capabilities.flatMap(c => optional(c.thinking().supported() && c.thinking().types().adaptive().supported()))
       spec.listed(

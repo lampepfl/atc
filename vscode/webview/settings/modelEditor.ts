@@ -103,11 +103,15 @@ export function renderModelEditorHtml(
   reasoningEfforts?: readonly string[]
 ): string {
   const baseEfforts =
-    reasoningEfforts && reasoningEfforts.length > 0
-      ? reasoningEfforts.includes('default')
-        ? reasoningEfforts
-        : [...reasoningEfforts, 'default']
-      : DEFAULT_EFFORTS;
+    m.efforts && m.efforts.length > 0
+      ? m.efforts.includes('default')
+        ? m.efforts
+        : [...m.efforts, 'default']
+      : reasoningEfforts && reasoningEfforts.length > 0
+        ? reasoningEfforts.includes('default')
+          ? reasoningEfforts
+          : [...reasoningEfforts, 'default']
+        : DEFAULT_EFFORTS;
   const effortList = m.reasoning && !baseEfforts.includes(m.reasoning) ? [m.reasoning, ...baseEfforts] : baseEfforts;
   const effortOptions = effortList
     .map(

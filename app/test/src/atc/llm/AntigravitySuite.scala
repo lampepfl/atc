@@ -994,10 +994,10 @@ class AntigravitySuite extends munit.FunSuite:
     val listed = AntigravityModel.models(
       spec.copy(alias = "", modelId = ""),
       rawSession,
-      _ => List("LOW", "turbo-invalid", "minimal", "low", "High"),
+      _ => List("LOW", "bad effort", "minimal", "low", "High", "Ultra", "--flag"),
     )
     assertEquals(listed.map(_.displayName), List(Some("Gemini 4 Neon")))
-    assertEquals(listed.map(_.settings.efforts), List(Some(List("low", "minimal", "high"))))
+    assertEquals(listed.map(_.settings.efforts), List(Some(List("low", "minimal", "high", "ultra"))))
 
     val fallback = ujson.Obj(
       "sessionId" -> "sess-1",

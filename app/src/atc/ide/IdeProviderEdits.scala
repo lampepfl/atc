@@ -137,4 +137,4 @@ private[ide] object IdeProviderEdits:
     values.map(_.trim.toLowerCase(Locale.ROOT)).filter(_.nonEmpty).distinct.map(checkedEffort)
 
   private def checkedEffort(raw: String): String =
-    ModelConfig.normalizeEffort(raw).getOrElse(throw IllegalArgumentException(s"Unknown reasoning effort '$raw'."))
+    ModelConfig.normalizeEffort(raw).getOrElse(throw IllegalArgumentException(s"Invalid reasoning effort '$raw'."))

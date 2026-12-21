@@ -22,9 +22,9 @@ final case class ModelConfig(
     * `web_search`, OpenAI Responses `web_search`, Chat Completions
     * `web_search_options`). Unset: the top-level `webSearch`. */
   webSearch: Option[Boolean] = None,
-  /** Reasoning effort: OpenAI `none|minimal|low|medium|high|xhigh|max`,
-    * Anthropic `low|medium|high|xhigh|max` (`output_config.effort`). The effort
-    * a session starts with; `/effort` switches it. Unset: no effort is sent. */
+  /** Reasoning effort: well-known levels (`none|minimal|low|medium|high|xhigh|max|ultra|persistent`)
+    * or any provider-advertised effort name matching [[ModelConfig.isValidEffortName]].
+    * The effort a session starts with; `/effort` switches it. Unset: no effort is sent. */
   reasoning: Option[String] = None,
   /** The efforts the model accepts, offered by `/effort`. Unset: every effort
     * its provider's `api` knows. `[]`: the model takes no effort setting. */
@@ -57,19 +57,35 @@ final case class ModelConfig(
 ) derives ReadWriter
 
 object ModelConfig:
-  /** Every effort a provider `api` knows, lowest first. */
-  val ReasoningEfforts: List[String] = List("none", "minimal", "low", "medium", "high", "xhigh", "max")
-  private val ReasoningEffortSet: Set[String] = ReasoningEfforts.toSet
+  /** Well-known reasoning efforts, ordered lowest to highest. Providers and models may
+    * also advertise or configure unconventional effort names matching [[isValidEffortName]]. */
+  val ReasoningEfforts: List[String] =
+    List("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 
   /** The effort choice that sends no effort, leaving it to the provider. */
   val DefaultEffort = "default"
 
-  /** Canonical lowercase reasoning effort if recognized, `None` otherwise. */
+  private val MaxEffortLength = 64
+
+  private def isAsciiAlnum(c: Char): Boolean = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+
+  /** Whether a trimmed, lowercased effort name is syntactically valid for config, CLI flags,
+    * and wire payloads: starts with an ASCII letter or digit, followed by letters, digits,
+    * `.`, `_`, or `-`, up to 64 characters, and not the reserved `default` sentinel. */
+  def isValidEffortName(normalized: String): Boolean =
+    normalized.nonEmpty &&
+      normalized.length <= MaxEffortLength &&
+      normalized != DefaultEffort &&
+      isAsciiAlnum(normalized.head) &&
+      normalized.forall(c => isAsciiAlnum(c) || c == '.' || c == '_' || c == '-')
+
+  /** Canonical lowercase reasoning effort if syntactically valid (known or unconventional,
+    * excluding `default`), `None` otherwise. */
   def normalizeEffort(value: String): Option[String] =
     val normalized = value.trim.toLowerCase(Locale.ROOT)
-    Option.when(ReasoningEffortSet.contains(normalized))(normalized)
+    Option.when(isValidEffortName(normalized))(normalized)
 
-  /** Recognized efforts in canonical lowercase, deduplicated in input order. */
+  /** Valid reasoning efforts in canonical lowercase, deduplicated in input order. */
   def normalizeEfforts(values: List[String]): List[String] =
     values.flatMap(normalizeEffort).distinct
 

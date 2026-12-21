@@ -729,11 +729,14 @@ class ConfigSuite extends munit.FunSuite:
 
   test("an invalid reasoning effort or summary is a config error, not a per-turn crash"):
     def withModel(model: String) = s"""{ "providers": { "p": { "api": "echo", "models": { "m": $model } } } }"""
-    assert(loadError(withModel("""{ "reasoning": "hihg" }""")).contains("reasoning"))
+    assert(loadError(withModel("""{ "reasoning": "not valid" }""")).contains("reasoning"))
+    assert(loadError(withModel("""{ "reasoning": "default" }""")).contains("reasoning"))
+    assert(loadError(withModel("""{ "reasoning": "--flag" }""")).contains("reasoning"))
     assert(loadError(withModel("""{ "reasoningSummary": "loud" }""")).contains("reasoningSummary"))
-    // valid values pass
-    val valid = load(configFile(withModel("""{ "reasoning": "high", "reasoningSummary": "auto" }""")))
-    assertEquals(valid.settings.providers("p").models("m").reasoning, Some("high"))
+    // known and unconventional valid effort names pass
+    for eff <- List("high", "ultra", "persistent", "deep") do
+      val valid = load(configFile(withModel(s"""{ "reasoning": "$eff", "reasoningSummary": "auto" }""")))
+      assertEquals(valid.settings.providers("p").models("m").reasoning, Some(eff))
 
   test("provider APIs, web-search versions, and case-insensitive model references validate at load time"):
     def rejected(providers: String): String = loadError(s"""{ "providers": $providers }""")
@@ -821,11 +824,12 @@ class ConfigSuite extends munit.FunSuite:
     assertEquals(Configuration.combine(List(global, project)).settings.autoCompactThreshold, 0.6)
     assertEquals(Configuration.combine(List(global, project, explicit)).settings.autoCompactThreshold, 0.0)
 
-  test("effort accepts a known effort or default"):
-    List("high", "none", "default").foreach: value =>
+  test("effort accepts known, unconventional, or default values and rejects invalid names"):
+    List("high", "none", "ultra", "persistent", "turbo", "default").foreach: value =>
       assertEquals(ConfigValidation.validate(Config(effort = Some(value))).effort, Some(value))
-    val error = intercept[IllegalArgumentException](ConfigValidation.validate(Config(effort = Some("turbo"))))
-    assert(error.getMessage.nn.contains("effort"), error.getMessage)
+    for bad <- List("", " high ", "two words", "--flag") do
+      val error = intercept[IllegalArgumentException](ConfigValidation.validate(Config(effort = Some(bad))))
+      assert(error.getMessage.nn.contains("effort"), error.getMessage)
 
   test("editFile leaves a file alone when the edit changes nothing"):
     val file = configFile("""{ "model": "a" }""")
@@ -956,11 +960,20 @@ class ConfigSuite extends munit.FunSuite:
       s"""{ "providers": { "p": { "api": "anthropic", "models": { "m": $model } } } }"""
     )
 
-  test("efforts must be known efforts and include the starting one"):
-    ConfigValidation.validate(withModel("""{ "reasoning": "high", "efforts": ["low", "high"] }"""))
-    val unknown =
-      intercept[IllegalArgumentException](ConfigValidation.validate(withModel("""{ "efforts": ["low", "huge"] }""")))
-    assert(unknown.getMessage.contains("providers.p.models.m.efforts"), unknown.getMessage)
+  test("efforts accept known or unconventional names, reject invalid ones, and include the starting one"):
+    ConfigValidation.validate(
+      withModel("""{ "reasoning": "persistent", "efforts": ["low", "high", "ultra", "persistent", "deep"] }""")
+    )
+    val invalid =
+      intercept[IllegalArgumentException](
+        ConfigValidation.validate(withModel("""{ "efforts": ["low", "not valid"] }"""))
+      )
+    assert(invalid.getMessage.contains("providers.p.models.m.efforts"), invalid.getMessage)
+    val reserved =
+      intercept[IllegalArgumentException](
+        ConfigValidation.validate(withModel("""{ "efforts": ["low", "default"] }"""))
+      )
+    assert(reserved.getMessage.contains("providers.p.models.m.efforts"), reserved.getMessage)
     val outside =
       intercept[IllegalArgumentException](
         ConfigValidation.validate(withModel("""{ "reasoning": "max", "efforts": ["low"] }"""))
@@ -1244,19 +1257,24 @@ class ConfigSuite extends munit.FunSuite:
       ProviderConfig.Apis.keySet,
       "provider.api enum",
     )
+    def effortSchemaEnum(obj: ujson.Obj): Set[String] =
+      val branches = obj("anyOf").arr.map(_.obj)
+      assert(branches.exists(_.get("pattern").isDefined), s"expected custom effort pattern branch in $obj")
+      enumStrings(branches.find(_.contains("enum")).get)
+
     val expectedEfforts = ModelConfig.ReasoningEfforts.toSet
     assertEquals(
-      enumStrings(defs("model").obj("properties").obj("reasoning").obj),
+      effortSchemaEnum(defs("model").obj("properties").obj("reasoning").obj),
       expectedEfforts,
       "model.reasoning enum",
     )
     assertEquals(
-      enumStrings(defs("model").obj("properties").obj("efforts").obj("items").obj),
+      effortSchemaEnum(defs("model").obj("properties").obj("efforts").obj("items").obj),
       expectedEfforts,
       "model.efforts enum",
     )
     assertEquals(
-      enumStrings(schema("properties").obj("effort").obj),
+      effortSchemaEnum(schema("properties").obj("effort").obj),
       expectedEfforts + ModelConfig.DefaultEffort,
       "top-level effort enum",
     )

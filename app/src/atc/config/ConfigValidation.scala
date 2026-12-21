@@ -51,7 +51,7 @@ object ConfigValidation:
     validateChoice("notifications", config.notifications, NotificationChoices)
     validateChoice("startup", config.startup, Config.StartupChoices)
     validateChoice("apiReference", config.apiReference, ApiReferenceChoices)
-    config.effort.foreach(validateChoice("effort", _, ModelConfig.ReasoningEfforts :+ ModelConfig.DefaultEffort))
+    config.effort.foreach(validateEffort("effort", _, allowDefault = true))
     validateMode(config.mode, "")
     config.providers.foreach(validateProvider)
     // Check uniqueness across all configured providers and models (including disabled ones) so
@@ -219,9 +219,9 @@ object ConfigValidation:
     )
     model.maxTokens.foreach(requirePositive(s"$where.maxTokens", _))
     model.temperature.foreach(value => requireValid(value.isFinite, s"$where.temperature must be finite"))
-    model.reasoning.foreach(validateChoice(s"$where.reasoning", _, ModelConfig.ReasoningEfforts))
+    model.reasoning.foreach(validateEffort(s"$where.reasoning", _, allowDefault = false))
     model.efforts.foreach: efforts =>
-      efforts.foreach(validateChoice(s"$where.efforts", _, ModelConfig.ReasoningEfforts))
+      efforts.foreach(validateEffort(s"$where.efforts", _, allowDefault = false))
       model.reasoning.foreach: r =>
         requireValid(
           efforts.exists(_.equalsIgnoreCase(r)),
@@ -229,6 +229,17 @@ object ConfigValidation:
         )
     model.reasoningSummary.foreach(validateChoice(s"$where.reasoningSummary", _, ReasoningSummaries))
     model.webSearchVersion.foreach(validateChoice(s"$where.webSearchVersion", _, AnthropicWebSearchVersions))
+
+  private def validateEffort(where: String, value: String, allowDefault: Boolean): Unit =
+    requireValid(value == value.trim, s"$where must not start or end with whitespace (was '$value')")
+    val lower = value.toLowerCase(Locale.ROOT)
+    val ok = (allowDefault && lower == ModelConfig.DefaultEffort) || ModelConfig.isValidEffortName(lower)
+    requireValid(
+      ok,
+      s"$where must be a valid effort name${
+          if allowDefault then s" or '${ModelConfig.DefaultEffort}'" else ""
+        } (was '$value')"
+    )
 
   private def validateChoice(where: String, value: String, allowed: Iterable[String]): Unit =
     requireValid(value == value.trim, s"$where must not start or end with whitespace (was '$value')")

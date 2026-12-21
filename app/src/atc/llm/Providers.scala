@@ -2,7 +2,7 @@ package atc.llm
 
 import atc.{Debug, Main}
 import atc.concurrent.Locks.withLock
-import atc.config.{ConfigValidation, ModelSpec, ProviderConfig}
+import atc.config.{ConfigValidation, ModelConfig, ModelSpec, ProviderConfig}
 
 import com.openai.core.{RequestOptions, Timeout}
 import com.openai.core.http.{HttpClient, HttpRequest}
@@ -160,18 +160,19 @@ private[atc] object Providers:
   def singleLine(text: String): Option[String] =
     text.linesIterator.nextOption().map(_.trim).filter(_.nonEmpty)
 
-  /** Normalize provider-reported effort levels against `allowed`, preserving order. */
-  def validEfforts(levels: IterableOnce[String], allowed: Set[String]): Option[List[String]] =
-    val normalized = levels.iterator.map(_.trim.toLowerCase(Locale.ROOT)).filter(allowed.contains).distinct.toList
+  /** Normalize provider-reported effort levels, accepting known and unconventional
+    * valid effort names while preserving provider order. */
+  def validEfforts(levels: IterableOnce[String]): Option[List[String]] =
+    val normalized = levels.iterator.flatMap(ModelConfig.normalizeEffort).distinct.toList
     Option.when(normalized.nonEmpty)(normalized)
 
-  /** Normalize a provider-reported default effort level so it belongs to `efforts` (or `allowed`). */
+  /** Normalize a provider-reported default effort level so it is valid and belongs to
+    * `efforts` when `efforts` is present. */
   def validDefaultEffort(
     level: Option[String],
     efforts: Option[List[String]],
-    allowed: Set[String],
   ): Option[String] =
-    level.map(_.trim.toLowerCase(Locale.ROOT)).filter(e => efforts.fold(allowed.contains(e))(_.contains(e)))
+    level.flatMap(ModelConfig.normalizeEffort).filter(e => efforts.forall(_.contains(e)))
 
   /** Request clients share the model's connection pool and executor. SDK cleanup, including
     * garbage collection, must not close these resources; the model owns their lifetime. */

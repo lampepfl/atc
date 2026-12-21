@@ -63,7 +63,8 @@ private[llm] abstract class OpenAIShapedModel(spec: ModelSpec) extends SpecModel
     else if effortRejected || settings.thinking.isDefined then None
     else
       settings.efforts match
-        case Some(supported) => ModelConfig.ReasoningEfforts.find(supported.contains)
+        case Some(supported) =>
+          ModelConfig.ReasoningEfforts.find(supported.contains).orElse(supported.headOption)
         case None => OpenAIShapedModel.lowestEffort(modelId, effort.isDefined)
 
   /** `thinking: {"type": "enabled"|"disabled"}`, the switch of the
@@ -90,13 +91,10 @@ private[llm] abstract class OpenAIShapedModel(spec: ModelSpec) extends SpecModel
       val name = extra.get("name").flatMap(_.asString().toScala).flatMap(Providers.singleLine)
       val effort = extra.get("effort").flatMap(_.asObject().toScala).map(_.asScala)
       val efforts = effort.flatMap(_.get("supported_levels")).flatMap(_.asArray().toScala)
-        .flatMap(levels =>
-          Providers.validEfforts(levels.asScala.flatMap(_.asString().toScala), OpenAIShapedModel.AllowedEfforts)
-        )
+        .flatMap(levels => Providers.validEfforts(levels.asScala.flatMap(_.asString().toScala)))
       val reasoning = Providers.validDefaultEffort(
         effort.flatMap(_.get("default_level")).flatMap(_.asString().toScala),
         efforts,
-        OpenAIShapedModel.AllowedEfforts,
       )
       val settings = spec.settings.copy(contextWindow = window, displayName = name)
       spec.listed(
@@ -120,8 +118,6 @@ private[llm] abstract class OpenAIShapedModel(spec: ModelSpec) extends SpecModel
         request(None)
 
 private[llm] object OpenAIShapedModel:
-  val AllowedEfforts: Set[String] = ModelConfig.ReasoningEfforts.toSet
-
   private val OSeriesPattern = "^(o[1-9]|.*/o[1-9]).*".r
   private val Gpt5PlusPattern = "^(.*/)?gpt-5\\.[1-9].*".r
   private val Gpt5BasePattern = "^(.*/)?gpt-5(-.*)?$".r

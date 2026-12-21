@@ -79,9 +79,8 @@ class ChatGPTSuite extends munit.FunSuite:
         assertEquals(asked("code_challenge_method"), "S256")
         assert(asked("scope").split(' ').contains("offline_access"), asked("scope"))
         val redirect = asked("redirect_uri")
-        assert(redirect.matches("http://localhost:\\d+/auth/callback"), redirect)
-        val callback = redirect.replace("localhost", "127.0.0.1")
-        assertEquals(visit(s"$callback?code=the-code&state=${asked("state")}"), 200)
+        assert(redirect.matches("http://127\\.0\\.0\\.1:\\d+/auth/callback"), redirect)
+        assertEquals(visit(s"$redirect?code=the-code&state=${asked("state")}"), 200)
         val tokens = login.await(java.time.Duration.ofSeconds(10))
         assertEquals(tokens.map(_.map(_.access)), Some(Right(access)))
         val exchange = requests().find(_.path == "/oauth/token").get.form
@@ -107,8 +106,7 @@ class ChatGPTSuite extends munit.FunSuite:
       val auth = ChatGPTAuth(tempFile(), url, List(0))
       scala.util.Using.resource(auth.begin()): login =>
         val asked = query(login.url)
-        val callback = asked("redirect_uri").replace("localhost", "127.0.0.1")
-        assertEquals(visit(s"$callback?code=forged&state=other"), 400)
+        assertEquals(visit(s"${asked("redirect_uri")}?code=forged&state=other"), 400)
         assert(!login.callbackReceived)
         assertEquals(login.await(java.time.Duration.ZERO), None)
         assert(login.paste(s"http://localhost:1455/auth/callback?code=forged&state=other").isLeft)
@@ -122,7 +120,7 @@ class ChatGPTSuite extends munit.FunSuite:
       val auth = ChatGPTAuth(tempFile(), url, List(0))
       scala.util.Using.resource(auth.begin()): login =>
         val asked = query(login.url)
-        val callback = asked("redirect_uri").replace("localhost", "127.0.0.1")
+        val callback = asked("redirect_uri")
         assertEquals(visit(s"$callback?error=access_denied&error_description=No&state=${asked("state")}"), 400)
         assertEquals(login.await(java.time.Duration.ofSeconds(5)), Some(Left("access_denied: No")))
       assert(requests().isEmpty, "no code, no exchange")
@@ -146,8 +144,7 @@ class ChatGPTSuite extends munit.FunSuite:
           if attempt == 1 then Some("http://localhost:1/auth/callback?code=x&state=wrong")
           else
             val asked = query(opened)
-            val callback = asked("redirect_uri").replace("localhost", "127.0.0.1")
-            assertEquals(visit(s"$callback?code=good&state=${asked("state")}"), 200)
+            assertEquals(visit(s"${asked("redirect_uri")}?code=good&state=${asked("state")}"), 200)
             done.get(10, java.util.concurrent.TimeUnit.SECONDS)
             assert(done.isDone)
             None
@@ -455,19 +452,63 @@ class ChatGPTSuite extends munit.FunSuite:
     val listed = ujson.read("""{"models":[
       {"slug":"gpt-b","display_name":"GPT B","visibility":"list","priority":2,"context_window":272000,
        "supported_reasoning_levels":[{"effort":"low","description":"."},{"effort":"high","description":"."},
-                                     {"effort":"ultra","description":"."}],
+                                     {"effort":"ultra","description":"."},{"effort":"persistent","description":"."},
+                                     {"effort":"deep","description":"."},{"effort":"bad effort","description":"."}],
        "default_reasoning_level":"high"},
       {"slug":"gpt-hidden","display_name":"Hidden","visibility":"hide","priority":0},
-      {"slug":"gpt-a","display_name":"GPT A","visibility":"list","priority":1,"supported_reasoning_levels":[]}]}""")
+      {"slug":"gpt-a","display_name":"GPT A","visibility":"list","priority":1,"max_context_window":872000,
+       "supported_reasoning_levels":[]}]}""")
     val endpoint = backend("http://x").copy(alias = "", modelId = "", settings = ModelConfig())
     val models = ChatGPTModel.models(endpoint, listed)
     assertEquals(models.map(_.modelId), List("gpt-a", "gpt-b"))
     val b = models(1).settings
     assertEquals(b.displayName, Some("GPT B"))
     assertEquals(b.contextWindow, Tokens.from(272000L))
-    assertEquals(b.efforts, Some(List("low", "high")))
+    assertEquals(b.efforts, Some(List("low", "high", "ultra", "persistent", "deep")))
     assertEquals(b.reasoning, Some("high"))
+    assertEquals(models.head.settings.contextWindow, Tokens.from(872000L))
     assertEquals(models.head.settings.efforts, None)
+
+  test("ChatGPTModel translates Codex ultra and persistent aliases on the wire and forwards custom efforts"):
+    assertEquals(ChatGPTModel.wireEffort("persistent", List("low", "max", "persistent")), "disabled")
+    assertEquals(ChatGPTModel.wireEffort("ultra", List("low", "xhigh", "max", "ultra", "persistent")), "max")
+    assertEquals(ChatGPTModel.wireEffort("ultra", List("low", "xhigh", "ultra", "persistent")), "xhigh")
+    assertEquals(ChatGPTModel.wireEffort("ultra", Nil), "medium")
+    assertEquals(ChatGPTModel.wireEffort("deep", List("low", "deep")), "deep")
+
+    withServer(_ => (200, "text/event-stream", streamed)): (url, requests) =>
+      val file = tempFile()
+      saved(file, "token", "refresh", expiresIn = 3_600_000)
+      val spec = backend(url).copy(
+        settings = ModelConfig(efforts = Some(List("low", "max", "ultra", "persistent", "deep")))
+      )
+      val model = ChatGPTModel(spec, ChatGPTAuth(file, url, List(0)))
+      try
+        for (chosen, wire) <- List("persistent" -> "disabled", "ultra" -> "max", "deep" -> "deep") do
+          model.effort = Some(chosen)
+          model.complete("s", List(Msg.User("hi")), Nil, StreamSink(_ => ()), () => false)
+          assertEquals(requests().last.json("reasoning")("effort").str, wire, chosen)
+        model.simple(None, "hi", thinking = false)
+        assertEquals(requests().last.json("reasoning")("effort").str, "low")
+      finally model.close()
+
+  test("id_token email falls back to the https://api.openai.com/profile claim"):
+    val access = jwt(ujson.Obj("exp" -> expiry))
+    val answer = ujson.write(ujson.Obj(
+      "access_token" -> access,
+      "refresh_token" -> "refresh-profile",
+      "id_token" -> jwt(ujson.Obj(
+        "https://api.openai.com/profile" -> ujson.Obj("email" -> "profile@example.com"),
+        "https://api.openai.com/auth" -> ujson.Obj("chatgpt_account_id" -> "account-1"),
+      )),
+      "expires_in" -> 3600,
+    ))
+    withServer(_ => (200, "application/json", answer)): (url, _) =>
+      val auth = ChatGPTAuth(tempFile(), url, List(0))
+      scala.util.Using.resource(auth.begin()): login =>
+        val asked = query(login.url)
+        assert(login.paste(s"${asked("redirect_uri")}?code=ok&state=${asked("state")}").isRight)
+      assertEquals(auth.load().flatMap(_.email), Some("profile@example.com"))
 
   test("pasting a bare query string completes sign-in and creates missing auth directories"):
     val access = jwt(ujson.Obj("exp" -> expiry))

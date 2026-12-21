@@ -103,6 +103,8 @@ export const DEFAULT_EFFORTS: readonly string[] = [
   'high',
   'xhigh',
   'max',
+  'ultra',
+  'persistent',
   'default',
 ];
 
@@ -169,6 +171,7 @@ export interface ModelEditState {
   modelId: string;
   displayName: string;
   reasoning: string;
+  efforts?: string[];
   contextWindow: string;
   webSearch: 'inherit' | 'true' | 'false';
   enabled: boolean;
@@ -295,6 +298,7 @@ export function buildModelEditStateFromSpec(
     modelId: entry?.modelId ?? spec.modelId,
     displayName: entry?.displayName ?? spec.displayName ?? '',
     reasoning: entry?.reasoning ?? spec.reasoning ?? 'default',
+    efforts: entry?.efforts ?? spec.efforts,
     contextWindow: entry?.contextWindow ?? spec.contextWindow ?? '',
     webSearch:
       entry?.webSearch === undefined
@@ -318,6 +322,7 @@ export function buildModelEditStateFromEntry(providerName: string, entry: Config
     modelId: entry.modelId,
     displayName: entry.displayName ?? '',
     reasoning: entry.reasoning ?? 'default',
+    efforts: entry.efforts,
     contextWindow: entry.contextWindow ?? '',
     webSearch: entry.webSearch === undefined ? 'inherit' : entry.webSearch ? 'true' : 'false',
     enabled: entry.enabled,
