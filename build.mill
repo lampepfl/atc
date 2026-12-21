@@ -6,7 +6,7 @@ import mill.*, scalalib.*
 import mill.scalalib.scalafmt.ScalafmtModule
 
 object Versions:
-  val atc = "0.3.0"
+  val atc = "0.3.1"
   val scala = "3.11.0-RC1-bin-20261214-e658a87-NIGHTLY"
   val jline = "4.7.1"
   val upickle = "4.4.3"
