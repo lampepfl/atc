@@ -54,7 +54,7 @@ stdenv.mkDerivation (finalAttrs: {
     ];
   };
 
-  depHash = "sha256-OXVbRBIyqcLihlCXNld52Ow96q/dP1iEITCZEUCEkAI=";
+  depHash = "sha256-ppTgiGeJI0NoQwURBLm+J8xTkB21iOf+UABHCvMt+3o=";
 
   # Fixed-output derivation that runs `mill __.prepareOffline` and exports the
   # populated Coursier cache (verifying all cached files listed in
