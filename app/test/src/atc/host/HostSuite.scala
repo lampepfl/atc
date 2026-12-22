@@ -1054,6 +1054,40 @@ class HostSuite extends munit.FunSuite:
     // Calling outside an active evaluation is rejected.
     intercept[UnsupportedOperationException](envWithSecrets.host.viewImage("shot.png"))
 
+  test("readImage prepares images like /image, enforces read access, and keeps classified files classified"):
+    val env = TestEnv(TestEnv.withSecrets)
+    import env.given
+    Files.write(env.root.resolve("shot.png"), TestImages.pngBytes(12, 8))
+    Files.write(env.root.resolve("big.bmp"), TestImages.encode(2000, 1000, "bmp"))
+    Files.createDirectories(env.root.resolve("secrets"))
+    Files.write(env.root.resolve("secrets/private.png"), TestImages.pngBytes(4, 4))
+
+    val shot = env.host.readImage("shot.png")
+    assertEquals((shot.label, shot.mediaType, shot.width, shot.height), ("shot.png", "image/png", 12, 8))
+    assertEquals(shot.bytes.toList, TestImages.pngBytes(12, 8).toList)
+    assertEquals(
+      shot.toString,
+      s"Image(${atc.llm.Images.fromFile(env.root.resolve("shot.png").nn, "shot.png").description})"
+    )
+    // Transcoded and downscaled exactly as an attachment is.
+    val big = env.host.readImage("big.bmp")
+    assertEquals((big.mediaType, big.width.max(big.height)), ("image/png", atc.llm.Images.MaxDimension))
+
+    val refused = intercept[SecurityException](env.host.readImage("secrets/private.png"))
+    assert(refused.getMessage.nn.contains("readImageClassified"), refused.getMessage)
+    intercept[SecurityException](env.host.readImage(env.root.getParent.nn.resolve("outside.png").toString))
+    intercept[IOException](env.host.readImage("missing.png"))
+
+    val secret = env.host.readImageClassified("secrets/private.png")
+    assertEquals(secret.toString, "Classified(***)")
+    assertEquals(ClassifiedImpl.unwrap(secret).map(_.width).toOption, Some(4))
+    // A failure (here: no such file) stays inside the classified value.
+    assert(ClassifiedImpl.unwrap(env.host.readImageClassified("secrets/none.png")).isFailure)
+
+    // viewImage(Image) attaches the prepared image unchanged.
+    val (_, attached) = env.host.collectImages(env.host.viewImage(shot))
+    assertEquals(attached, List(ImageImpl.unwrap(shot)))
+
   test("FileEntry mutators reject a caller FileSystem whose permission scope has closed"):
     val scopedEnv = TestEnv(
       mkRules = TestEnv.withSecrets,

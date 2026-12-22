@@ -97,11 +97,11 @@ class CommandsLogicSuite extends munit.FunSuite:
       assertEquals(imgCmds.stagedCount, 0)
       assertEquals(imgCmds.remainingImageSlots(), Images.MaxImagesPerMessage)
 
-  test("ImageCommands.describe formats dimensions, media type, and byte size"):
+  test("ImageInput.description formats dimensions, media type, and byte size"):
     val withDims = ImageInput("image/png", "AA", label = "shot.png", width = 1280, height = 720, byteSize = 2048)
-    assertEquals(ImageCommands.describe(withDims), "shot.png (image/png, 1280x720, 2 KB)")
+    assertEquals(withDims.description, "shot.png (image/png, 1280x720, 2 KB)")
     val bare = ImageInput("image/jpeg", "AA", label = "clip", width = 0, height = 0, byteSize = 0)
-    assertEquals(ImageCommands.describe(bare), "clip (image/jpeg)")
+    assertEquals(bare.description, "clip (image/jpeg)")
 
   test("ModelCommands.formatRows aligns display names, optional model IDs, and active roles"):
     def spec(alias: String, modelId: String, displayName: Option[String] = None): ModelSpec =

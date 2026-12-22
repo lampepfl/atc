@@ -1,6 +1,6 @@
 package atc.perms
 
-import atc.{ProcessFixture, ReplAssertions, ScalaSource, TestEnv, TestHelpers}
+import atc.{ProcessFixture, ReplAssertions, ScalaSource, TestEnv, TestHelpers, TestImages}
 import atc.host.*
 import atc.lib.{Classified, Exec, ExecOptions, FileSystem}
 import atc.llm.LocalServer
@@ -66,6 +66,16 @@ class PermissionSuite extends munit.FunSuite, ReplAssertions:
         handler(200, ex => ex.getRequestHeaders.nn.get("Content-Type").nn.toString) // e.g. "[text/plain]"
       )
       server.createContext("/not-found", handler(404, _ => """{"error":"not found"}"""))
+      server.createContext(
+        "/img/chart.png",
+        new HttpHandler:
+          def handle(ex: HttpExchange): Unit =
+            val token = Option(ex.getRequestHeaders.nn.getFirst("X-Token"))
+            val bytes = TestImages.pngBytes(9, 7)
+            ex.sendResponseHeaders(if token.contains("wrong") then 403 else 200, bytes.length.toLong)
+            val os = ex.getResponseBody.nn
+            os.write(bytes); os.close()
+      )
       server.createContext("/boom", handler(500, _ => "internal error: broke"))
       server.createContext("/max-body", sizedHandler(Host.HttpMaxResponseBytes))
       server.createContext("/too-large", sizedHandler(Host.HttpMaxResponseBytes + 1))
@@ -615,6 +625,28 @@ class PermissionSuite extends munit.FunSuite, ReplAssertions:
     // the classified POST stays status-blind: no throw, the body stays classified
     val c = env.host.httpPostClassified(url("/not-found"), env.host.classify("secret"))
     assertEquals(c.toString, "Classified(***)")
+
+  test("fetchImage prepares an allowed URL's image, throws on HTTP errors, and keeps secret-header fetches classified"):
+    val env = TestEnv(hosts = List(host))
+    import env.given
+    val image = env.host.fetchImage(url("/img/chart.png"))
+    assertEquals((image.label, image.mediaType, image.width, image.height), ("chart.png", "image/png", 9, 7))
+    assertEquals(env.host.fetchImage(url("/img/chart.png"), Map("Accept" -> "image/*")).width, 9)
+    val notFound = intercept[RuntimeException](env.host.fetchImage(url("/not-found")))
+    assert(notFound.getMessage.nn.contains("HTTP 404"), notFound.getMessage)
+    val notImage = intercept[IllegalArgumentException](env.host.fetchImage(url("/ok")))
+    assert(notImage.getMessage.nn.contains("Unsupported image format"), notImage.getMessage)
+
+    val secret = env.host.fetchImage(url("/img/chart.png"), Map.empty, Map("X-Token" -> env.host.classify("s")))
+    assertEquals(secret.toString, "Classified(***)")
+    assertEquals(ClassifiedImpl.unwrap(secret).map(_.width).toOption, Some(9))
+    // A secret-dependent HTTP failure stays inside the classified value.
+    val denied = env.host.fetchImage(url("/img/chart.png"), Map.empty, Map("X-Token" -> env.host.classify("wrong")))
+    assert(ClassifiedImpl.unwrap(denied).isFailure)
+
+    val other = TestEnv()
+    val refused = intercept[SecurityException](other.host.fetchImage(url("/img/chart.png"))(using other.net))
+    assert(refused.getMessage.nn.contains("requestNetwork"), refused.getMessage)
 
   test("exec splits a command line like a shell, honouring quotes, but runs no shell"):
     val env = TestEnv(commands = permits("echo", "cat"))

@@ -37,6 +37,13 @@ final case class ImageInput(
     ).flatten
     s"[image: ${parts.mkString(", ")}]"
 
+  /** Label, media type, dimensions, and byte size, as `/image` lists a staged image and the
+    * agent's `Image` values print. */
+  def description: String =
+    val dims = if width > 0 && height > 0 then s", ${width}x${height}" else ""
+    val size = if byteSize > 0 then s", ${Images.formatBytes(byteSize.toLong)}" else ""
+    s"$label ($mediaType$dims$size)"
+
   /** Rough vision token estimate for context window accounting (~`(w * h) / 750`, bounded to
     * `[85, 1600]`, or `1000` when dimensions are unknown). */
   def estimatedTokens: Long =

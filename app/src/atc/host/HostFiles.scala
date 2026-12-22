@@ -147,6 +147,9 @@ private[host] trait HostFiles:
   def viewImage(bytes: Array[Byte], label: String)(using user: UserIO): Unit =
     attachAndReportImage(Images.prepare(bytes, label))
 
+  def viewImage(image: Image)(using user: UserIO): Unit =
+    attachAndReportImage(ImageImpl.unwrap(image))
+
   def write(path: String, content: String)(using fs: FileSystem): Unit = fs.access(path).write(content)
 
   def writeBytes(path: String, content: Array[Byte])(using fs: FileSystem): Unit =

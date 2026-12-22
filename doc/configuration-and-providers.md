@@ -526,6 +526,15 @@ out of `Classified.map` at compile time, while runtime host checks enforce `File
 access, reject classified paths, reject calls inside classified threads or background monitors,
 and clear the per-evaluation image collector in `finally`.
 
+`ImagesApi.readImage` / `readImageClassified` and `NetworkApi.fetchImage` return the lib's
+abstract `Image` (host `ImageImpl`, wrapping an `ImageInput` prepared exactly as `/image`
+prepares one). Its constructor is `private[atc]`, so agent code cannot forge an unvalidated
+image. `readImage` requires read access and refuses classified paths. `readImageClassified`
+keeps the permission check and any failure inside the `Classified`, like `readClassified`.
+`fetchImage` follows `httpGet`'s host checks, size limit, no-redirect policy, and HTTP
+error contract on a raw byte body; with `secretHeaders`, transport, status, and decoding
+failures stay classified. `viewImage(image)` attaches an `Image`.
+
 Anthropic requests set two cache breakpoints: the system prompt and the last user-role
 message (user text, a continuation or tool results), so each round reads the previous
 round's prefix from the cache. Responses requests use stateless replay with encrypted

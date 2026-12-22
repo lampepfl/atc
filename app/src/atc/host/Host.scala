@@ -40,6 +40,7 @@ final class Host(
       Derivations,
       HostPaths,
       HostFiles,
+      HostImages,
       HostProcesses,
       HostNetwork,
       HostInteraction,
