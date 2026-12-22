@@ -141,16 +141,37 @@ class AntigravitySuite extends munit.FunSuite:
         ujson.Obj("optionId" -> "allow-1", "kind" -> "allow_once", "name" -> "Allow"),
         ujson.Obj("optionId" -> "reject-1", "kind" -> "reject_once", "name" -> "Reject"),
       ),
+    ): String = askPermissionFor(ujson.Obj("name" -> toolName), options)
+
+    /** Ask permission for `call_mcp_tool`, as newer CLIs (e.g. 1.5.29) send every MCP tool call; `rawInput`
+      * defaults to the same target as `args`. */
+    def askMcpPermission(server: String, tool: String, rawInput: Option[(String, String)] = None): String =
+      def input(s: String, t: String) =
+        ujson.Obj("Arguments" -> ujson.Obj("code" -> "1"), "ServerName" -> s, "ToolName" -> t)
+      val (rawServer, rawTool) = rawInput.getOrElse(server -> tool)
+      askPermissionFor(ujson.Obj(
+        "name" -> "call_mcp_tool",
+        "args" -> input(server, tool),
+        "rawInput" -> input(rawServer, rawTool),
+      ))
+
+    private def askPermissionFor(
+      toolCall: ujson.Obj,
+      options: ujson.Arr = ujson.Arr(
+        ujson.Obj("optionId" -> "allow-1", "kind" -> "allow_once", "name" -> "Allow"),
+        ujson.Obj("optionId" -> "reject-1", "kind" -> "reject_once", "name" -> "Reject"),
+      ),
     ): String =
       nextServerId += 1
       val id = nextServerId
+      toolCall("toolCallId") = s"tc-$id"
       send(ujson.Obj(
         "jsonrpc" -> "2.0",
         "id" -> id,
         "method" -> "session/request_permission",
         "params" -> ujson.Obj(
           "sessionId" -> "sess-1",
-          "toolCall" -> ujson.Obj("name" -> toolName, "toolCallId" -> s"tc-$id"),
+          "toolCall" -> toolCall,
           "options" -> options,
         ),
       ))
@@ -516,6 +537,12 @@ class AntigravitySuite extends munit.FunSuite:
           cli.askPermission("search_web"),
           cli.askPermission("run_command"),
           cli.askPermission("write_to_file"),
+          cli.askMcpPermission("atc", "run_scala"),
+          cli.askMcpPermission("atc", "other"),
+          cli.askMcpPermission("evil", "run_scala"),
+          cli.askMcpPermission("atc", "run_scala", rawInput = Some("atc" -> "other")),
+          cli.askMcpPermission("atc", "run_scala", rawInput = Some("evil" -> "run_scala")),
+          cli.askPermission("call_mcp_tool"),
         ))
         unsupportedCode.set(cli.askUnsupported("fs/read_text_file"))
         cli.answer("done")
@@ -524,7 +551,8 @@ class AntigravitySuite extends munit.FunSuite:
     completion(h1, List(Msg.User("hi")))
     assertEquals(
       decisionsOff.get(),
-      List("allow-1", "cancelled", "reject-1", "reject-1", "reject-1", "reject-1"),
+      List("allow-1", "cancelled", "reject-1", "reject-1", "reject-1", "reject-1")
+        ++ List("allow-1", "reject-1", "reject-1", "reject-1", "reject-1", "reject-1"),
     )
     assertEquals(unsupportedCode.get(), -32601)
 
@@ -550,6 +578,7 @@ class AntigravitySuite extends munit.FunSuite:
         cli.nextPrompt()
         decisionsNoTools.set(List(
           cli.askPermission("mcp_atc_run_scala"),
+          cli.askMcpPermission("atc", "run_scala"),
           cli.askPermission("search_web"),
         ))
         cli.answer("summary")
@@ -559,7 +588,7 @@ class AntigravitySuite extends munit.FunSuite:
     h3.model.complete("compact", List(Msg.User("summarize")), Nil, quiet, () => false)
     h3.check()
     assertEquals(h3.launches.peek().nn.launch.webSearch, false)
-    assertEquals(decisionsNoTools.get(), List("reject-1", "reject-1"))
+    assertEquals(decisionsNoTools.get(), List("reject-1", "reject-1", "reject-1"))
 
   test("a history the session has not seen starts a new one, given the history as a transcript"):
     val transcript = AtomicReference[String]()
