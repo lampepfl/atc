@@ -673,12 +673,14 @@ drops `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_GENAI_USE_VERTEXAI` and `NODE_
 user's Antigravity plan is used rather than an API key. Plain text blocks in ACP `session/prompt`
 do not expand `@path` file mentions, and any `session/request_permission` request from the CLI
 is allowed only for ATC's own `mcp_atc_*` tools (and `search_web` when enabled) and rejected
-for everything else.
+for everything else. Newer CLIs (e.g. 1.5.29) route every MCP call through a generic
+`call_mcp_tool` whose `args` and `rawInput` name the server and tool; it is allowed only when
+each of them present names the `atc` server and the same offered tool.
 
 When tools are offered, `AntigravityMcp` starts an in-process Streamable HTTP MCP
 server on `127.0.0.1:0` protected by a random 256-bit Bearer token (verified in constant time)
 and registers it in `session/new`'s `mcpServers`, which Antigravity exposes eagerly as
-`mcp_atc_<tool>`. Each incoming HTTP `tools/call` pauses its response on a
+`mcp_atc_<tool>` (or behind `call_mcp_tool` in newer CLIs). Each incoming HTTP `tools/call` pauses its response on a
 `CompletableFuture` and returns as a `Completion` with that `ToolCall`, and the next `complete`
 answers it with the sandbox's `ToolResult`. Thinking (`agent_thought_chunk`), answer text
 (`agent_message_chunk`), web search notes (`search_web` tool calls), and per-turn token usage

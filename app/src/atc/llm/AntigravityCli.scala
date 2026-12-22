@@ -272,7 +272,7 @@ private[atc] final class AntigravityCli private (
     * ATC's offered MCP tools (and `search_web` when enabled) are allowed once; every other tool is denied. */
   private def handleServerRequest(id: ujson.Value, method: String, params: ujson.Value): Unit = method match
     case "session/request_permission" =>
-      val toolName = params.field("toolCall").flatMap(_.strField("name")).getOrElse("")
+      val toolName = params.field("toolCall").map(requestedTool).getOrElse("")
       val options = params.arrField("options").getOrElse(Nil)
       val inTurn = state.get.promptRequest.isDefined
       val permitted = inTurn && (allowedTools.contains(toolName) || (allowWebSearch && toolName == WebSearchTool))
@@ -307,6 +307,23 @@ private[atc] object AntigravityCli:
   val ToolPrefix = s"mcp_${Server}_"
   val WebSearchTool = "search_web"
   val AgentName = "atc"
+  /** The generic tool through which newer CLIs (e.g. 1.5.29) call every MCP tool, naming the
+    * server and tool in its input (`{"ServerName": ..., "ToolName": ..., "Arguments": ...}`). */
+  val CallMcpTool = "call_mcp_tool"
+
+  /** The tool a permission request's `toolCall` asks for, with ATC's MCP tools as `mcp_atc_<tool>`.
+    * A `call_mcp_tool` wrapper resolves only when every input it carries (`args`, `rawInput`) names
+    * this server and the same tool; otherwise it stays `call_mcp_tool`, which is never permitted. */
+  private[atc] def requestedTool(toolCall: ujson.Value): String =
+    val name = toolCall.strField("name").getOrElse("")
+    if name != CallMcpTool then name
+    else
+      val targets = List("args", "rawInput").flatMap(toolCall.field).map: input =>
+        input.strField("ToolName").filter(_ => input.strField("ServerName").contains(Server))
+      targets match
+        case Some(tool) :: rest if rest.forall(_.contains(tool)) => s"$ToolPrefix$tool"
+        case _ => name
+
   private val RequestTimeoutSeconds = 60L
 
   val AuthErrorMessage: String =
