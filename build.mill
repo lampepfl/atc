@@ -6,15 +6,15 @@ import mill.*, scalalib.*
 import mill.scalalib.scalafmt.ScalafmtModule
 
 object Versions:
-  val atc = "0.3.0"
-  val scala = "3.11.0-RC1-bin-20261214-e658a87-NIGHTLY"
+  val atc = "0.3.1"
+  val scala = "3.11.0-RC1-bin-20261218-8c93bd5-NIGHTLY"
   val jline = "4.7.1"
   val upickle = "4.4.3"
-  val openai = "5.6.0"
-  val anthropic = "3.22.0"
+  val openai = "5.10.0"
+  val anthropic = "3.26.0"
   val okhttp = "4.12.1" // Matches the provider SDKs; call cancellation needs its public API.
   val ox = "1.1.3"
-  val munit = "1.3.6"
+  val munit = "1.3.7"
 
 val scalaNightlies = "https://repo.scala-lang.org/artifactory/maven-nightlies/"
 

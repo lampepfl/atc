@@ -169,7 +169,6 @@ final class AntigravityModel(
 private[atc] object AntigravityModel:
   /** The thinking levels Antigravity models take, lowest first. */
   val Efforts: List[String] = List("low", "medium", "high", "xhigh", "max")
-  private val AllowedEfforts: Set[String] = ModelConfig.ReasoningEfforts.toSet
 
   /** Running ACP client paired with its active ACP session id. */
   private[llm] final class Handle(val cli: AntigravityCli, val sessionId: String) extends CliSessionModel.SessionHandle:
@@ -223,7 +222,7 @@ private[atc] object AntigravityModel:
     val fromConfig = configOptions(sess, "model")
     if fromConfig.nonEmpty then
       fromConfig.map: opt =>
-        val valid = Providers.validEfforts(efforts(opt.value), AllowedEfforts).getOrElse(Nil)
+        val valid = Providers.validEfforts(efforts(opt.value)).getOrElse(Nil)
         spec.listed(
           opt.value,
           spec.settings.copy(

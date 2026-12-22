@@ -41,12 +41,19 @@ class IdeProviderEditsSuite extends munit.FunSuite:
     )
     assertEquals(model(clear), ModelConfig(enabled = false))
 
-  test("model edits normalize effort lists and reject unknown effort levels"):
-    val valid: IdeAction.ConfigureModel = unchanged.copy(efforts = Some(List(" HIGH ", "low", "high", "")))
+  test("model edits normalize effort lists, accept unconventional names, and reject invalid effort levels"):
+    val valid: IdeAction.ConfigureModel =
+      unchanged.copy(
+        reasoning = Some("persistent"),
+        efforts = Some(List(" HIGH ", "low", "high", "Ultra", "persistent", ""))
+      )
     val edit = valid.modelEdit(None).fold(fail(_), identity)
-    assertEquals(edit.value.get("efforts").arr.map(_.str).toList, List("high", "low"))
-    assert(unchanged.copy(reasoning = Some("unknown")).modelEdit(None).isLeft)
-    assert(unchanged.copy(efforts = Some(List("unknown"))).modelEdit(None).isLeft)
+    assertEquals(edit.value.get("reasoning").str, "persistent")
+    assertEquals(edit.value.get("efforts").arr.map(_.str).toList, List("high", "low", "ultra", "persistent"))
+    assert(unchanged.copy(reasoning = Some("bad effort")).modelEdit(None).isLeft)
+    assert(unchanged.copy(reasoning = Some("--flag")).modelEdit(None).isLeft)
+    assert(unchanged.copy(efforts = Some(List("bad effort"))).modelEdit(None).isLeft)
+    assert(unchanged.copy(efforts = Some(List("default"))).modelEdit(None).isLeft)
 
   test("origins ignore path and default ports but never equate malformed URLs"):
     assert(sameOrigin(None, None))

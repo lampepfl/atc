@@ -85,7 +85,7 @@ jobs:
       shell: pwsh
       run: ./mill.bat --no-daemon app.test.testOnly atc.sandbox.ReplInterruptionSuite
     - name: Set up Node.js 22
-      uses: actions/setup-node@v4
+      uses: actions/setup-node@v7
       with:
         node-version: '22'
         cache: 'npm'
@@ -115,7 +115,7 @@ jobs:
         ls -lh vscode/atc-vscode-*.vsix
     - name: Upload VS Code extension artifact
       if: runner.os == 'Linux' && github.event_name != 'release'
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: atc-vscode-vsix
         path: vscode/atc-vscode-*.vsix
@@ -239,7 +239,7 @@ jobs:
         mkdir -p "$RUNNER_TEMP/release-jars"
         cp out/dist.dest/atc.jar out/dist.dest/atc-lib.jar "$RUNNER_TEMP/release-jars/"
         ls -lh "$RUNNER_TEMP/release-jars"
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@v7
       with:
         name: release-jars
         path: ${{ runner.temp }}/release-jars/
@@ -269,7 +269,7 @@ jobs:
         ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || '' }}
         persist-credentials: false
     - name: Set up Node.js 22
-      uses: actions/setup-node@v4
+      uses: actions/setup-node@v7
       with:
         node-version: '22'
     - name: Check that the release tag matches Versions.atc and vscode/package.json
@@ -316,7 +316,7 @@ jobs:
         mkdir -p "$RUNNER_TEMP/release-vsix"
         cp "vscode/atc-vscode-${VERSION}.vsix" "$RUNNER_TEMP/release-vsix/"
         ls -lh "$RUNNER_TEMP/release-vsix"
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@v7
       with:
         name: release-vsix
         path: ${{ runner.temp }}/release-vsix/
@@ -331,11 +331,11 @@ jobs:
       contents: write
 
     steps:
-    - uses: actions/download-artifact@v4
+    - uses: actions/download-artifact@v8
       with:
         name: release-jars
         path: assets
-    - uses: actions/download-artifact@v4
+    - uses: actions/download-artifact@v8
       with:
         name: release-vsix
         path: assets
@@ -363,12 +363,12 @@ jobs:
       id-token: write
 
     steps:
-    - uses: actions/download-artifact@v4
+    - uses: actions/download-artifact@v8
       with:
         name: release-vsix
         path: assets
     - name: Set up Node.js 22
-      uses: actions/setup-node@v4
+      uses: actions/setup-node@v7
       with:
         node-version: '22'
     - name: Publish VS Code extension to Visual Studio Marketplace (OIDC)

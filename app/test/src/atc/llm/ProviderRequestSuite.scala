@@ -299,7 +299,8 @@ class ProviderRequestSuite extends munit.FunSuite:
         {"id":"plain","object":"model","created":1,"owned_by":"x"},
         {"id":"models/gemini-x","object":"model","created":1,"owned_by":"google"},
         {"id":"deep","object":"model","owned_by":"deepseek","name":"Deep","context_window":1048576,
-         "max_output_tokens":393216,"effort":{"supported_levels":["low","high","max"],"default_level":"high"}}]}"""
+         "max_output_tokens":393216,"effort":{"supported_levels":["low","high","max","ultra","custom_depth"],
+         "default_level":"high"}}]}"""
     withServer(_ => (200, "application/json", list)): (url, requests) =>
       val models = ChatModel.listModels(endpoint("openai", url))
       assertEquals(requests().map(r => s"${r.method} ${r.path}"), List("GET /models"))
@@ -312,7 +313,7 @@ class ProviderRequestSuite extends munit.FunSuite:
       val deep = models.last.settings
       assertEquals(
         (deep.efforts, deep.reasoning, deep.maxTokens),
-        (Some(List("low", "high", "max")), Some("high"), None)
+        (Some(List("low", "high", "max", "ultra", "custom_depth")), Some("high"), None)
       )
       assertEquals(models.head.settings.efforts, None)
       assertEquals(models.head.baseUrl, Some(url))
@@ -328,7 +329,7 @@ class ProviderRequestSuite extends munit.FunSuite:
     val effort =
       s"""{"supported":true,"low":${support(true)},"medium":${support(true)},"high":${support(true)},"max":${support(
           false
-        )}}"""
+        )},"ultra":${support(true)}}"""
     val list =
       s"""{"data":[
         {"id":"claude-new","type":"model","display_name":"Claude New","created_at":"2026-01-01T00:00:00Z",
@@ -346,9 +347,9 @@ class ProviderRequestSuite extends munit.FunSuite:
       assertEquals(models.map(_.modelId), List("claude-new", "claude-old", "claude-bare"))
       assertEquals(models.map(_.displayName), List(Some("Claude New"), Some("Claude Old"), Some("Bare")))
       assertEquals(models.map(_.settings.contextWindow.map(_.toInt)), List(Some(1000000), None, None))
-      assertEquals(models.map(_.settings.efforts), List(Some(List("low", "medium", "high")), Some(Nil), None))
+      assertEquals(models.map(_.settings.efforts), List(Some(List("low", "medium", "high", "ultra")), Some(Nil), None))
       assertEquals(models.map(_.settings.thinking), List(None, Some(false), None))
-      assertEquals(ChatModel.create(models.head).efforts, List("low", "medium", "high"))
+      assertEquals(ChatModel.create(models.head).efforts, List("low", "medium", "high", "ultra"))
 
   test("Z.ai's model list, without capabilities and with camelCase paging, is read in one request"):
     // As https://api.z.ai/api/anthropic/v1/models answered (trimmed to three models).

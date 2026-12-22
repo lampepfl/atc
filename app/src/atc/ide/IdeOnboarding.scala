@@ -435,7 +435,7 @@ private[ide] final class IdeOnboarding(
 
             if createdGlobal then
               save.selectEffort.trimmedOption.map(_.toLowerCase(Locale.ROOT)).foreach: eff =>
-                if eff == ModelConfig.DefaultEffort || ModelConfig.ReasoningEfforts.contains(eff) then
+                if eff == ModelConfig.DefaultEffort || ModelConfig.isValidEffortName(eff) then
                   Config.setTopLevel(globalPath, "effort", ujson.Str(eff), after = List("model"))
 
             if save.initProject && !projectConfigExistsAtCwd then

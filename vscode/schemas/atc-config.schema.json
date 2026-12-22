@@ -15,9 +15,11 @@
       "description": "Isolated, effect-free model trusted for `classifiedChat`. Leave null/unset so classified data is never sent to any model."
     },
     "effort": {
-      "type": ["string", "null"],
-      "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "default", null],
-      "description": "Initial reasoning effort override for the agent model (`default` sends no effort)."
+      "anyOf": [
+        { "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "default", null] },
+        { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" }
+      ],
+      "description": "Initial reasoning effort override for the agent model (`default` sends no effort). Accepts well-known levels or provider-specific effort names."
     },
     "providers": {
       "type": "object",
@@ -319,15 +321,19 @@
           "description": "Enable provider-hosted web search for this model."
         },
         "reasoning": {
-          "type": ["string", "null"],
-          "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", null],
-          "description": "Default reasoning effort."
+          "anyOf": [
+            { "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", null] },
+            { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" }
+          ],
+          "description": "Default reasoning effort (well-known level or provider-specific effort name)."
         },
         "efforts": {
           "type": ["array", "null"],
           "items": {
-            "type": "string",
-            "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+            "anyOf": [
+              { "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"] },
+              { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" }
+            ]
           },
           "description": "Allowed reasoning effort choices (`[]` means no effort setting)."
         },

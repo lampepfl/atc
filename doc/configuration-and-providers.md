@@ -326,7 +326,8 @@ selectable because some providers accept requests for IDs that they omit from th
 
 **Efforts.** `reasoning` is the effort a session starts with; `efforts` lists the ones the
 model accepts (by default every effort its api knows: `low` to `max` for Anthropic, `none`
-to `max` for OpenAI). `/effort [level]` switches the agent model's effort, and `default`
+to `persistent` for OpenAI; provider-advertised and custom unconventional effort names are
+also accepted). `/effort [level]` switches the agent model's effort, and `default`
 sends no effort. The choice is saved as the top-level `effort` of the working directory's
 project config (when it has one, like `/model`'s `model`), which replaces the starting
 model's `reasoning` in later sessions; an effort that model does not take is ignored with a
@@ -621,8 +622,10 @@ conversation id. The backend never returns the reasoning itself, so a model with
 `reasoningSummary` asks for `auto` summaries and shows them as thinking. Its model list is
 `GET /models?client_version=`, filtered to the models marked `list`, with their context
 windows and efforts. The backend lists the models that Codex release may use, so
-`ChatGPTModel.ClientVersion` follows Codex releases. The preset sends `originator: atc` and
-`session-id: ${ATC_SESSION}`.
+`ChatGPTModel.ClientVersion` follows Codex releases. Like Codex, `ChatGPTModel` translates
+Codex's UI effort aliases before sending to `/responses` (`persistent` → `disabled`; `ultra`
+→ `max`, or the highest other supported effort), while passing native and custom efforts
+verbatim. The preset sends `originator: atc` and `session-id: ${ATC_SESSION}`.
 
 Both CLI-backed adapters (`ClaudeCodeModel` and `AntigravityModel`) extend the shared
 `CliSessionModel` base class, which manages session reuse across incremental turns,

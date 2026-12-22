@@ -238,7 +238,6 @@ final class ClaudeCodeModel(spec: ModelSpec, launch: List[String] => CliProcess.
        else List("--thinking-display=summarized"))
 
 private[atc] object ClaudeCodeModel:
-  private val AllowedEfforts: Set[String] = AnthropicModel.Efforts.toSet
   private val MaxAuthStatusBytes = 64 * 1024
 
   /** The window the CLI reports for `id`; `None` when it does not answer. */
@@ -279,7 +278,7 @@ private[atc] object ClaudeCodeModel:
     answer.arrField("models").getOrElse(Nil).flatMap: m =>
       m.strField("value").filter(v => v.nonEmpty && v != "default").map: id =>
         val efforts = m.arrField("supportedEffortLevels")
-          .flatMap(levels => Providers.validEfforts(levels.flatMap(_.strOpt), AllowedEfforts))
+          .flatMap(levels => Providers.validEfforts(levels.flatMap(_.strOpt)))
         val adaptive = m.boolField("supportsAdaptiveThinking")
         spec.listed(
           id,

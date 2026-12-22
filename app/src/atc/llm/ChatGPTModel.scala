@@ -42,6 +42,9 @@ final class ChatGPTModel(configured: ModelSpec, auth: ChatGPTAuth)
   /** Summaries are the only reasoning text the backend shows. */
   override protected def defaultReasoningSummary: Option[String] = Some("auto")
 
+  override protected def requestEffort(thinking: Boolean): Option[String] =
+    super.requestEffort(thinking).map(ChatGPTModel.wireEffort(_, efforts))
+
   /** In place of the output limit and temperature the backend rejects, the conversation as the prompt cache key. */
   override protected def requestSettings(b: ResponseCreateParams.Builder): Unit =
     b.promptCacheKey(Providers.conversation)
@@ -71,7 +74,16 @@ final class ChatGPTModel(configured: ModelSpec, auth: ChatGPTAuth)
 object ChatGPTModel:
   val BackendUrl = "https://chatgpt.com/backend-api/codex"
   /** The backend lists the models a Codex release of this version may use. */
-  val ClientVersion = "0.172.0"
+  val ClientVersion = "0.179.0"
+
+  /** Translate Codex UI effort aliases to the wire values the ChatGPT Responses API accepts
+    * (matching Codex's `ModelInfo::resolve_reasoning_effort`). Native and custom efforts pass through. */
+  private[llm] def wireEffort(effort: String, supported: List[String]): String = effort match
+    case "persistent" => "disabled"
+    case "ultra" =>
+      if supported.contains("max") then "max"
+      else supported.reverseIterator.find(e => e != "ultra" && e != "persistent").getOrElse("medium")
+    case other => other
 
   /** The models of a `GET /models` answer, as listed models of `spec`'s provider. */
   private[atc] def models(spec: ModelSpec, json: ujson.Value): List[ModelSpec] =
@@ -82,16 +94,13 @@ object ChatGPTModel:
         m.trimmedField("slug").map: id =>
           val rawEfforts = m.arrField("supported_reasoning_levels").getOrElse(Nil)
             .flatMap(_.trimmedField("effort"))
-          val efforts = Providers.validEfforts(rawEfforts, OpenAIShapedModel.AllowedEfforts)
-          val reasoning = Providers.validDefaultEffort(
-            m.trimmedField("default_reasoning_level"),
-            efforts,
-            OpenAIShapedModel.AllowedEfforts,
-          )
+          val efforts = Providers.validEfforts(rawEfforts)
+          val reasoning = Providers.validDefaultEffort(m.trimmedField("default_reasoning_level"), efforts)
           spec.listed(
             id,
             spec.settings.copy(
-              contextWindow = m.numField("context_window").flatMap(n => Tokens.from(n.toLong)),
+              contextWindow = m.numField("context_window").orElse(m.numField("max_context_window"))
+                .flatMap(n => Tokens.from(n.toLong)),
               displayName = m.strField("display_name").flatMap(Providers.singleLine),
               efforts = efforts,
               reasoning = reasoning,
