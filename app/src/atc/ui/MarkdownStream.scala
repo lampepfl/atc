@@ -22,11 +22,14 @@ import scala.collection.mutable
   * @param glyphs    glyphs used for bullets, quote bars, rules, code gutters, and tables
   * @param highlight highlights the last line of a fenced Scala block given its context lines
   *                  and reports whether a block comment or triple-quoted string remains open
+  * @param image     when inline images are enabled, the output drawing image `key` with `alt`
+  *                  text for a line holding only `![alt](key)`, or `None` to render the line as text
   */
 final class MarkdownStream(
   glyphs: MarkdownStream.Glyphs,
   highlight: String => (String, Boolean),
   columns: () => Int = () => Int.MaxValue,
+  image: Option[(String, String) => Option[String]] = None,
 ):
   import MarkdownStream.*
   import Ansi.{sgr, Bold, Cyan, Dim, Italic, Reset, Strike, Underline}
@@ -64,7 +67,7 @@ final class MarkdownStream(
         if nl >= 0 then
           completeLine(takeLine(nl), out)
           progress = true
-        else if !couldStillBeMarker(pending) then
+        else if !couldStillBeMarker(pending) && !couldStillBeImage(pending) then
           val line = pending.toString; pending.setLength(0)
           leaveTable(out) // not a `|` line (those wait): a table in progress ends here
           out.append(startLine(line))
@@ -135,10 +138,24 @@ final class MarkdownStream(
     if tableState.inTable then out.append(tableState.render(columns(), renderCell))
 
   private def renderLine(line: String, out: java.lang.StringBuilder): Unit =
-    out.append(startLine(line))
-    if !inFence && !dropLine then
-      styledText(line.substring(restStart), out)
-      endLine(out)
+    imageLine(line) match
+      case Some(drawn) => out.append(drawn)
+      case None =>
+        out.append(startLine(line))
+        if !inFence && !dropLine then
+          styledText(line.substring(restStart), out)
+          endLine(out)
+
+  /** The drawn image for a line holding only `![alt](key)`, when images are enabled and `key` resolves. */
+  private def imageLine(line: String): Option[String] =
+    image.flatMap: resolve =>
+      line match
+        case ImageLineRe(alt, key) => resolve(alt.nn, key.nn)
+        case _ => None
+
+  /** Whether a line start may still become an image line, which must be seen whole. */
+  private def couldStillBeImage(s: CharSequence): Boolean =
+    image.isDefined && s.length < MaxImageLine && ImagePrefix.matches(s)
 
   /** Decide the kind of a line and emit its prefix; sets `restStart` to where the text begins. */
   private def startLine(line: String): String =
@@ -652,6 +669,11 @@ object MarkdownStream:
   private val BulletRe = """^( *)[-*+] .*$""".r
   private val OrderedRe = """^( *)(\d{1,3}\.) .*$""".r
   private val QuoteRe = """^ {0,3}> ?.*$""".r
+  /** A line holding nothing but `![alt](key)`. */
+  private val ImageLineRe = """^ {0,3}!\[([^\]\n]*)\]\(([^()\s]+)\)\s*$""".r
+  /** A line start that may still complete into an [[ImageLineRe]] line. */
+  private val ImagePrefix = """^ {0,3}!(?:\[[^\]\n]*(?:\](?:\([^()\s]*(?:\)\s*)?)?)?)?$""".r
+  private val MaxImageLine = 512
   /** `| --- | :---: | ---: |`, outer pipes optional. Some pipe must appear
     * (the lookahead): a bare `---` is a horizontal rule, not a one-column
     * delimiter row. */

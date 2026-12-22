@@ -322,6 +322,18 @@ private[atc] object Images:
           Option.when(w > 0 && h > 0)((w, h))
         case _ => None
 
+  /** PNG bytes of a prepared image for terminal display: PNG as is, JPEG and GIF (first frame)
+    * transcoded; `None` for WebP, which ImageIO cannot decode, or on any decoding failure. */
+  def pngBytes(img: ImageInput): Option[Array[Byte]] =
+    try
+      val bytes = Base64.getDecoder.nn.decode(img.data).nn
+      if img.mediaType == "image/png" then Some(bytes)
+      else if img.mediaType == "image/webp" then None
+      else
+        ensureHeadless()
+        Option(ImageIO.read(ByteArrayInputStream(bytes))).map(encodePng)
+    catch case NonFatal(_) => None
+
   /** Strip control characters and clamp label length for display and placeholders. */
   def sanitizeLabel(label: String): String =
     val clean = label.filter(c => c >= ' ' && c != 0x7f).trim

@@ -12,7 +12,7 @@ import caps.*
 //   `readImageClassified` or `fetchImage` exactly as `/image` prepares an attachment: the format
 //   is detected from its bytes, large images are downscaled and compressed. Only those functions
 //   create one. `toString` reads like the `/image` listing (`shot.png (image/png, 800x600, 120 KB)`).
-//   Pass it to `viewImage` to look at it.
+//   Pass it to `viewImage` to look at it, or to `showImages` to put it in your reply.
 // @code abstract class Image:
 // @code   def label: String
 // @code   def mediaType: String
@@ -44,7 +44,33 @@ trait ImagesApi:
   // @api readImageClassified
   // @short Read and prepare an image file as `Classified[Image]` (required for classified paths).
   // @full As `readImage`, but the image and any failure stay inside a `Classified`, so it also
-  //   works on classified paths.
+  //   works on classified paths. Show it to the user with `showClassifiedImages`.
   // @show
   def readImageClassified(path: String)(using FileSystem): Classified[Image]
+  // @end
+
+  // @api showImages
+  // @short Register images for your reply: a Markdown line holding only `![alt](key)` shows `images(key)` inline where the terminal supports it.
+  // @full Register images that your Markdown reply to the user may show. In your answer text
+  //   (not in `println`), a line holding nothing but `![alt](key)` displays `images(key)`
+  //   inline when the user's terminal supports the kitty graphics protocol; otherwise, or for an
+  //   unregistered key, the line renders as ordinary text. Image sources can come only from
+  //   registered keys, never from paths or URLs. Keys are 1-64 letters, digits, `.`, `_` or `-`.
+  //   Registrations last until the user's next message; a later call adds or replaces keys.
+  //   Prints whether the user's interface can display them. At most 10 images per turn.
+  //
+  //   {{{
+  //   showImages(Map("before" -> readImage("before.png"), "after" -> readImage("after.png")))
+  //   // then answer with a line: ![The new layout](after)
+  //   }}}
+  // @show
+  def showImages(images: Map[String, Image])(using UserIO^): Unit
+  // @end
+
+  // @api showClassifiedImages
+  // @short As `showImages` for `Classified[Image]`: the user sees them, you learn nothing about them.
+  // @full As `showImages`, for classified images: the user sees them in your reply while you
+  //   never learn anything about them; an image whose computation failed shows as text.
+  // @show
+  def showClassifiedImages(images: Map[String, Classified[Image]])(using UserIO^): Unit
   // @end

@@ -1088,6 +1088,43 @@ class HostSuite extends munit.FunSuite:
     val (_, attached) = env.host.collectImages(env.host.viewImage(shot))
     assertEquals(attached, List(ImageImpl.unwrap(shot)))
 
+  test("showImages registers keyed images for the reply and reports whether the interface can show them"):
+    val env = TestEnv(TestEnv.withSecrets)
+    import env.given
+    Files.write(env.root.resolve("a.png"), TestImages.pngBytes(6, 3))
+    Files.createDirectories(env.root.resolve("secrets"))
+    Files.write(env.root.resolve("secrets/s.png"), TestImages.pngBytes(5, 5))
+    val a = env.host.readImage("a.png")
+
+    env.host.showImages(Map("chart-1" -> a))
+    assertEquals(env.sharedImages.toList, List(Map("chart-1" -> ImageImpl.unwrap(a))))
+    assert(env.agentOut.toString.contains("![alt](key)"), env.agentOut.toString)
+    assert(env.agentOut.toString.contains("chart-1: a.png (image/png, 6x3"), env.agentOut.toString)
+
+    env.clearOutput()
+    env.imagesDisplayable = false
+    env.host.showImages(Map("chart-1" -> a))
+    assert(env.agentOut.toString.contains("cannot display images"), env.agentOut.toString)
+
+    for bad <- List("", "with space", "paren)", "x" * 65) do
+      intercept[IllegalArgumentException](env.host.showImages(Map(bad -> a)))
+    val tooMany = (0 to atc.llm.Images.MaxImagesPerMessage).map(i => s"k$i" -> a).toMap
+    intercept[IllegalArgumentException](env.host.showImages(tooMany))
+
+    // Classified images reach the interface; the agent learns only its own keys, and a failed
+    // computation is left out without a trace.
+    env.clearOutput()
+    env.imagesDisplayable = true
+    env.sharedImages.clear()
+    val secret = env.host.readImageClassified("secrets/s.png")
+    val failed = env.host.readImageClassified("secrets/none.png")
+    env.host.showClassifiedImages(Map("s" -> secret, "f" -> failed))
+    assertEquals(env.sharedImages.toList.map(_.keySet), List(Set("s")))
+    assert(env.agentOut.toString.contains("f; s") && !env.agentOut.toString.contains("5x5"), env.agentOut.toString)
+    // Not from a classified computation.
+    val inside = env.host.classify(()).map(_ => env.host.showImages(Map("a" -> a)))
+    assert(ClassifiedImpl.unwrap(inside).isFailure)
+
   test("FileEntry mutators reject a caller FileSystem whose permission scope has closed"):
     val scopedEnv = TestEnv(
       mkRules = TestEnv.withSecrets,

@@ -44,6 +44,26 @@ class RenderSuite extends munit.FunSuite:
     assertEquals(render("---\n"), s"${D}${"─" * 40}${R}\n")
     assertEquals(plain(render("- **bold** item\n")), "• bold item\n")
 
+  test("with images enabled, a line holding only ![alt](key) is drawn; anything else stays text"):
+    def images(chunks: String*): String =
+      val m = MarkdownStream(
+        glyphs,
+        MarkdownStream.verbatim,
+        image = Some((alt, key) =>
+          Option.when(key == "chart")(s"<img $alt>\n")
+        )
+      )
+      chunks.map(m.push).mkString + m.finish()
+    assertEquals(images("Before\n![The ch", "art](cha", "rt)\nafter\n"), "Before\n<img The chart>\nafter\n")
+    assertEquals(images("![x](chart)"), "<img x>\n") // the last line, flushed by finish
+    assertEquals(plain(images("![x](missing)\n")), "!x (missing)\n") // unresolved: rendered as text
+    assertEquals(plain(images("see ![x](chart) here\n")), "see !x (chart) here\n")
+    assertEquals(plain(images("![x](chart) and more\n")), "!x (chart) and more\n")
+    // Disabled: the line streams as before.
+    assertEquals(plain(render("![x](chart)\n")), "!x (chart)\n")
+    val m = md()
+    assertEquals(plain(m.push("!x")), "!x")
+
   test("long lines wrap at word boundaries, list items and quotes under their text"):
     def wrapped(text: String, columns: Int) =
       val m = MarkdownStream(glyphs, MarkdownStream.verbatim, () => columns)

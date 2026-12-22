@@ -112,6 +112,8 @@ Type a request at the prompt. ATC writes and runs Scala in its sandbox, pausing 
 operation exceeds your policy.
 
 - `/help` lists commands; `Ctrl-C` interrupts a turn; `Ctrl-D` quits.
+- In terminals with the kitty graphics protocol (kitty, Ghostty, WezTerm, Konsole), replies can
+  show images inline.
 - Useful flags: `-m <alias>` selects a model, `--mode readonly|local|full` picks a sandbox mode,
   `-i <image>` attaches images, and `-p "<request>"` runs one non-interactive turn (add
   `--output json` for JSONL events):

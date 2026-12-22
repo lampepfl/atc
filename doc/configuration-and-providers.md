@@ -533,7 +533,10 @@ image. `readImage` requires read access and refuses classified paths. `readImage
 keeps the permission check and any failure inside the `Classified`, like `readClassified`.
 `fetchImage` follows `httpGet`'s host checks, size limit, no-redirect policy, and HTTP
 error contract on a raw byte body; with `secretHeaders`, transport, status, and decoding
-failures stay classified. `viewImage(image)` attaches an `Image`.
+failures stay classified. `viewImage(image)` attaches an `Image`. `showImages` /
+`showClassifiedImages` (full `UserIO^`, refused in monitors and classified computations,
+`[A-Za-z0-9._-]{1,64}` keys, 10 per call) register images for the reply's Markdown. The
+classified variant reports only the agent's own keys and silently drops failed values.
 
 Anthropic requests set two cache breakpoints: the system prompt and the last user-role
 message (user text, a continuation or tool results), so each round reads the previous

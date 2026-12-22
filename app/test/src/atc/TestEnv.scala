@@ -78,6 +78,9 @@ final class TestEnv(
   val monitorEvents: ListBuffer[(Int, String)] = ListBuffer()
   /** The live (processes, monitors) the host reported, in order. */
   val backgrounds: ListBuffer[(Int, Int)] = ListBuffer()
+  /** The images registered for the agent's reply (`showImages`), and whether the UI claims to show them. */
+  val sharedImages: ListBuffer[Map[String, atc.llm.ImageInput]] = ListBuffer()
+  @volatile var imagesDisplayable: Boolean = true
 
   val output: HostOutput = new HostOutput:
     def print(agentText: String, userText: String): Unit = agentOut.synchronized:
@@ -108,6 +111,9 @@ final class TestEnv(
     override def monitorEvent(id: Int, text: String): Unit = monitorEvents.synchronized(monitorEvents += ((id, text)))
     override def backgroundChanged(processes: Int, monitors: Int): Unit =
       backgrounds.synchronized(backgrounds += ((processes, monitors)))
+    override def imagesShared(images: Map[String, atc.llm.ImageInput]): Boolean =
+      sharedImages.synchronized(sharedImages += images)
+      imagesDisplayable
 
   val llm: HostLlm = new HostLlm:
     def chat(m: String): String =

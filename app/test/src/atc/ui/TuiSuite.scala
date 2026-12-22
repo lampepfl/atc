@@ -79,6 +79,37 @@ class TuiSuite extends munit.FunSuite:
       assert(plainRendered.contains("def read(path: String): String[31m"), plainRendered)
     finally plainTui.close()
 
+  test("reply images registered for the turn are drawn with kitty graphics only where supported"):
+    val png = atc.TestImages.pngBytes(40, 20)
+    val img = atc.llm.Images.prepare(png, "chart.png")
+    def reply(graphics: Option[KittyGraphics.CellSize], share: Boolean, newTurn: Boolean = false): (Boolean, String) =
+      val out = ByteArrayOutputStream()
+      val tui = Tui.onTerminal(
+        TestTerminal(width = 80, output = out),
+        TestEnv.tempDir("atc-tui").resolve("h").nn,
+        graphics = graphics
+      )
+      try
+        val shown = share && tui.shareImages(Map("chart" -> img))
+        if newTurn then
+          tui.beginTurn()
+          tui.endTurn()
+        out.reset()
+        "Here:\n![A chart](chart)\nDone.".grouped(5).foreach(tui.assistantDelta)
+        tui.assistantEnd()
+        (shown, out.toString(StandardCharsets.UTF_8))
+      finally tui.close()
+    val (shown, drawn) = reply(Some(KittyGraphics.CellSize(10, 20)), share = true)
+    assert(shown)
+    assert(drawn.contains("\u001b_Ga=T,f=100,t=d,q=2,C=1,c=4,r=1,"), drawn)
+    assert(!drawn.contains("A chart") && drawn.contains("Done."), drawn)
+    val (unsupported, asText) = reply(None, share = true)
+    assert(!unsupported)
+    assert(!asText.contains("\u001b_G") && asText.contains("A chart"), asText)
+    // A new turn forgets the previous turn's images.
+    val (_, forgotten) = reply(Some(KittyGraphics.CellSize(10, 20)), share = true, newTurn = true)
+    assert(!forgotten.contains("\u001b_G"), forgotten)
+
   test("resumed prompts and Markdown replies look like completed turns"):
     val out = ByteArrayOutputStream()
     val tui = Tui.onTerminal(TestTerminal(width = 44, output = out), TestEnv.tempDir("atc-tui").resolve("h").nn)

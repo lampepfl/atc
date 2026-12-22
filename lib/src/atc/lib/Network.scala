@@ -38,7 +38,7 @@ trait NetworkApi:
   // @short GET an image URL and prepare it as `/image` does (same contract as `httpGet`); `secretHeaders` keeps it `Classified`.
   // @full GET an `http`/`https` image URL (allowed hosts only, no redirects, max 8 MiB, status
   //   >= 400 throws) and prepare it as `readImage` does. Supplying `secretHeaders` keeps the
-  //   image and any failure `Classified`.
+  //   image and any failure `Classified` (show it with `showClassifiedImages`).
   // @code def fetchImage(url: String, headers: Map[String, String] = Map.empty)(using Network^): Image
   // @code def fetchImage(url: String, headers: Map[String, String], secretHeaders: Map[String, Classified[String]])(using Network^): Classified[Image]
   def fetchImage(url: String)(using Network^): Image

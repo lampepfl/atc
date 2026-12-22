@@ -104,6 +104,7 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
     override def onMonitorEvent(id: Int, text: String): Unit = emitProcessEvent(s"[m$id $text]")
     override def onBackgroundChanged(processes: Int, monitors: Int): Unit = tui.backgroundChanged(processes, monitors)
     override def onSuggestion(text: Option[String]): Unit = tui.suggest(text)
+    override def onImagesShared(images: Map[String, ImageInput]): Boolean = json.isEmpty && tui.shareImages(images)
 
   private val runtime: SessionCore.Runtime = SessionCore.Runtime(
     args = args,

@@ -17,7 +17,7 @@ import atc.config.{
 }
 import atc.host.{FileChange, Host, HostLlm, HostOutput, HostUi}
 import atc.lib.Todo
-import atc.llm.ChatModel
+import atc.llm.{ChatModel, ImageInput}
 import atc.memory.MemoryStore
 import atc.perms.{Decision, GitIgnore, Mode, PermissionPrompter, PermissionRequest, Policy, ScopeId}
 import atc.platform.{OwnerOnlyFiles, PlatformPath}
@@ -122,6 +122,8 @@ private[atc] object SessionCore:
     def onMonitorEvent(id: Int, text: String): Unit = ()
     def onBackgroundChanged(processes: Int, monitors: Int): Unit = ()
     def onSkillsChanged(): Unit = ()
+    /** Register images for the agent's reply (`showImages`); whether they can be shown inline. */
+    def onImagesShared(images: Map[String, ImageInput]): Boolean = false
     def onSuggestion(text: Option[String]): Unit = ()
 
   /** Shared runtime bundle (`policy`, `host`, `sandbox`, `agent`, `predictor`) wired once
@@ -190,6 +192,7 @@ private[atc] object SessionCore:
       override def backgroundChanged(processes: Int, monitors: Int): Unit =
         frontend.onBackgroundChanged(processes, monitors)
       override def skillsChanged(): Unit = frontend.onSkillsChanged()
+      override def imagesShared(images: Map[String, ImageInput]): Boolean = frontend.onImagesShared(images)
 
     private val llm: HostLlm = new HostLlm:
       def chat(message: String): String =
