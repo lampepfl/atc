@@ -938,6 +938,7 @@ class AntigravitySuite extends munit.FunSuite:
       assertEquals(c.stopReason, reason)
 
   test("null JSON-RPC notification id and null MCP tool arguments are handled safely"):
+    val streamedFirst = CountDownLatch(1)
     val h = Harness(
       spec,
       cli =>
@@ -955,13 +956,15 @@ class AntigravitySuite extends munit.FunSuite:
             ),
           ),
         ))
+        // ACP and HTTP are independent transports; make the asserted order explicit.
+        assert(streamedFirst.await(5, TimeUnit.SECONDS), "the null-id notification was not delivered")
         val res = cli.mcpPost("tools/call", ujson.Obj("name" -> "run_scala", "arguments" -> ujson.Null))("result")
         if res("content")(0)("text").str != "ok" then throw IOException(s"unexpected tool result: $res")
         cli.answer("After call.")
       ,
     )
     val first = List(Msg.User("hi"))
-    val call1 = completion(h, first)
+    val call1 = completion(h, first, StreamSink(_ => streamedFirst.countDown()))
     assertEquals(call1.text, "Before call.")
     assertEquals(call1.toolCalls.map(_.arguments), List("{}"))
     val step2 = first :+ assistant(call1) :+
