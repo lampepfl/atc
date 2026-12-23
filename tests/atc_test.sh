@@ -1601,9 +1601,9 @@ assert_eq "distro missing jars: does not suggest setup/update" "" \
   "$(printf '%s\n' "$err" | grep -E 'atc setup|atc update' || true)"
 
 # ---------------------------------------------------------------------------
-echo "--- hidden rebuild-cache subcommand ---"
+echo "--- rebuild-cache subcommand ---"
 
-assert_eq "rebuild-cache is hidden from help" "" "$(main help | grep -F 'rebuild-cache' || true)"
+assert_eq "rebuild-cache is present in help" "1" "$(main help | grep -Fc 'atc rebuild-cache' || true)"
 
 rc_dir="$TEST_TMP/rebuild-cache"
 rc_cache="$rc_dir/cache"
