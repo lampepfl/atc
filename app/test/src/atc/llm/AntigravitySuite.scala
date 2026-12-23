@@ -383,6 +383,9 @@ class AntigravitySuite extends munit.FunSuite:
       assert(AntigravityCli.Removed.contains(name), name)
 
   test("a tool call over loopback HTTP MCP returns to the agent, and the next request answers it in the same session"):
+    // ACP updates and HTTP tool calls arrive on independent connections. Establish
+    // the ordering this test asserts before the fake CLI issues its first tool call.
+    val streamedFirst = CountDownLatch(1)
     val r1 = AtomicReference[ujson.Value]()
     val r2 = AtomicReference[ujson.Value]()
     val h = Harness(
@@ -394,6 +397,7 @@ class AntigravitySuite extends munit.FunSuite:
           "sessionUpdate" -> "agent_message_chunk",
           "content" -> ujson.Obj("type" -> "text", "text" -> "Running..."),
         ))
+        assert(streamedFirst.await(5, TimeUnit.SECONDS), "the first text update was not delivered")
         r1.set(cli.mcpCall("1 + 1"))
         r2.set(cli.mcpCall("2 + 2"))
         cli.answer("2 and 4")
@@ -402,7 +406,7 @@ class AntigravitySuite extends munit.FunSuite:
       ,
     )
     val first = List(Msg.User("compute"))
-    val call1 = completion(h, first)
+    val call1 = completion(h, first, StreamSink(_ => streamedFirst.countDown()))
     assertEquals(call1.text, "Running...")
     assertEquals(call1.toolCalls.map(_.name), List("run_scala"))
     assertEquals(ujson.read(call1.toolCalls.head.arguments)("code").str, "1 + 1")
