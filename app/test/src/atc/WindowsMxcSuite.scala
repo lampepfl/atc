@@ -260,11 +260,22 @@ class WindowsMxcSuite extends munit.FunSuite:
     val env = nativeEnv(Mode.Isolate)
     import env.given
     val exe = Path.of(ProcessEnvironment.get("SystemRoot").get, "System32/WindowsPowerShell/v1.0/powershell.exe").nn
-    val script =
-      s"$$p = Start-Process -FilePath ${literal(exe)} -ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 60' -NoNewWindow -PassThru; [Console]::Out.WriteLine($$p.Id); [Console]::Out.Flush(); Start-Sleep -Seconds 60"
+    val script = s"""$$ErrorActionPreference = 'Stop'
+      |$$info = New-Object Diagnostics.ProcessStartInfo
+      |$$info.FileName = ${literal(exe)}
+      |$$info.Arguments = '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 60'
+      |$$info.UseShellExecute = $$false
+      |$$info.CreateNoWindow = $$true
+      |$$p = [Diagnostics.Process]::Start($$info)
+      |if ($$null -eq $$p) { throw 'The child did not start' }
+      |[Console]::Out.WriteLine('PID:' + $$p.Id)
+      |[Console]::Out.Flush()
+      |Start-Sleep -Seconds 60
+      |""".stripMargin.linesIterator.filter(_.nonEmpty).mkString("; ")
     val process = env.host.spawn(ProcessFixture.line(exe.toString, "-NoProfile", "-NonInteractive", "-Command", script))
     try
-      val pid = process.readUntil("\n", 20_000).trim.toLong
+      val output = process.readUntil("PID:[0-9]+\\r?\\n", 20_000)
+      val pid = "PID:([0-9]+)".r.findFirstMatchIn(output).get.group(1).nn.toLong
       def alive = java.lang.ProcessHandle.of(pid).nn.orElse(null) match
         case null => false
         case handle => handle.isAlive

@@ -1,17 +1,18 @@
 package atc.evaluator
 
+import atc.LauncherEnvironment
 import atc.concurrent.Locks.withLock
 import atc.confine.CommandSandbox
 import atc.host.{Host, HostDispatch}
 import atc.platform.{Platform, PlatformPath}
-import atc.sandbox.{ExecutionClock, ExecutionResult, SandboxConfig, SandboxSession}
+import atc.sandbox.{ExecutionClock, ExecutionResult, Sandbox, SandboxConfig, SandboxSession}
 
 import java.io.{IOException, InputStream}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path, Paths}
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
-import java.util.jar.{Attributes, JarFile}
+import java.util.jar.{Attributes, JarFile, JarOutputStream, Manifest}
 import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
@@ -140,7 +141,7 @@ object EvaluatorSession:
       Paths.get(System.getProperty("java.home"), "bin", if Platform.isWindows then "java.exe" else "java").nn
     )
     val classpath = classpathEntries(System.getProperty("java.class.path"))
-    val library = classpathEntries(System.getProperty("atc.lib.classpath"))
+    val library = classpathEntries(Sandbox.libraryClasspath.mkString(Platform.pathListSeparator))
     val work = PlatformPath.canonical(Files.createTempDirectory(tempRoot, "atc-evaluator-").nn)
     try launchEvaluator(config, host, sandbox, java, classpath, library, work)
     catch
@@ -172,17 +173,24 @@ object EvaluatorSession:
       // The JVM's own warnings go to stdout by default, where they would break the channel.
       "-Xlog:disable",
       "-Xlog:all=warning:stderr",
-      s"-Datc.lib.classpath=${library.mkString(Platform.pathListSeparator)}",
-      "-cp",
-      classpath.mkString(Platform.pathListSeparator),
-      "atc.evaluator.EvaluatorMain",
     )
-    // A development classpath can exceed Windows' command/environment limits after
-    // manifest expansion. The evaluator already has read-only access to its work dir.
-    val command = launch.prefix ++ List(java.toString) ++
-      (if Platform.isWindows then List(javaArgumentsFile(work, arguments)) else arguments)
+    // Keep Windows argv short and ASCII: java.exe's legacy argument encoding also
+    // applies to argument files. Manifest URLs and the existing environment protocol
+    // carry Unicode paths without broadening the evaluator's readable roots.
+    val classpathArguments =
+      if Platform.isWindows then List("-cp", javaClasspathJar(work, classpath).getFileName.toString)
+      else
+        List(
+          s"-Datc.lib.classpath=${library.mkString(Platform.pathListSeparator)}",
+          "-cp",
+          classpath.mkString(Platform.pathListSeparator)
+        )
+    val command = launch.prefix ++ List(java.toString) ++ arguments ++ classpathArguments ++
+      List("atc.evaluator.EvaluatorMain")
     val builder = ProcessBuilder(command.asJava).directory(work.toFile).nn
-    builder.environment().nn.clear() // no keys, and nothing else, reach the evaluator
+    builder.environment().nn.clear() // no keys reach the evaluator
+    if Platform.isWindows then
+      builder.environment().nn.put(LauncherEnvironment.LibraryClasspath, library.mkString(Platform.pathListSeparator))
     val process = launch.start(builder)
     val stderr = Tail(process.getErrorStream.nn)
     try
@@ -239,14 +247,17 @@ object EvaluatorSession:
       .foreach(value => add(Paths.get(value).nn))
     seen.toList
 
-  /** Java argument-file quoting is distinct from shell and CreateProcess quoting. */
-  private[atc] def javaArgumentsFile(work: Path, arguments: List[String]): String =
-    val path = work.resolve("java.args").nn
-    val text = arguments.map: argument =>
-      "\"" + argument.replace("\\", "\\\\").replace("\"", "\\\"")
-        .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t").replace("\f", "\\f") + "\""
-    Files.writeString(path, text.mkString("", "\n", "\n"), UTF_8, java.nio.file.StandardOpenOption.CREATE_NEW)
-    s"@$path"
+  /** A manifest classpath can name Unicode files while the launcher's argv stays ASCII. */
+  private[atc] def javaClasspathJar(work: Path, classpath: List[Path]): Path =
+    val path = work.resolve("evaluator-classpath.jar").nn
+    val manifest = Manifest()
+    manifest.getMainAttributes.nn.put(Attributes.Name.MANIFEST_VERSION, "1.0")
+    manifest.getMainAttributes.nn.put(
+      Attributes.Name.CLASS_PATH,
+      classpath.map(_.toUri.nn.toASCIIString.nn).mkString(" ")
+    )
+    JarOutputStream(Files.newOutputStream(path, java.nio.file.StandardOpenOption.CREATE_NEW), manifest).close()
+    path
 
   /** A short temporary directory the evaluator starts in. */
   private def tempRoot: Path =

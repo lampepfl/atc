@@ -31,18 +31,31 @@ class EvaluatorSuite extends munit.FunSuite:
     val launcher = jar("launcher.jar", "dependency.jar classes%20with%20spaces/ missing.jar")
     assertEquals(EvaluatorSession.classpathEntries(launcher.toString), List(launcher, dependency, classes))
 
-  test("Java argument files preserve classpaths, backslashes, quotes, Unicode and line breaks"):
-    val root = Files.createTempDirectory("atc-java-args").nn.toRealPath().nn
-    val value = "C:\\path with spaces\\\"quoted\" # literal\tvalue\nnext λ"
-    val argv = ProcessFixture.javaCommand("atc.TestProcess", List("echo", value))
-    val argfile = EvaluatorSession.javaArgumentsFile(root, argv.tail)
+  test("the Windows launcher loads classes from Unicode paths and preserves the library environment"):
+    val root = Files.createTempDirectory("atc-java-classpath").nn.toRealPath().nn
+    val classes = Files.createDirectories(root.resolve("classes with spaces λ")).nn
+    val source = classes.resolve("ClasspathProbe.java").nn
+    Files.writeString(
+      source,
+      s"""public class ClasspathProbe {
+         |  public static void main(String[] args) throws Exception {
+         |    System.out.write(System.getenv("${LauncherEnvironment.LibraryClasspath}").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+         |  }
+         |}
+         |""".stripMargin
+    )
+    assertEquals(javax.tools.ToolProvider.getSystemJavaCompiler.nn.run(null, null, null, source.toString), 0)
+    val jar = EvaluatorSession.javaClasspathJar(root, List(classes))
+    val java = ProcessFixture.javaCommand("unused").head
+    val builder = ProcessBuilder(java, "-cp", jar.getFileName.toString, "ClasspathProbe").directory(root.toFile).nn
+    builder.environment().nn.put(LauncherEnvironment.LibraryClasspath, classes.toString)
     val result = ProcessFixture.run(
-      ProcessBuilder(argv.head, argfile).directory(root.toFile).nn,
-      "Java argument file",
+      builder,
+      "Java classpath manifest",
       30_000
     )
     assertEquals(result.exitCode, 0, result.stderr)
-    assertEquals(result.stdout, value + "\n")
+    assertEquals(result.stdout, classes.toString)
 
   private def withSession[T](env: TestEnv, mode: Mode = Mode.Full, timeout: Option[Long] = Some(60_000L))(
     body: EvaluatorSession => T

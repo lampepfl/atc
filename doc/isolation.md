@@ -391,9 +391,11 @@ and commands' standard streams remain connected through the helper, including th
 evaluator's binary protocol. Windows `.cmd`/`.bat` launchers run through a confined
 `cmd.exe`; embedded quotes, `%`, `!`, and line breaks in their arguments are refused.
 Classpath JAR manifests are expanded before confinement so launcher JARs can still
-reach the application classes and dependencies they name. On Windows, the evaluator
-loads its JVM options from a Java argument file in its read-only work directory so
-large development classpaths do not consume the request's environment budget twice.
+reach the application classes and dependencies they name. On Windows, a small JAR in
+the evaluator's read-only work directory carries the application classpath as manifest
+URLs. The existing `ATC_INTERNAL_LIB_CLASSPATH` environment protocol carries its compiler
+classpath. This keeps argv short and ASCII without losing Unicode paths to the JDK's
+legacy Windows argument encoding.
 
 Project copies preserve ordinary files and symbolic links without traversing them.
 Creating a symbolic link may require Windows Developer Mode or the appropriate
