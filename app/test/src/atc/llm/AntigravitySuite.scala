@@ -606,6 +606,41 @@ class AntigravitySuite extends munit.FunSuite:
     assert(transcript.get().contains("[user]\nsummary of hello"), transcript.get())
     assert(transcript.get().endsWith("[user, the latest message]\nnext"), transcript.get())
 
+  test("a transcript beyond agy's prompt cap drops the oldest entries and keeps the latest message"):
+    val transcript = AtomicReference[String]()
+    val h = Harness(
+      spec,
+      cli => { cli.handshake(); cli.nextPrompt(); cli.answer("first") },
+      cli => { cli.handshake(); transcript.set(cli.nextPrompt()); cli.answer("second") },
+    )
+    completion(h, List(Msg.User("hello")))
+    val bulk = "é" * 20000 // 40 KB of UTF-8 each
+    val older = (1 to 10).toList.flatMap(i =>
+      List(Msg.User(s"question $i $bulk"), Msg.Assistant(s"answer $i", Nil, None))
+    )
+    assertEquals(completion(h, older :+ Msg.User("the follow-up")).text, "second")
+    val text = transcript.get()
+    assert(text.getBytes(UTF_8).length <= AntigravityCli.MaxPromptBytes, text.length)
+    assert(text.endsWith("[user, the latest message]\nthe follow-up"), text.takeRight(200))
+    assert(text.contains("[assistant]\nanswer 10"), "the newest entries stay")
+    assert(!text.contains("question 1 "), "the oldest entries go first")
+    assert(text.contains("earlier transcript entries were omitted to fit the prompt size limit"))
+
+  test("an over-long prompt keeps its start and end within the byte limit, never splitting a character"):
+    val text = "start " + ("😀" * 50000) + " end"
+    val fitted = Providers.truncateMiddle(text, 10000)
+    assert(fitted.getBytes(UTF_8).length <= 10000)
+    assert(fitted.startsWith("start ") && fitted.endsWith(" end"))
+    assert(fitted.contains("bytes omitted to fit the prompt size limit"))
+    assertEquals(String(fitted.getBytes(UTF_8), UTF_8), fitted, "no code point is split")
+    assertEquals(Providers.truncateMiddle("short", 10000), "short")
+    val capped = Providers.transcriptWithImages(
+      List(Msg.User("a"), Msg.Assistant("b", Nil, None), Msg.User("head " + ("x" * 300000) + " tail")),
+      Some(20000),
+    )._1
+    assert(capped.getBytes(UTF_8).length <= 20000)
+    assert(capped.contains("[user, the latest message]\nhead ") && capped.endsWith(" tail"))
+
   test("an out-of-turn MCP tool call is rejected and does not leak into the next turn"):
     val early = AtomicReference[ujson.Value]()
     val h = Harness(

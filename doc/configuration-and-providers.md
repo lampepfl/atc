@@ -631,7 +631,11 @@ Both CLI-backed adapters (`ClaudeCodeModel` and `AntigravityModel`) extend the s
 `CliSessionModel` base class, which manages session reuse across incremental turns,
 `NativeTurn` continuation matching, transcript fallback when history diverges (compaction,
 context cut, interrupt, model switch, or resume), cancellation teardown, and MCP tool-call
-handshakes. `NdjsonTransport` reads and writes the CLI message stream. `McpJson` builds
+handshakes. A model may cap each prompt's UTF-8 size (`promptLimit`): `AntigravityModel` does,
+because `agy` silently drops the end of a prompt over about 150–190 KB, which in a transcript
+is the recent history and the latest message. Over the cap, the transcript leaves out its oldest
+entries (with a note of how many) and an over-long latest message is cut in the middle.
+`NdjsonTransport` reads and writes the CLI message stream. `McpJson` builds
 the shared MCP responses. The field accessors in `SdkJson` let the adapters handle
 missing or mistyped JSON fields as `None`.
 

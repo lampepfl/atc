@@ -33,6 +33,7 @@ final class AntigravityModel(
   val providerKey: String = "antigravity"
   protected val sessionLabel: String = "Antigravity"
   protected val closedMessage: String = "AntigravityModel has been closed"
+  override protected val promptLimit: Option[Int] = Some(AntigravityCli.MaxPromptBytes)
 
   /** Read until an MCP tool call or the end of the ACP prompt turn. */
   protected def readResponse(
