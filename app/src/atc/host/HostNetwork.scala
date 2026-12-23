@@ -2,6 +2,7 @@ package atc.host
 
 import atc.{ScalaSource, TextFiles}
 import atc.lib.*
+import atc.llm.Images
 import atc.perms.GlobMatcher
 
 import java.io.InputStream
@@ -116,12 +117,29 @@ private[host] trait HostNetwork:
 
   /** Consume a response through a bounded stream. `ofString`/`ofByteArray`
     * buffer without a limit and let an allowed peer exhaust the process heap. */
-  private def responseBody(response: JHttpResponse[InputStream], url: String): String =
+  private def responseBody(response: JHttpResponse[InputStream], url: String): Array[Byte] =
     Using.resource(response.body.nn): input =>
       val body = input.readNBytes(Host.HttpMaxResponseBytes + 1).nn
       if body.length > Host.HttpMaxResponseBytes then
         throw RuntimeException(s"HTTP response from $url exceeded the ${Host.HttpMaxResponseBytes}-byte limit")
-      String(body, StandardCharsets.UTF_8)
+      body
+
+  /** Send the request and return its status and raw body. */
+  private def sendBytes(
+    prepared: PreparedRequest,
+    url: String,
+    body: Option[String],
+    contentType: String,
+    headers: Map[String, String],
+    secretHeaders: Map[String, String],
+  ): (Int, Array[Byte]) =
+    val builder = HttpRequest.newBuilder(prepared.uri).nn.timeout(Duration.ofSeconds(60)).nn
+    headers.foreach((name, value) => builder.header(name, value))
+    secretHeaders.foreach((name, value) => builder.header(name, value))
+    val publisher = requestBody(builder, body, contentType, headers.keys ++ secretHeaders.keys)
+    builder.method(prepared.method, publisher)
+    val response = HostNetwork.sharedHttpClient.send(builder.build(), JHttpResponse.BodyHandlers.ofInputStream()).nn
+    (response.statusCode, responseBody(response, url))
 
   private def send(
     prepared: PreparedRequest,
@@ -131,13 +149,19 @@ private[host] trait HostNetwork:
     headers: Map[String, String],
     secretHeaders: Map[String, String],
   ): HttpResponse =
-    val builder = HttpRequest.newBuilder(prepared.uri).nn.timeout(Duration.ofSeconds(60)).nn
-    headers.foreach((name, value) => builder.header(name, value))
-    secretHeaders.foreach((name, value) => builder.header(name, value))
-    val publisher = requestBody(builder, body, contentType, headers.keys ++ secretHeaders.keys)
-    builder.method(prepared.method, publisher)
-    val response = HostNetwork.sharedHttpClient.send(builder.build(), JHttpResponse.BodyHandlers.ofInputStream()).nn
-    HttpResponse(response.statusCode, responseBody(response, url))
+    val (status, bytes) = sendBytes(prepared, url, body, contentType, headers, secretHeaders)
+    HttpResponse(status, String(bytes, StandardCharsets.UTF_8))
+
+  /** GET `url` and prepare the body as an image; an HTTP error throws as in `httpGet`. */
+  private def fetchPrepared(
+    prepared: PreparedRequest,
+    url: String,
+    headers: Map[String, String],
+    secretHeaders: Map[String, String],
+  ): Image =
+    val (status, bytes) = sendBytes(prepared, url, None, JsonContentType, headers, secretHeaders)
+    if status >= 400 then checked("GET", url, HttpResponse(status, String(bytes, StandardCharsets.UTF_8)))
+    ImageImpl(Images.prepare(bytes, HostNetwork.imageLabel(prepared.uri)))
 
   private def request(
     net: Network,
@@ -203,6 +227,20 @@ private[host] trait HostNetwork:
       url,
       requestClassified(net, "GET", url, Success(None), JsonContentType, headers, secretHeaders, hasBody = false)
     )
+
+  def fetchImage(url: String)(using Network): Image = fetchImage(url, noHeaders)
+  def fetchImage(url: String, headers: Map[String, String])(using net: Network): Image =
+    fetchPrepared(validateRequestMetadata(net, "GET", url, headers, Nil), url, headers, Map.empty)
+  def fetchImage(url: String, headers: Map[String, String], secretHeaders: Map[String, Classified[String]])(using
+    net: Network
+  ): Classified[Image] =
+    val prepared = prepareClassifiedRequest(net, "GET", url, headers, secretHeaders.keys, None)
+    val result =
+      for
+        resolvedHeaders <- resolveSecretHeaders(secretHeaders)
+        image <- ClassifiedImpl.attempt(fetchPrepared(prepared, url, headers, resolvedHeaders))
+      yield image
+    ClassifiedImpl(result)
 
   def httpPost(url: String, body: String)(using Network): String =
     httpPost(url, body, JsonContentType, noHeaders)
@@ -292,6 +330,11 @@ private[host] trait HostNetwork:
     ).map(_.body)
 
 private[host] object HostNetwork:
+  /** A fetched image's label: the URL's last path segment, or its host. */
+  private[host] def imageLabel(uri: URI): String =
+    val segment = Option(uri.getPath).flatMap(_.split('/').filter(_.nonEmpty).lastOption)
+    segment.orElse(Option(uri.getHost)).getOrElse("image")
+
   private[host] lazy val sharedHttpClient: HttpClient = HttpClient.newBuilder().nn
     .followRedirects(HttpClient.Redirect.NEVER).nn
     .connectTimeout(Duration.ofSeconds(20)).nn

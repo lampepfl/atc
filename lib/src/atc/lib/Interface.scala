@@ -16,6 +16,7 @@ trait Interface
     extends SkillsApi,
       MemoryApi,
       FilesApi,
+      ImagesApi,
       ProcessesApi,
       NetworkApi,
       MonitorsApi,

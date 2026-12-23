@@ -103,6 +103,21 @@ never hang), and bracketed paste auto-detects dragged or pasted local image path
 attaches images from the CLI; all local file entry points guard paths marked `classified` by
 policy before reading.
 
+Replies can show images inline. At startup, an interactive `Tui` asks the terminal
+(`KittyGraphics.detect`, in raw mode before any input is read) for a kitty graphics query
+answer, its cell size (`CSI 16 t`), and primary device attributes, which every terminal
+answers and which ends the wait (500 ms at most). Only a graphics `OK` enables images, so
+terminals and multiplexers without the protocol (tmux, xterm.js) stay off whatever `TERM`
+says; legacy Windows consoles (no `WT_SESSION`) are not probed. The agent registers prepared
+images by key with `showImages` / `showClassifiedImages` (`HostOutput.imagesShared` →
+`Tui.shareImages`), and `beginTurn` forgets them. `MarkdownStream` holds a line that may
+become `![alt](key)` until it is complete. When the key is registered, the line is replaced
+by the drawn image: rows are made first, then a PNG (`Images.pngBytes`; JPEG and GIF are
+transcoded, WebP falls back to text) is placed with `a=T,C=1,q=2` in base64 chunks of 4096,
+sized to its natural cell size within the prose width and 30 rows. Every other line,
+including unregistered keys and images inside prose, renders as text, and a restored session
+shows its replies as text.
+
 During a turn, Enter submits a steering message while unsent text previews in the status
 line. Bracketed pastes preserve newlines without submitting individual lines, and the footer
 refreshes when the paste finishes or pauses rather than on every byte. `StatusLine` uses

@@ -537,3 +537,23 @@ class CapabilitySuite extends munit.FunSuite, ReplAssertions:
     assertFails(run("""val ru: UserIO^{user.rd} = user; viewImage(Array[Byte](1), "x")(using ru)"""), "read-only")
     assertFails(run("""classify("x.png").map(p => { viewImage(p); p })"""))
     assertFails(run("""classify("x").map(s => { viewImage(s.getBytes, "leak"); s })"""))
+
+  test("images: readImage needs only read access, Image cannot be forged, showImages needs full UserIO^"):
+    assertOk(run("""def r(using fs: FileSystem): Image = readImage("x.png")"""))
+    assertOk(run("""def rc(using fs: FileSystem): Classified[Image] = readImageClassified("x.png")"""))
+    assertOk(run("""def v(i: Image)(using u: UserIO^): Unit = { viewImage(i); showImages(Map("k" -> i)) }"""))
+    assertFails(run(
+      """new Image { def label = ""; def mediaType = ""; def width = 1; def height = 1; def byteSize = 1; def bytes = Array[Byte]() }"""
+    ))
+    assertFails(
+      run("""def s(i: Image): Unit = { val ru: UserIO^{user.rd} = user; showImages(Map("k" -> i))(using ru) }"""),
+      "read-only"
+    )
+    assertFails(
+      run(
+        """def c(i: Classified[Image]): Unit = { val ru: UserIO^{user.rd} = user; showClassifiedImages(Map("k" -> i))(using ru) }"""
+      ),
+      "read-only"
+    )
+    assertFails(run("""def m(i: Image) = classify(1).map(_ => showImages(Map("k" -> i)))"""))
+    assertFails(run("""def f(n: Network^) = classify("u").map(u => fetchImage(u)(using n))"""))

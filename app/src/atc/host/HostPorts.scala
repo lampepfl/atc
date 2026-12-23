@@ -1,6 +1,7 @@
 package atc.host
 
 import atc.lib.Todo
+import atc.llm.ImageInput
 import atc.perms.Decision
 import atc.skills.SkillWritePreview
 
@@ -35,6 +36,9 @@ trait HostOutput:
   def backgroundChanged(processes: Int, monitors: Int): Unit = ()
   /** Notify the session that project skills changed on disk (e.g. after `createSkill`). */
   def skillsChanged(): Unit = ()
+  /** Register images, by key, that the agent's Markdown reply in this turn may show
+    * (`showImages`); whether the user interface can display them inline. */
+  def imagesShared(images: Map[String, ImageInput]): Boolean = false
 
 /** REPL coordination hook for background monitors. Because the REPL stop flag is shared
   * across threads running its classes, an interrupt leaves it raised until the next evaluation. */

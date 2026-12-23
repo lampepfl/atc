@@ -66,7 +66,7 @@ final class ImageCommands(app: App):
     else
       tui.println(s"Staged images (${current.size}/${Images.MaxImagesPerMessage}):")
       current.zipWithIndex.foreach: (img, idx) =>
-        tui.println(s"  ${idx + 1}. ${ImageCommands.describe(img)}")
+        tui.println(s"  ${idx + 1}. ${img.description}")
       tui.info("Send a message to include them, or use /image rm <n> or /image clear.")
 
   private def remove(target: String): Unit =
@@ -105,7 +105,7 @@ final class ImageCommands(app: App):
     added match
       case Left(err) => tui.error(err)
       case Right(index) =>
-        tui.success(s"Attached #$index: ${ImageCommands.describe(img)}")
+        tui.success(s"Attached #$index: ${img.description}")
 
   /** Stage CLI `-i` / `--image` files at startup (refuses classified paths unless `--approve-all`
     * or interactive confirmation succeeds). */
@@ -180,9 +180,3 @@ final class ImageCommands(app: App):
 
 object ImageCommands:
   val Subcommands: List[String] = List("paste", "clear", "rm")
-
-  /** Format a staged image's label, dimensions, media type, and byte size for display. */
-  private[commands] def describe(img: ImageInput): String =
-    val dims = if img.width > 0 && img.height > 0 then s", ${img.width}x${img.height}" else ""
-    val size = if img.byteSize > 0 then s", ${Images.formatBytes(img.byteSize.toLong)}" else ""
-    s"${img.label} (${img.mediaType}$dims$size)"

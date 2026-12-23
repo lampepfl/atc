@@ -3,9 +3,10 @@ package atc.ui
 import atc.{Debug, ProcessEnvironment, TextFiles}
 import atc.agent.{AgentMessages, AgentUI, ContextManager, ScalaToolRunner, TurnOutcome}
 import atc.concurrent.Locks.{withInterruptibleLock, withLock}
+import atc.concurrent.StateRef
 import atc.host.FileChange
 import atc.lib.Todo
-import atc.llm.{ImageInput, Msg, TokenUsage}
+import atc.llm.{ImageInput, Images, Msg, TokenUsage}
 import atc.perms.*
 import atc.platform.OwnerOnlyFiles
 import atc.sandbox.ExecutionResult
@@ -36,12 +37,15 @@ final class Tui private (
   private val terminal: Terminal,
   answerStream: Option[PrintStream],
   enterDelayNanos: Long,
+  /** Probes the terminal for inline image support (kitty graphics), once, before input is read. */
+  detectGraphics: Terminal => Option[KittyGraphics.CellSize],
 ) extends AgentUI:
   def this(historyFile: Path, nonInteractive: Boolean = false) = this(
     historyFile,
     Tui.openTerminal(nonInteractive),
     Option.when(nonInteractive)(PrintStream(System.out, true, StandardCharsets.UTF_8)),
     ListMenu.EnterDelayNanos,
+    if nonInteractive then _ => None else KittyGraphics.detect,
   )
 
   private val historyPath = OwnerOnlyFiles.secureHistoryFile(historyFile)
@@ -59,6 +63,13 @@ final class Tui private (
       answerStream,
     )
   import screen.{Indent, blankLine, ensureNewline, frame, g, styled, width, write, writeGuttered}
+
+  /** The terminal's cell size when it draws inline images; colorless output has no Markdown to draw them in. */
+  private val graphics: Option[KittyGraphics.CellSize] =
+    if plain || screen.colors <= 0 then None else detectGraphics(terminal)
+  Debug.log(s"terminal: inline images ${graphics.fold("off")(c => s"on (cell ${c.width}x${c.height} px)")}")
+  /** Images the agent registered this turn (`showImages`) for its reply's `![alt](key)` lines. */
+  private val replyImages = StateRef(Map.empty[String, ImageInput])
 
   private val alerts = Alerts(terminal, plain, text => screen.frame(screen.writeStyle(text)))
   private val prompt = PromptReader(screen, historyPath, alerts)
@@ -237,6 +248,7 @@ final class Tui private (
     tool.resize()
 
   def beginTurn(): Unit =
+    replyImages.set(Map.empty)
     frame:
       interrupted.set(false)
       alerts.beginTurn()
@@ -437,7 +449,22 @@ final class Tui private (
         MarkdownStream.Glyphs(g.bullet2, g.quote, g.rule, styled(g.bar, Blue) + " ", g.bar, g.junction),
         Highlight.scalaTail,
         () => width - Indent.length - 1,
+        graphics.map(cell => (_, key) => replyImages.get.get(key).flatMap(drawImage(_, cell))),
       )
+
+  /** Register images for the reply's `![alt](key)` lines; whether they can be drawn inline. */
+  def shareImages(images: Map[String, ImageInput]): Boolean =
+    graphics.isDefined && { replyImages.update(_ ++ images); true }
+
+  /** Draw `img` inside the prose gutter, at its natural size up to the width and most of the height. */
+  private def drawImage(img: ImageInput, cell: KittyGraphics.CellSize): Option[String] =
+    val maxRows = (screen.height - 6).min(Tui.MaxImageRows)
+    val maxColumns = width - Indent.length - 1
+    if img.width <= 0 || img.height <= 0 || maxRows < 2 || maxColumns < 4 then None
+    else
+      Images.pngBytes(img).map: png =>
+        val (columns, rows) = KittyGraphics.cells(img.width, img.height, cell, maxColumns, maxRows)
+        KittyGraphics.draw(png, Indent.length, columns, rows)
 
   def assistantDelta(text: String): Unit = frame:
     statusLine.setOperation("responding", text)
@@ -851,6 +878,8 @@ final class Tui private (
   terminal.handle(Terminal.Signal.WINCH, _ => resized())
 
 object Tui:
+  /** The most rows an inline image in a reply takes. */
+  private val MaxImageRows = 30
   /** One user submission read from the prompt: text plus any inline pasted/dropped images. */
   final case class UserInput(text: String, images: List[ImageInput] = Nil)
 
@@ -865,6 +894,7 @@ object Tui:
       openTerminal(nonInteractive = true, InputStream.nullInputStream().nn, out),
       None,
       ListMenu.EnterDelayNanos,
+      _ => None,
     )
 
   /** A TUI attached to a caller-supplied terminal (for UI and command tests with color support). */
@@ -873,8 +903,9 @@ object Tui:
     historyFile: Path,
     enterDelayNanos: Long = ListMenu.EnterDelayNanos,
     answerStream: Option[PrintStream] = None,
+    graphics: Option[KittyGraphics.CellSize] = None,
   ): Tui =
-    new Tui(historyFile, terminal, answerStream, enterDelayNanos)
+    new Tui(historyFile, terminal, answerStream, enterDelayNanos, _ => graphics)
 
   /** A scripted `-p` run never needs console discovery or raw mode, and its terminal is its
     * standard error: standard output is kept for the answer ([[Screen.writeAnswer]]). Giving it
