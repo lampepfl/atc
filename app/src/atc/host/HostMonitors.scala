@@ -4,11 +4,8 @@ import atc.{TextFiles, Threads}
 import atc.concurrent.StateRef
 import atc.lib.*
 
-import ox.sleep
-
 import java.util.Locale
 import scala.collection.immutable.VectorMap
-import scala.concurrent.duration.*
 import scala.util.control.NonFatal
 
 /** Monitors: agent code that runs in the background on a schedule and reports to the agent.
@@ -116,6 +113,13 @@ private[host] trait HostMonitors:
   private def shutdownMonitor(m: HostMonitors.Scheduled): Unit =
     // Interrupts a run or sleep in progress; a loop in agent code ends only with the REPL's stop flag.
     m.stop()
+    m.monitor match
+      case remote: HostDispatch.RemoteMonitor =>
+        Threads.startVirtual("atc-monitor-release")(() =>
+          try remote.close()
+          catch case NonFatal(_) => ()
+        )
+      case _ => ()
 
   private def end(m: HostMonitors.Scheduled): Unit =
     val removed = registry.modify: reg =>
@@ -126,10 +130,10 @@ private[host] trait HostMonitors:
 
   private def monitorLoop(m: HostMonitors.Scheduled, delayMs: Long, everyMs: Long): Unit =
     try
-      if delayMs > 0L then sleep(delayMs.millis)
+      if delayMs > 0L then Thread.sleep(delayMs)
       while !m.isStopped do
         run(m)
-        if !m.isStopped then sleep(everyMs.millis)
+        if !m.isStopped then Thread.sleep(everyMs)
     catch case _: InterruptedException => ()
 
   /** One run. Nothing may escape: an unhandled error would exit the monitor loop silently. */
@@ -187,7 +191,7 @@ private[atc] object HostMonitors:
     case Failed(error: String)
 
   /** The monitor whose run the current thread serves, 0 for none. `parallel` hands it to its workers. */
-  private[host] val current: ThreadLocal[Int] = ThreadLocal.withInitial(() => 0).nn
+  private[atc] val current: ThreadLocal[Int] = ThreadLocal.withInitial(() => 0).nn
 
   private final case class MonitorState(
     stopped: Boolean = false,

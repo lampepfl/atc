@@ -4,9 +4,9 @@ import java.util.Locale
 
 /** The sandbox mode: which capabilities the REPL preamble hands to the agent
   * (type level, `ReplSession.preambleChunks`) and, as defense in depth, what the
-  * policy lets through at run time. Ordered from least to most permissive. */
+  * policy lets through at run time. */
 enum Mode(val label: String, val description: String):
-  /** Local mode's capabilities on a copy of the project (`Isolation`); its changes reach the
+  /** Writable files in a copy of the project and read-only memory. Changes reach the
     * project only when the user applies them. Listed first, so the menu shows it first; for
     * narrowing it sits between read-only and local (`Configuration.stricterMode`). */
   case Isolate
@@ -19,8 +19,12 @@ enum Mode(val label: String, val description: String):
   case Full extends Mode("full", "files, commands and network")
 
   def allowsWrite: Boolean = this != ReadOnly
+  /** Whether the mode permits ordinary commands and command permission requests. */
+  def allowsExec: Boolean = this != ReadOnly
+  def min(that: Mode): Mode =
+    if this == ReadOnly || that == ReadOnly then ReadOnly
+    else if ordinal <= that.ordinal then this else that
   def allowsNetwork: Boolean = this == Full
-  def min(that: Mode): Mode = if ordinal <= that.ordinal then this else that
   /** One line naming the mode and what it allows, for the banner and `/mode`. */
   def describe: String = s"$label: $description"
   /** The next mode when cycling (Shift-Tab, `/mode next`). Isolate mode, which
@@ -34,4 +38,5 @@ object Mode:
     case "readonly" | "read-only" | "ro" | "read" => ReadOnly
     case "local" | "rw" => Local
     case "full" | "all" => Full
-    case _ => throw IllegalArgumentException(s"Unknown mode '$s' (expected readonly|local|full)")
+    case "isolate" | "isolated" => Isolate
+    case other => throw IllegalArgumentException(s"Unknown mode '$other' (expected isolate|readonly|local|full)")

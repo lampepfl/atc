@@ -34,7 +34,7 @@ Regex matching examines retained prefixes only. `limited` says the search was no
 exhaustive: a cap left a line, file or match unexamined or unreported. A budget that runs
 out exactly at the end of the input leaves it `false`. Listings apply the gitignore
 visibility rules and sort their entries; traversal does not follow directory symlinks or
-enter classified trees.
+enter classified trees outside a `classified` block.
 
 Successful unclassified file operations report `FileChange` through `HostOutput`. Snapshots
 cover files of at most 64000 bytes; binary and larger files get a summary without a text
@@ -47,10 +47,15 @@ on POSIX filesystems. Rewriting an existing file retains its permissions.
 control operators and does not expand variables or globs. Explicit argument sequences are
 passed verbatim. Each pipeline stage and redirected file is checked separately; a redirection
 must be written on the stage it applies to (`<` on the first command, `>`/`>>` on the last),
-and anything else is refused like the other shell forms rather than moved. A command needs
-read access to the directory it runs in and to an input file, and write access to an output
-file, and none of them may be classified. `WindowsExecutable` resolves bare commands from
-absolute PATH entries and validates batch arguments before launch.
+and other shell forms are rejected. A command needs read permission for its working directory
+and any input file. Output redirection requires a writable, unclassified file. Only a
+confined `execReadOnly` inside `classified` may use classified input. `WindowsExecutable`
+resolves bare commands from absolute PATH entries and validates batch arguments before launch.
+
+With [OS confinement](isolation.md#l2-command-confinement), each pipeline stage uses the
+same permission snapshot. Offline read-only commands and commands in an isolated copy
+can run without a command grant. Deny rules and environment override checks still apply.
+In full mode, `withNetwork` supplies a network scope for the command proxy.
 
 Agent commands and CLI-backed providers share the same child environment filtering.
 `ProcessEnvironment.configureChild` removes configured `key` and `headers` variable references,
@@ -72,10 +77,9 @@ Foreground commands retain prefixes; spawned processes retain recent output. Res
 rightmost non-zero pipeline exit code. `readUntil` consumes through a regex match; on timeout
 it throws and keeps output unread. `waitFor` returns `None` on timeout. Process termination
 (`ManagedProcess.killAll`) terminates pipeline stages and descendants in parallel with one
-shared grace window. Shutdown kills registered processes. Descendants are found through the
-stages while they run: a process that a stage leaves behind when it exits (a launcher that
-daemonizes a server) is reparented, and neither `/ps`, `/kill`, scope exit nor shutdown
-reaches it. Java offers no portable process group to close that gap.
+shared grace window. The host terminates a spawned process when any file, network or
+command scope used at launch closes. Session shutdown also terminates registered processes.
+An unconfined process that detaches after its parent exits can outlive the registry.
 
 `parallel(tasks)` runs the tasks on a pool of at most eight daemon threads created for that
 call. A nested call, made from one of those threads, runs its tasks one after another on
@@ -101,17 +105,16 @@ secret inside `Classified.map`. The parameter charges the caller with `C`, so
 covers both cases.
 
 HTTP operations (`HostNetwork`, sharing one lazy `HttpClient` across hosts) validate the
-scheme, host and headers (secret header names too; only their values stay inside the
-classified boundary), do not follow redirects, and cap response bodies at 8 MiB. `httpGet`
-and `httpPost` throw for status codes of 400 or higher; `httpRequest` returns raw status
-and body. Classified request handling retains subsequent transport and response failures
-within `Classified`.
+scheme, host and headers, disable redirects and cap response bodies at 8 MiB.
+`httpGet` and `httpPost` throw for status codes of 400 or higher. `httpRequest`
+returns the status and body. The HTTP API accepts only unclassified inputs.
 
 ### Monitors
 
 `addMonitor(name, schedule)(using user: UserIO^, io: IOCap)(create: () ->{io} Monitor^{fresh})`
 invokes `create` synchronously inside the snippet and schedules the resulting `Monitor` in
-the background, calling `run(send)` on each tick. The capture bound `{io}` admits `io` and
+the background, calling `run(send)` on each tick. With a separate evaluator JVM, the
+host schedules each tick and the evaluator retains the callback and its state. The capture bound `{io}` admits `io` and
 the preamble capabilities derived from it (`fs`, `mem`, `ex`, `net`), while excluding `user`
 (so monitors cannot print, ask questions, or open `request*` scopes), temporary request
 capabilities, and mutable state from outer scopes. The `fresh` cap admits mutable state

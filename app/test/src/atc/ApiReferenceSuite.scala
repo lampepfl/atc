@@ -41,7 +41,7 @@ class ApiReferenceSuite extends munit.FunSuite:
     assertEquals(compactRef.linesIterator.count(_.trim.startsWith("def ask(")), 1, compactRef)
     assert(compactRef.contains("def searchSkill(query: String = \"\"): List[Skill]"), compactRef)
     assert(compactRef.contains("case class ProcessResult(exitCode: Int, stdout: String, stderr: String)\n"))
-    assert(compactRef.contains("  def zip[B](that: Classified[B]): Classified[(T, B)]\n"))
+    assert(compactRef.contains("  def map[B](op: T ->{any.rd} B): Classified[B]\n"))
 
     // Compact omits full-only code examples (`{{{`) and is substantially smaller than full.
     assert(!compactRef.contains("{{{"), "compact mode should omit full-only code examples")
@@ -62,17 +62,18 @@ class ApiReferenceSuite extends munit.FunSuite:
     )
     assert(!fullRef.contains(" … */"), "full mode never truncates descriptions")
 
-  test("mode filtering hides unavailable sections, types, tools, and mutating FileEntry members"):
+  test("mode filtering hides unavailable sections, types, tools, and mutating memory members"):
     val ro = ApiReference.compact(Mode.ReadOnly)
     val local = ApiReference.compact(Mode.Local)
 
-    // Read-only keeps read/search/classified/monitors/user/JSON tools and FileEntry/MemoryEntry read members.
+    // Read-only keeps read/search/classified/monitors/user/JSON tools and MemoryEntry read members.
     for present <-
         List(
           "def read(",
           "def cat(",
           "def grepRecursive(",
-          "class FileEntry",
+          "def execReadOnly(",
+          "def classified[",
           "def readClassified(",
           "class Memory",
           "class MemoryEntry",
@@ -84,11 +85,10 @@ class ApiReferenceSuite extends munit.FunSuite:
     do
       assert(ro.contains(present), s"missing in read-only: $present")
 
-    // Read-only omits write tools, FileEntry/MemoryEntry update methods, commands/processes, and network.
+    // Read-only omits write tools, MemoryEntry update methods, commands/processes, and network.
     for hidden <- List(
         "File writing and editing",
         "Writing persistent memory",
-        "Commands and processes",
         "─── Network",
         "def write(",
         "def remember(",
@@ -101,8 +101,7 @@ class ApiReferenceSuite extends munit.FunSuite:
         "update def writeClassified(",
         "update def delete(",
         "update def mkdir(",
-        "class Exec",
-        "class Process",
+        "abstract class Process ",
         "def exec(",
         "def spawn(",
         "class Network",
@@ -131,15 +130,15 @@ class ApiReferenceSuite extends munit.FunSuite:
     assert(sed.contains("It throws `IllegalArgumentException` when"), sed)
     assert(sed.contains("quoteReplacement(\"foo(a, b, c)\")"), sed)
 
-    // `read` in Full mode shows top-level `read`, `FileEntry.read`, `MemoryEntry.read`, and `Process.read`;
+    // `read` in Full mode shows top-level `read`, `MemoryEntry.read`, and `Process.read`;
     // in ReadOnly mode `Process.read` is excluded so only active-mode declarations appear.
     val readFull = ApiReference.help(Mode.Full, "read")
-    for label <- List("// read", "// FileEntry.read", "// MemoryEntry.read", "// Process.read") do
+    for label <- List("// read", "// MemoryEntry.read", "// Process.read") do
       assert(readFull.contains(label), readFull)
 
     val readRo = ApiReference.help(Mode.ReadOnly, "read")
     assert(
-      readRo.contains("// read") && readRo.contains("// FileEntry.read") && readRo.contains("// MemoryEntry.read"),
+      readRo.contains("// read") && readRo.contains("// MemoryEntry.read"),
       readRo
     )
     assert(!readRo.contains("Process.read"), readRo)
@@ -153,20 +152,20 @@ class ApiReferenceSuite extends munit.FunSuite:
     val json = ApiReference.help(Mode.Full, "Json")
     assert(json.contains("enum Json:") && json.contains("object Json:") && json.contains("def parse("), json)
 
-    // `FileEntry` in ReadOnly mode omits mutating `update def` members; Full mode includes them.
-    assert(!ApiReference.help(Mode.ReadOnly, "FileEntry").contains("update def write("))
-    assert(ApiReference.help(Mode.Full, "FileEntry").contains("update def write("))
+    // `MemoryEntry` in ReadOnly mode omits mutating `update def` members; Full mode includes them.
+    assert(!ApiReference.help(Mode.ReadOnly, "MemoryEntry").contains("update def write("))
+    assert(ApiReference.help(Mode.Full, "MemoryEntry").contains("update def write("))
 
   test("help notes the required mode when querying an out-of-mode tool, and suggests similar names"):
     val execInRo = ApiReference.help(Mode.ReadOnly, "exec")
-    assert(execInRo.startsWith("// Unavailable in read-only mode (requires local or full mode)."), execInRo)
+    assert(execInRo.startsWith("// Unavailable in read-only mode (requires isolate or local or full mode)."), execInRo)
     assert(execInRo.contains("def exec("), execInRo)
 
     val httpInLocal = ApiReference.help(Mode.Local, "httpGet")
     assert(httpInLocal.startsWith("// Unavailable in local mode (requires full mode)."), httpInLocal)
     assert(httpInLocal.contains("def httpGet("), httpInLocal)
 
-    val entryWriteInRo = ApiReference.help(Mode.ReadOnly, "FileEntry.write")
+    val entryWriteInRo = ApiReference.help(Mode.ReadOnly, "MemoryEntry.write")
     assert(entryWriteInRo.startsWith("// Unavailable in read-only mode (requires local or full mode)."), entryWriteInRo)
 
     assertEquals(ApiReference.help(Mode.Full, "grepp"), "No API name `grepp`; similar names: grep.")

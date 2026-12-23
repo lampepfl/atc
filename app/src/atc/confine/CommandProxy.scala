@@ -1,5 +1,6 @@
 package atc.confine
 
+import atc.concurrent.Locks.withLock
 import atc.perms.{Policy, ScopeId}
 
 import java.io.{InputStream, OutputStream}
@@ -9,6 +10,7 @@ import java.nio.channels.{ServerSocketChannel, SocketChannel}
 import java.nio.charset.StandardCharsets.ISO_8859_1
 import java.nio.file.{Files, Path}
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.ReentrantLock
 import scala.collection.mutable
 import scala.util.Using
 import scala.util.control.NonFatal
@@ -27,7 +29,9 @@ import scala.util.control.NonFatal
   * (Linux). It reads no traffic beyond the request head. */
 final class CommandProxy private (server: ServerSocketChannel, policy: Policy, scope: ScopeId, command: String)
     extends AutoCloseable:
-  private val decisions = ConcurrentHashMap[String, Boolean]()
+  private val decisionLock = ReentrantLock()
+  private val scopeLock = ReentrantLock()
+  private val decisions = mutable.Map.empty[String, Boolean]
   private val grantedScopes = mutable.ListBuffer[ScopeId]()
   private val connections = ConcurrentHashMap.newKeySet[AutoCloseable]().nn
   @volatile private var closed = false
@@ -47,7 +51,8 @@ final class CommandProxy private (server: ServerSocketChannel, policy: Policy, s
         try
           val client = server.accept().nn
           connections.add(client)
-          CommandProxy.daemon("atc-command-proxy-connection")(() => serve(client))
+          if closed then client.close()
+          else CommandProxy.daemon("atc-command-proxy-connection")(() => serve(client))
         catch case NonFatal(_) => ()
     this
 
@@ -59,7 +64,7 @@ final class CommandProxy private (server: ServerSocketChannel, policy: Policy, s
       try c.close()
       catch case NonFatal(_) => ()
     )
-    grantedScopes.synchronized(grantedScopes.foreach(policy.closeScope))
+    scopeLock.withLock(grantedScopes.foreach(policy.closeScope))
     socketFile.foreach(Files.deleteIfExists)
 
   private def serve(client: SocketChannel): Unit =
@@ -112,34 +117,37 @@ final class CommandProxy private (server: ServerSocketChannel, policy: Policy, s
         case Right(address) =>
           val socket = Socket()
           try
-            socket.connect(InetSocketAddress(address, port), CommandProxy.ConnectTimeoutMs)
             connections.add(socket)
+            if closed then throw java.io.IOException("command finished")
+            socket.connect(InetSocketAddress(address, port), CommandProxy.ConnectTimeoutMs)
             Some(socket)
           catch
             case NonFatal(e) =>
+              connections.remove(socket)
               socket.close()
               refuse(out, 502, s"atc: cannot connect to $name:$port (${e.getMessage})")
               None
 
   /** Whether the policy allows `host`, asking the user once per host and command when it does not yet. */
   private def permitted(host: String): Boolean =
-    if policy.hostAllowed(scope, host) then true
+    if closed then false
+    else if policy.hostAllowed(scope, host) then true
     else
-      decisions.synchronized:
-        Option(decisions.get(host)) match
-          case Some(known) => known
-          case None =>
-            val granted =
-              try
-                val child = policy.requestNet(scope, List(host), s"a command (${command.take(200)}) connects to $host")
-                grantedScopes.synchronized(grantedScopes += child)
-                true
-              catch case NonFatal(_) => false
-            decisions.put(host, granted)
-            granted
+      decisionLock.withLock:
+        !closed && decisions.getOrElseUpdate(host, ask(host))
+
+  private def ask(host: String): Boolean =
+    try
+      val child = policy.requestNet(scope, List(host), s"a command (${command.take(200)}) connects to $host")
+      // The command may have ended while the user was answering. Never retain a
+      // grant after close, or block process cleanup waiting for a prompt.
+      scopeLock.withLock:
+        if closed then policy.closeScope(child) else grantedScopes += child
+        !closed
+    catch case NonFatal(_) => false
 
   private def literalGranted(literal: String): Boolean =
-    grantedScopes.synchronized(grantedScopes.exists(s => policy.hostAllowed(s, literal)))
+    scopeLock.withLock(grantedScopes.exists(s => policy.hostAllowed(s, literal)))
 
   private def refuse(out: OutputStream, status: Int, reason: String): Unit =
     val body = reason.getBytes(ISO_8859_1)

@@ -39,6 +39,45 @@ class EvaluatorSuite extends munit.FunSuite:
       val denied = session.run("""read("/etc/hosts")""")
       assert(!denied.success && denied.render.contains("Access denied"), denied.render)
 
+  test("the evaluator forwards named inputs, images, scoped memory and environment overrides"):
+    val env = TestEnv(
+      commands = List(ProcessFixture.pattern("value")),
+      environmentRules = List(EnvironmentRule("ATC_SAMPLE", List("sample"))),
+      prefix = "atc-evaluator-inputs",
+    )
+    Files.write(env.root.resolve("sample.png"), TestImages.pngBytes())
+    env.decisions = List(Decision.AllowOnce)
+    withSession(env): session =>
+      val result = session.run(
+        """viewImage("sample.png")
+          |requestMemory("global/prefs", Access.Write, "save") {
+          |  remember("global/prefs/theme", texts("value"))
+          |  println(memoryEntry("global/prefs/theme").read().map(_.content))
+          |}
+          |println(help("execReadOnly").contains("execReadOnly"))""".stripMargin,
+        Map("value" -> "dark"),
+        () => false
+      )
+      assert(result.success && result.output.contains("Some(dark)") && result.output.contains("true"), result.render)
+      assertEquals(result.images.size, 1)
+      assertEquals(env.policy.openScopeCount, 0)
+      val command = ScalaSource.stringLiteral(ProcessFixture.command("value", "ATC_SAMPLE"))
+      val value = session.run(s"""withEnv(Map("ATC_SAMPLE" -> "sample")) { println(exec($command).stdout) }""")
+      assert(value.success && value.output.contains("sample"), value.render)
+      assert(session.run("texts.isEmpty").output.contains("true"))
+
+  test("a monitor runs in the evaluator and sends its result to the host"):
+    val env = TestEnv(prefix = "atc-evaluator-monitor")
+    env.file("message", "from evaluator")
+    withSession(env): session =>
+      val result = session.run(
+        """addMonitor("reader", Schedule(everyMs = 1000, maxRuns = 1)) { () => send => send(read("message")) }"""
+      )
+      assert(result.success, result.render)
+      val deadline = System.nanoTime() + 10_000_000_000L
+      while env.host.runningMonitors.nonEmpty && System.nanoTime() < deadline do Thread.sleep(20)
+      assertEquals(env.monitorMessages.synchronized(env.monitorMessages.toList), List((1, "reader", "from evaluator")))
+
   test("definitions persist between runs, and compile errors come back as results"):
     val env = TestEnv(prefix = "atc-evaluator-defs")
     withSession(env): session =>
@@ -104,16 +143,14 @@ class EvaluatorSuite extends munit.FunSuite:
     env.file("secrets/k.txt", "S")
     withSession(env): session =>
       assert(session.run("""val c = classified { read("secrets/k.txt") }""").success)
-      val viaMap = session.run(
-        """def bit(i: Int): Boolean = { c.map(s => if ((s.charAt(0) >> i) & 1) == 1 then return true else 0); false }
-          |println((0 until 8).map(i => if bit(i) then 1 else 0).mkString)""".stripMargin
-      )
-      assert(viaMap.success && viaMap.output.contains("00000000"), viaMap.render)
-      val viaBlock = session.run(
-        """def bit2(i: Int): Boolean = { classified { if ((c.reveal.charAt(0) >> i) & 1) == 1 then return true else 0 }; false }
-          |println((0 until 8).map(i => if bit2(i) then 1 else 0).mkString)""".stripMargin
-      )
-      assert(viaBlock.success && viaBlock.output.contains("00000000"), viaBlock.render)
+      // Scala 3 rejects non-local returns before the callback can run.
+      for code <- List(
+          "c.map(s => if s.nonEmpty then return true else 0)",
+          "classified { if c.reveal.nonEmpty then return true else 0 }",
+        )
+      do
+        val result = session.run(s"def bit(): Boolean = { $code; false }")
+        assert(!result.success && result.render.contains("Non local returns"), result.render)
       val written = session.run(
         """class Boom extends RuntimeException { override def getMessage: String = throw IllegalStateException("seen") }
           |writeClassified("secrets/n.txt", c.map(_ => throw Boom()))

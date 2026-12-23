@@ -1,5 +1,6 @@
 package atc.checkpoint
 
+import atc.concurrent.Locks.withLock
 import atc.platform.{Platform, PlatformPath}
 
 import java.io.InputStream
@@ -10,6 +11,7 @@ import java.text.Normalizer
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
 import scala.util.control.NonFatal
@@ -50,6 +52,7 @@ final class CheckpointStore(
   def this(dir: Path, project: Path, exclude: String => Boolean) =
     this(dir, project, exclude, CheckpointStore.projectObjects(project).toList, CheckpointStore.MaxNewFileBytes)
 
+  private val lock = ReentrantLock()
   private val git = Git(dir, project)
   private var headTree: Option[String] = None
   private var opened = false
@@ -57,7 +60,7 @@ final class CheckpointStore(
   /** Record the project and return the tree id. `force` lists project-relative
     * paths written since the last snapshot: git compares timestamps in whole
     * seconds, so a same-size rewrite within one second is otherwise missed. */
-  def snapshot(force: Iterable[String] = Nil): String = synchronized:
+  def snapshot(force: Iterable[String] = Nil): String = lock.withLock:
     open()
     val status =
       git("status", "--porcelain=v2", "-z", "--no-renames", "--ignore-submodules=all", "--untracked-files=all")
@@ -84,7 +87,7 @@ final class CheckpointStore(
     tree
 
   /** The paths that differ between trees `a` and `b`. */
-  def changes(a: String, b: String): List[Change] = synchronized:
+  def changes(a: String, b: String): List[Change] = lock.withLock:
     if a == b then Nil
     else
       val raw = split(git("diff-tree", "-r", "-z", "--no-renames", "--no-commit-id", "--raw", a, b))
@@ -109,7 +112,7 @@ final class CheckpointStore(
       }.toList
 
   /** `tree` with each path of `edits` set to its entry, or removed. */
-  def edited(tree: String, edits: Map[String, Option[Entry]]): String = synchronized:
+  def edited(tree: String, edits: Map[String, Option[Entry]]): String = lock.withLock:
     if edits.isEmpty then tree
     else
       open()
@@ -126,7 +129,7 @@ final class CheckpointStore(
   /** Keep the objects of `trees` and `before` alive under `name`, and copy the
     * contents in `before` into the store's own objects, so that a revert does not
     * depend on the project's repository keeping them. */
-  def keep(name: String, trees: Seq[String], before: Iterable[String]): Unit = synchronized:
+  def keep(name: String, trees: Seq[String], before: Iterable[String]): Unit = lock.withLock:
     val listing = trees.distinct.zipWithIndex.map((tree, i) => s"040000 tree $tree\t$i\n").mkString
     val holder = text(git.withInput(listing.getBytes(UTF_8), "mktree"))
     git("update-ref", s"refs/atc/turns/$name", holder)
@@ -141,7 +144,7 @@ final class CheckpointStore(
     ()
 
   /** Keep the newest `count` recorded turns and remove unreachable objects older than a day. */
-  def prune(count: Int): Unit = synchronized:
+  def prune(count: Int): Unit = lock.withLock:
     open()
     val refs = text(git("for-each-ref", "--format=%(refname)", "refs/atc/turns/")).linesIterator.toList.sorted
     refs.dropRight(count).foreach(ref => git("update-ref", "-d", ref))
@@ -152,7 +155,7 @@ final class CheckpointStore(
     * user edited since gets a three-way merge with `expected` as the base, written
     * only when clean; every other difference is left alone and reported. `dirs` is
     * a tree whose directories are kept even when a revert empties them. */
-  def revert(paths: Map[String, (Option[Entry], Option[Entry])], dirs: String): RevertReport = synchronized:
+  def revert(paths: Map[String, (Option[Entry], Option[Entry])], dirs: String): RevertReport = lock.withLock:
     val current = entries(snapshot(), paths.keys)
     var deletes = List.empty[String]
     var writes = List.empty[(String, Entry, Option[Array[Byte]])]

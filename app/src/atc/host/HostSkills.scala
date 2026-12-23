@@ -31,6 +31,8 @@ private[host] trait HostSkills:
       throw SecurityException("Access denied: background monitors cannot create or update skills.")
     if ClassifiedImpl.running then
       throw SecurityException("Access denied: classified computations cannot create or update skills.")
+    if policy.auto || policy.mode == atc.perms.Mode.Isolate then
+      throw SecurityException("Access denied: skill changes require interactive approval outside isolate mode.")
     if !policy.mode.allowsWrite then
       throw SecurityException(
         s"Access denied: the sandbox is in ${policy.mode.label} mode; project skills cannot be created or updated."

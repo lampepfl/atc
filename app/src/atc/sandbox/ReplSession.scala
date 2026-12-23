@@ -198,7 +198,8 @@ object ReplSession:
           "@assumeSafe implicit val io: IOCap^ = atc.lib.Runtime.rootIO",
           "@assumeSafe implicit val user: UserIO^ = atc.lib.Runtime.rootUser",
           "@assumeSafe implicit val fs: FileSystem^{io} = atc.lib.Runtime.fileSystem",
-          "@assumeSafe implicit val mem: Memory^{io} = atc.lib.Runtime.memory",
+          if mode == Mode.Isolate then "@assumeSafe implicit val mem: Memory^{io.rd} = atc.lib.Runtime.readOnlyMemory"
+          else "@assumeSafe implicit val mem: Memory^{io} = atc.lib.Runtime.memory",
           "@assumeSafe implicit val ex: Exec^{io} = atc.lib.Runtime.processes",
         )
       case Mode.ReadOnly =>
@@ -206,6 +207,7 @@ object ReplSession:
           "@assumeSafe implicit val io: IOCap = atc.lib.Runtime.rootIO",
           "@assumeSafe implicit val user: UserIO^ = atc.lib.Runtime.rootUser",
           "@assumeSafe implicit val fs: FileSystem^{io.rd} = atc.lib.Runtime.readOnlyFileSystem",
+          "@assumeSafe implicit val ex: Exec^{io.rd} = atc.lib.Runtime.readOnlyProcesses",
           "@assumeSafe implicit val mem: Memory^{io.rd} = atc.lib.Runtime.readOnlyMemory",
         )
     base :: capabilities
@@ -282,8 +284,11 @@ object ReplSession:
     "The code nests too deeply for the compiler to parse (stack overflow); split the expression into smaller definitions."
 
 /** One persistent REPL with its own sandbox class loader and host. */
-final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Option[String] = None)
-    extends MonitorRepl,
+final class ReplSession(
+  config: SandboxConfig,
+  host: atc.lib.Interface & atc.lib.Derivations,
+  preambleOverride: Option[String] = None
+) extends MonitorRepl, SandboxSession,
       AutoCloseable:
   import ReplSession.*
 
@@ -402,9 +407,11 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
 
   /** [[run]] with the `texts` the agent's call sent, which its code reads through `texts`. */
   def run(code: String, texts: Map[String, String], cancelled: () => Boolean): ExecutionResult =
-    host.withTexts(texts)(run(code, cancelled))
+    host match
+      case local: Host => local.withTexts(texts)(run(code, cancelled))
+      case _ => run(code, cancelled) // The evaluator session keeps texts and images in the host JVM.
 
-  private def hasStuckWorker: Boolean = stuckWorker match
+  private[atc] def hasStuckWorker: Boolean = stuckWorker match
     case w: Thread if w.isAlive => true
     case _ =>
       stuckWorker = null
@@ -469,13 +476,15 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
         // line, long after `init`. Re-select the owning host inside the global
         // evaluation lock so another session cannot supply its capabilities.
         Sandbox.installHost(host)
-        host.repl = this // a monitor this code adds runs code of this REPL
         driver.resetEvaluationThrew()
-        host.beginImageCollection()
+        val local = Option(host).collect { case h: Host => h }
+        local.foreach: h =>
+          h.repl = this
+          h.beginImageCollection()
         try
           newState = driver.runParseResult(res)(using state)
           threw = driver.evaluationThrew
-        finally images = host.finishImageCollection()
+        finally images = local.toList.flatMap(_.finishImageCollection())
     // What escapes the driver may be the agent's own exception, thrown by a `toString` the
     // REPL called to show a value. Its message is agent code and is read here, on the
     // evaluation thread and within its limits, not by the caller.

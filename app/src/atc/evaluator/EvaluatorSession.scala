@@ -1,5 +1,6 @@
 package atc.evaluator
 
+import atc.concurrent.Locks.withLock
 import atc.confine.CommandSandbox
 import atc.host.{Host, HostDispatch}
 import atc.platform.{Platform, PlatformPath}
@@ -9,6 +10,7 @@ import java.io.{IOException, InputStream}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path, Paths}
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 import scala.jdk.CollectionConverters.*
 import scala.util.control.NonFatal
 
@@ -20,6 +22,7 @@ import scala.util.control.NonFatal
   * the REPL's stop flag; an evaluation that does not stop within a grace period is ended
   * with the process, and the next tool call starts a new one. */
 final class EvaluatorSession private (
+  host: Host,
   process: java.lang.Process,
   channel: Channel,
   stderr: EvaluatorSession.Tail,
@@ -34,9 +37,17 @@ final class EvaluatorSession private (
   @volatile private var running: Option[Run] = None
   @volatile private var stopReason: Option[String] = None
 
-  override def alive: Boolean = process.isAlive && !channel.isClosed
+  override def alive: Boolean = stopReason.isEmpty && process.isAlive && !channel.isClosed
 
-  def run(code: String): ExecutionResult =
+  def run(code: String): ExecutionResult = run(code, Map.empty, () => false)
+
+  def run(code: String, texts: Map[String, String], cancelled: () => Boolean): ExecutionResult =
+    host.repl = () => alive
+    host.withTexts(texts):
+      val (result, images) = host.collectImages(evaluate(code, cancelled))
+      result.copy(images = images)
+
+  private def evaluate(code: String, cancelled: () => Boolean): ExecutionResult =
     clock.reset()
     if !alive then ExecutionResult.failed(stopped("the evaluator process is not running"))
     else
@@ -46,8 +57,14 @@ final class EvaluatorSession private (
         EvaluatorSession.daemon("atc-evaluator-watchdog")(() => watch(run, limit))
       )
       try
+        if cancelled() then return ExecutionResult.failed("Interrupted")
         val d = channel.call("eval")(_.string(code))
-        val result = ExecutionResult(d.bool(), d.string(), d.optionalString())
+        // The REPL waits for its worker independently of the host watchdog. A reply
+        // can arrive after its own grace period while the worker is still running.
+        if d.bool() then
+          kill("the snippet did not stop when interrupted")
+          return ExecutionResult.failed(stopped(""))
+        val result = ExecutionResult(d.bool(), d.string(), d.optionalString(), replOutput = d.optionalString())
         if run.timedOut then
           result.copy(
             success = false,
@@ -74,7 +91,7 @@ final class EvaluatorSession private (
           stop(run, s"the snippet ran past its ${limitMs} ms limit and did not stop")
     catch case _: InterruptedException => ()
 
-  def printAgent(text: String): Unit =
+  def recordAgentPrint(text: String): Unit =
     if alive then
       try channel.call("print")(_.string(text))
       catch case NonFatal(_) => ()
@@ -93,8 +110,8 @@ final class EvaluatorSession private (
 
   def close(): Unit =
     stopReason = stopReason.orElse(Some("the session was closed"))
-    channel.close()
     process.destroy()
+    channel.close()
     EvaluatorSession.daemon("atc-evaluator-close"): () =>
       if !process.waitFor(2, TimeUnit.SECONDS) then EvaluatorSession.killTree(process)
       EvaluatorSession.deleteTree(work)
@@ -120,6 +137,21 @@ object EvaluatorSession:
     val classpath = entries(System.getProperty("java.class.path"))
     val library = entries(System.getProperty("atc.lib.classpath"))
     val work = PlatformPath.canonical(Files.createTempDirectory(tempRoot, "atc-evaluator-").nn)
+    try launchEvaluator(config, host, sandbox, java, classpath, library, work)
+    catch
+      case e: Throwable =>
+        deleteTree(work)
+        throw e
+
+  private def launchEvaluator(
+    config: SandboxConfig,
+    host: Host,
+    sandbox: CommandSandbox,
+    java: Path,
+    classpath: List[Path],
+    library: List[Path],
+    work: Path
+  ): EvaluatorSession =
     val javaHome = PlatformPath.canonical(Paths.get(System.getProperty("java.home")).nn)
     val readable = (javaHome :: work :: classpath ++ library).distinct
     val launch = sandbox.evaluator(java, readable).getOrElse:
@@ -151,17 +183,16 @@ object EvaluatorSession:
         Channel("host", process.getInputStream.nn, process.getOutputStream.nn, conversationTag = 0)
       val dispatch = HostDispatch(host, channel)
       channel.handler = dispatch.handle
+      channel.onClose = () => if process.isAlive then killTree(process)
       channel.start()
-      val session = EvaluatorSession(process, channel, stderr, config, work)
+      val session = EvaluatorSession(host, process, channel, stderr, config, work)
       channel.call("init"): e =>
-        e.bool(
-          config.safeMode
-        ).string(config.mode.toString).int(config.maxEchoChars)
+        e.bool(config.safeMode).string(config.mode.toString).int(config.maxEchoChars)
       session
     catch
-      case NonFatal(e) =>
+      case e: Throwable =>
         killTree(process)
-        deleteTree(work)
+        if !NonFatal(e) then throw e
         val tail = stderr.text.trim
         throw IllegalStateException(
           s"the evaluator process did not start: ${e.getMessage}${if tail.isEmpty then "" else s"\n$tail"}"
@@ -210,15 +241,16 @@ object EvaluatorSession:
 
   /** The last few kilobytes the evaluator wrote to stderr, for the message when it stops. */
   private final class Tail(stream: InputStream):
+    private val lock = ReentrantLock()
     private val buffer = StringBuilder()
     private val reader = daemon("atc-evaluator-stderr"): () =>
       val chunk = new Array[Byte](4096)
       try
         var count = stream.read(chunk)
         while count >= 0 do
-          buffer.synchronized:
+          lock.withLock:
             buffer.append(String(chunk, 0, count, UTF_8))
             if buffer.length > 8192 then buffer.delete(0, buffer.length - 8192)
           count = stream.read(chunk)
       catch case NonFatal(_) => ()
-    def text: String = buffer.synchronized(buffer.toString)
+    def text: String = lock.withLock(buffer.toString)

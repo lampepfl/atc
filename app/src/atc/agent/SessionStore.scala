@@ -28,6 +28,7 @@ private[atc] final case class SessionSnapshot(
   model: String,
   cwd: Option[String] = None,
   title: Option[String] = None,
+  mode: Option[String] = None,
 ):
   def nonEmpty: Boolean =
     history.nonEmpty || pendingNotes.nonEmpty || userRequests.nonEmpty || task != TaskNotes() || todos.nonEmpty ||
@@ -189,6 +190,7 @@ private[atc] object SessionStore:
         ujson.Arr.from(session.todos.map(todo => ujson.Obj("text" -> todo.text, "status" -> todo.status.toString))),
     )
     session.cwd.foreach(dir => obj("cwd") = dir)
+    session.mode.foreach(mode => obj("mode") = mode)
     session.title.foreach(title => obj("title") = title)
     ujson.write(obj, indent = 2)
 
@@ -250,6 +252,7 @@ private[atc] object SessionStore:
       data("model").str,
       data.obj.get("cwd").flatMap(_.strOpt).filter(_.nonEmpty),
       data.obj.get("title").flatMap(_.strOpt).map(_.trim).filter(_.nonEmpty),
+      data.obj.get("mode").flatMap(_.strOpt),
     )
     validate(session)
     session

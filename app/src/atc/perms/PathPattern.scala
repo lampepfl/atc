@@ -32,7 +32,7 @@ final class PathPattern private (val raw: String, private val kind: PathPattern.
       (0 until p.getNameCount).exists(i => Platform.samePathName(p.getName(i).toString, literal))
     case Kind.ComponentGlob(glob) =>
       (0 until p.getNameCount).exists(i => glob.matcher(Interruptible(p.getName(i).toString)).matches())
-    case Kind.Anchored(root, matchers) =>
+    case Kind.Anchored(root, matchers, _) =>
       PlatformPath.within(p, root) && {
         val relative =
           if p.getNameCount == root.getNameCount then ""
@@ -58,9 +58,9 @@ final class PathPattern private (val raw: String, private val kind: PathPattern.
       kind match
         case Kind.Exact(target) if target != p && PlatformPath.within(target, p) =>
           Some(Descendant.Exact(target, PlatformPath.portable(p.relativize(target).nn)))
-        case Kind.Anchored(root, _) if PlatformPath.within(root, p) =>
+        case Kind.Anchored(root, _, _) if PlatformPath.within(root, p) =>
           Some(Descendant.Anchored(root, raw))
-        case Kind.Anchored(root, _) if isDirectory && PlatformPath.within(p, root) =>
+        case Kind.Anchored(root, _, _) if isDirectory && PlatformPath.within(p, root) =>
           Some(Descendant.Anchored(p, raw))
         case Kind.ComponentLiteral(literal) if isDirectory =>
           Some(Descendant.LiteralComponent(p / literal, literal))
@@ -70,7 +70,8 @@ final class PathPattern private (val raw: String, private val kind: PathPattern.
 
   /** The pattern's shape, for rendering it into an OS sandbox profile. */
   def form: Form = kind match
-    case Kind.Component(_, glob) => Form.Component(glob)
+    case Kind.ComponentLiteral(literal) => Form.Component(literal)
+    case Kind.ComponentGlob(_) => Form.Component(raw.trim.stripSuffix("/"))
     case Kind.Anchored(root, _, glob) => Form.Anchored(root, glob)
     case Kind.Exact(path) => Form.Exact(path)
 

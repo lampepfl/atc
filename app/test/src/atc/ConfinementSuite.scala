@@ -61,7 +61,7 @@ class ConfinementSuite extends munit.FunSuite:
     assert(restrictions.contains(Restriction(Level.ReadOnly, Target.Exact(git.resolve("config").nn))))
     assert(!restrictions.contains(Restriction(Level.ReadOnly, Target.Exact(git))))
 
-  test("bubblewrap finds a glob below a path inside a skipped directory, such as a submodule's git configuration"):
+  test("bubblewrap finds the anchored glob protecting a submodule's git configuration"):
     val env = TestEnv()
     env.file(".git/modules/sub/config", "x")
     env.file(".git/modules/sub/hooks/pre-commit", "x")
@@ -104,21 +104,36 @@ class ConfinementSuite extends munit.FunSuite:
       if Platform.caseInsensitivePaths then "([aA]|[bB])/(.*/)?[xX][^/]" else "(a|b)/(.*/)?x[^/]"
     )
 
-  test("bubblewrap masks glob matches that exist and skips dependency directories"):
+  test("bubblewrap masks classified files in dependencies and in read-only subtrees"):
     val env = TestEnv(mkRules = secretsAndGit)
     env.file("a/.env", "x")
     env.file("node_modules/pkg/.env", "x")
     val masks = Bubblewrap.masks(plan(env)).map(_._2).toSet
     assert(masks.contains(env.root.resolve("a/.env").nn))
-    assert(!masks.contains(env.root.resolve("node_modules/pkg/.env").nn))
+    assert(masks.contains(env.root.resolve("node_modules/pkg/.env").nn))
+
+  test("a read-only bind cannot expose a more restricted path"):
+    val env = TestEnv(mkRules = secretsAndGit)
+    env.file("secrets/key", "private")
+    env.file("same", "private")
+    val p = plan(env)
+    val key = env.root.resolve("secrets/key").nn
+    val same = env.root.resolve("same").nn
+    val masks = Bubblewrap.masks(p.copy(restrictions =
+      p.restrictions ++ List(
+        Restriction(Level.ReadOnly, Target.Exact(key)),
+        Restriction(Level.Secret, Target.Exact(same)),
+        Restriction(Level.ReadOnly, Target.Exact(same))
+      )
+    ))
+    assert(!masks.exists(_._2 == key))
+    assertEquals(masks.filter(_._2 == same), List(Level.Secret -> same))
 
   test("a required sandbox that is unavailable refuses commands"):
     val env = TestEnv(commands = List("sh"), commandSandbox = CommandSandbox.Refusing("it is not available"))
     import env.given
-    given Exec = env.host.processes
-    given FileSystem = env.host.fileSystem
     val error = intercept[SecurityException](env.host.exec("sh", List("-c", "true")))
-    assert(error.getMessage.contains("required"))
+    assert(error.getMessage.nn.contains("required"))
 
   // ── running commands ────────────────────────────────────────────
 
@@ -133,23 +148,16 @@ class ConfinementSuite extends munit.FunSuite:
 
   private def sh(env: TestEnv, script: String): lib.ProcessResult =
     import env.given
-    given Exec = env.host.processes
-    given FileSystem = env.host.fileSystem
     env.host.exec("sh", List("-c", script))
 
   /** `sh -c script` through `execReadOnly`. */
   private def shReadOnly(env: TestEnv, script: String): lib.ProcessResult =
     import env.given
-    given Exec = env.host.processes
-    given FileSystem = env.host.fileSystem
     env.host.execReadOnly("sh", List("-c", script))
 
   /** `sh -c script` inside `withNetwork`. */
   private def shNetwork(env: TestEnv, script: String): lib.ProcessResult =
     import env.given
-    given Exec = env.host.processes
-    given FileSystem = env.host.fileSystem
-    given lib.Network = env.host.network
     env.host.withNetwork(env.host.exec("sh", List("-c", script)))
 
   test("a read-only plan keeps the policy's writable roots readable only"):
@@ -166,8 +174,6 @@ class ConfinementSuite extends munit.FunSuite:
     assertNotEquals(shReadOnly(env, "echo x > made.txt").exitCode, 0)
     assert(!env.existsOnDisk("made.txt"))
     import env.given
-    given Exec = env.host.processes
-    given FileSystem = env.host.fileSystem
     intercept[IllegalArgumentException](env.host.execReadOnly("sh -c true > out.txt"))
 
   test("a read-only command runs any program without asking, and the deny list still refuses"):
@@ -176,14 +182,11 @@ class ConfinementSuite extends munit.FunSuite:
     env.policy.mode = Mode.Full
     env.file("open.txt", "open")
     import env.given
-    given Exec = env.host.processes
-    given FileSystem = env.host.fileSystem
     assertEquals(env.host.execReadOnly("cat open.txt").stdout, "open")
     val denied = intercept[SecurityException](env.host.execReadOnly("rm -rf open.txt"))
     assert(denied.getMessage.nn.contains("denyCommands"), denied.getMessage)
     val writing = intercept[SecurityException](env.host.exec("cat open.txt"))
     assert(writing.getMessage.nn.contains("no permitted pattern"), writing.getMessage)
-    given lib.Network = env.host.network
     val networked = intercept[SecurityException](env.host.withNetwork(env.host.execReadOnly("cat open.txt")))
     assert(networked.getMessage.nn.contains("no permitted pattern"), networked.getMessage)
     assert(env.requests.isEmpty, "nobody was asked")
@@ -213,13 +216,11 @@ class ConfinementSuite extends munit.FunSuite:
     env.policy.mode = Mode.Full
     env.file("secrets/key", "the-secret")
     import env.given
-    given Exec = env.host.processes
-    given FileSystem = env.host.fileSystem
     def block[T](op: (Exec, FileSystem) ?=> T) =
       env.host.classified(using summon[FileSystem], summon[Exec])((_: lib.Sealed, f: FileSystem, e: Exec) ?=>
         op(using e, f)
       )
-    assertEquals(host.ClassifiedImpl.get(block(env.host.exec("cat secrets/key").stdout)), "the-secret")
+    assertEquals(TestEnv.reveal(block(env.host.exec("cat secrets/key").stdout)), "the-secret")
     block(env.host.exec("sh -c 'echo x > made.txt'"))
     assert(!env.existsOnDisk("made.txt"), "a sealed command writes only its temporary directory")
     assert(host.ClassifiedImpl.unwrap(block(env.host.spawn("cat"))).isFailure, "no process may outlive the block")
@@ -232,8 +233,6 @@ class ConfinementSuite extends munit.FunSuite:
     env.policy.mode = Mode.Full
     env.file("secrets/key", "the-secret")
     import env.given
-    given Exec = env.host.processes
-    given FileSystem = env.host.fileSystem
     def block[T](op: (Exec, FileSystem) ?=> T) =
       env.host.classified(using summon[FileSystem], summon[Exec])((_: lib.Sealed, f: FileSystem, e: Exec) ?=>
         op(using e, f)
@@ -241,7 +240,7 @@ class ConfinementSuite extends munit.FunSuite:
     val watcher = env.host.spawn("cat")
     try assert(host.ClassifiedImpl.unwrap(block(env.host.execReadOnly("cat secrets/key"))).isFailure)
     finally watcher.kill()
-    assertEquals(host.ClassifiedImpl.get(block(env.host.execReadOnly("cat secrets/key").stdout)), "the-secret")
+    assertEquals(TestEnv.reveal(block(env.host.execReadOnly("cat secrets/key").stdout)), "the-secret")
 
   test("in isolate mode a Linux command starts at the project's path and sees the copy there"):
     assume(!Platform.isMac && sandbox.confined, s"bubblewrap: ${sandbox.describe}")
@@ -264,6 +263,26 @@ class ConfinementSuite extends munit.FunSuite:
     val masked = sh(env, s"cat ${project}/secrets/key; echo x > ${project}/.git/hooks/pre-commit")
     assert(!masked.stdout.contains("the-secret"), masked.toString)
     assert(!env.existsOnDisk(".git/hooks/pre-commit"), "the copy's restrictions hold at the project's path")
+
+  test("a subdirectory grant does not mount the rest of the isolated copy"):
+    assume(!Platform.isMac && sandbox.confined, "requires bubblewrap")
+    val project = TestEnv.tempDir("atc-mirror-project").toRealPath().nn
+    val copy = TestEnv.tempDir("atc-mirror-copy").toRealPath().nn
+    val env = TestEnv(
+      mkRules = root => List(FileRule(PathPattern("./public", root), Some(Access.Read), None)),
+      commandSandbox = CommandSandbox.detect("auto", Some((copy, project))),
+      at = Some(copy),
+    )
+    env.file("public/visible", "ok")
+    env.file("private", "private")
+    import env.given
+    val result = env.host.execReadOnly(
+      "sh",
+      List("-c", s"cat visible; cat $project/private"),
+      lib.ExecOptions(workingDir = "public")
+    )
+    assertEquals(result.stdout, "ok")
+    assertNotEquals(result.exitCode, 0)
 
   test("in isolate mode a confined command runs any program, writes the copy and its .git, and nothing outside"):
     assume(sandbox.confined, s"no command sandbox here: ${sandbox.describe}")
@@ -304,12 +323,12 @@ class ConfinementSuite extends munit.FunSuite:
     assert(!env.existsOnDisk("late.txt"))
     assertEquals(sh(env, "exit 3").exitCode, 3)
 
-  test("in isolate mode without a confining sandbox a command still needs a pattern"):
-    val env = TestEnv(commands = Nil)
+  test("isolate mode refuses unconfined commands even with an allowed pattern"):
+    val env = TestEnv(commands = List("*"))
     env.policy.mode = Mode.Isolate
     env.policy.copyRoot = Some(env.root)
     val refused = intercept[SecurityException](sh(env, "true"))
-    assert(refused.getMessage.nn.contains("no permitted pattern"), refused.getMessage)
+    assert(refused.getMessage.nn.contains("requires a confined project copy"), refused.getMessage)
 
   test("a confined command writes in the project and nowhere else"):
     val env = confined()
@@ -476,6 +495,13 @@ class ConfinementSuite extends munit.FunSuite:
       val answer = through(proxy, s"CONNECT localhost:$webPort HTTP/1.1\r\n\r\n")
       assert(answer.startsWith("HTTP/1.1 403") && answer.contains("local"), answer)
     finally proxy.close()
+
+  test("bubblewrap refuses networked commands without the proxy bridge"):
+    assume(sandbox.confined && sandbox.notice.exists(_.contains("socat")), "requires bubblewrap without socat")
+    val env = TestEnv(commands = List("sh"), commandSandbox = sandbox)
+    env.policy.mode = Mode.Full
+    val denied = intercept[SecurityException](shNetwork(env, "true"))
+    assert(denied.getMessage.nn.contains("socat"))
 
   test("a confined command with network permission gets out only through the proxy"):
     assume(

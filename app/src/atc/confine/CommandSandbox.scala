@@ -93,7 +93,7 @@ object CommandSandbox:
   /** `mirror` (isolate mode's copy and the project it copies): commands see the copy at the
     * project's path as well, where the backend can show a directory at another path (Linux). */
   def detect(setting: String, mirror: Option[(Path, Path)]): CommandSandbox =
-    val backend: Either[String, CommandSandbox] =
+    lazy val backend: Either[String, CommandSandbox] =
       if Platform.isMac then Either.cond(Seatbelt.available, SeatbeltSandbox(), "sandbox-exec cannot run here")
       else if Platform.isWindows then Left("Windows has no command sandbox yet")
       else
@@ -192,9 +192,18 @@ object CommandSandbox:
   private def appendOption(environment: java.util.Map[String, String], name: String, value: String): Unit =
     environment.put(name, Option(environment.get(name)).fold(value)(existing => s"$existing $value"))
 
-  private def closing(proxy: Option[CommandProxy], more: => Unit): () => Unit = () =>
-    proxy.foreach(_.close())
-    more
+  /** Transfer resource ownership to the launch only after all stages are ready. */
+  private def prepared(
+    start: List[ProcessBuilder] => List[java.lang.Process],
+    cleanup: => Unit
+  )(setup: => Unit): Launch =
+    try
+      setup
+      Launch(start, () => cleanup)
+    catch
+      case e: Throwable =>
+        cleanup
+        throw e
 
   private final class SeatbeltSandbox extends CommandSandbox:
     def confined: Boolean = true
@@ -211,16 +220,21 @@ object CommandSandbox:
       line: String,
     ): Launch =
       val sandboxPlan = plan(policy, scope, network, writable, cwd)
-      val proxy = network.map(CommandProxy.tcp(policy, _, line))
-      // A short path: sbt's socket path is the temporary directory plus about 49 bytes, within a 104-byte limit.
+      // Keep the path short enough for build tools that create Unix sockets inside it.
       val tmp = PlatformPath.canonical(Files.createTempDirectory(Paths.get("/private/tmp").nn, "atc-").nn)
-      val prefix = Seatbelt.prefix(sandboxPlan, tmp, proxy.map(_.port))
-      stages.foreach: stage =>
-        val cache = sandboxPlan.cache.getOrElse(tmp.resolve("cache").nn)
-        configure(stage, prefix, tmp.toString, cache, proxy.map(_.port), readOnly = !writable)
-        // The JVM on macOS ignores TMPDIR and would write into the user's shared temporary directory.
-        appendOption(stage.environment().nn, "JAVA_TOOL_OPTIONS", s"-Djava.io.tmpdir=$tmp")
-      Launch(startHere, closing(proxy, deleteTree(tmp)))
+      var proxy = Option.empty[CommandProxy]
+      prepared(
+        startHere,
+        try proxy.foreach(_.close())
+        finally deleteTree(tmp)
+      ):
+        proxy = network.map(CommandProxy.tcp(policy, _, line))
+        val prefix = Seatbelt.prefix(sandboxPlan, tmp, proxy.map(_.port))
+        stages.foreach: stage =>
+          val cache = sandboxPlan.cache.getOrElse(tmp.resolve("cache").nn)
+          configure(stage, prefix, tmp.toString, cache, proxy.map(_.port), readOnly = !writable)
+          // The JVM on macOS ignores TMPDIR and would write into the user's shared temporary directory.
+          appendOption(stage.environment().nn, "JAVA_TOOL_OPTIONS", s"-Djava.io.tmpdir=$tmp")
 
   /** `socat`, when present, forwards the sandbox's loopback proxy port to the host's proxy. */
   private final class BubblewrapSandbox(socat: Option[Path], mirror: Option[(Path, Path)]) extends CommandSandbox:
@@ -230,7 +244,7 @@ object CommandSandbox:
       Some(EvaluatorLaunch(Bubblewrap.evaluatorPrefix(home, readable), stage => Launcher.start(List(stage)).head))
     override def notice: Option[String] =
       Option.when(socat.isEmpty)(
-        "sandboxed with bubblewrap; commands inside withNetwork reach the network unfiltered (socat is missing)"
+        "sandboxed with bubblewrap; withNetwork requires socat to reach the host proxy"
       )
     def prepare(
       stages: List[ProcessBuilder],
@@ -242,19 +256,26 @@ object CommandSandbox:
       line: String,
     ): Launch =
       val sandboxPlan = plan(policy, scope, network, writable, cwd)
-      val bridge =
-        for socatPath <- socat; netScope <- network yield
-          val dir = Files.createTempDirectory("atc-proxy").nn
-          (socatPath, dir, CommandProxy.unix(dir.resolve("proxy.sock").nn, policy, netScope, line))
-      // In isolate mode the command starts at the project's path, where it sees the copy.
+      if network.nonEmpty && socat.isEmpty then
+        throw SecurityException("Access denied: withNetwork requires socat to enforce the host policy")
+      // A grant for one subdirectory must not mount the rest of the copy at the original path.
+      val mounted =
+        mirror.filter((copy, _) => (sandboxPlan.readable ++ sandboxPlan.writable).exists(copy.startsWith(_)))
       val start =
-        mirror.collect { case (copy, project) if cwd.startsWith(copy) => project.resolve(copy.relativize(cwd)).nn }
-      val prefix = Bubblewrap.prefix(sandboxPlan, bridge.map((socatPath, dir, _) => (socatPath, dir)), mirror, start)
-      stages.foreach: stage =>
-        val cache = sandboxPlan.cache.getOrElse(Paths.get("/tmp/cache").nn)
-        configure(stage, prefix, "/tmp", cache, bridge.map(_ => Bubblewrap.ProxyPort), !writable)
-        start.foreach(dir => stage.environment().nn.put("PWD", dir.toString))
-      Launch(Launcher.start, closing(bridge.map(_._3), bridge.foreach((_, dir, _) => deleteTree(dir))))
+        mounted.collect { case (copy, project) if cwd.startsWith(copy) => project.resolve(copy.relativize(cwd)).nn }
+      val bridge = for path <- socat; id <- network yield (path, id, Files.createTempDirectory("atc-proxy").nn)
+      var proxy = Option.empty[CommandProxy]
+      prepared(
+        Launcher.start,
+        try proxy.foreach(_.close())
+        finally bridge.foreach((_, _, dir) => deleteTree(dir))
+      ):
+        proxy = bridge.map((_, id, dir) => CommandProxy.unix(dir.resolve("proxy.sock").nn, policy, id, line))
+        val prefix = Bubblewrap.prefix(sandboxPlan, bridge.map((path, _, dir) => (path, dir)), mounted, start)
+        stages.foreach: stage =>
+          val cache = sandboxPlan.cache.getOrElse(Paths.get("/tmp/cache").nn)
+          configure(stage, prefix, "/tmp", cache, bridge.map(_ => Bubblewrap.ProxyPort), !writable)
+          start.foreach(dir => stage.environment().nn.put("PWD", dir.toString))
 
   /** Starts processes on one long-lived thread. `--die-with-parent` kills the sandbox
     * when the thread that started it ends, not the JVM, and agent code runs on

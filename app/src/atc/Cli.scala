@@ -96,6 +96,8 @@ private[atc] object Cli:
     * `--version` remain available from a deleted working directory. */
   def validate(args: Args): Args =
     if !args.help && !args.version then
+      if args.auto && args.approveAll then
+        throw IllegalArgumentException("--auto and --approve-all conflict; pick one")
       if !args.initGlobal then
         if !Files.exists(args.cwd) then
           throw IllegalArgumentException(s"Working directory does not exist: ${args.cwd}")

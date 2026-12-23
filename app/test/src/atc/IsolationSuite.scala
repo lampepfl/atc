@@ -55,14 +55,14 @@ class IsolationSuite extends munit.FunSuite:
     Files.delete(i.copy.resolve("gone.txt"))
     assertEquals(i.unapplied.map(_.path).toSet, Set("a.txt", "new/b.txt", "gone.txt"))
     assertEquals(s.read(s.project, "a.txt"), "one\n", "the project is untouched until applied")
-    val report = i.apply(i.preview.tree)
+    val report = i.apply(i.preview)
     assertEquals(report.restored.toSet, Set("a.txt", "new/b.txt"))
     assertEquals(report.deleted, List("gone.txt"))
     assertEquals(s.read(s.project, "a.txt"), "two\n")
     assertEquals(s.read(s.project, "new/b.txt"), "bee\n")
     assert(!s.exists(s.project, "gone.txt"))
     assert(i.unapplied.isEmpty)
-    assert(i.apply(i.preview.tree).reverted.isEmpty, "applying again changes nothing")
+    assert(i.apply(i.preview).reverted.isEmpty, "applying again changes nothing")
 
   test("a text file changed on both sides is merged, and a clash is left alone and reported"):
     val s = Setup()
@@ -74,7 +74,7 @@ class IsolationSuite extends munit.FunSuite:
     s.write(s.project, "m.txt", "a\nb\nc\nd\nE\n")
     s.write(i.copy, "c.txt", "copy\n")
     s.write(s.project, "c.txt", "project\n")
-    val report = i.apply(i.preview.tree)
+    val report = i.apply(i.preview)
     assertEquals(report.merged, List("m.txt"))
     assertEquals(s.read(s.project, "m.txt"), "A\nb\nc\nd\nE\n")
     assertEquals(report.conflicts.map(_._1), List("c.txt"))
@@ -118,8 +118,41 @@ class IsolationSuite extends munit.FunSuite:
     i.enter()
     s.write(i.copy, "secrets/key", "k2")
     assert(i.pending.isEmpty)
-    i.apply(i.preview.tree)
+    i.apply(i.preview)
     assertEquals(s.read(s.project, "secrets/key"), "k1")
+
+  test("a retained copy cannot apply a newly excluded path"):
+    var locked = false
+    val s = Setup(p => locked && p == "hidden")
+    val i = s.isolation
+    i.enter()
+    s.write(i.copy, "hidden", "private")
+    val shown = i.preview
+    locked = true
+    i.apply(shown)
+    assert(!s.exists(s.project, "hidden"))
+    assert(i.unapplied.isEmpty)
+
+  test("applying a preview leaves unlisted paths alone even if the user edits them"):
+    val s = Setup()
+    val i = s.isolation
+    i.enter()
+    s.write(i.copy, "same", "both")
+    s.write(s.project, "same", "both")
+    s.write(i.copy, "shown", "shown")
+    val preview = i.preview
+    assertEquals(preview.changes.map(_._1.path), List("shown"))
+    Files.delete(s.project.resolve("same"))
+    i.apply(preview)
+    assert(!s.exists(s.project, "same"))
+    assertEquals(s.read(s.project, "shown"), "shown")
+    assert(i.unapplied.isEmpty)
+
+  test("an isolation directory under the project is refused before copying"):
+    val s = Setup()
+    val copy = Isolation(s.project, s.state, s.project.resolve("data").nn, _ => false)
+    intercept[IllegalStateException](copy.enter())
+    assert(!s.exists(s.project, "data"))
 
   test("the preview lists what the project lacks and marks what the project changed too"):
     val s = Setup()
@@ -141,7 +174,7 @@ class IsolationSuite extends munit.FunSuite:
     val i = s.isolation
     i.enter()
     s.write(i.copy, "a.txt", "two\n")
-    i.apply(i.preview.tree)
+    i.apply(i.preview)
     s.write(s.project, "a.txt", "one\n")
     assert(i.unapplied.isEmpty, "the applied change is not offered again")
     s.write(s.project, "b.txt", "later\n")
@@ -157,7 +190,7 @@ class IsolationSuite extends munit.FunSuite:
     s.write(i.copy, "a.txt", "shown\n")
     val shown = i.preview
     s.write(i.copy, "a.txt", "later\n")
-    i.apply(shown.tree)
+    i.apply(shown)
     assertEquals(s.read(s.project, "a.txt"), "shown\n")
     assertEquals(i.unapplied.map(_.path), List("a.txt"), "the later change is still to apply")
 
@@ -173,9 +206,11 @@ class IsolationSuite extends munit.FunSuite:
       s.write(s.project, "locked/new.txt", "the user's\n")
       s.isolation.enter()
       assert(i.unapplied.isEmpty, i.unapplied.toString)
-      i.apply(i.preview.tree)
+      i.apply(i.preview)
       assertEquals(s.read(s.project, "locked/new.txt"), "the user's\n")
     finally Files.setPosixFilePermissions(locked, PosixFilePermissions.fromString("rwxr-xr-x"))
+    s.isolation.enter()
+    assertEquals(s.read(i.copy, "locked/new.txt"), "the user's\n")
 
   test("discard takes the project's changes as well"):
     val s = Setup()
@@ -207,7 +242,7 @@ class IsolationSuite extends munit.FunSuite:
     Files.createDirectories(planted.getParent)
     Files.write(planted, packed.take(size))
     Files.write(i.copy.resolve("a.txt"), benign)
-    i.apply(i.preview.tree)
+    i.apply(i.preview)
     assertEquals(s.read(s.project, "a.txt"), "benign\n")
 
   test("the copy's git state follows the project's when it takes the project's changes"):
@@ -231,7 +266,7 @@ class IsolationSuite extends munit.FunSuite:
     i.enter()
     s.write(i.copy, "private.txt", "two\n")
     Files.write(i.copy.resolve("big.bin"), Array.fill[Byte](3 * 1024 * 1024)(7))
-    i.apply(i.preview.tree)
+    i.apply(i.preview)
     assertEquals(Files.size(s.project.resolve("big.bin")), 3L * 1024 * 1024)
     if !Platform.isWindows then
       assertEquals(

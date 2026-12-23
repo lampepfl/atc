@@ -1,11 +1,10 @@
 package atc.evaluator
 
-import atc.host.ClassifiedImpl
+import atc.host.{AgentPrinting, ClassifiedImpl, Host, HostMonitors}
 import atc.lib.*
 
-import java.io.PrintStream
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.{ConcurrentHashMap, ExecutionException, Executors}
+import java.util.concurrent.ConcurrentHashMap
 import scala.util.{Failure, Success, Try}
 import scala.util.control.NonFatal
 
@@ -16,17 +15,12 @@ import scala.util.control.NonFatal
 private[evaluator] final class RemoteFileSystem(val scope: Long) extends FileSystem
 
 /** `network` is the scope of the `Network` a `withNetwork` block derived it from. */
-private[evaluator] final class RemoteExec(val scope: Long, val network: Option[Long]) extends Exec
+private[evaluator] final class RemoteExec(
+  val scope: Long,
+  val network: Option[Long],
+  val env: Map[String, String] = Map.empty
+) extends Exec
 private[evaluator] final class RemoteNetwork(val scope: Long) extends Network
-
-private[evaluator] final class RemoteClassified[+T](val value: Try[T]) extends Classified[T]:
-  def map[B](op: T => B): Classified[B] = RemoteClassified(value.flatMap(v => ClassifiedImpl.attempt(op(v))))
-  override def toString: String = "Classified(***)"
-
-private[evaluator] object RemoteClassified:
-  def unwrap[T](c: Classified[T]): Try[T] = c match
-    case remote: RemoteClassified[T] @unchecked => remote.value
-    case other => throw SecurityException(s"Unknown Classified implementation: ${other.getClass.getName}")
 
 /** Raised in the host when a callback failed here; the original throwable stays here. */
 private[evaluator] final class CallbackFailed extends RuntimeException("the callback failed in the evaluator")
@@ -51,9 +45,49 @@ private[evaluator] final class RemoteProcess(val id: Int, val commandLine: Strin
   def kill(): Unit = call("kill")
   override def toString: String = s"Process(p$id, \"$commandLine\")"
 
-private[evaluator] final class RemoteHost(val channel: Channel) extends Interface, Derivations:
-  /** The session's capture stream (what the model sees); set once the session exists. */
-  @volatile var printStream: PrintStream = System.err
+private[evaluator] final class RemoteHost(val channel: Channel) extends Interface, Derivations, AgentPrinting,
+      RemoteMemoryApi:
+  def help(name: String): String = call("help")(_.string(name)).string()
+  def texts: Map[String, String] = call("texts")(_ => ()).stringMap().withDefault: key =>
+    throw java.util.NoSuchElementException(s"No text named $key in this call's texts.")
+
+  def setTitle(title: String)(using UserIO): Unit = call("setTitle")(_.string(title))
+  def viewImage(path: String)(using fs: FileSystem, user: UserIO): Unit =
+    call("viewImage")(_.long(scopeOf(fs)).string(path))
+  def viewImage(bytes: Array[Byte], label: String)(using UserIO): Unit = call("viewBytes")(_.bytes(bytes).string(label))
+  def readSkill(name: String): Option[Skill] =
+    val d = call("readSkill")(_.string(name))
+    Option.when(d.bool())(d.skill())
+  def searchSkill(): List[Skill] = searchSkill("")
+  def searchSkill(query: String): List[Skill] =
+    val d = call("searchSkill")(_.string(query))
+    List.fill(d.count())(d.skill())
+  def createSkill(skill: Skill)(using UserIO, FileSystem): String = createSkill(skill, "")
+  def createSkill(skill: Skill, reason: String)(using user: UserIO, fs: FileSystem): String =
+    call("createSkill")(_.long(scopeOf(fs)).skill(skill).string(reason)).string()
+
+  // A monitor's closure stays with its REPL. Scheduling, limits and delivery belong to the host.
+  private val monitorTasks = ConcurrentHashMap[java.lang.Long, Monitor]()
+  def addMonitor(name: String, schedule: Schedule)(using UserIO, IOCap)(create: () => Monitor): Int =
+    val id = callbackIds.incrementAndGet()
+    monitorTasks.put(id, create())
+    try
+      call("addMonitor")(
+        _.long(id).string(name).long(schedule.everyMs).long(schedule.delayMs).int(schedule.maxRuns)
+      ).int()
+    catch
+      case e: Throwable =>
+        monitorTasks.remove(id)
+        throw e
+  def runMonitor(id: Long): Unit =
+    HostMonitors.current.set(1)
+    try Option(monitorTasks.get(id)).foreach(_.run(text => call("monitorSend")(_.long(id).string(text))))
+    finally HostMonitors.current.remove()
+  def forgetMonitor(id: Long): Unit = monitorTasks.remove(id)
+  def monitors(using UserIO): List[MonitorInfo] =
+    val d = call("monitors")(_ => ())
+    List.fill(d.count())(MonitorInfo(d.int(), d.string(), d.int(), d.optionalString()))
+  def stopMonitor(id: Int)(using UserIO): Unit = call("stopMonitor")(_.int(id))
 
   private val callbacks = ConcurrentHashMap[java.lang.Long, Long => Unit]()
   private val callbackIds = AtomicLong()
@@ -72,16 +106,18 @@ private[evaluator] final class RemoteHost(val channel: Channel) extends Interfac
 
   /** A failure goes without its message: computing it would run the agent's code outside the
     * computation, where its failing or hanging would be seen. */
-  private def encodeClassified(e: Encoder, content: Classified[String]): Unit = RemoteClassified.unwrap(content) match
-    case Success(value) => e.bool(true).string(value)
-    case Failure(_) => e.bool(false)
-  private def encodeOptions(e: Encoder, o: ExecOptions): Unit = e.string(o.workingDir).long(o.timeoutMs).string(o.stdin)
+  private[evaluator] def encodeClassified(e: Encoder, content: Classified[String]): Unit =
+    ClassifiedImpl.unwrap(content) match
+      case Success(value) => e.bool(true).string(value)
+      case Failure(_) => e.bool(false)
+  private def encodeOptions(e: Encoder, o: ExecOptions): Unit =
+    e.string(o.workingDir).long(o.timeoutMs).string(o.stdin).stringMap(o.env)
   private def decodeResult(d: Decoder): ProcessResult = ProcessResult(d.int(), d.string(), d.string())
   private def decodeMatches(d: Decoder): List[GrepMatch] =
     List.fill(d.int())(GrepMatch(d.string(), d.int(), d.string()))
   private def encodeExec(e: Encoder, ex: Exec): Encoder =
     val remote = execOf(ex)
-    e.long(remote.scope).optionalLong(remote.network)
+    e.long(remote.scope).optionalLong(remote.network).stringMap(remote.env)
 
   // ── callbacks: the host runs a block inside a scope it opened, on this same thread ──
 
@@ -89,7 +125,7 @@ private[evaluator] final class RemoteHost(val channel: Channel) extends Interfac
   def runCallback(id: Long, scope: Long): Unit =
     Option(callbacks.get(id)).getOrElse(throw IllegalStateException(s"no callback $id"))(scope)
 
-  private def withCallback[T](method: String)(args: Encoder => Unit)(op: Long => T): T =
+  private[evaluator] def withCallback[T](method: String)(args: Encoder => Unit)(op: Long => T): T =
     var result: Option[T] = None
     var failure: Throwable | Null = null
     val id = callbackIds.incrementAndGet()
@@ -118,6 +154,11 @@ private[evaluator] final class RemoteHost(val channel: Channel) extends Interfac
   // ── files ──
   def requestFiles[T, C <: caps.CapSet](path: String)(using UserIO, FileSystem)(op: FileSystem ?=> T): T =
     requestFiles(path, Access.Read, "")(op)
+  def requestFiles[T, C <: caps.CapSet](path: String, reason: String)(using
+    UserIO,
+    FileSystem
+  )(op: FileSystem ?=> T): T =
+    requestFiles(path, Access.Read, reason)(op)
   def requestFiles[T, C <: caps.CapSet](path: String, access: Access)(using
     UserIO,
     FileSystem
@@ -187,14 +228,39 @@ private[evaluator] final class RemoteHost(val channel: Channel) extends Interfac
   // ── commands ──
   def requestExec[T](commands: Iterable[String])(op: Exec ?=> T)(using UserIO, Exec): T = requestExec(commands, "")(op)
   def requestExec[T](commands: Iterable[String], reason: String)(op: Exec ?=> T)(using user: UserIO, parent: Exec): T =
-    val network = execOf(parent).network
-    withCallback("requestExec")(e => encodeExec(e, parent).strings(commands).string(reason)): scope =>
-      op(using RemoteExec(scope, network))
+    request(commands, reason, None, parent)(op)
+  def requestExec[T](commands: Iterable[String], env: Map[String, String])(op: Exec ?=> T)(using UserIO, Exec): T =
+    requestExec(commands, "", env)(op)
+  def requestExec[T](commands: Iterable[String], reason: String, env: Map[String, String])(op: Exec ?=> T)(using
+    user: UserIO,
+    parent: Exec
+  ): T =
+    request(commands, reason, Some(env), parent)(op)
+  private def request[T](
+    commands: Iterable[String],
+    reason: String,
+    env: Option[Map[String, String]],
+    parent: Exec
+  )(op: Exec ?=> T): T =
+    val ex = execOf(parent)
+    withCallback("requestExec") { e =>
+      encodeExec(e, parent).strings(commands).string(reason).bool(env.isDefined)
+      env.foreach(e.stringMap)
+    }(scope => op(using RemoteExec(scope, ex.network, ex.env)))
+  def withEnv[T](vars: Map[String, String])(using parent: Exec)(op: Exec ?=> T): T =
+    val ex = execOf(parent)
+    val env = call("withEnv")(e => encodeExec(e, parent).stringMap(vars)).stringMap()
+    op(using RemoteExec(ex.scope, ex.network, env))
+  def exec(command: String, args: Seq[String], workingDir: String)(using Exec, FileSystem): ProcessResult =
+    exec(command, args, ExecOptions(workingDir = workingDir))
+  def exec(command: String, options: ExecOptions)(using Exec, FileSystem): ProcessResult = exec(command, Nil, options)
   def exec(command: String)(using Exec, FileSystem): ProcessResult = exec(command, Nil, ExecOptions())
   def exec(command: String, args: Seq[String])(using Exec, FileSystem): ProcessResult =
     exec(command, args, ExecOptions())
   def exec(command: String, args: Seq[String], options: ExecOptions)(using ex: Exec, fs: FileSystem): ProcessResult =
     runCommand("exec", command, args, options, ex, fs)
+  def execOutput(command: String, options: ExecOptions)(using Exec, FileSystem): String =
+    execOutput(command, Nil, options)
   def execOutput(command: String)(using Exec, FileSystem): String = execOutput(command, Nil, ExecOptions())
   def execOutput(command: String, args: Seq[String])(using Exec, FileSystem): String =
     execOutput(command, args, ExecOptions())
@@ -203,6 +269,8 @@ private[evaluator] final class RemoteHost(val channel: Channel) extends Interfac
       encodeExec(e, ex).long(scopeOf(fs)).string(command).strings(args); encodeOptions(e, options)
     }
       .string()
+  def execReadOnly(command: String, options: ExecOptions)(using Exec, FileSystem): ProcessResult =
+    execReadOnly(command, Nil, options)
   def execReadOnly(command: String)(using Exec, FileSystem): ProcessResult = execReadOnly(command, Nil, ExecOptions())
   def execReadOnly(command: String, args: Seq[String])(using Exec, FileSystem): ProcessResult =
     execReadOnly(command, args, ExecOptions())
@@ -232,7 +300,7 @@ private[evaluator] final class RemoteHost(val channel: Channel) extends Interfac
     List.fill(d.int())(RemoteProcess(d.int(), d.string(), scopeOf(ex), this))
   def withNetwork[T](op: Exec ?=> T)(using ex: Exec, net: Network): T =
     // The host checks the mode and the network scope when a command uses it.
-    op(using RemoteExec(scopeOf(ex), Some(scopeOf(net))))
+    op(using RemoteExec(scopeOf(ex), Some(scopeOf(net)), execOf(ex).env))
 
   // ── network ──
   def requestNetwork[T](hosts: Iterable[String])(op: Network ?=> T)(using UserIO, Network): T =
@@ -261,6 +329,10 @@ private[evaluator] final class RemoteHost(val channel: Channel) extends Interfac
   def httpGet(url: String)(using net: Network): String = http("get", "GET", url, None, None, Map(), net).string()
   def httpGet(url: String, headers: Map[String, String])(using net: Network): String =
     http("get", "GET", url, None, None, headers, net).string()
+  def httpPost(url: String, body: String, headers: Map[String, String])(using Network): String =
+    httpPost(url, body, "application/json", headers)
+  def httpRequest(method: String, url: String, headers: Map[String, String])(using Network): HttpResponse =
+    httpRequest(method, url, "", headers)
   def httpPost(url: String, body: String)(using net: Network): String =
     http("post", "POST", url, Some(body), None, Map(), net).string()
   def httpPost(url: String, body: String, contentType: String)(using net: Network): String =
@@ -281,48 +353,10 @@ private[evaluator] final class RemoteHost(val channel: Channel) extends Interfac
 
   // ── concurrency: tasks are closures here; each task thread is its own conversation ──
   def parallel[A, C <: caps.CapSet](tasks: Seq[() => A]): List[A] =
-    if tasks.isEmpty then Nil
-    else
-      val pool = Executors.newFixedThreadPool(math.min(tasks.size, RemoteHost.MaxParallel)).nn
-      try
-        val futures = tasks.toList.map(task => pool.submit[A](() => task()).nn)
-        val outcomes = futures.map(future => Try(future.get()))
-        val failures = outcomes.collect:
-          case Failure(wrapped: ExecutionException) => Option(wrapped.getCause).getOrElse(wrapped)
-          case Failure(other) => other
-        failures.find(!NonFatal(_)).orElse(failures.headOption).foreach(throw _)
-        outcomes.collect { case Success(value) => value }
-      finally pool.shutdownNow()
+    Host.parallel(tasks)
 
-  // ── output: rendered here, the model's view into the capture and the user's to the host ──
-  private def agentView(value: Any): Any = value match
-    case _: Classified[?] => "Classified(***)"
-    case other => other
-
-  /** A classified value rendered for the user. Rendering runs agent code (`toString`), so a
-    * failure becomes user-only text instead of an exception the model would see. */
-  private def userView(value: Any): Any = value match
-    case classified: Classified[?] =>
-      def errorText(error: Throwable): String =
-        try Option(error.getMessage).filter(_.nonEmpty).getOrElse(error.toString)
-        catch case NonFatal(_) => "(error details could not be rendered)"
-      RemoteClassified.unwrap(classified) match
-        case Success(plain) =>
-          try Option(String.valueOf(plain)).getOrElse("null")
-          catch case NonFatal(error) => s"<classified rendering failed: ${errorText(error)}>"
-        case Failure(error) => s"<classified error: ${errorText(error)}>"
-    case other => other
-
-  private def emit(agentText: String, userText: String): Unit =
-    printStream.print(agentText)
-    call("show")(_.string(agentText).string(userText))
-    ()
-  def println(value: Any)(using UserIO): Unit =
-    emit(String.valueOf(agentView(value)) + "\n", String.valueOf(userView(value)) + "\n")
-  def println()(using UserIO): Unit = emit("\n", "\n")
-  def print(value: Any)(using UserIO): Unit = emit(String.valueOf(agentView(value)), String.valueOf(userView(value)))
-  def printf(format: String, args: Any*)(using UserIO): Unit =
-    emit(format.format(args.map(agentView)*), format.format(args.map(userView)*))
+  protected def printViews(agent: String, user: String): Unit =
+    call("show")(_.string(agent).string(user))
 
   // ── the user ──
   def ask(question: String)(using UserIO): Option[String] = ask(question, Nil, false)
@@ -344,7 +378,7 @@ private[evaluator] final class RemoteHost(val channel: Channel) extends Interfac
     val d = call("taskNotes")(_ => ())
     TaskNotes(d.string(), d.strings(), d.strings(), d.strings())
 
-  def classify[T](value: T): Classified[T] = RemoteClassified(Success(value))
+  def classify[T](value: T): Classified[T] = ClassifiedImpl(Success(value))
 
   // The block runs here; the host opens and closes its sealed scope, and the result stays here.
   def classified[T](using
@@ -352,14 +386,11 @@ private[evaluator] final class RemoteHost(val channel: Channel) extends Interfac
     ex: Exec
   )(op: (Sealed, FileSystem, Exec) ?=> T)
     : Classified[T] =
-    RemoteClassified(ClassifiedImpl.attempt(withCallback("classified")(_.long(scopeOf(fs))): scope =>
+    ClassifiedImpl(ClassifiedImpl.attempt(withCallback("classified")(_.long(scopeOf(fs))): scope =>
       op(using new Sealed {}, RemoteFileSystem(scope), RemoteExec(scope, None))))
 
-  extension [T](c: Classified[T]) def reveal(using Sealed): T = RemoteClassified.unwrap(c).get
+  extension [T](c: Classified[T]) def reveal(using Sealed): T = ClassifiedImpl.unwrap(c).get
 
   // ── models: the clients and their keys stay in the host ──
   def chat(message: String)(using UserIO): String = call("chat")(_.string(message)).string()
   def classifiedChat(message: String): String = call("classifiedChat")(_.string(message)).string()
-
-private[evaluator] object RemoteHost:
-  val MaxParallel: Int = 8

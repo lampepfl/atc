@@ -67,7 +67,7 @@ class PromptsSuite extends munit.FunSuite:
     // `Prompts.interfaceSource` falls back to "(API reference unavailable)" when the
     // packaged resource is missing, so this checks that packaging succeeded.
     val source = Prompts.interfaceSource(atc.perms.Mode.Full)
-    assert(source.contains("def httpPostClassified"), source.take(200))
+    assert(source.contains("def classified[") && !source.contains("def httpPostClassified"), source.take(200))
     assert(!source.contains("API reference unavailable"), "the API resources were not bundled")
     val env = TestEnv(prefix = "atc-prompt")
     env.policy.mode = atc.perms.Mode.Full
@@ -117,7 +117,7 @@ class PromptsSuite extends munit.FunSuite:
     assert(without.contains("none configured"), without)
     val withClassified = agentPrompt(classified = Some(ScriptedModel("private-llm", Nil)))
     assert(withClassified.contains("used by `classifiedChat`): configured"), withClassified)
-    assert(withClassified.contains("deliberately capability-free"), withClassified)
+    assert(withClassified.contains("Results and failures stay classified"), withClassified)
     assert(!withClassified.contains("private-llm"), "the agent model is not told which model it is")
 
   test("the system prompt describes whether safe mode is actually enabled"):

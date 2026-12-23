@@ -20,16 +20,16 @@ private[atc] object ToolCallHooks:
     def beforeCall(): Unit = ()
     def afterCall(): Unit = ()
 
-/** The model's Scala REPL tool, bound to the sandbox session for one turn. */
+/** The model's Scala REPL tool, resolving the session on each call in case the evaluator stopped. */
 private[atc] final class ScalaToolRunner(
   session: => SandboxSession,
   policy: Policy,
   ui: AgentUI,
   maxOutputChars: Int,
   cancelled: () => Boolean,
+  hooks: ToolCallHooks = ToolCallHooks.None,
 ) extends ToolRunner:
   val tools: List[ToolSpec] = ScalaToolRunner.tools
-  private lazy val repl = session
 
   def run(call: ToolCall): ToolResult = call.name match
     case Prompts.ToolName => runScala(call)
@@ -50,9 +50,12 @@ private[atc] final class ScalaToolRunner(
         case Right(texts) =>
           // Start the sandbox before opening the tool block so a launch failure or cancellation
           // never leaves an unclosed block in the terminal.
-          val current = repl
+          val current = session
           ui.toolStart(code, texts)
-          val (result, decisions) = ScalaToolRunner.evaluate(current, policy, ui, code, texts.toMap, cancelled)
+          hooks.beforeCall()
+          val (result, decisions) =
+            try ScalaToolRunner.evaluate(current, policy, ui, code, texts.toMap, cancelled)
+            finally hooks.afterCall()
           val rendered = ToolOutput.renderForModel(result, maxOutputChars, decisions, code)
           val needsReplan = decisions.exists:
             case (Decision.Revise(_), _) => true

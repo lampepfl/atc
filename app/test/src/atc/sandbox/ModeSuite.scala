@@ -40,15 +40,17 @@ class ModeSuite extends munit.FunSuite, ReplAssertions:
     def close(): Unit = opened.foreach(_.close())
 
   private val readOnly = ModeEnv(Mode.ReadOnly)
+  private val isolated = ModeEnv(Mode.Isolate)
   private val local = ModeEnv(Mode.Local)
   private val full = ModeEnv(Mode.Full)
   private def of(m: Mode): ModeEnv = m match
     case Mode.ReadOnly => readOnly
+    case Mode.Isolate => isolated
     case Mode.Local => local
     case Mode.Full => full
   private val allModes = List(Mode.ReadOnly, Mode.Local, Mode.Full)
 
-  override def afterAll(): Unit = allModes.foreach(of(_).close())
+  override def afterAll(): Unit = Mode.values.foreach(of(_).close())
 
   /** Assert `code` compiles+runs in exactly the modes in `allowed`. */
   private def onlyIn(allowed: Set[Mode], code: String)(using munit.Location): Unit =
@@ -65,7 +67,7 @@ class ModeSuite extends munit.FunSuite, ReplAssertions:
         |val files: FileSystem^{io} = fs
         |val memory: Memory^{io} = mem
         |val commands: Exec^{io} = ex
-        |files.access("a.txt").read().length + memory.hashCode + commands.hashCode + root.hashCode""".stripMargin
+        |read("a.txt")(using files).length + memory.hashCode + commands.hashCode + root.hashCode""".stripMargin
     assertOk(full.run(rooted))
     assertOk(local.run(rooted))
     assertOk(full.run("""val network: Network^{io} = net; network.hashCode"""))
@@ -75,7 +77,7 @@ class ModeSuite extends munit.FunSuite, ReplAssertions:
       """val root: IOCap^{io.rd} = io
         |val files: FileSystem^{io.rd} = fs
         |val memory: Memory^{io.rd} = mem
-        |files.access("a.txt").read().length + memory.hashCode + root.hashCode""".stripMargin
+        |read("a.txt")(using files).length + memory.hashCode + root.hashCode""".stripMargin
     ))
     assertFails(readOnly.run("""val root: IOCap^ = io; root.hashCode"""), "read-only")
 
@@ -99,9 +101,16 @@ class ModeSuite extends munit.FunSuite, ReplAssertions:
     assert(readOnlyChunks.contains(
       "@assumeSafe implicit val mem: Memory^{io.rd} = atc.lib.Runtime.readOnlyMemory"
     ))
-    assert(!readOnlyChunks.exists(chunk => chunk.contains("val ex:") || chunk.contains("val net:")))
+    assert(readOnlyChunks.exists(_.contains("val ex: Exec^{io.rd}")))
+    assert(!readOnlyChunks.exists(_.contains("val net:")))
 
   // ── Reading and reporting work everywhere ───────────────────────
+
+  test("isolate permits writes in the copy but keeps memory read-only and omits network"):
+    isolated.env.policy.copyRoot = Some(isolated.env.root)
+    assertOk(isolated.run("""write("test.txt", "in copy"); read("test.txt")"""))
+    assertFails(isolated.run("""remember("project/note", "secret")"""))
+    assertFails(isolated.run("""httpGet("https://example.com")"""))
 
   test("reading files works in every mode"):
     onlyIn(allModes.toSet, """read("a.txt")""")
@@ -141,7 +150,6 @@ class ModeSuite extends munit.FunSuite, ReplAssertions:
     // the quoting pair the prompt recommends for literal text (safe mode refuses Regex.quote)
     onlyIn(rw, """sed("a.txt", quote("i!"), quoteReplacement("$!"))""")
     onlyIn(rw, """mkdir("sub")""")
-    onlyIn(rw, """access("a.txt").write("x")""")
     onlyIn(rw, """remember("project/mode-note", "ok")""")
     onlyIn(rw, """rememberClassified("project/secrets/mode-secret", classify("shh"))""")
     onlyIn(rw, """memoryEntry("project/mode-note").write("ok2")""")
@@ -247,7 +255,7 @@ class ModeSuite extends munit.FunSuite, ReplAssertions:
     val p = e.host.canonical("a.txt")
     e.policy.mode = Mode.ReadOnly
     intercept[SecurityException](e.host.writeFile(ScopeId.Base, p, "x", append = false))
-    assert(e.policy.commandAllowed(ScopeId.Base, "echo hi"), "read-only commands are still commands")
+    assert(!e.policy.commandAllowed(ScopeId.Base, "echo hi"), "a command grant cannot enable writable commands")
     assert(!e.policy.hostAllowed(ScopeId.Base, "example.com"))
     intercept[SecurityException](e.policy.requestFile(ScopeId.Base, p, Access.Write, "why"))
     intercept[SecurityException](e.policy.requestMemory(ScopeId.Base, "project", Access.Write, "why"))
@@ -255,8 +263,6 @@ class ModeSuite extends munit.FunSuite, ReplAssertions:
     intercept[SecurityException](e.policy.requestNet(ScopeId.Base, List("x.com"), "why"))
     locally:
       import e.given
-      given lib.Exec = e.host.processes
-      given lib.FileSystem = e.host.fileSystem
       val refused = intercept[SecurityException](e.host.exec("echo", List("hi")))
       assert(refused.getMessage.contains("execReadOnly"), refused.getMessage)
     e.policy.mode = Mode.Local

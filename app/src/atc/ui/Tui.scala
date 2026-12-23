@@ -912,7 +912,7 @@ object Tui:
   /** Semantic color for a sandbox mode (`read-only`, `local`, `full`). */
   private[ui] def modeColor(mode: Mode): Int = mode match
     case Mode.ReadOnly => Green
-    case Mode.Local => Cyan
+    case Mode.Local | Mode.Isolate => Cyan
     case Mode.Full => Yellow
 
   /** Semantic color for a mode label parsed via [[Mode.parse]]. */

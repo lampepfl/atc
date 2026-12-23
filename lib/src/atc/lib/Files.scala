@@ -49,12 +49,6 @@ trait FilesApi:
   def requestFiles[T, C^](path: String, access: Access, reason: String)(using UserIO^, FileSystem^{C})
                          (op: (FileSystem^{any.rd, C}) ?=> T): T
 
-  // @api access
-  // @short Handle for `path` (relative paths resolve against the working directory); read-only when `fs` is.
-  // @show
-  def access(path: String)(using fs: FileSystem): FileEntry^{fs}
-  // @end
-
   // @api read
   // @short Read a whole file.
   // @show
@@ -179,14 +173,8 @@ trait FilesApi:
   def quote(text: String): String
   // @end
 
-  // @api readClassified
-  // @short Read a file as `Classified` (required for classified paths).
-  // @show
-  def readClassified(path: String)(using FileSystem): Classified[String]
-  // @end
-
   // @section File writing and editing
-  // @modes local, full
+  // @modes isolate, local, full
 
   // @api write
   // @short Write (create or overwrite) a UTF-8 file, creating parent directories.

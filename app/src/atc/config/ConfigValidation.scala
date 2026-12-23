@@ -48,6 +48,7 @@ object ConfigValidation:
       s"compactKeepRatio must be between 0 and 1 (was ${config.compactKeepRatio})"
     )
     config.executionTimeoutMs.foreach(requirePositive("executionTimeoutMs", _))
+    validateChoice("osSandbox", config.osSandbox, Set("auto", "required", "off"))
     validateChoice("notifications", config.notifications, NotificationChoices)
     validateChoice("startup", config.startup, Config.StartupChoices)
     validateChoice("apiReference", config.apiReference, ApiReferenceChoices)

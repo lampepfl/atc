@@ -3,6 +3,7 @@ package atc.host
 import atc.{ProcessEnvironment, ScalaSource, TextFiles}
 import atc.concurrent.Locks.withLock
 import atc.concurrent.StateRef
+import atc.confine.CommandSandbox
 import atc.lib.*
 import atc.perms.{GlobMatcher, ScopeId}
 import atc.platform.{Platform, WindowsExecutable}
@@ -30,7 +31,9 @@ private[host] trait HostProcesses:
     requestExec(commands, "")(op)
 
   def requestExec[T](commands: Iterable[String], reason: String)(op: Exec ?=> T)(using user: UserIO, parent: Exec): T =
-    inScope(policy.requestExec(scopeOf(parent), commands.toList, reason))(id => op(using ExecImpl(id, envOf(parent))))
+    inScope(policy.requestExec(scopeOf(parent), commands.toList, reason))(id =>
+      op(using ExecImpl(id, envOf(parent), networkOf(parent)))
+    )
 
   def requestExec[T](commands: Iterable[String], env: Map[String, String])(op: Exec ?=> T)(using
     UserIO,
@@ -65,13 +68,13 @@ private[host] trait HostProcesses:
       requested.map(CommandLine.assignment),
       stages,
     )
-    inScope(scope)(id => op(using ExecImpl(id, envOf(parent))))
+    inScope(scope)(id => op(using ExecImpl(id, envOf(parent), networkOf(parent))))
 
   /** The block's capability keeps its parent's scope: it grants nothing, since every
     * command it runs is authorized with its variables at use (`authorizeCommands`). */
   def withEnv[T](vars: Map[String, String])(using parent: Exec)(op: Exec ?=> T): T =
     validateVariables(vars, "withEnv")
-    op(using ExecImpl(scopeOf(parent), withVariables(envOf(parent), vars)))
+    op(using ExecImpl(scopeOf(parent), withVariables(envOf(parent), vars), networkOf(parent)))
 
   private def validateVariables(vars: Map[String, String], caller: String): Unit =
     for (name, value) <- vars do
@@ -83,6 +86,15 @@ private[host] trait HostProcesses:
     if Platform.isWindows then
       vars.keys.groupBy(_.toUpperCase(Locale.ROOT)).values.find(_.sizeIs > 1).foreach: names =>
         throw IllegalArgumentException(s"$caller: ${names.toList.sorted.mkString(" and ")} are one variable on Windows")
+
+  def withNetwork[T](op: Exec ?=> T)(using ex: Exec, net: Network): T =
+    if !policy.mode.allowsNetwork || policy.sealedScope(scopeOf(ex)) || policy.sealedScope(scopeOf(net)) then
+      throw SecurityException("Access denied: commands cannot use the network in this scope")
+    op(using ExecImpl(scopeOf(ex), envOf(ex), Some(scopeOf(net))))
+
+  private def networkOf(ex: Exec): Option[ScopeId] = ex match
+    case impl: ExecImpl => impl.network
+    case _ => None
 
   private def envOf(ex: Exec): Map[String, String] = ex match
     case impl: ExecImpl => impl.env
@@ -103,6 +115,9 @@ private[host] trait HostProcesses:
   def exec(command: String, args: Seq[String])(using Exec, FileSystem): ProcessResult =
     exec(command, args, ExecOptions())
 
+  def exec(command: String, args: Seq[String], workingDir: String)(using Exec, FileSystem): ProcessResult =
+    exec(command, args, ExecOptions(workingDir = workingDir))
+
   /** A command line ready to start: parsed, authorized, and represented as one
     * `ProcessBuilder` per pipeline stage. Shared by `exec` and `spawn`. `sealedBlock`: started
     * in a `classified` block, whose output stays classified. */
@@ -111,6 +126,8 @@ private[host] trait HostProcesses:
     stageLines: List[String],
     line: String,
     rawLine: String,
+    launch: CommandSandbox.Launch,
+    sealedBlock: Boolean,
   )
 
   private def withArgs(command: String, args: Seq[String]): CommandLine.Pipeline =
@@ -124,15 +141,21 @@ private[host] trait HostProcesses:
         "exec(command, args, ...): `command` must be one program when args are given; write a pipeline or redirection in the one-line form exec(\"...\")"
       )
 
-  /** Every stage needs command permission. Overrides not pre-approved by `env` config also
+  /** Confined, offline read-only and isolate commands may run any non-denied program. Overrides not pre-approved by `env` config also
     * need `NAME=value stage` permission, checked one assignment at a time. `denyEnv` and
     * `denyCommands` still see every override, including ones matching `env`. */
-  private def authorizeCommands(pipeline: CommandLine.Pipeline, scope: ScopeId, env: List[(String, String)]): Unit =
+  private def authorizeCommands(
+    pipeline: CommandLine.Pipeline,
+    scope: ScopeId,
+    env: List[(String, String)],
+    anyProgram: Boolean
+  ): Unit =
     val stages = pipeline.stages.map(_.line)
     checkEnvDenials(env)
     checkCommandDenials(commandLines(stages, env))
     val needsApproval = env.filterNot((name, value) => policy.envPreapproved(name, value))
-    val missing = commandLines(stages, needsApproval).filterNot(policy.commandAllowed(scope, _)).distinct
+    val missing = commandLines(stages, needsApproval)
+      .filterNot(line => (anyProgram && stages.contains(line)) || policy.commandAllowed(scope, line)).distinct
     if missing.nonEmpty then
       val listed = missing.map(line => s"'$line'").mkString(", ")
       val target =
@@ -191,12 +214,12 @@ private[host] trait HostProcesses:
 
   private def inputRedirect(path: String, dir: Path, fs: FileSystem): Path =
     val input = canonicalFrom(dir, path)
-    requireReadable(scopeOf(fs), input, "feeding a command from", "an unclassified file")
+    requireReadable(scopeOf(fs), input, "feeding a command from")
     input
 
   private def outputRedirect(path: String, dir: Path, fs: FileSystem): Path =
     val target = canonicalFrom(dir, path)
-    requireWritable(scopeOf(fs), target, "redirecting a command's output to", "an unclassified file")
+    requireWritable(scopeOf(fs), target, "redirecting a command's output to")
     ensureParent(target)
     target
 
@@ -216,10 +239,20 @@ private[host] trait HostProcesses:
       if stage.mergeErr then builder.redirectErrorStream(true)
       builder
 
-  private def prepare(command: String, args: Seq[String], options: ExecOptions, caller: String)(using
+  private def prepare(
+    command: String,
+    args: Seq[String],
+    options: ExecOptions,
+    caller: String,
+    writable: Boolean = true
+  )(using
     ex: Exec,
     fs: FileSystem
   ): Prepared =
+    if options.timeoutMs <= 0 && caller != "spawn" then
+      throw IllegalArgumentException(s"$caller: timeoutMs must be positive (got ${options.timeoutMs})")
+    if policy.mode == atc.perms.Mode.Isolate && (!commandSandbox.confined || policy.copyRoot.isEmpty) then
+      throw SecurityException("Access denied: isolate mode requires a confined project copy")
     val pipeline = withArgs(command, args)
     // A command in a classified block may read classified files, so it runs sealed: it writes
     // only its temporary directory and reaches nothing, whatever `fs` could write.
@@ -254,7 +287,11 @@ private[host] trait HostProcesses:
     val env = withVariables(envOf(ex), options.env)
     val variables = env.toList.sorted
     val assignments = variables.map(CommandLine.assignment)
-    authorizeCommands(pipeline, scopeOf(ex), variables)
+    val network = if sealedBlock then None else networkOf(ex)
+    network.foreach(policy.requireScopeOpen)
+    policy.requireScopeOpen(scopeOf(ex))
+    val contained = commandSandbox.confined && (!writable || sealedBlock || policy.copyRoot.isDefined)
+    authorizeCommands(pipeline, scopeOf(ex), variables, anyProgram = contained && network.isEmpty)
 
     val dir = commandDirectory(options.workingDir, fs)
     val stdinFile = pipeline.stdinFile.map(inputRedirect(_, dir, fs))
@@ -265,30 +302,53 @@ private[host] trait HostProcesses:
       val file = path.toFile
       pbs.last.redirectOutput(if pipeline.append then Redirect.appendTo(file) else Redirect.to(file))
     // The user sees the variables once, in front; they apply to every stage.
-    Prepared(pbs, pipeline.stages.map(_.line), (assignments :+ pipeline.line).mkString(" "), pipeline.line)
+    val line = (assignments :+ pipeline.line).mkString(" ")
+    val launch = commandSandbox.prepare(pbs, policy, scopeOf(fs), network, writable && !sealedBlock, dir, line)
+    if writable && !sealedBlock then noteCommand()
+    Prepared(pbs, pipeline.stages.map(_.line), line, pipeline.line, launch, sealedBlock)
 
   def exec(command: String, args: Seq[String], options: ExecOptions)(using ex: Exec, fs: FileSystem): ProcessResult =
     execPrepared(prepare(command, args, options, "exec"), options)
 
+  def execReadOnly(command: String)(using Exec, FileSystem): ProcessResult =
+    execReadOnly(command, Nil, ExecOptions())
+
+  def execReadOnly(command: String, options: ExecOptions)(using Exec, FileSystem): ProcessResult =
+    execReadOnly(command, Nil, options)
+
+  def execReadOnly(command: String, args: Seq[String])(using Exec, FileSystem): ProcessResult =
+    execReadOnly(command, args, ExecOptions())
+
+  def execReadOnly(command: String, args: Seq[String], options: ExecOptions)(using Exec, FileSystem): ProcessResult =
+    execPrepared(prepare(command, args, options, "execReadOnly", writable = false), options)
+
+  // macOS exposes other processes' arguments. A sealed command must run alone.
+  private val alone = java.util.concurrent.locks.ReentrantReadWriteLock(true)
+
   private def execPrepared(prepared: Prepared, options: ExecOptions): ProcessResult =
-    if options.timeoutMs <= 0 then
-      throw IllegalArgumentException(s"exec: timeoutMs must be positive (got ${options.timeoutMs})")
+    val exclusive = Platform.isMac && (prepared.sealedBlock || policy.mode == atc.perms.Mode.ReadOnly)
+    val lock = if exclusive then alone.writeLock() else alone.readLock()
     val port = output
     val live = new Processes.LiveOutput:
       def begin(): Unit = port.commandRunning(prepared.line)
       def output(text: String): Unit = port.commandOutput(text)
     try
-      output.whileCommandRuns(
-        Processes.run(
-          prepared.pbs,
-          prepared.stageLines,
-          prepared.line,
-          options.timeoutMs,
-          Option.unless(prepared.sealedBlock)(live),
-          options.stdin,
-          prepared.launch.start,
+      lock.lockInterruptibly()
+      try
+        if exclusive && hasRunningProcesses then
+          throw SecurityException("Access denied: stop spawned processes before running a sealed command on macOS")
+        output.whileCommandRuns(
+          Processes.run(
+            prepared.pbs,
+            prepared.stageLines,
+            prepared.line,
+            options.timeoutMs,
+            Option.unless(prepared.sealedBlock)(live),
+            options.stdin,
+            prepared.launch.start,
+          )
         )
-      )
+      finally lock.unlock()
     finally prepared.launch.cleanup()
 
   // The registry is per host; ids are never reused within a session.
@@ -310,12 +370,27 @@ private[host] trait HostProcesses:
   def spawn(command: String)(using Exec, FileSystem): Process = spawn(command, ExecOptions())
 
   def spawn(command: String, options: ExecOptions)(using ex: Exec, fs: FileSystem): Process =
+    if policy.sealedScope(scopeOf(ex)) || policy.sealedScope(scopeOf(fs)) then
+      throw SecurityException("spawn is not available in a classified block: a process may not outlive it")
     checkProcessRoom()
     val prepared = prepare(command, Nil, options, "spawn")
+    val lock = alone.readLock()
+    try
+      lock.lockInterruptibly()
+      try spawnPrepared(prepared, options)
+      finally lock.unlock()
+    catch
+      case e: Throwable =>
+        prepared.launch.cleanup()
+        throw e
+
+  private def spawnPrepared(prepared: Prepared, options: ExecOptions)(using ex: Exec, fs: FileSystem): Process =
     val announced = CountDownLatch(1)
     val port = output
     val started = spawnLock.withLock:
       policy.requireScopeOpen(scopeOf(ex))
+      policy.requireScopeOpen(scopeOf(fs))
+      networkOf(ex).foreach(policy.requireScopeOpen)
       checkProcessRoom() // a parallel task may have spawned one while `prepare` ran
       val id = registry.get.nextId + 1
       val managed = Processes.ManagedProcess.start(
@@ -326,13 +401,15 @@ private[host] trait HostProcesses:
         closeStdinAfter = false,
         live = None,
         keepHead = false,
+        starter = prepared.launch.start,
         onExit = code =>
+          prepared.launch.cleanup()
           try announced.await()
           catch case _: InterruptedException => Thread.currentThread().interrupt()
           port.processExited(id, code)
           reportBackground(),
       )
-      val handle = ProcessImpl(id, managed, port, scopeOf(ex), policy)
+      val handle = ProcessImpl(id, managed, port, scopeOf(ex), scopeOf(fs), networkOf(ex), policy)
       registry.update(r => r.copy(processes = r.processes.updated(id, handle), nextId = id))
       handle
     try port.processStarted(started.id, prepared.line)
@@ -341,14 +418,16 @@ private[host] trait HostProcesses:
     started
 
   /** Whether a process the agent spawned is still running. */
-  private[atc] def hasRunningProcesses: Boolean = spawned.synchronized:
-    reapProcesses()
-    spawned.nonEmpty
+  private[atc] def hasRunningProcesses: Boolean = processCount > 0
 
   /** Return the live processes visible from the caller's scope. */
   def runningProcesses(using ex: Exec): List[Process] =
     val caller = scopeOf(ex)
-    reapRegistry().processes.values.toList.filter(process => policy.scopeVisibleFrom(caller, process.scope))
+    if policy.sealedScope(caller) then Nil
+    else
+      reapRegistry().processes.values.toList.filter(process =>
+        process.scopesOpen && policy.scopeVisibleFrom(caller, process.scope)
+      )
 
   private def killQuietly(processes: List[ProcessImpl]): Unit =
     if processes.nonEmpty then
@@ -359,7 +438,7 @@ private[host] trait HostProcesses:
   private[host] def killClosedScopeProcesses(): Unit =
     val owned = spawnLock.withLock:
       registry.modify: r =>
-        val (matching, kept) = r.processes.partition((_, p) => !policy.isScopeOpen(p.scope))
+        val (matching, kept) = r.processes.partition((_, p) => !p.scopesOpen)
         (r.copy(processes = kept), matching.values.toList)
     if owned.nonEmpty then
       killQuietly(owned)

@@ -240,6 +240,9 @@ object Configuration:
     "denyEnv",
     "mode",
     "safeMode",
+    "auto",
+    "osSandbox",
+    "checkpoints",
     "respectGitignore",
     "executionTimeoutMs",
     "maxToolCalls",
@@ -378,7 +381,9 @@ object Configuration:
     * value is left for validation to report. */
   private def stricterSandbox(a: String, b: String): String =
     val order = List("off", "auto", "required")
-    if !order.contains(a) then a else if !order.contains(b) then b else order(order.indexOf(a).max(order.indexOf(b)))
+    val left = order.indexOf(a.toLowerCase(java.util.Locale.ROOT))
+    val right = order.indexOf(b.toLowerCase(java.util.Locale.ROOT))
+    if left < 0 then a else if right < 0 then b else order(left.max(right))
 
   /** List settings extend rather than replace (a later layer can add a deny
     * pattern, and cannot drop one an earlier layer set). */

@@ -1,6 +1,8 @@
 package atc.host
 
 import atc.Threads
+import atc.confine.CommandSandbox
+import java.util.concurrent.atomic.AtomicLong
 import atc.concurrent.StateRef
 import atc.config.Config
 import atc.lib.*
@@ -36,6 +38,10 @@ final class Host(
   private[host] val reservedSkillNames: Set[String] = Set.empty,
   /** User-private persistent memory store backing `MemoryApi`. */
   private[host] val memoryStoreOpt: Option[MemoryStore] = None,
+  /** How commands are confined at the OS level (config `osSandbox`). */
+  val commandSandbox: CommandSandbox = CommandSandbox.Unconfined("not configured"),
+  /** In isolate mode, the project and its copy: a path under the project names the copy. */
+  private[host] val rebase: Option[(Path, Path)] = None,
 ) extends Interface,
       Derivations,
       HostPaths,
@@ -62,11 +68,11 @@ final class Host(
 
   /** Changes the agent made, for checkpoints: the paths its file operations wrote since
     * the last [[takeWrittenPaths]], and a count of file operations and commands started. */
-  private val writtenPaths = ConcurrentHashMap.newKeySet[Path]().nn
+  private val writtenPaths = StateRef(Set.empty[Path])
   private val effectCount = AtomicLong()
 
   private[host] def noteWrite(path: Path): Unit =
-    writtenPaths.add(path)
+    writtenPaths.update(_ + path)
     effectCount.incrementAndGet()
 
   private[host] def noteCommand(): Unit = effectCount.incrementAndGet()
@@ -76,9 +82,7 @@ final class Host(
 
   /** The paths written since the last call, and forget them. */
   private[atc] def takeWrittenPaths(): Set[Path] =
-    val taken = writtenPaths.toArray(Array.empty[Path]).toSet
-    taken.foreach(writtenPaths.remove)
-    taken
+    writtenPaths.getAndSet(Set.empty)
 
   /** The permission scope for a capability issued by this host. */
   private[host] def scopeOf(capability: AnyRef): ScopeId = capability match
@@ -173,6 +177,9 @@ final class Host(
 
   def network(using IOCap): Network = NetworkImpl(ScopeId.Base)
 
+  def parallel[A, C <: caps.CapSet](tasks: Seq[() => A]): List[A] = Host.parallel(tasks)
+
+object Host:
   /** Run the tasks on up to [[Host.MaxParallel]] concurrent virtual threads scoped to this
     * call. A nested call, made from one of those workers, runs its tasks one after another on
     * that thread. A fatal throwable from any task wins over ordinary failures, so that the
@@ -180,7 +187,7 @@ final class Host(
     * interrupts the workers, and the call returns once they have ended or after
     * [[Host.ParallelStopGraceMs]]: while it waits the evaluation's stop flag stays raised, so
     * their loops end before a later evaluation clears it. */
-  def parallel[A, C <: caps.CapSet](tasks: Seq[() => A]): List[A] =
+  private[atc] def parallel[A](tasks: Seq[() => A]): List[A] =
     if tasks.isEmpty then Nil
     else if Host.inParallel.get() then
       // `Try` lets fatal throwables through at once; the first other failure is rethrown in order.
@@ -221,7 +228,6 @@ final class Host(
         try pool.awaitTermination(Host.ParallelStopGraceMs, TimeUnit.MILLISECONDS)
         catch case _: InterruptedException => Thread.currentThread.interrupt()
 
-object Host:
   /** How many tasks `parallel` runs at once. */
   val MaxParallel: Int = 8
   /** How long an interrupted `parallel` waits for its tasks to end (kept under ReplSession's stop grace). */

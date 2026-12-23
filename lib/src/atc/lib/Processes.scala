@@ -5,7 +5,6 @@ import caps.*
 
 // @order 60
 // @section Commands and processes
-// @modes local, full
 
 // @api ProcessResult
 // @short Finished command output (`toString` shows stream lengths only; `println` `stdout`/`stderr` explicitly).
@@ -34,21 +33,22 @@ case class ExecOptions(workingDir: String = ".", timeoutMs: Long = 600_000L, std
 object ExecOptions
 
 // @api Process
-// @short Interactive background process started with `spawn` (killed when its `requestExec` scope or session ends).
+// @modes isolate, local, full
+// @short Interactive background process started with `spawn` (killed when a permission scope it uses or the session ends).
 // @full A process started with `spawn` that you can interact with while it runs (a
 //   REPL, a dev server, a watcher). It captures the `ex` used to start it, so it
 //   cannot be used inside `Classified.map`. It lives until it exits, you `kill()`
 //   it, or the session ends; `runningProcesses` finds the live ones again. A
 //   program it leaves running after it exits is no longer tracked or killed, so
 //   spawn the server itself, not a launcher that starts it in the background. One
-//   spawned inside a `requestExec` block is also killed when that block ends,
+//   started with a temporary file, command or network grant ends with that scope,
 //   however the user answered, so start a long-lived process outside such a block;
 //   one spawned inside `withEnv` keeps running.
 //   `readUntil` throws `RuntimeException` on timeout and keeps the output
 //   available for a later `read()`. `waitFor` returns `None` on timeout.
 //
 //   {{{
-//   val py: Process^{ex} = spawn("python3 -i")      // top-level val: explicit type, like FileEntry
+//   val py: Process^{ex} = spawn("python3 -i")      // top-level val: explicit capture set
 //   py.readUntil(">>> ", 5000)
 //   py.sendLine("print(6 * 7)")
 //   println(py.readUntil(">>> ", 5000))            // "42\n>>> "
@@ -128,7 +128,18 @@ abstract class Process private[atc] () extends caps.ExclusiveCapability:
 
 @assumeSafe
 trait ProcessesApi:
+  // @api execReadOnly
+  // @short Run a command with read-only file access and private scratch space. Requires OS confinement.
+  // @full No output redirection. Without network, any program outside denyCommands may run.
+  //   Environment overrides still need approval. Inside classified, output stays classified.
+  // @code def execReadOnly(command: String, args: Seq[String] = Nil, options: ExecOptions = ExecOptions())(using Exec^, FileSystem): ProcessResult
+  def execReadOnly(command: String)(using Exec^, FileSystem): ProcessResult
+  def execReadOnly(command: String, args: Seq[String])(using Exec^, FileSystem): ProcessResult
+  def execReadOnly(command: String, options: ExecOptions)(using Exec^, FileSystem): ProcessResult
+  def execReadOnly(command: String, args: Seq[String], options: ExecOptions)(using Exec^, FileSystem): ProcessResult
+
   // @api requestExec
+  // @modes isolate, local, full
   // @short Ask permission for command patterns (`*` wildcard, e.g. `"git status"`, `"npm *"`); pass matching `env` overrides if used.
   // @full Ask the user for permission to run commands matching `commands` (patterns
   //   over the full command line, `*` a wildcard: `"git status"`, `"npm *"`).
@@ -174,6 +185,7 @@ trait ProcessesApi:
   // @end
 
   // @api exec
+  // @modes isolate, local, full
   // @short Run a command without a shell (supports `|`, `<`, `>`, `>>`, `2>&1`, no `&&`/`;`/`||`/`$VAR`/globs; leading `NAME=value` is refused — use `ExecOptions(env = Map(...))`; non-zero exit does not throw).
   // @full Run a command without a general shell. A one-line `command` honors quotes
   //   and supports pipelines with `|`, input `<`, output `>` / `>>`, and `2>&1`.
@@ -201,6 +213,7 @@ trait ProcessesApi:
   def exec(command: String, args: Seq[String], options: ExecOptions)(using Exec^, FileSystem^): ProcessResult
 
   // @api execOutput
+  // @modes isolate, local, full
   // @short Run a command and return stdout; throws `RuntimeException` with exit code and stderr on non-zero exit.
   // @code def execOutput(command: String, args: Seq[String] = Nil, options: ExecOptions = ExecOptions())(using Exec^, FileSystem^): String
   def execOutput(command: String)(using Exec^, FileSystem^): String
@@ -209,6 +222,7 @@ trait ProcessesApi:
   def execOutput(command: String, args: Seq[String], options: ExecOptions)(using Exec^, FileSystem^): String
 
   // @api spawn
+  // @modes isolate, local, full
   // @short Start an interactive `Process` using `exec`'s grammar and checks.
   // @full Start a `Process` using `exec`'s grammar and checks. Stdin stays open;
   //   `options.stdin` is sent first and `timeoutMs` is ignored. At most eight may
@@ -218,6 +232,7 @@ trait ProcessesApi:
   def spawn(command: String, options: ExecOptions)(using ex: Exec^, fs: FileSystem^): Process^{ex}
 
   // @api runningProcesses
+  // @modes isolate, local, full
   // @short Live processes you started that are visible in the current scope.
   // @show
   def runningProcesses(using ex: Exec^): List[Process^{ex}]

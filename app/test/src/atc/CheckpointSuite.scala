@@ -216,6 +216,26 @@ class CheckpointSuite extends munit.FunSuite:
     assertEquals(env.contents("b.txt"), "before\n")
     assert(checkpoints.undo(Nil).isLeft, "a reverted turn is not reverted again")
 
+  test("undo retries conflicts without undoing a successful path twice"):
+    val env = TestEnv(prefix = "atc-checkpoint-retry")
+    import env.given
+    val checkpoints = session(env)
+    checkpoints.beginTurn()
+    checkpoints.beforeCall()
+    env.host.write("one", "agent")
+    env.host.write("two", "agent")
+    checkpoints.afterCall()
+    checkpoints.endTurn()
+    env.file("one", "user")
+    val first = checkpoints.undo(Nil).toOption.get
+    assertEquals(first.conflicts.map(_._1), List("one"))
+    assertEquals(first.deleted, List("two"))
+    env.file("one", "agent")
+    env.file("two", "user")
+    assertEquals(checkpoints.undo(Nil).toOption.get.deleted, List("one"))
+    assertEquals(env.contents("two"), "user")
+    assert(checkpoints.undo(Nil).isLeft)
+
   test("changes made between tool calls belong to the user"):
     val env = TestEnv(prefix = "atc-checkpoint-between")
     import env.given

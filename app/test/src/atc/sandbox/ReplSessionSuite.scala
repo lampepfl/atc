@@ -336,7 +336,7 @@ class ReplSessionSuite extends munit.FunSuite, ReplAssertions:
   test("no safe mode: :imports lacks the safe import"):
     assert(!assertOk(nosafe.run(":imports")).output.contains("experimental.safe"))
   test("no safe mode: capture checking still prevents leaks"):
-    assertFails(nosafe.run("""val leaked = requestFiles("/tmp") { access("/tmp") }"""), "leak")
+    assertFails(nosafe.run("""val leaked = requestFiles("/tmp") { summon[FileSystem] }"""), "leak")
 
   // ── Timeouts and interruption ───────────────────────────────────
 

@@ -3,6 +3,7 @@ package atc.host
 import atc.{TextFiles, Threads}
 import atc.concurrent.Locks.withLock
 import atc.lib.ProcessResult
+import atc.confine.CommandSandbox
 import atc.platform.{ProcessTree, WindowsExecutable}
 
 import java.io.{IOException, InputStream}
@@ -285,9 +286,19 @@ object Processes:
     timeoutMs: Long,
     live: Option[LiveOutput],
     stdin: String,
-    starter: List[ProcessBuilder] => List[java.lang.Process],
+    starter: List[ProcessBuilder] => List[java.lang.Process] = CommandSandbox.startHere,
   ): ProcessResult =
-    val m = ManagedProcess.start(pbs, stageLines, name, stdin, closeStdinAfter = true, live, keepHead = true, _ => ())
+    val m = ManagedProcess.start(
+      pbs,
+      stageLines,
+      name,
+      stdin,
+      closeStdinAfter = true,
+      live,
+      keepHead = true,
+      _ => (),
+      starter
+    )
     var completed = false
     try
       val exited =

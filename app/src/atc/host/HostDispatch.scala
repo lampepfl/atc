@@ -16,7 +16,7 @@ private[atc] final class HostDispatch(host: Host, channel: => Channel):
   private given UserIO = atc.lib.Runtime.rootUser
   private def fs(scope: Long): FileSystem = FileSystemImpl(ScopeId.fromLong(scope), host)
   private def ex(scope: Long, network: Option[Long]): Exec =
-    ExecImpl(ScopeId.fromLong(scope), network.map(ScopeId.fromLong))
+    ExecImpl(ScopeId.fromLong(scope), network = network.map(ScopeId.fromLong))
   private def net(scope: Long): Network = NetworkImpl(ScopeId.fromLong(scope))
 
   /** Handles of the processes the evaluator started or listed, by id. */
@@ -30,15 +30,16 @@ private[atc] final class HostDispatch(host: Host, channel: => Channel):
 
   private def classifiedIn(d: Decoder): Classified[String] =
     if d.bool() then ClassifiedImpl.wrap(d.string())
-    else ClassifiedImpl.fromTry(Failure(RuntimeException("the classified computation failed")))
-  private def options(d: Decoder): ExecOptions = ExecOptions(d.string(), d.long(), d.string())
+    else ClassifiedImpl(Failure(RuntimeException("the classified computation failed")))
+  private def options(d: Decoder): ExecOptions = ExecOptions(d.string(), d.long(), d.string(), d.stringMap())
   private def matches(e: Encoder, found: List[GrepMatch]): Unit =
     e.int(found.size)
     found.foreach(m => e.string(m.file).int(m.lineNumber).string(m.line))
   private def result(e: Encoder, r: ProcessResult): Unit = e.int(r.exitCode).string(r.stdout).string(r.stderr)
   private def process(d: Decoder): ProcessImpl =
     val caller = ScopeId.fromLong(d.long())
-    val visible = (p: ProcessImpl) => !host.policy.sealedScope(caller) && host.policy.scopeVisibleFrom(caller, p.scope)
+    val visible = (p: ProcessImpl) =>
+      p.scopesOpen && !host.policy.sealedScope(caller) && host.policy.scopeVisibleFrom(caller, p.scope)
     Option(processes.get(d.int())).filter(visible).getOrElse:
       throw IllegalStateException("no such process is visible here (see runningProcesses)")
   private def remember(p: Process): ProcessImpl = p match
@@ -51,15 +52,98 @@ private[atc] final class HostDispatch(host: Host, channel: => Channel):
     * carries a network scope, so that the mode and the scope are checked as in-process. */
   private def withExec[T](d: Decoder)(op: Exec => T): T =
     val scope = d.long()
-    d.optionalLong() match
-      case None => op(ex(scope, None))
-      case Some(network) => host.withNetwork((granted: Exec) ?=> op(granted))(using ex(scope, None), net(network))
+    val network = d.optionalLong()
+    val env = d.stringMap()
+    given Exec = ex(scope, None)
+    host.withEnv(env):
+      network match
+        case None => op(summon[Exec])
+        case Some(id) =>
+          given Network = net(id)
+          host.withNetwork(op(summon[Exec]))
+
+  private def memory(d: Decoder): Memory = MemoryImpl(ScopeId.fromLong(d.long()), host)
+  private def unwrapped[T](value: Classified[T]): T = ClassifiedImpl.unwrap(value).getOrElse:
+    throw IllegalStateException("The classified memory operation failed")
+
+  // A tick can call send from a parallel worker on a different conversation.
+  private val monitorSend = ConcurrentHashMap[java.lang.Long, String => Unit]()
 
   def handle(method: String, payload: Array[Byte]): Array[Byte] =
     val d = Decoder(payload)
     val r = Encoder()
     method match
-      case "show" => host.output.show(d.string(), d.string())
+      case "show" => host.output.print(d.string(), d.string())
+      case "texts" => r.stringMap(host.texts)
+      case "help" => r.string(host.help(d.string()))
+      case "setTitle" => host.setTitle(d.string())
+      case "viewImage" =>
+        val scope = d.long()
+        host.viewImage(d.string())(using fs(scope), summon[UserIO])
+      case "viewBytes" => host.viewImage(d.bytes(), d.string())
+      case "readSkill" =>
+        val found = host.readSkill(d.string())
+        r.bool(found.isDefined)
+        found.foreach(r.skill)
+      case "searchSkill" =>
+        val found = host.searchSkill(d.string())
+        r.int(found.size)
+        found.foreach(r.skill)
+      case "createSkill" =>
+        val scope = d.long()
+        given FileSystem = fs(scope)
+        r.string(host.createSkill(d.skill(), d.string()))
+      case "addMonitor" =>
+        given IOCap = atc.lib.Runtime.rootIO
+        val id = d.long()
+        val task = new HostDispatch.RemoteMonitor:
+          def run(send: String => Unit): Unit =
+            monitorSend.put(id, send)
+            try channel.call("monitor")(_.long(id))
+            finally monitorSend.remove(id)
+          def close(): Unit = if !channel.isClosed then channel.call("forgetMonitor")(_.long(id))
+        r.int(host.addMonitor(d.string(), Schedule(d.long(), d.long(), d.int()))(() => task))
+      case "monitorSend" => Option(monitorSend.get(d.long())).foreach(_(d.string()))
+      case "monitors" =>
+        val all = host.monitors
+        r.int(all.size)
+        all.foreach(m => r.int(m.id).string(m.name).int(m.runs).optionalString(m.lastError))
+      case "stopMonitor" => host.stopMonitor(d.int())
+      case "requestMemory" =>
+        val mem = memory(d)
+        given Memory = mem
+        val (ns, access, reason, id) = (d.string(), Access.fromOrdinal(d.int()), d.string(), d.long())
+        host.requestMemory(ns, access, reason)((mem: Memory) ?=> callback(id, mem.asInstanceOf[Scoped]))
+      case "memoryScope" => host.policy.requireScopeOpen(ScopeId.fromLong(d.long()))
+      case "memoryExists" | "isMemoryClassified" | "recall" | "recallClassified" | "listMemories" |
+          "listClassifiedMemories" | "searchMemory" | "searchClassifiedMemory" | "remember" |
+          "rememberClassified" | "forget" =>
+        val mem = memory(d)
+        given Memory = mem
+        val key = d.string()
+        method match
+          case "memoryExists" => r.bool(host.memoryExists(key))
+          case "isMemoryClassified" => r.bool(host.isMemoryClassified(key))
+          case "recall" | "recallClassified" =>
+            val found = if method == "recall" then host.recall(key) else unwrapped(host.recallClassified(key))
+            r.bool(found.isDefined)
+            found.foreach(r.record)
+          case "listMemories" | "listClassifiedMemories" =>
+            val found =
+              if method == "listMemories" then host.listMemories(key) else unwrapped(host.listClassifiedMemories(key))
+            r.int(found.size)
+            found.foreach(r.meta)
+          case "searchMemory" | "searchClassifiedMemory" =>
+            val prefix = d.string()
+            val found = if method == "searchMemory" then host.searchMemory(key, prefix)
+            else unwrapped(host.searchClassifiedMemory(key, prefix))
+            r.int(found.size)
+            found.foreach(r.record)
+          case "remember" => host.remember(key, d.string(), d.options())
+          case "rememberClassified" =>
+            val opts = d.options()
+            host.rememberClassified(key, classifiedIn(d), opts)
+          case "forget" => r.bool(host.forget(key))
       // ── files ──
       case "requestFiles" =>
         val (scope, path, access, reason, id) =
@@ -75,30 +159,68 @@ private[atc] final class HostDispatch(host: Host, channel: => Channel):
         )
       case "writeClassified" =>
         val (s, path) = (d.long(), d.string()); host.writeClassified(path, classifiedIn(d))(using fs(s))
-      case "read" => val s = d.long(); r.string(host.read(d.string())(using fs(s)))
-      case "readLines" => val s = d.long(); r.strings(host.readLines(d.string())(using fs(s)))
-      case "readRange" => val s = d.long(); r.string(host.readRange(d.string(), d.int(), d.int())(using fs(s)))
+      case "read" =>
+        val s = d.long()
+        r.string(host.read(d.string())(using fs(s)))
+      case "readLines" =>
+        val s = d.long()
+        r.strings(host.readLines(d.string())(using fs(s)))
+      case "readRange" =>
+        val s = d.long()
+        r.string(host.readRange(d.string(), d.int(), d.int())(using fs(s)))
       case "cat" =>
         val (s, path) = (d.long(), d.string())
         if d.bool() then host.cat(path, d.int(), d.int())(using fs(s)) else host.cat(path)(using fs(s))
-      case "readBytes" => val s = d.long(); r.bytes(host.readBytes(d.string())(using fs(s)))
-      case "write" => val s = d.long(); host.write(d.string(), d.string())(using fs(s))
-      case "writeBytes" => val s = d.long(); host.writeBytes(d.string(), d.bytes())(using fs(s))
-      case "move" => val s = d.long(); host.move(d.string(), d.string())(using fs(s))
-      case "copy" => val s = d.long(); host.copy(d.string(), d.string())(using fs(s))
-      case "sed" => val s = d.long(); r.int(host.sed(d.string(), d.string(), d.string())(using fs(s)))
-      case "replaceExact" => val s = d.long(); host.replaceExact(d.string(), d.string(), d.string())(using fs(s))
+      case "readBytes" =>
+        val s = d.long()
+        r.bytes(host.readBytes(d.string())(using fs(s)))
+      case "write" =>
+        val s = d.long()
+        host.write(d.string(), d.string())(using fs(s))
+      case "writeBytes" =>
+        val s = d.long()
+        host.writeBytes(d.string(), d.bytes())(using fs(s))
+      case "move" =>
+        val s = d.long()
+        host.move(d.string(), d.string())(using fs(s))
+      case "copy" =>
+        val s = d.long()
+        host.copy(d.string(), d.string())(using fs(s))
+      case "sed" =>
+        val s = d.long()
+        r.int(host.sed(d.string(), d.string(), d.string())(using fs(s)))
+      case "replaceExact" =>
+        val s = d.long()
+        host.replaceExact(d.string(), d.string(), d.string())(using fs(s))
       case "replaceLines" =>
         val s = d.long(); r.string(host.replaceLines(d.string(), d.int(), d.int(), d.string())(using fs(s)))
-      case "insertLines" => val s = d.long(); host.insertLines(d.string(), d.int(), d.string())(using fs(s))
-      case "append" => val s = d.long(); host.append(d.string(), d.string())(using fs(s))
-      case "exists" => val s = d.long(); r.bool(host.exists(d.string())(using fs(s)))
-      case "isDirectory" => val s = d.long(); r.bool(host.isDirectory(d.string())(using fs(s)))
-      case "mkdir" => val s = d.long(); host.mkdir(d.string())(using fs(s))
-      case "delete" => val s = d.long(); host.delete(d.string())(using fs(s))
-      case "ls" => val s = d.long(); r.strings(host.ls(d.string())(using fs(s)))
-      case "walk" => val s = d.long(); r.strings(host.walk(d.string())(using fs(s)))
-      case "grep" => val s = d.long(); matches(r, host.grep(d.string(), d.string())(using fs(s)))
+      case "insertLines" =>
+        val s = d.long()
+        host.insertLines(d.string(), d.int(), d.string())(using fs(s))
+      case "append" =>
+        val s = d.long()
+        host.append(d.string(), d.string())(using fs(s))
+      case "exists" =>
+        val s = d.long()
+        r.bool(host.exists(d.string())(using fs(s)))
+      case "isDirectory" =>
+        val s = d.long()
+        r.bool(host.isDirectory(d.string())(using fs(s)))
+      case "mkdir" =>
+        val s = d.long()
+        host.mkdir(d.string())(using fs(s))
+      case "delete" =>
+        val s = d.long()
+        host.delete(d.string())(using fs(s))
+      case "ls" =>
+        val s = d.long()
+        r.strings(host.ls(d.string())(using fs(s)))
+      case "walk" =>
+        val s = d.long()
+        r.strings(host.walk(d.string())(using fs(s)))
+      case "grep" =>
+        val s = d.long()
+        matches(r, host.grep(d.string(), d.string())(using fs(s)))
       case "grepRecursive" =>
         val (s, dir, pattern) = (d.long(), d.string(), d.string())
         given FileSystem = fs(s)
@@ -109,15 +231,23 @@ private[atc] final class HostDispatch(host: Host, channel: => Channel):
           host.search(dir, pattern, glob, SearchOptions(d.int(), d.int(), d.int(), d.int(), d.int()))(using fs(s))
         matches(r, found.matches)
         r.int(found.filesScanned).bool(found.limited)
-      case "find" => val s = d.long(); r.strings(host.find(d.string(), d.string())(using fs(s)))
+      case "find" =>
+        val s = d.long()
+        r.strings(host.find(d.string(), d.string())(using fs(s)))
       // ── commands ──
+      case "withEnv" =>
+        withExec(d): parent =>
+          host.withEnv(d.stringMap())(using parent)((e: Exec) ?=> r.stringMap(e.asInstanceOf[ExecImpl].env))
       case "requestExec" =>
-        val (scope, network) = (d.long(), d.optionalLong())
-        val (commands, reason, id) = (d.strings(), d.string(), d.long())
-        host.requestExec(commands, reason)((e: Exec) ?=> callback(id, e.asInstanceOf[Scoped]))(using
-          summon[UserIO],
-          ex(scope, network)
-        )
+        withExec(d): parent =>
+          given Exec = parent
+          val (commands, reason) = (d.strings(), d.string())
+          val env = Option.when(d.bool())(d.stringMap())
+          val id = d.long()
+          env match
+            case Some(vars) =>
+              host.requestExec(commands, reason, vars)((e: Exec) ?=> callback(id, e.asInstanceOf[Scoped]))
+            case None => host.requestExec(commands, reason)((e: Exec) ?=> callback(id, e.asInstanceOf[Scoped]))
       case "exec" =>
         withExec(d): e =>
           val (s, command, args, opts) = (d.long(), d.string(), d.strings(), options(d))
@@ -141,12 +271,18 @@ private[atc] final class HostDispatch(host: Host, channel: => Channel):
         running.foreach(p => r.int(p.id).string(p.commandLine))
       case "process.isAlive" => r.bool(process(d).isAlive)
       case "process.exitCode" => r.optionalLong(process(d).exitCode.map(_.toLong))
-      case "process.send" => val p = process(d); p.send(d.string())
-      case "process.sendLine" => val p = process(d); p.sendLine(d.string())
+      case "process.send" =>
+        val p = process(d)
+        p.send(d.string())
+      case "process.sendLine" =>
+        val p = process(d)
+        p.sendLine(d.string())
       case "process.closeStdin" => process(d).closeStdin()
       case "process.read" => r.string(process(d).read())
       case "process.readErr" => r.string(process(d).readErr())
-      case "process.readUntil" => val p = process(d); r.string(p.readUntil(d.string(), d.long()))
+      case "process.readUntil" =>
+        val p = process(d)
+        r.string(p.readUntil(d.string(), d.long()))
       case "process.waitFor" =>
         val p = process(d)
         p.waitFor(d.long()) match
@@ -175,7 +311,7 @@ private[atc] final class HostDispatch(host: Host, channel: => Channel):
           case _ => throw IllegalArgumentException(s"unknown request form $form")
       // ── the user, notes and models ──
       case "ask" => r.optionalString(host.ask(d.string(), d.strings(), d.bool()))
-      case "setTodos" => host.setTodos(List.fill(d.int())(Todo(d.string(), TodoStatus.fromOrdinal(d.int()))))
+      case "setTodos" => host.setTodos(List.fill(d.count())(Todo(d.string(), TodoStatus.fromOrdinal(d.int()))))
       case "todos" =>
         val items = host.todos
         r.int(items.size)
@@ -189,3 +325,6 @@ private[atc] final class HostDispatch(host: Host, channel: => Channel):
       case "classifiedChat" => r.string(host.classifiedChat(d.string()))
       case other => throw UnsupportedOperationException(s"unknown call $other")
     r.result
+
+private[atc] object HostDispatch:
+  trait RemoteMonitor extends Monitor, AutoCloseable

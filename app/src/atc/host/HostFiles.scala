@@ -52,14 +52,14 @@ private[host] trait HostFiles:
       throw IllegalArgumentException(
         s"readRange: use an inclusive range of 1 to ${HostFiles.ReadRangeMaxLines} lines, starting at line 1 or later"
       )
-    val (kept, _, limited) = window(impl(fs.access(path)), "readRange", from, to, to)
+    val (kept, _, limited) = window(handle(path), "readRange", from, to, to)
     (kept.map(_.shown) ++ Option.when(limited)(ReadLimitNote)).mkString("\n")
 
   /** Print a numbered view capped at [[Host.CatMaxLines]]. Lines are streamed,
     * so a large file or line is never loaded whole: only the shown prefixes
     * are kept. */
   def cat(path: String)(using fs: FileSystem, user: UserIO): Unit =
-    val entry = impl(fs.access(path))
+    val entry = handle(path)
     val kept = List.newBuilder[CappedLine]
     var lineCount = 0
     val cut = entry.scanLines("cat", Host.CatMaxLineChars, Host.CatMaxReadChars): (prefix, chars, number) =>
@@ -88,7 +88,7 @@ private[host] trait HostFiles:
     if from < 1 || to < from then
       throw IllegalArgumentException(s"cat: the range must satisfy 1 <= from <= to (got $from, $to)")
     val last = to.toLong.min(from.toLong + Host.CatMaxLines - 1).toInt
-    val (kept, lineCount, limited) = window(impl(fs.access(path)), "cat", from, last, to)
+    val (kept, lineCount, limited) = window(handle(path), "cat", from, last, to)
     val text =
       if limited then numbered(kept, from) + ReadLimitNote + "\n"
       else if from > lineCount then s"[nothing to show: $path has $lineCount lines]\n"
@@ -139,13 +139,13 @@ private[host] trait HostFiles:
   def viewImage(path: String)(using fs: FileSystem, user: UserIO): Unit =
     attachAndReportImage:
       val p = canonical(path)
-      requireReadable(scopeOf(fs), p, "viewImage", "readClassified")
+      requireReadable(scopeOf(fs), p, "viewImage")
       Images.fromFile(p, fromCwd(p))
 
   def viewImage(bytes: Array[Byte], label: String)(using user: UserIO): Unit =
     attachAndReportImage(Images.prepare(bytes, label))
 
-  def write(path: String, content: String)(using fs: FileSystem): Unit = fs.access(path).write(content)
+  def write(path: String, content: String)(using fs: FileSystem): Unit = handle(path).write(content)
 
   def writeBytes(path: String, content: Array[Byte])(using fs: FileSystem): Unit =
     handle(path).writeBytes(content)
@@ -156,7 +156,7 @@ private[host] trait HostFiles:
     val source = handle(from)
     if source.isDirectory then
       throw IllegalArgumentException(s"move: '$from' is a directory; move its files and mkdir/delete the directories")
-    val target = impl(fs.access(to))
+    val target = handle(to)
     // Compared as resolved: a target that is a link to the source names the same file, which
     // deleting the source afterwards would lose.
     source.checkedRemovable("move")
@@ -183,15 +183,15 @@ private[host] trait HostFiles:
 
   /** The checked handle for `path` in `fs`'s scope. */
   private def handle(path: String)(using fs: FileSystem): FileEntryImpl = fs match
-    case impl: FileSystemImpl => FileEntryImpl(impl, canonical(path))
+    case impl: FileSystemImpl => FileEntryImpl(impl, entryPath(path))
     case other => throw SecurityException(s"Unknown capability implementation: ${other.getClass.getName}")
 
   /** The text of a file that an edit rewrites as a whole, with its byte-order mark apart, so
     * that the mark stays in front and is not part of line 1. A file that is not valid UTF-8
     * is refused: `read` shows its other bytes as U+FFFD, and writing that text back would
     * replace them on lines the edit never touched. */
-  private def editable(entry: FileEntry, operation: String): (String, String) =
-    impl(entry).requireWritable(operation)
+  private def editable(entry: FileEntryImpl, operation: String): (String, String) =
+    entry.requireWritable(operation)
     val text = TextFiles.decodeStrictUtf8(entry.readBytes()).getOrElse:
       throw IllegalArgumentException(
         s"$operation: '${entry.path}' is not valid UTF-8, and rewriting it as text would change its other bytes; use readBytes and writeBytes"
@@ -203,7 +203,7 @@ private[host] trait HostFiles:
   def sed(path: String, pattern: String, replacement: String)(using fs: FileSystem): Int =
     if pattern.isEmpty then throw IllegalArgumentException("sed: the pattern must not be empty")
     val regex = Pattern.compile(pattern, Pattern.MULTILINE)
-    val entry = fs.access(path)
+    val entry = handle(path)
     val (bom, before) = editable(entry, "sed")
     val javaReplacement = sedReplacement(replacement)
     val rewritten = java.lang.StringBuilder()
@@ -244,7 +244,7 @@ private[host] trait HostFiles:
 
   def replaceExact(path: String, expected: String, replacement: String)(using fs: FileSystem): Unit =
     if expected.isEmpty then throw IllegalArgumentException("replaceExact: expected text must not be empty")
-    val entry = fs.access(path)
+    val entry = handle(path)
     val (bom, before) = editable(entry, "replaceExact")
     val index = before.indexOf(expected)
     if index < 0 then throw IllegalArgumentException("replaceExact: expected text was not found; read the file again")
@@ -253,7 +253,7 @@ private[host] trait HostFiles:
     entry.write(bom + before.substring(0, index) + replacement + before.substring(index + expected.length))
 
   def replaceLines(path: String, from: Int, to: Int, text: String)(using fs: FileSystem): String =
-    val entry = fs.access(path)
+    val entry = handle(path)
     val (bom, before) = editable(entry, "replaceLines")
     val document = TextFiles.splitLines(before)
     val lines = document.lines
@@ -269,7 +269,7 @@ private[host] trait HostFiles:
     old.mkString(document.lineEnding)
 
   def insertLines(path: String, before: Int, text: String)(using fs: FileSystem): Unit =
-    val entry = fs.access(path)
+    val entry = handle(path)
     val (bom, existing) = editable(entry, "insertLines")
     val document = TextFiles.splitLines(existing)
     val lines = document.lines
@@ -292,9 +292,9 @@ private[host] trait HostFiles:
 
   def delete(path: String)(using fs: FileSystem): Unit = handle(path).delete()
 
-  def ls(dir: String)(using fs: FileSystem): List[String] = fs.access(dir).children.map(entry => fromCwd(entry.path))
+  def ls(dir: String)(using fs: FileSystem): List[String] = handle(dir).children.map(entry => fromCwd(entry.path))
 
-  def walk(dir: String)(using fs: FileSystem): List[String] = fs.access(dir).walk().map(entry => fromCwd(entry.path))
+  def walk(dir: String)(using fs: FileSystem): List[String] = handle(dir).walk().map(entry => fromCwd(entry.path))
 
   private def grepEntry(entry: FileEntryImpl, operation: String, regex: Pattern): List[GrepMatch] =
     val matches = List.newBuilder[GrepMatch]
@@ -307,7 +307,7 @@ private[host] trait HostFiles:
     matches.result()
 
   def grep(path: String, pattern: String)(using fs: FileSystem): List[GrepMatch] =
-    grepEntry(impl(fs.access(path)), "grep", Pattern.compile(pattern).nn)
+    grepEntry(handle(path), "grep", Pattern.compile(pattern).nn)
 
   def grepRecursive(dir: String, pattern: String)(using fs: FileSystem): List[GrepMatch] =
     grepRecursive(dir, pattern, "*")
@@ -372,7 +372,7 @@ private[host] trait HostFiles:
   private def filesNamed(dir: String, glob: String, classified: Boolean, operation: String)(using
     fs: FileSystem
   ): Iterator[FileEntryImpl] =
-    val files = impl(fs.access(dir)).files(classified, operation)
+    val files = handle(dir).files(classified, operation)
     val pattern = PathGlob.pattern(glob)
     if glob.contains('/') || glob.contains("**") then
       val base = canonical(dir)
@@ -382,7 +382,7 @@ private[host] trait HostFiles:
     else files.filter(entry => pattern.matcher(Interruptible(entry.name)).matches())
 
   def writeClassified(path: String, content: Classified[String])(using fs: FileSystem): Unit =
-    fs.access(path).writeClassified(content)
+    handle(path).writeClassified(content)
 
 private[host] object HostFiles:
   val ReadRangeMaxLines: Int = 1000

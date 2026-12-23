@@ -10,7 +10,7 @@ import scala.jdk.CollectionConverters.*
 import scala.util.control.NonFatal
 
 /** Linux: commands run under bubblewrap with new user, PID and IPC namespaces, and a network
-  * namespace unless the command may use the network and `socat` is missing. Only the system directories are mounted, read-only, so other
+  * namespace. Only the system directories are mounted, read-only, so other
   * users' homes, `/srv`, `/mnt`, `/var` and the service sockets under `/run` stay out of
   * reach; `/tmp` and the home directory are empty file systems, and the plan's roots are
   * mounted over them, read-only or writable. Restrictions are mounted last: an empty read-only
@@ -38,27 +38,6 @@ private[atc] object Bubblewrap:
       process.waitFor(10, TimeUnit.SECONDS) && process.exitValue == 0
     catch case NonFatal(_) => false
 
-  /** Directories not searched for glob matches: dependencies and build output. */
-  val SkippedDirs: Set[String] = Set(
-    ".git",
-    "node_modules",
-    ".venv",
-    "venv",
-    "site-packages",
-    "target",
-    "out",
-    "build",
-    "dist",
-    "__pycache__",
-    ".gradle",
-    ".bloop",
-    ".metals",
-    ".bsp"
-  )
-
-  /** Entries visited per root when searching for glob matches. */
-  val MaxEntries: Int = 50_000
-
   /** The loopback port inside the sandbox that `socat` forwards to the host's proxy. */
   val ProxyPort: Int = 3128
 
@@ -74,7 +53,7 @@ private[atc] object Bubblewrap:
     * directory is the sandbox's own `/tmp`. With `bridge` (`socat` and the directory
     * holding the host's proxy socket), a command that may use the network keeps its own
     * network namespace and reaches only the proxy, through `socat` listening on
-    * [[ProxyPort]]; without it, such a command shares the host's network. */
+    * [[ProxyPort]]. Without the bridge the command stays offline. */
   def prefix(plan: SandboxPlan, bridge: Option[(Path, Path)]): List[String] = prefix(plan, bridge, None, None)
 
   /** With `mirror` (a copy and the path it stands for), the copy is mounted at that path too
@@ -91,7 +70,10 @@ private[atc] object Bubblewrap:
     args += "bwrap"
     args ++= systemMounts
     args ++= List("--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp")
-    for (_, dir) <- bridge do args ++= List("--bind", dir.toString, ProxyDir)
+    for (socat, dir) <- bridge do
+      // The forwarding binary may live outside the system mounts. Use a fixed path in
+      // the script so shell syntax in a PATH entry is never interpreted.
+      args ++= List("--ro-bind", dir.toString, ProxyDir, "--ro-bind", socat.toString, "/tmp/atc-socat")
     if Files.isDirectory(plan.home) then args ++= List("--tmpfs", plan.home.toString)
     val writable = plan.writable ++ plan.cache ++ plan.locks
     val binds = (plan.readable ++ plan.toolchain).filter(Files.exists(_)).map(p => ("--ro-bind", p)) ++
@@ -110,14 +92,20 @@ private[atc] object Bubblewrap:
         args ++= mask(level, path, original.resolve(copy.relativize(path)).nn)
     for dir <- start do args ++= List("--chdir", dir.toString)
     args ++= List("--unshare-user", "--unshare-pid", "--unshare-ipc")
-    if !plan.network || bridge.isDefined then args += "--unshare-net"
+    args += "--unshare-net"
     args ++= List("--die-with-parent", "--new-session", "--cap-drop", "ALL", "--")
-    for (socat, _) <- bridge do
-      // Start the forwarder, wait until it accepts connections, then become the command.
+    if bridge.isDefined then
+      // Wait for the forwarder before starting the command, keeping its arguments intact.
       val script =
-        s"$socat TCP-LISTEN:$ProxyPort,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:$ProxyDir/proxy.sock >/dev/null 2>&1 & " +
-          s"i=0; while [ $$i -lt 100 ] && ! $socat -u OPEN:/dev/null TCP:127.0.0.1:$ProxyPort >/dev/null 2>&1; " +
-          "do i=$((i+1)); sleep 0.02; done; exec \"$@\""
+        s"""/tmp/atc-socat TCP-LISTEN:$ProxyPort,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:$ProxyDir/proxy.sock >/dev/null 2>&1 &
+           |i=0
+           |until /tmp/atc-socat -u OPEN:/dev/null TCP:127.0.0.1:$ProxyPort >/dev/null 2>&1; do
+           |  i=$$((i+1))
+           |  [ "$$i" -lt 100 ] || { echo 'ATC could not start the sandbox proxy' >&2; exit 1; }
+           |  sleep 0.02
+           |done
+           |exec "$$@"
+           |""".stripMargin
       args ++= List("/bin/sh", "-c", script, "atc-proxy")
     args.result()
 
@@ -175,57 +163,47 @@ private[atc] object Bubblewrap:
       case _ if Files.isDirectory(source, LinkOption.NOFOLLOW_LINKS) => List("--tmpfs", shown, "--remount-ro", shown)
       case _ => List("--ro-bind", "/dev/null", shown)
 
-  /** The existing paths each restriction covers. A name glob is searched for in the roots; a
-    * glob below a path is searched for from its leading literal names, so that one inside a
-    * skipped directory such as `.git` is found too. */
+  /** Expand globs over all granted roots, including dependencies and read-only trees.
+    * Missing a match would make that path visible to a command. */
   def masks(plan: SandboxPlan): List[(Level, Path)] =
     val exact = plan.restrictions.collect:
       case Restriction(level, Target.Exact(path)) if Files.exists(path, LinkOption.NOFOLLOW_LINKS) => (level, path)
-    val roots =
-      (plan.writable ++
-        plan.readable.filter(r => plan.writable.exists(r.startsWith(_)) || r.startsWith(plan.project))).distinct
-    val names = plan.restrictions.collect:
+    val patterns = plan.restrictions.collect:
       case Restriction(level, Target.Component(glob)) =>
         val pattern = PathGlob.pattern(glob)
         (level, (p: Path) => Option(p.getFileName).exists(name => pattern.matcher(name.toString).matches()))
-    val anchored = plan.restrictions.flatMap:
       case Restriction(level, Target.Anchored(root, glob)) =>
-        val start = glob.split('/').init.takeWhile(!_.exists("*?[{\\".contains(_))).foldLeft(root)(_.resolve(_).nn)
         val pattern = PathGlob.pattern(glob)
-        val matches = (p: Path) => pattern.matcher(PlatformPath.portable(root.relativize(p).nn)).matches()
-        Option.when(roots.exists(start.startsWith(_)) && Files.isDirectory(start))(search(
-          start,
-          List((level, matches))
-        ))
-          .toList.flatten
-      case _ => Nil
-    val found = if names.isEmpty then Nil else roots.flatMap(search(_, names))
-    (exact ++ found ++ anchored).distinct
-
-  /** Walk `root` and return the paths a glob restriction matches, without descending below a match. */
-  private def search(root: Path, globs: List[(Level, Path => Boolean)]): List[(Level, Path)] =
+        (
+          level,
+          (p: Path) => p.startsWith(root) && pattern.matcher(PlatformPath.portable(root.relativize(p).nn)).matches()
+        )
+    val roots = (plan.writable ++ plan.readable).distinct
     val found = List.newBuilder[(Level, Path)]
-    var visited = 0
-    def check(path: Path): Boolean =
-      val hits = globs.filter(_._2(path))
-      // The strictest level wins when several globs match one path.
-      hits.map(_._1).minByOption(_.ordinal).foreach(level => found += ((level, path)))
-      hits.nonEmpty
-    try
-      Files.walkFileTree(
-        root,
-        new SimpleFileVisitor[Path]:
-          override def preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult =
-            visited += 1
-            if visited > MaxEntries then FileVisitResult.TERMINATE
-            else if dir != root && (check(dir) || SkippedDirs.contains(dir.getFileName.toString)) then
-              FileVisitResult.SKIP_SUBTREE
-            else FileVisitResult.CONTINUE
-          override def visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult =
-            visited += 1
-            check(file)
-            if visited > MaxEntries then FileVisitResult.TERMINATE else FileVisitResult.CONTINUE
-          override def visitFileFailed(file: Path, e: java.io.IOException): FileVisitResult = FileVisitResult.CONTINUE
-      )
-    catch case NonFatal(_) => ()
-    found.result()
+    if patterns.nonEmpty then
+      // Scan only the outermost roots. A read-only directory can contain stricter
+      // restrictions, so only an entirely masked directory prunes the traversal.
+      for root <- roots if !roots.exists(other => other != root && root.startsWith(other)) && Files.exists(root) do
+        Files.walkFileTree(
+          root,
+          new SimpleFileVisitor[Path]:
+            private def check(path: Path): FileVisitResult =
+              val level =
+                patterns.iterator.collect { case (level, matches) if matches(path) => level }.minByOption(_.ordinal)
+              level.foreach(l => found += ((l, path)))
+              if level.exists(_ != Level.ReadOnly) then FileVisitResult.SKIP_SUBTREE else FileVisitResult.CONTINUE
+            override def preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult = check(dir)
+            override def visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult =
+              check(file)
+              FileVisitResult.CONTINUE
+            override def visitFileFailed(file: Path, error: java.io.IOException): FileVisitResult =
+              error match
+                case _: java.nio.file.NoSuchFileException => FileVisitResult.CONTINUE
+                case _ => throw error
+        )
+    // A later read-only bind must never bring a hidden file or subtree back into view.
+    val levels = (exact ++ found.result()).groupMapReduce(_._2)(_._1)((a, b) => if a.ordinal < b.ordinal then a else b)
+    def covered(path: Path): Boolean =
+      val parent = path.getParent
+      parent != null && (levels.get(parent).exists(_ != Level.ReadOnly) || covered(parent))
+    levels.iterator.collect { case (path, level) if !covered(path) => (level, path) }.toList

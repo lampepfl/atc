@@ -1,7 +1,7 @@
 package atc.host
 
 import atc.{ProcessFixture, ScalaSource, TestEnv, TestImages, Threads}
-import atc.lib.{Todo, TodoStatus}
+import atc.lib.{ExecOptions, Todo, TodoStatus}
 import atc.perms.*
 import atc.platform.{PathGlob, Platform, PlatformPath}
 
@@ -28,6 +28,9 @@ class HostSuite extends munit.FunSuite:
     hosts = List("example.com"),
     prefix = "atc-host",
   )
+  private def entryOf(e: TestEnv, path: String): FileEntryImpl =
+    FileEntryImpl(e.fs.asInstanceOf[FileSystemImpl], e.host.entryPath(path))
+  private def access(path: String): FileEntryImpl = entryOf(env, path)
   private val root = env.root
   env.file("src/A.scala", "object A")
   env.file("secrets/key.txt", "s3cret")
@@ -46,7 +49,7 @@ class HostSuite extends munit.FunSuite:
     append("src/B.scala", "\n// more")
     assert(Files.readString(root.resolve("src/B.scala")).nn.endsWith("// more"))
     assert(exists("README.md"))
-    assertEquals(handle("/a/b/c.txt").name, "c.txt")
+    assertEquals(access("/a/b/c.txt").name, "c.txt")
 
   test("sed with quote/quoteReplacement makes a literal edit, metacharacters and all"):
     Files.writeString(root.resolve("edit.txt"), "f(a.b) = $x\nf(a-b) = $x\nf(a.b) = $x\n")
@@ -414,7 +417,7 @@ class HostSuite extends munit.FunSuite:
     assume(!Platform.isWindows)
     val name = "back\\slash.txt"
     write(name, "content")
-    val returned = handle(name).path
+    val returned = access(name).path
     assert(returned.endsWith(name), returned)
     assertEquals(read(returned), "content")
 
@@ -528,14 +531,14 @@ class HostSuite extends munit.FunSuite:
   test("forEachLine streams lines with 1-based numbers"):
     write("lines.txt", "alpha\nbeta\ngamma")
     val seen = ListBuffer[(String, Int)]()
-    handle("lines.txt").forEachLine((line, n) => seen += ((line, n)))
+    access("lines.txt").forEachLine((line, n) => seen += ((line, n)))
     assertEquals(seen.toList, List(("alpha", 1), ("beta", 2), ("gamma", 3)))
 
   test("forEachLine and grep tolerate non-UTF-8 bytes like read() does (no abort on binary files)"):
     val bytes = "ok\n".getBytes("UTF-8") ++ Array[Byte](0xff.toByte, 0xfe.toByte) ++ " bad\nend\n".getBytes("UTF-8")
     Files.write(root.resolve("latin.txt"), bytes)
     val seen = ListBuffer[String]()
-    handle("latin.txt").forEachLine((line, _) => seen += line)
+    access("latin.txt").forEachLine((line, _) => seen += line)
     assertEquals(seen.size, 3)
     assertEquals(seen.head, "ok")
     assertEquals(seen.last, "end")
@@ -549,8 +552,8 @@ class HostSuite extends munit.FunSuite:
 
   test("classified: plain read denied, read in a classified block ok, listing rules"):
     val e = intercept[SecurityException](read("secrets/key.txt"))
-    assert(e.getMessage.nn.contains("readClassified"))
-    assertEquals(TestEnv.reveal(readClassified("secrets/key.txt")), "s3cret")
+    assert(e.getMessage.nn.contains("classified {"))
+    assertEquals(TestEnv.reveal(classified { read("secrets/key.txt") }), "s3cret")
     assert(access("secrets/key.txt").isClassified)
     intercept[SecurityException](access("secrets/key.txt").size)
     // the classified dir itself is visible in its parent, but not enterable
@@ -558,13 +561,13 @@ class HostSuite extends munit.FunSuite:
     assert(top.contains("secrets"))
     assert(!top.contains("private"), top.toString) // no access -> invisible
     intercept[SecurityException](ls("secrets"))
-    val inside = TestEnv.reveal(access("secrets").childrenClassified).map(p => Path.of(p).getFileName.toString)
+    val inside = TestEnv.reveal(classified { ls("secrets") }).map(p => Path.of(p).getFileName.toString)
     assertEquals(inside.sorted, List("key.txt", "sub"))
     val walked = walk(".").map(env.rel)
     assert(walked.contains("secrets"))
     assert(!walked.exists(_.startsWith("secrets/")), walked.toString)
     assert(!walked.exists(_.startsWith("private")))
-    val walkedC = TestEnv.reveal(access(".").walkClassified()).map(env.rel)
+    val walkedC = TestEnv.reveal(classified { walk(".") })
     assert(walkedC.contains("secrets/sub/deep.txt"))
 
   test("a denial names the operation the agent called, and reads as a phrase in front of the path"):
@@ -574,7 +577,7 @@ class HostSuite extends munit.FunSuite:
       "cat" -> (() => cat("secrets/key.txt", 1, 2)),
       "readRange" -> (() => readRange("secrets/key.txt", 1, 2)),
       "grep" -> (() => grep("secrets/key.txt", "s")),
-      "forEachLine" -> (() => handle("secrets/key.txt").forEachLine((_, _) => ())),
+      "forEachLine" -> (() => access("secrets/key.txt").forEachLine((_, _) => ())),
     )
     for (operation, call) <- calls do
       val message = intercept[SecurityException](call()).getMessage.nn
@@ -727,15 +730,15 @@ class HostSuite extends munit.FunSuite:
     )
     val link = PlatformPath.portable(linked.root.resolve("pub/link.txt"))
     intercept[SecurityException](linked.host.read("pub/link.txt"))
-    val listed = linked.host.access("pub").children
+    val listed = entryOf(linked, "pub").children
     assertEquals(listed.map(_.path), List(link), "a link is listed under its own path")
     assert(listed.head.isClassified)
     intercept[SecurityException](listed.head.read())
-    intercept[SecurityException](linked.host.access("pub").walk().head.read())
+    intercept[SecurityException](entryOf(linked, "pub").walk().head.read())
     // `ls` shows the same path (relative to the root, as listings are), and
-    // `readClassified` stays the way in.
+    // a classified block stays the way in.
     assertEquals(linked.host.ls("pub"), List("pub/link.txt"))
-    linked.host.readClassified(listed.head.path)
+    assertEquals(TestEnv.reveal(linked.host.classified { linked.host.read(listed.head.path) }), "THE-SECRET")
 
   test("symlink escaping cwd is judged by its target"):
     val outside = TestEnv.outsideDir()
@@ -827,7 +830,7 @@ class HostSuite extends munit.FunSuite:
   test("a handle kept across a symlink swap is judged by the link's current target"):
     val name = "swapped.txt"
     env.file(name, "plain")
-    val entry = env.fs.access(name)
+    val entry = entryOf(env, name)
     assertEquals(entry.read(), "plain")
     Files.delete(root.resolve(name))
     assume(
@@ -890,7 +893,7 @@ class HostSuite extends munit.FunSuite:
     assertEquals(walked.count(_ == "real/sub/f.txt"), 1, walked.toString)
     // Evaluate access through the link at its target.
     assertEquals(read("dirlink/sub/f.txt"), "f")
-    assertEquals(handle("dirlink/sub/f.txt").path, PlatformPath.portable(root.resolve("real/sub/f.txt")))
+    assertEquals(access("dirlink/sub/f.txt").path, PlatformPath.portable(root.resolve("real/sub/f.txt")))
 
   test("delete and move act on a link itself, so deleting a tree leaves what its links reach"):
     env.file("kept/data.txt", "kept")
@@ -1060,9 +1063,9 @@ class HostSuite extends munit.FunSuite:
       prefix = "atc-host-closed-caller",
     )
     scopedEnv.file("open.txt", "initial")
-    val entry = scopedEnv.fs.access("open.txt")
-    val dirEntry = scopedEnv.fs.access("closed-dir")
-    val secretEntry = scopedEnv.fs.access("secrets/out.txt")
+    val entry = entryOf(scopedEnv, "open.txt")
+    val dirEntry = entryOf(scopedEnv, "closed-dir")
+    val secretEntry = entryOf(scopedEnv, "secrets/out.txt")
 
     var escapedFs: atc.lib.FileSystem | Null = null
     scopedEnv.host.requestFiles(".", atc.lib.Access.Read, "capture scope")(using scopedEnv.user, scopedEnv.fs):

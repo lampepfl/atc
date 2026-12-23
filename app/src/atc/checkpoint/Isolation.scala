@@ -1,11 +1,13 @@
 package atc.checkpoint
 
+import atc.concurrent.Locks.withLock
 import atc.platform.{Platform, PlatformPath}
 
 import java.nio.channels.{FileChannel, OverlappingFileLockException}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, LinkOption, Path, Paths, StandardCopyOption, StandardOpenOption}
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.ReentrantLock
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
@@ -50,6 +52,9 @@ final class Isolation(val project: Path, stateDir: Path, dataDir: Path, excluded
   /** Make the copy current: create it when there is none, otherwise take the project's changes
     * when the project holds all of the copy's. Returns the number of changes it does not. */
   def enter(): Int =
+    val target = PlatformPath.canonical(copy)
+    if Files.isSymbolicLink(copy) || target.startsWith(project) || project.startsWith(target) then
+      throw IllegalStateException("The isolated copy must be a separate directory outside the project")
     if !Isolation.hold(storeDir.resolve("lock").nn) then
       throw IllegalStateException(s"another ATC session is using the copy of ${PlatformPath.display(project)}")
     val waiting =
@@ -64,7 +69,11 @@ final class Isolation(val project: Path, stateDir: Path, dataDir: Path, excluded
     waiting
 
   /** What the copy changed since `base`. */
-  def pending: List[Change] = copyStore.changes(base, copyStore.snapshot())
+  def pending: List[Change] = changesIn(copyStore.snapshot())
+
+  // A retained copy may predate a newly locked or classified path.
+  private def changesIn(tree: String): List[Change] =
+    copyStore.changes(base, tree).filterNot(change => skip(change.path))
 
   /** The pending changes the project does not hold yet. */
   def unapplied: List[Change] = preview.changes.map(_._1)
@@ -74,7 +83,7 @@ final class Isolation(val project: Path, stateDir: Path, dataDir: Path, excluded
     * a merge. */
   def preview: Isolation.Preview =
     val copyTree = copyStore.snapshot()
-    val changes = copyStore.changes(base, copyTree)
+    val changes = changesIn(copyTree)
     if changes.isEmpty then Isolation.Preview(copyTree, Nil)
     else
       val projectTree = projectStore.snapshot()
@@ -85,13 +94,13 @@ final class Isolation(val project: Path, stateDir: Path, dataDir: Path, excluded
         changes.filter(c => differing.contains(c.path)).map(c => c -> changedThere.contains(c.path))
       )
 
-  /** Write the changes of `tree`, a state of the copy [[preview]] showed, into the project.
-    * Where the project still holds `base` it takes the copy's version; a text file changed on
-    * both sides gets a three-way merge, written only when clean; anything else is reported
-    * and left alone. Every path the project now agrees on takes the copy's version in `base`. */
-  def apply(tree: String): RevertReport =
-    val changes = copyStore.changes(base, tree)
-    val report = projectStore.revert(changes.map(c => c.path -> (c.after, c.before)).toMap, tree)
+  /** Apply only the paths and versions shown to the user. Paths already equal at preview
+    * time can advance the baseline, but must never overwrite a subsequent project edit. */
+  def apply(shown: Isolation.Preview): RevertReport =
+    val changes = changesIn(shown.tree)
+    val reviewed = shown.changes.map(_._1.path).toSet
+    val edits = changes.filter(c => reviewed(c.path)).map(c => c.path -> (c.after, c.before)).toMap
+    val report = projectStore.revert(edits, shown.tree)
     val conflicted = report.conflicts.map(_._1).toSet
     setBase(copyStore.edited(base, changes.filterNot(c => conflicted(c.path)).map(c => c.path -> c.after).toMap))
     report
@@ -115,12 +124,16 @@ final class Isolation(val project: Path, stateDir: Path, dataDir: Path, excluded
     Files.writeString(baseFile, tree + "\n", UTF_8)
     ()
 
-  /** Take the project's changes since `base` and its git state; the copy's tree becomes `base`. */
+  /** Advance the baseline only for paths the copy could take. A failed write must be
+    * retried on the next sync, never offered as a deletion from the project. */
   private def sync(): Unit =
     val now = projectStore.snapshot()
-    copyStore.revert(projectStore.changes(base, now).map(c => c.path -> (c.after, c.before)).toMap, now)
+    val changes = projectStore.changes(base, now).filterNot(change => skip(change.path))
+    val report = copyStore.revert(changes.map(c => c.path -> (c.after, c.before)).toMap, now)
+    val conflicts = report.conflicts.map(_._1).toSet
     refreshGit()
-    setBase(copyStore.snapshot())
+    // Derive the baseline from the project snapshot so concurrent edits in the copy stay pending.
+    setBase(copyStore.edited(now, changes.filter(c => conflicts(c.path)).map(c => c.path -> c.before).toMap))
 
   private def create(): Unit =
     val parent = copy.getParent.nn
@@ -188,8 +201,10 @@ object Isolation:
     * isolate mode stays one user of the copy. */
   private val held = ConcurrentHashMap[Path, FileChannel]()
 
-  /** Hold `file`'s lock for the rest of this process; false when another process holds it. */
-  private def hold(file: Path): Boolean = synchronized:
+  private val lock = ReentrantLock()
+
+  /** Hold the file lock until this process exits. Return false if another process holds it. */
+  private def hold(file: Path): Boolean = lock.withLock:
     held.containsKey(file) || {
       Files.createDirectories(file.getParent)
       val channel = FileChannel.open(file, StandardOpenOption.CREATE, StandardOpenOption.WRITE).nn

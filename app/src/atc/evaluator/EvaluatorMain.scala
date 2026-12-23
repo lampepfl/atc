@@ -30,23 +30,32 @@ object EvaluatorMain:
       val d = Decoder(payload)
       method match
         case "init" =>
-          // No time limit here: the host keeps it, and the snippet runs on this thread, which
-          // the host's cancellation of this conversation interrupts.
+          // The host owns the deadline, including pauses for commands and user input.
           val config = SandboxConfig(d.bool(), Mode.valueOf(d.string()), None, d.int())
           val created = ReplSession(config, host)
-          host.printStream = created.printStream
           created.init()
           session = created
           Array.emptyByteArray
         case "eval" =>
+          val current = Option(session).getOrElse(throw IllegalStateException("no session"))
           evaluating = channel.conversation
-          val result = Option(session).getOrElse(throw IllegalStateException("no session")).run(d.string())
-          Encoder().bool(result.success).string(result.output).optionalString(result.error).result
+          try
+            val result = current.run(d.string(), () => Thread.currentThread().isInterrupted)
+            Encoder().bool(current.hasStuckWorker).bool(result.success).string(result.output)
+              .optionalString(result.error).optionalString(result.replOutput).result
+          finally evaluating = -1L
+        case "forgetMonitor" =>
+          host.forgetMonitor(d.long())
+          Array.emptyByteArray
+        case "monitor" =>
+          val current = Option(session).getOrElse(throw IllegalStateException("no session"))
+          if current.readyForMonitor() then host.runMonitor(d.long())
+          Array.emptyByteArray
         case "callback" =>
           host.runCallback(d.long(), d.long())
           Array.emptyByteArray
         case "print" =>
-          Option(session).foreach(_.printStream.print(d.string()))
+          Option(session).foreach(_.recordAgentPrint(d.string()))
           Array.emptyByteArray
         case other => throw UnsupportedOperationException(s"unknown call $other")
     channel.start()

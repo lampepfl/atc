@@ -42,7 +42,10 @@ private[host] trait HostPaths:
       throw IllegalArgumentException(
         s"UNC path ${ScalaSource.stringLiteral(path)} is not supported outside the working directory's share"
       )
-    if raw.isAbsolute then raw else base / raw
+    val resolved = if raw.isAbsolute then raw else base / raw
+    rebase match
+      case Some((project, copy)) if resolved.startsWith(project) => copy.resolve(project.relativize(resolved)).nn
+      case _ => resolved
 
   /** `operation` carries its own preposition, so that it reads as a phrase in
     * front of the path (`read '/x'`, `running a command in '/x'`). */
@@ -97,7 +100,7 @@ private[host] trait HostPaths:
     val permission = requireWrite(scope, path, operation)
     if permission.classified then
       throw SecurityException(
-        s"Access denied: '${PlatformPath.portable(path)}' is classified; write a classified value there with writeClassified(path, value)."
+        s"Access denied: '${PlatformPath.portable(path)}' is classified. Transform the content in a classified { ... } block and save it with writeClassified(path, value)."
       )
     permission
 

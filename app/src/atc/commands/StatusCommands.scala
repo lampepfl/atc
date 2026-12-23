@@ -3,7 +3,7 @@ package atc.commands
 import atc.App
 import atc.agent.{Agent, InputPredictor}
 import atc.lib.TaskNotes
-import atc.perms.{Policy, SessionGrant}
+import atc.perms.{PermissionRequest, Policy, SessionGrant}
 import atc.ui.Format
 
 /** `/perms`, `/cost`, `/task` and `/output`: what the session has been granted, has
@@ -23,9 +23,32 @@ final class StatusCommands(app: App):
         grants.zipWithIndex.foreach((grant, index) => tui.println(s"  ${index + 1}. ${grant.describe}"))
     def revoke(grant: SessionGrant): Unit =
       tui.success(StatusCommands.revokeGrant(policy, agent, app.predictor, grant))
+    def listRejected(): Unit =
+      if rejected.isEmpty then tui.info("No requests rejected by auto.")
+      else rejected.zipWithIndex.foreach((entry, index) => tui.println(s"  ${index + 1}. ${entry._2}"))
+    def grant(request: PermissionRequest, what: String): Unit =
+      app.predictor.invalidate()
+      policy.grant(request)
+      agent.notePermissionGranted(what)
+      tui.success(s"Allowed $what for the rest of the session.")
     SlashCommand.words(arg) match
       case Nil =>
+        if rejected.nonEmpty then
+          tui.info("Requests rejected by auto (/perms grant <number|all>):")
+          listRejected()
         tui.showPermissions(policy.mode, policy.snapshot, grants, app.approveAll)
+      case "grant" :: "all" :: Nil =>
+        if rejected.isEmpty then listRejected() else rejected.foreach((request, what) => grant(request, what))
+      case "grant" :: number :: Nil =>
+        number.toIntOption.flatMap(n => rejected.lift(n - 1)) match
+          case Some((request, what)) => grant(request, what)
+          case None => tui.error("Unknown request number. Run /perms to list the rejected requests.")
+      case "grant" :: Nil =>
+        if !tui.menusAvailable || rejected.isEmpty then listRejected()
+        else
+          val rows = rejected.zipWithIndex.map((entry, index) => s"${index + 1}. ${entry._2}")
+          tui.choose("Allow a rejected request for the session", rows).flatMap(row => rejected.lift(rows.indexOf(row)))
+            .foreach((request, what) => grant(request, what))
       case sub :: target :: Nil if sub.equalsIgnoreCase("revoke") && target.equalsIgnoreCase("all") =>
         if grants.isEmpty then list() else grants.foreach(revoke)
       case sub :: number :: Nil if sub.equalsIgnoreCase("revoke") =>
@@ -35,7 +58,7 @@ final class StatusCommands(app: App):
       case sub :: Nil if sub.equalsIgnoreCase("revoke") =>
         if !tui.menusAvailable || grants.isEmpty then list()
         else tui.chooseIndex("Revoke a session grant", grants.map(_.describe)).flatMap(grants.lift).foreach(revoke)
-      case _ => tui.error("Usage: /perms [revoke [number|all]]")
+      case _ => tui.error("Usage: /perms [grant|revoke [number|all]]")
 
   /** `/cost`: context usage gauge, session token summary, and per-purpose breakdown. */
   def showCost(): Unit =

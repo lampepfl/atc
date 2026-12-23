@@ -309,6 +309,7 @@ private[ide] final class IdeSession(
         reply.value.get("answer").flatMap(_.strOpt).map: answer =>
           (answer, reply.value.get("remember").flatMap(_.boolOpt).contains(true))
     sandbox.warm()
+    host.commandSandbox.notice.foreach(message => transport.emit(IdeProtocol.info(message)))
     SessionCore.warnIfCwdUnreadable(
       policy,
       cwd,

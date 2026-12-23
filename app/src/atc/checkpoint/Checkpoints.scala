@@ -1,5 +1,6 @@
 package atc.checkpoint
 
+import atc.concurrent.Locks.withLock
 import atc.agent.ToolCallHooks
 import atc.host.Host
 import atc.perms.{Mode, Policy, ScopeId}
@@ -10,6 +11,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Path, Paths}
 import java.security.MessageDigest
 import java.util.{HexFormat, UUID}
+import java.util.concurrent.locks.ReentrantLock
 import scala.collection.mutable
 import scala.util.control.NonFatal
 
@@ -21,6 +23,7 @@ import scala.util.control.NonFatal
   * checkpoints off for the session instead of disturbing the turn. `project` is a
   * canonical path; the store lives in `stateDir/checkpoints` (`~/.atc` in ATC). */
 final class Checkpoints(project: Path, stateDir: Path, host: Host, policy: Policy) extends ToolCallHooks:
+  private val lock = ReentrantLock()
   private val store =
     CheckpointStore(stateDir.resolve("checkpoints").nn.resolve(Checkpoints.digest(project)).nn, project, excluded)
   private val turns = mutable.ArrayBuffer[Checkpoints.Turn]()
@@ -43,18 +46,18 @@ final class Checkpoints(project: Path, stateDir: Path, host: Host, policy: Polic
     thread.setDaemon(true)
     thread.start()
 
-  def beginTurn(): Unit = synchronized:
+  def beginTurn(): Unit = lock.withLock:
     calls = Vector.empty
     lastAfter = None
 
-  def beforeCall(): Unit = synchronized:
+  def beforeCall(): Unit = lock.withLock:
     before = None
     if active then
       host.takeWrittenPaths() // written before this call (by `/run`): the user's
       effectsBefore = host.effects
       before = lastAfter.filter(_ => host.hasRunningProcesses).orElse(attempt(store.snapshot()))
 
-  def afterCall(): Unit = synchronized:
+  def afterCall(): Unit = lock.withLock:
     for start <- before do
       val end =
         if host.effects == effectsBefore && !host.hasRunningProcesses then Some(start)
@@ -65,7 +68,7 @@ final class Checkpoints(project: Path, stateDir: Path, host: Host, policy: Polic
     before = None
 
   /** Record the turn that just ended and return what the agent changed in it. */
-  def endTurn(): List[Change] = synchronized:
+  def endTurn(): List[Change] = lock.withLock:
     if calls.isEmpty then Nil
     else
       val recorded = attempt:
@@ -86,7 +89,7 @@ final class Checkpoints(project: Path, stateDir: Path, host: Host, policy: Polic
 
   /** Revert the most recent turn whose changes have not been reverted, or only the
     * given paths of it (directories include what lies beneath). */
-  def undo(requested: List[String]): Either[String, RevertReport] = synchronized:
+  def undo(requested: List[String]): Either[String, RevertReport] = lock.withLock:
     failure match
       case Some(reason) => Left(s"Checkpoints are off for this session: $reason")
       case None =>
@@ -99,12 +102,13 @@ final class Checkpoints(project: Path, stateDir: Path, host: Host, policy: Polic
             else
               attempt(store.revert(selected, turn.baseline)) match
                 case Some(report) =>
-                  turn.pending --= selected.keys
+                  val conflicts = report.conflicts.map(_._1).toSet
+                  turn.pending --= selected.keysIterator.filterNot(conflicts)
                   Right(report)
                 case None => Left(s"Undo failed: ${failure.getOrElse("unknown error")}")
 
   /** The reason checkpoints stopped, once: the caller shows it to the user. */
-  def takeFailure(): Option[String] = synchronized:
+  def takeFailure(): Option[String] = lock.withLock:
     if failureShown then None
     else
       failureShown = failure.isDefined

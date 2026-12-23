@@ -340,6 +340,8 @@ class LayerSuite extends munit.FunSuite:
     def sandbox(global: String, project: String = "") =
       World(global = global, project = project).settings.osSandbox
     assertEquals(sandbox(""), "auto")
+    assertEquals(sandbox("""{ "osSandbox": "REQUIRED" }""", """{ "osSandbox": "Off" }"""), "required")
+    assertEquals(sandbox("""{ "osSandbox": "off" }""", """{ "osSandbox": "Auto" }"""), "auto")
     assertEquals(sandbox(GrantCwd, """{ "osSandbox": "required" }"""), "required")
     assertEquals(sandbox(GrantCwd, """{ "osSandbox": "off" }"""), "auto")
     assertEquals(sandbox("""{ "osSandbox": "off" }"""), "off")
@@ -1210,3 +1212,18 @@ class LayerSuite extends munit.FunSuite:
     intercept[IllegalArgumentException](World(project =
       """{ "memory": [{ "pattern": "project", "access": "admin" }] }"""
     ))
+
+  test("auto is off unless a layer turns it on, and a project layer cannot turn it off"):
+    def auto(global: String, project: String = "") = World(global = global, project = project).settings.auto
+    assert(!auto(""), "off when no layer mentions it")
+    assert(auto("""{ "auto": true }"""), "on when the global config says so")
+    assert(auto("""{ "auto": true }""", """{ "auto": false }"""), "a project may not switch it off")
+    assert(auto(GrantCwd, """{ "auto": true }"""), "a project may switch it on")
+
+  test("a project layer narrows the mode: read-only, then isolate, then local, then full"):
+    def mode(global: String, project: String = "") = World(global = global, project = project).settings.mode
+    assertEquals(mode("""{ "mode": "full" }""", """{ "mode": "isolate" }"""), Some("isolate"))
+    assertEquals(mode("""{ "mode": "local" }""", """{ "mode": "isolate" }"""), Some("isolate"))
+    assertEquals(mode("""{ "mode": "isolate" }""", """{ "mode": "local" }"""), Some("isolate"))
+    assertEquals(mode("""{ "mode": "isolate" }""", """{ "mode": "readonly" }"""), Some("read-only"))
+    assertEquals(mode("""{ "mode": "readonly" }""", """{ "mode": "isolate" }"""), Some("read-only"))

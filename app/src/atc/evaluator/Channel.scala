@@ -1,5 +1,8 @@
 package atc.evaluator
 
+import atc.concurrent.Locks.withLock
+import atc.lib.{MemoryKind, MemoryMeta, MemoryOptions, MemoryRecord, Skill}
+
 import java.io.*
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
@@ -11,6 +14,7 @@ import java.util.concurrent.{
   ThreadPoolExecutor,
   TimeUnit
 }
+import java.util.concurrent.locks.ReentrantLock
 import scala.util.control.NonFatal
 
 /** One message: a call, its return or error, or a cancellation of a conversation. */
@@ -59,6 +63,7 @@ private[atc] final class Channel(name: String, in: InputStream, out: OutputStrea
 
   private val input = DataInputStream(BufferedInputStream(in, 1 << 16))
   private val output = DataOutputStream(BufferedOutputStream(out, 1 << 16))
+  private val lock = ReentrantLock()
   private val ids = AtomicLong()
   private val conversations = AtomicLong()
   private val mailboxes = ConcurrentHashMap[java.lang.Long, LinkedBlockingQueue[Frame]]()
@@ -124,6 +129,8 @@ private[atc] final class Channel(name: String, in: InputStream, out: OutputStrea
       mailboxes.put(conversation, mailbox)
     val id = ids.incrementAndGet()
     try
+      // The reader may have closed between the first check and mailbox registration.
+      if closed then throw IOException(s"$name: the channel is closed")
       send(Frame(Frame.Call, id, conversation, method, payload))
       var result: Array[Byte] | Null = null
       while result == null do
@@ -147,7 +154,7 @@ private[atc] final class Channel(name: String, in: InputStream, out: OutputStrea
               Thread.interrupted() // a cancellation aimed at the nested call must not end this wait
           case Frame.Closed => throw IOException(s"$name: the channel closed during $method")
           case _ => () // a late reply to a call this thread gave up on
-      result.nn
+      result
     finally if owned then mailboxes.remove(conversation)
 
   def call(method: String)(args: Encoder => Unit): Decoder =
@@ -155,7 +162,7 @@ private[atc] final class Channel(name: String, in: InputStream, out: OutputStrea
     args(encoder)
     Decoder(call(method, encoder.result))
 
-  private def send(frame: Frame): Unit = output.synchronized:
+  private def send(frame: Frame): Unit = lock.withLock:
     val method = frame.method.getBytes(UTF_8)
     val length = Channel.HeaderBytes + method.length.toLong + frame.payload.length
     if length > Channel.MaxFrameBytes then
@@ -193,12 +200,13 @@ private[atc] final class Channel(name: String, in: InputStream, out: OutputStrea
     try
       var frame = readFrame()
       while frame != null do
-        dispatch(frame.nn)
+        dispatch(frame)
         frame = readFrame()
     catch case NonFatal(_) => ()
     finally
       closed = true
       mailboxes.values.forEach(_.offer(Frame(Frame.Closed, 0, 0, "", Array.emptyByteArray)))
+      pool.shutdownNow()
       onClose()
 
   private def dispatch(frame: Frame): Unit = frame.kind match
@@ -303,6 +311,13 @@ private[atc] final class Encoder:
   def stringMap(m: Map[String, String]): Encoder = { int(m.size); m.foreach((k, v) => { string(k); string(v) }); this }
   def optionalString(o: Option[String]): Encoder = { bool(o.isDefined); o.foreach(string); this }
   def optionalLong(o: Option[Long]): Encoder = { bool(o.isDefined); o.foreach(long); this }
+  def skill(s: Skill): Encoder =
+    string(s.name).string(s.description).string(s.instructions).stringMap(s.files).bool(s.disableModelInvocation)
+  def options(o: MemoryOptions): Encoder = int(o.kind.ordinal).string(o.summary).strings(o.tags)
+  def meta(m: MemoryMeta): Encoder =
+    string(m.key).int(m.kind.ordinal).string(m.summary).strings(m.tags).bool(m.classified).string(m.updatedAt)
+  def record(m: MemoryRecord): Encoder =
+    string(m.content).meta(MemoryMeta(m.key, m.kind, m.summary, m.tags, m.classified, m.updatedAt))
   def result: Array[Byte] = { data.flush(); bytes.toByteArray.nn }
 
 private[atc] final class Decoder(payload: Array[Byte]):
@@ -321,7 +336,14 @@ private[atc] final class Decoder(payload: Array[Byte]):
   def stringMap(): Map[String, String] = List.fill(count())((string(), string())).toMap
   def optionalString(): Option[String] = if bool() then Some(string()) else None
   def optionalLong(): Option[Long] = if bool() then Some(long()) else None
-  private def count(): Int =
+  def skill(): Skill = Skill(string(), string(), string(), stringMap(), bool())
+  def options(): MemoryOptions = MemoryOptions(MemoryKind.fromOrdinal(int()), string(), strings())
+  def meta(): MemoryMeta = MemoryMeta(string(), MemoryKind.fromOrdinal(int()), string(), strings(), bool(), string())
+  def record(): MemoryRecord =
+    val content = string()
+    val m = meta()
+    MemoryRecord(m.key, content, m.kind, m.summary, m.tags, m.classified, m.updatedAt)
+  def count(): Int =
     val n = data.readInt()
     if n < 0 || n > data.available() then throw IOException("bad count in a message")
     n

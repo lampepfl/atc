@@ -68,6 +68,10 @@ jobs:
       if: runner.os == 'Windows'
       shell: pwsh
       run: ./mill.bat --no-daemon dist
+    - name: Install Linux sandbox dependencies
+      if: runner.os == 'Linux'
+      shell: bash
+      run: sudo apt-get install -y bubblewrap socat
     - name: Run tests
       if: ${{ !cancelled() && runner.os != 'Windows' }}
       shell: bash

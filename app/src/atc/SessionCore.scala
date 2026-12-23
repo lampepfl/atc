@@ -15,6 +15,8 @@ import atc.config.{
   ProjectConventions,
   ProviderEdits,
 }
+import atc.confine.CommandSandbox
+import atc.perms.{Access, FileRule, PathPattern}
 import atc.host.{FileChange, Host, HostLlm, HostOutput, HostUi}
 import atc.lib.Todo
 import atc.llm.ChatModel
@@ -158,7 +160,11 @@ private[atc] object SessionCore:
 
     val policy: Policy =
       val p = Policy(
-        configuration.fileRules(cwd),
+        args.isolatedRoots match
+          case None => configuration.fileRules(cwd)
+          case Some((project, copy)) =>
+            FileRule.forCopy(configuration.fileRules(cwd), project, copy) :+
+              FileRule(PathPattern(".", project), Some(Access.None), None, locked = true),
         config.commands,
         config.hosts,
         permissionPrompter(args, req => withClockPaused(frontend.askPermission(req))),
@@ -168,7 +174,11 @@ private[atc] object SessionCore:
         config.denyEnv,
         configuration.memoryRules,
       )
-      p.mode = args.mode.orElse(config.mode.map(Mode.parse)).getOrElse(Mode.Full)
+      p.mode = args.sessionMode.orElse(args.mode).orElse(config.mode.map(Mode.parse)).getOrElse(Mode.Full)
+      p.auto = args.auto || config.auto
+      p.copyRoot = args.isolatedRoots.map(_._2)
+      if args.ide && p.mode == Mode.Isolate then
+        throw IllegalArgumentException("Use the terminal for isolate mode and /apply.")
       models.useMode(p.mode)
       p
 
@@ -232,13 +242,15 @@ private[atc] object SessionCore:
       globalDir,
       SlashCommand.reservedNames,
       Some(memoryStore),
+      commandSandbox = CommandSandbox.detect(config.osSandbox, args.isolatedRoots.map(_.swap)),
+      rebase = args.isolatedRoots,
     )
 
     val conventions: List[(String, String)] = ProjectConventions.load(cwd, policy)
 
     val agent: Agent = Agent(
       config,
-      AgentEnvironment.current(cwd, userPresent = userPresent),
+      AgentEnvironment.current(cwd, userPresent = userPresent, commandsConfined = host.commandSandbox.confined),
       policy,
       agentUi,
       initialModel,

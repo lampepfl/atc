@@ -1,10 +1,13 @@
 # System isolation
 
-This document describes the system-level isolation of ATC: how the language-based
-capability model is combined with operating-system sandboxing and change recovery. Windows
-support is still planned. User-facing behavior is in the [README](../README.md) and
-implementation notes are in the [development guide](development.md); the
-[plan](#plan-and-status) records what exists.
+ATC combines [Scala capabilities](capabilities-and-sandbox.md) with OS confinement and
+file recovery. The terminal and IDE share the evaluator and command sandbox. Project
+copies, change review, undo and interactive permission controls live in the terminal.
+
+The default `osSandbox` setting, `auto`, uses the OS sandbox where available. With no
+backend, the REPL runs in the host JVM and permitted commands run unconfined.
+`required` refuses that fallback and `off` disables OS confinement. Read-only commands,
+commands inside classified blocks and isolate mode always require confinement.
 
 ## Goal
 
@@ -57,14 +60,12 @@ Phases 2 to 11 closed all but the last row; path races remain (see
 | L0 static capabilities (existing) | A snippet or closure performs effects only through the capabilities it holds; `Classified` stays pure; scoped capabilities do not escape | Precision per snippet and closure, secrets, lifetimes | Compiler soundness |
 | L1 evaluator process | The agent's code reaches the machine only through the host's checked operations, enforced by the OS as well | A fault at the language level | The OS sandbox and the host |
 | L2 command confinement | A process has at most the authority of the capabilities passed to `exec`, intersected with the policy | Commands, interpreters, build and test code | The kernel sandbox |
-| L3 checkpoints | Every workspace change is recorded and can be reverted | Mistakes, and damage the policy permits | The checkpoint store |
+| L3 checkpoints | Record eligible file changes during terminal turns and merge on undo | Mistakes, and damage the policy permits | The checkpoint store |
 
-L0 is the specification and gives precision; L1 and L2 enforce it, including for code the
-type system does not see; L3 covers what a policy cannot prevent. With L2, every OS-level
-effect of a snippet, including those of the processes it starts, is contained in the
-authority of its capture set intersected with the policy. With L1, the OS also holds the
-agent's code to the policy, so a fault at the language level is limited to what the policy
-allows.
+The compiler checks the authority a snippet may use. OS confinement limits the evaluator
+and its commands independently of the Scala checks. Checkpoints provide recovery for
+file edits that passed the checks. See [residual risks](#residual-risks) for limits on
+each mechanism.
 
 SHILL (OSDI 2014) is the closest precedent: its `exec` takes capabilities and the child's
 sandbox is exactly their image. The TACIT paper names the combination with system sandboxing
@@ -72,7 +73,8 @@ as future work.
 
 ### L0: static capabilities
 
-Unchanged. [The capability design](development.md#the-capability-design) describes it.
+[The capability design](capabilities-and-sandbox.md#the-capability-design) explains the
+preamble and the capture checks for each mode.
 
 ### L1: evaluator process
 
@@ -107,7 +109,7 @@ only.
 
 ### L2: command confinement
 
-Every stage of every command runs under a sandbox generated at launch from the capabilities
+With OS confinement, each pipeline stage runs under a sandbox generated at launch from the capabilities
 passed to `exec`, the current scope's grants and the policy. The policy is first rendered as
 concrete lists (readable roots, writable roots, masked paths, network mode), which a backend
 turns into a Seatbelt profile (macOS) or bubblewrap arguments (Linux); planned for Windows:
@@ -132,9 +134,9 @@ Rules for every process:
   one beside the copy); read-only and sealed commands keep caches in their temporary
   directory. Each launch gets a short private `TMPDIR`, and JVMs get `java.io.tmpdir` through
   `JAVA_TOOL_OPTIONS`.
-- Unix sockets and loopback TCP are blocked, and on Linux the network namespace is separate
-  unless a command inside `withNetwork` runs where `socat` is missing, which the banner
-  reports. A daemon started outside the sandbox (a build server, an IDE server, a credential
+- The sandbox blocks access to host sockets. Linux always uses a separate network
+  namespace. `withNetwork` needs `socat` to reach the host proxy and fails without it.
+  A daemon started outside the sandbox (a build server, an IDE server, a credential
   agent) acts with the user's full authority, so it must be unreachable. Builds run without a
   daemon or start their own inside the sandbox.
 - Protected paths are not writable even inside writable roots: `.git` (a git grant makes it
@@ -187,13 +189,9 @@ commands started through ATC's own launch path:
   isolate command could change caches a later session in the project uses.
 - Unbounded: disk (macOS) or memory (Linux) used by the private temporary directory.
 
-The API that followed from the table: `exec` keeps requiring `FileSystem^`; a read-only
-variant lets read-only mode run commands that write nothing; network comes from a derived
-block such as `withNetwork { exec(...) }` whose runtime object carries the flag and whose
-capture set records `net`. Commands on classified input run inside a `classified` block
-([The agent API with the sandbox](#the-agent-api-with-the-sandbox)).
-
-Backends:
+The agent uses `exec` with `FileSystem^` and `execReadOnly` with either file system
+view. Networked commands require `withNetwork` in full mode. Commands that read
+classified input require a [classified block](#classified-blocks).
 
 - macOS: `/usr/bin/sandbox-exec -p <profile>`, with paths written into the profile. The
   profile is deny-by-default and imports `system.sb`.
@@ -201,12 +199,10 @@ Backends:
   `--proc /proc`, a private `/tmp`, writable binds, masks after the binds (`--tmpfs` plus `--remount-ro` for directories,
   `--ro-bind /dev/null` for files) and again at the project's path after isolate mode's mount
   of the copy there, `--unshare-pid --unshare-user --unshare-ipc --die-with-parent
-  --new-session --cap-drop ALL`, and `--unshare-net` unless a networked command lacks the
-  `socat` bridge. Mounts need existing paths, so a restricted path that does not exist when
-  the command starts is not covered. A seccomp filter that
-  denies `socket(AF_UNIX)` is a strict option because it breaks Python multiprocessing and
-  JVM attach. The launch must come from a long-lived Java thread: the parent-death signal
-  fires when the starting thread exits. ATC probes at startup whether user namespaces work.
+  --new-session --cap-drop ALL`, and `--unshare-net`. ATC expands globs across granted
+  roots before launch. A new restricted path created by the command will have no mask.
+  ATC starts bubblewrap on a long-lived thread because the parent-death signal fires
+  when the thread that launched it exits.
 - Windows (planned): Anthropic's sandbox runtime (`srt`) through one long-running helper process per
   session, since the `srt` CLI costs 170 to 250 ms per command (Node start-up, module loading,
   proxy and monitor set-up). It needs a one-time elevated install and runs commands as a
@@ -295,11 +291,10 @@ extension [T](c: Classified[T]) def reveal(using Sealed^): T
   directory, needs no command pattern, and ends with its children before the block goes on.
   The host refuses `spawn` on a sealed `Exec` and lists no running process to a sealed scope,
   which the types cannot exclude, and refuses permission requests from one.
-- An exception or a transfer of control (a non-local `return`, `Breaks.break`) that leaves the
-  block becomes a classified failure, as in `Classified.map`; fatal errors and interruption
-  escape it.
+- Callback failures, including fatal errors, stay classified. Only execution stop signals
+  (`ThreadDeath` and `InterruptedException`) propagate.
 - Classified content never gets network access. Its destinations are the user (`println`),
-  classified files (`writeClassified`) and the classified model (`classifiedChat`).
+  classified files and memories (`writeClassified`, `rememberClassified`) and the trusted model (`classifiedChat`).
 
 Nothing a block does persists. An earlier design let it write classified paths, but control
 flow inside a block can depend on the secret, and a classified file's existence is visible
@@ -318,23 +313,12 @@ nested block compile; `println`, `ask`, `chat`, `httpGet`, `requestFiles`, write
 in the block, the ambient `fs` and `ex`, outer mutable state, the token, the block's file
 system or a closure over it leaving the block, and `reveal` outside a block do not.
 
-### Interface cleanup
+### API and scope lifetime
 
-- `access` and `FileEntry` left the agent API; the host keeps `FileEntryImpl` as its
-  internal handle. Agents used the path functions: in 13 saved sessions (135 snippets) no
-  `FileEntry` navigation appeared, nor any network, `spawn` or classified call.
-- The classified variants went with the block, and `exec(command, args, workingDir)` with
-  `ExecOptions(workingDir = ...)`: commands and network take 25 methods instead of 32. The
-  remaining overloads are the familiar call shapes; folding `args` into a data value would
-  change the most used one for a few lines of prompt.
-- Each authority has one form: a block for a scoped or derived capability, a function name
-  only where the static view decides (`exec` against `execReadOnly`).
-
-Directions the combination opens, not scheduled: a process lives no longer than the
-capabilities it was started with, as `spawn` inside `requestExec` already does; `fs.within(dir)`
-as a narrower runtime capability, so that `parallel` tasks given disjoint regions cannot race;
-and a revertible block with no network in scope, confined commands and a checkpoint restored
-on failure.
+The agent uses path-based file methods. The host keeps `FileEntryImpl` as an internal
+handle and checks the current target on each use. Commands take `ExecOptions` for
+environment variables, input, working directory and timeout. Spawned processes remain
+usable only while the file, command and network scopes used at launch are all open.
 
 ### Modes and the auto switch
 
@@ -342,7 +326,7 @@ A mode chooses what the agent can reach; a separate switch chooses whether ATC a
 
 | Mode | The agent can |
 |---|---|
-| isolate | work on a copy of the project with more freedom (any readable file there writable, `.git` included, any command without asking) and nothing outside it writable, without network; changes reach the project when the user reviews and applies them (`/apply`) |
+| isolate | work offline in a copy, with read-only memory and locked and classified paths still protected. Review and merge changes with `/apply` |
 | read-only | read files and run commands that write nothing |
 | local | also write files and run commands that write; no network |
 | full | also reach allowed hosts |
@@ -354,42 +338,20 @@ end of the turn, to grant for the next one. Deny lists and locked rules are unch
 
 Isolate keeps one copy per project at a fixed location (an APFS clone on macOS, a reflink or
 plain copy on Linux), kept between sessions so that build caches stay warm; the session moves
-to the copy, and the original project is locked out of it. macOS gives unprivileged programs
-no per-process view of the file system: there are no mount namespaces and no bind mounts,
-Seatbelt only allows or denies, and `DYLD_INSERT_LIBRARIES` is removed for system programs and
-ignored by hardened ones. So commands see the copy at its own path, and caches keyed by path
-rebuild once there (Mill 21 s against 1.9 s). No other agent keeps the real path on macOS
-either: AgentFS mounts its overlay through a localhost NFS server at a separate path, and
-worktree tools accept the new path. On Linux, bubblewrap mounts the copy at the project's
-path as well and starts commands there, so they read and write the original path while the
-copy takes the changes. Applying uses the checkpoint merge, so edits the user made
-meanwhile are kept (see [Isolate mode](development.md#isolate-mode)).
+to the copy, and the original project is locked out of it. On macOS commands see the copy at its own path.
+On Linux bubblewrap also mounts it at the original project path. `/apply` writes only
+the tree shown in the preview. It merges non-overlapping edits and leaves conflicting
+changes pending. `/discard` resets recorded changes in the copy and refreshes it
+from the project. Ignored build output may persist. Both operations use the same
+Git-backed store as [checkpoints](#l3-checkpoints).
 
 ## Platform support
 
 | Layer | macOS | Linux | Windows |
 |---|---|---|---|
-| L1 evaluator | Seatbelt profile | bubblewrap | AppContainer or low integrity (unverified) |
-| L2 commands | Seatbelt | bubblewrap | `srt` helper |
+| L1 evaluator | Seatbelt profile | bubblewrap | Unavailable |
+| L2 commands | Seatbelt | bubblewrap | Unavailable |
 | L3 checkpoints | git store; isolate mode's copy | git store; isolate mode's copy | git store |
-
-## Plan and status
-
-| Phase | Content | Status |
-|---|---|---|
-| 0 | This document | Done |
-| 1 | Spikes: macOS profiles, Linux bubblewrap, checkpoint store, evaluator process | Done (September 2026) |
-| 2 | L3 checkpoints, turn summary, `/undo` | Done; see [Checkpoints](development.md#checkpoints) |
-| 3 | L2 on macOS and Linux, local mode without network for commands, protected paths | Done; see [Command sandbox](development.md#command-sandbox) |
-| 3b | Host proxy that enforces `hosts` for commands in full mode | Done |
-| 4 | Capability-derived process authority in the API: `execReadOnly`, `withNetwork` | Done; `execClassified` becomes the `classified` block (phase 8) |
-| 5 | L1 evaluator on macOS and Linux | Done; see [Evaluator process](development.md#evaluator-process) |
-| 6 | Windows through `srt`, Linux overlay staging, a discovery mode that logs what a run needed | Linux staging done as isolate mode's copy mounted at the project's path (phase 11); Windows through `srt` and the discovery mode not started: `srt` on Windows needs a Windows machine and its elevated install to build and verify, and a discovery log has no Linux counterpart to Seatbelt's reports |
-| 7 | The `auto` switch | Done; see [Scope lifecycle](development.md#scope-lifecycle) |
-| 8 | `classified` blocks; classified network paths removed | Done; see [Classified data](development.md#classified-data) |
-| 9 | Read-only mode: whether confinement protects files inside and outside the project well enough to run any read-only command without the allowlist, and the narrower read roots that needs | Done: holes closed (terminals, Linux mounts, service data, git credentials); read-only commands without network run any program, with narrower read roots |
-| 10 | Interface cleanup | Done |
-| 11 | Isolate mode: one copy per project, applied with a merge; on Linux commands see it at the project's path | Done; see [Isolate mode](development.md#isolate-mode) |
 
 ## Spike measurements
 
@@ -416,7 +378,7 @@ Desktop for Linux.
 - Confined commands read system and toolchain directories the file API refuses, including
   `~/.gitconfig` and `PATH` directories under the home directory for commands that may
   write; on macOS they can post notifications and write another program's shared memory
-  when they know its name (phase 9).
+  when they know its name.
 - On macOS, a process that detaches from its process group survives the launch, though it
   stays confined.
 - On macOS, a confined command can read the arguments (not the environment) of the user's

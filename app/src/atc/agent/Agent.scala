@@ -6,7 +6,7 @@ import atc.config.Config
 import atc.lib.{MemoryKind, MemoryMeta, TaskNotes, Todo}
 import atc.llm.*
 import atc.perms.{Decision, Policy}
-import atc.sandbox.{ExecutionResult, ReplSession}
+import atc.sandbox.{ExecutionResult, SandboxSession}
 import atc.skills.Skill
 
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -78,7 +78,15 @@ final class Agent(
     val (notes, todos) = taskState()
     // Resume adds these notices again. They must not consume the saved session's pending-note budget.
     val pending = conversation.notes.filterNot(AgentMessages.resumeNotices.contains)
-    SessionSnapshot(history, pending, conversation.userRequests, notes, todos, model.ref)
+    SessionSnapshot(
+      history,
+      pending,
+      conversation.userRequests,
+      notes,
+      todos,
+      model.ref,
+      mode = Some(policy.mode.label)
+    )
 
   def restore(saved: SessionSnapshot): Unit =
     clear()
@@ -164,6 +172,8 @@ final class Agent(
   def notePermissionRevoked(grant: String): Unit =
     conversation.queueNote(AgentMessages.permissionRevoked(grant))
 
+  def noteFilesReverted(outcome: String): Unit = conversation.queueNote(AgentMessages.filesReverted(outcome))
+
   def notePermissionGranted(what: String): Unit = conversation.queueNote(AgentMessages.permissionGranted(what))
 
   def noteAutoSwitched(on: Boolean): Unit = conversation.queueNote(AgentMessages.autoSwitched(on))
@@ -187,6 +197,7 @@ final class Agent(
 
   private final case class PromptKey(
     mode: atc.perms.Mode,
+    auto: Boolean,
     classified: Boolean,
     safeMode: Boolean,
     respectGitignore: Boolean,
@@ -202,6 +213,7 @@ final class Agent(
     val plainMemories = memories().filterNot(_.classified)
     val key = PromptKey(
       policy.mode,
+      policy.auto,
       classifiedModel.isDefined,
       config.safeMode,
       config.respectGitignore,
@@ -320,8 +332,9 @@ final class Agent(
     input: String,
     cancelled: () => Boolean,
     images: List[ImageInput] = Nil,
+    hooks: ToolCallHooks = ToolCallHooks.None,
   ): TurnOutcome =
-    runTurn(ScalaToolRunner(session, policy, ui, config.maxToolOutputChars, cancelled), input, cancelled, images)
+    runTurn(ScalaToolRunner(session, policy, ui, config.maxToolOutputChars, cancelled, hooks), input, cancelled, images)
 
   /** Core entry point, with concrete tool execution supplied by the host adapter. */
   private[atc] def runTurn(

@@ -1,7 +1,7 @@
 package atc.host
 
-import atc.TestEnv
-import atc.lib.{Classified, FileEntry}
+import atc.{ProcessFixture, TestEnv}
+import atc.lib.{Classified, Exec, FileSystem, Sealed}
 import atc.perms.*
 
 import java.nio.file.{Files, Path}
@@ -28,7 +28,11 @@ class ClassifiedSuite extends munit.FunSuite:
 
   override def beforeEach(context: BeforeEach): Unit = env.reset()
 
-  private def secret(rel: String): FileEntry = access(env.root.resolve(rel).toString)
+  private def secret(rel: String): FileEntryImpl =
+    FileEntryImpl(env.fs.asInstanceOf[FileSystemImpl], env.host.entryPath(rel))
+
+  private def inBlock[T](op: FileSystem ?=> T)(using parent: FileSystem): Classified[T] =
+    env.host.classified(using parent, summon[Exec])((_: Sealed, f: FileSystem, _: Exec) ?=> op(using f))
 
   // ── ClassifiedImpl as a value ────────────────────────────────────
 
@@ -43,14 +47,11 @@ class ClassifiedSuite extends munit.FunSuite:
     assertEquals(upper.toString, "Classified(***)")
     assertEquals(TestEnv.reveal(upper), "HELLO")
 
-  test("flatMap chains classified computations"):
-    val r = ClassifiedImpl.wrap(21).flatMap(x => ClassifiedImpl.wrap(x * 2))
-    assertEquals(r.toString, "Classified(***)")
-    assertEquals(TestEnv.reveal(r), 42)
-
-  test("zip combines two classified values"):
-    val z = ClassifiedImpl.wrap("a").zip(ClassifiedImpl.wrap(1))
-    assertEquals(TestEnv.reveal(z), ("a", 1))
+  test("a classified block can combine values with reveal"):
+    val first = classify("a")
+    val second = classify(1)
+    val both = classified { (first.reveal, second.reveal) }
+    assertEquals(TestEnv.reveal(both), ("a", 1))
 
   test("an exception thrown inside map does not leak the value"):
     val secret = ClassifiedImpl.wrap("super-secret-password")
@@ -58,12 +59,7 @@ class ClassifiedSuite extends munit.FunSuite:
     assertEquals(failed.toString, "Classified(***)")
     assert(ClassifiedImpl.unwrap(failed).isFailure)
 
-  test("an exception thrown inside flatMap does not leak the value"):
-    val failed = ClassifiedImpl.wrap("s3cret").flatMap(s => throw RuntimeException(s"leaked: $s"))
-    assertEquals(failed.toString, "Classified(***)")
-    assert(ClassifiedImpl.unwrap(failed).isFailure)
-
-  test("fatal errors and control throwables inside map and flatMap stay classified failures"):
+  test("fatal errors and control throwables inside map and classified stay classified failures"):
     // A secret-dependent stack overflow or non-local return that left `map` could be
     // observed by a catch or `finally` in agent code.
     val thrown = List[Throwable](
@@ -74,9 +70,9 @@ class ClassifiedSuite extends munit.FunSuite:
     )
     for t <- thrown do
       assert(ClassifiedImpl.unwrap(ClassifiedImpl.wrap("x").map[Int](_ => throw t)).isFailure, t.toString)
-      assert(ClassifiedImpl.unwrap(ClassifiedImpl.wrap("x").flatMap[Int](_ => throw t)).isFailure, t.toString)
+      assert(ClassifiedImpl.unwrap(inBlock[Int](throw t)).isFailure, t.toString)
 
-  test("the stop signals propagate through map and flatMap, never kept as a failure"):
+  test("the stop signals propagate through map and classified, never kept as a failure"):
     // Caught by hand rather than with `intercept`, so no fatal error reaches the runner.
     val stopSignals = List[Throwable](ThreadDeath(): @nowarn("cat=deprecation"), InterruptedException())
     for stop <- stopSignals do
@@ -84,7 +80,7 @@ class ClassifiedSuite extends munit.FunSuite:
         try { op; false }
         catch case t: Throwable => t eq stop
       assert(propagates(ClassifiedImpl.wrap("x").map[Int](_ => throw stop)), stop.toString)
-      assert(propagates(ClassifiedImpl.wrap("x").flatMap[Int](_ => throw stop)), stop.toString)
+      assert(propagates(inBlock[Int](throw stop)), stop.toString)
 
   test("a break inside a classified computation stays in the classified value"):
     import scala.util.control.Breaks.{break, breakable}
@@ -102,7 +98,7 @@ class ClassifiedSuite extends munit.FunSuite:
       val listed = env.host.classified(using fs, summon[Exec])((_: Sealed, _: FileSystem, e: Exec) ?=>
         env.host.runningProcesses(using e).size
       )
-      assertEquals(ClassifiedImpl.get(listed), 0)
+      assertEquals(TestEnv.reveal(listed), 0)
       val sealedScope = env.policy.openSealedScope(ScopeId.Base)
       try
         intercept[SecurityException](env.policy.requestExec(sealedScope, List("ls"), "test"))
@@ -227,14 +223,14 @@ class ClassifiedSuite extends munit.FunSuite:
     val transformed = read1.map(s => s"processed: $s")
     writeClassified("secrets/round2.txt", transformed)
     assertEquals(env.contents("secrets/round2.txt"), "processed: original-secret")
-    val check = readClassified("secrets/round2.txt").map(_.startsWith("processed:"))
+    val check = inBlock(read("secrets/round2.txt")).map(_.startsWith("processed:"))
     assertEquals(TestEnv.reveal(check), true)
     // writing creates parent directories inside the classified subtree
     writeClassified("secrets/new/dir/x.txt", classify("x"))
     assertEquals(env.contents("secrets/new/dir/x.txt"), "x")
 
-  test("readClassified works on any readable file; writeClassified only on classified paths"):
-    assertEquals(TestEnv.reveal(readClassified("public.txt")), "public data")
+  test("a classified block works on any readable file; writeClassified only on classified paths"):
+    assertEquals(TestEnv.reveal(inBlock(read("public.txt"))), "public data")
     val e = intercept[SecurityException](writeClassified("public-copy.txt", classify("x")))
     assert(e.getMessage.nn.contains("declassify"), e.getMessage)
     assert(!env.existsOnDisk("public-copy.txt"))
@@ -288,7 +284,7 @@ class ClassifiedSuite extends munit.FunSuite:
     env.clearOutput()
     def written(rel: String, prefix: String): Boolean =
       val content =
-        readClassified("secrets/data.txt").map(s => if s.startsWith(prefix) then 0xd800.toChar.toString else "ok")
+        inBlock(read("secrets/data.txt")).map(s => if s.startsWith(prefix) then 0xd800.toChar.toString else "ok")
       writeClassified(rel, content)
       exists(rel)
     assert(written("secrets/unencodable.txt", "TOP"))
@@ -296,16 +292,16 @@ class ClassifiedSuite extends munit.FunSuite:
     assertEquals(env.contents("secrets/encodable.txt"), "ok")
     assertEquals(env.agentOut.toString, "")
 
-  test("readClassified of an unreadable path fails inside the Classified"):
+  test("a classified read of an unreadable path fails inside the Classified"):
     val outside = TestEnv.outsideDir("nope")
     val c = inBlock(read(s"$outside/o.txt"))
     assertEquals(c.toString, "Classified(***)")
     assert(ClassifiedImpl.unwrap(c).isFailure)
 
-  test("childrenClassified and walkClassified reveal structure only as Classified"):
-    val kids = TestEnv.reveal(secret("secrets").childrenClassified).map(p => Path.of(p).getFileName.toString)
+  test("classified ls and walk reveal structure only as Classified"):
+    val kids = TestEnv.reveal(inBlock(ls("secrets"))).map(p => Path.of(p).getFileName.toString)
     assert(kids.contains("data.txt") && kids.contains("docs"), kids.toString)
-    val all = TestEnv.reveal(secret(".").walkClassified()).map(env.rel)
+    val all = TestEnv.reveal(inBlock(walk(".")))
     assert(all.contains("secrets/docs/deep.txt"), all.toString)
     assert(all.contains("public.txt"))
 
@@ -322,7 +318,7 @@ class ClassifiedSuite extends munit.FunSuite:
     val got = requestFiles(env.root.resolve("secrets/docs").toString, atc.lib.Access.Write, "bypass attempt") {
       intercept[SecurityException](read(env.root.resolve("secrets/docs/deep.txt").toString))
       intercept[SecurityException](ls(env.root.resolve("secrets/docs").toString))
-      TestEnv.reveal(readClassified(env.root.resolve("secrets/docs/deep.txt").toString))
+      TestEnv.reveal(inBlock(read(env.root.resolve("secrets/docs/deep.txt").toString)))
     }
     assertEquals(got, "DEEPER SECRET")
     assert(env.requests.isEmpty, "write on the cwd is already held: no prompt expected")

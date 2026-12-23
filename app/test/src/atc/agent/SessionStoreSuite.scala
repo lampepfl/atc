@@ -210,3 +210,10 @@ class SessionStoreSuite extends munit.FunSuite:
     val found = SessionStore.listSaved(dir, limit = 2)
     assertEquals(found.map(_.goal), List("newest", "mid"))
     assertEquals(SessionStore.listSaved(dir, limit = 0), Nil)
+
+  test("a session keeps the mode it was in, and an older save without one still loads"):
+    val isolated = snapshot.copy(mode = Some("isolate"))
+    assertEquals(SessionStore.decode(SessionStore.encode(isolated)).mode, Some("isolate"))
+    val older = ujson.read(SessionStore.encode(snapshot.copy(mode = None)))
+    assert(!older.obj.contains("mode"))
+    assertEquals(SessionStore.decode(ujson.write(older)).mode, None)

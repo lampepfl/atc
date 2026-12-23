@@ -8,6 +8,7 @@ This guide covers the build, architecture, implementation constraints and tests.
 - [Building and running](#building-and-running) — JDK, Mill commands, start scripts and [JVM settings](#jvm-settings).
 - [Architecture](architecture.md) — module map, `SessionCore`, agent turn loop, context fitting, compaction, sessions and input prediction.
 - [Capabilities and sandbox](capabilities-and-sandbox.md) — capture-checking background, capability design, classified data, `SandboxPlugin`/`SandboxPolicy` defense in depth, REPL execution and the permission policy algebra.
+- [System isolation](isolation.md) — evaluator JVM, command sandbox, project copies, checkpoints and platform limits.
 - [Configuration and providers](configuration-and-providers.md) — layered merge semantics, project trust, full configuration reference, preset model catalog, file/memory/command rules and LLM provider adapters.
 - [Host, memory and skills](host-memory-and-skills.md) — host file/process/network/parallel operations, background monitors, persistent user-private memory (`memory/`) and skill discovery/authoring (`skills/`).
 - [Terminal and IDE](terminal-and-ide.md) — JLine terminal UI architecture, streaming/Markdown/menus, `--ide` JSONL protocol (`ide/`) and the VS Code extension (`vscode/`).

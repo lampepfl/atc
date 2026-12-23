@@ -5,7 +5,9 @@ import atc.agent.{Agent, AgentMessages, InputPredictor, ScalaToolRunner, Session
 import atc.config.{Config, ConfigEdits, ProjectTrust}
 import atc.host.Host
 import atc.llm.CancelledException
-import atc.perms.{Mode, Policy}
+import atc.checkpoint.{Checkpoints, Isolation, RevertReport}
+import atc.confine.SandboxPlan
+import atc.perms.{Access, Mode, Policy}
 import atc.platform.PlatformPath
 import atc.platform.PlatformPath./
 import atc.ui.Format
@@ -105,13 +107,38 @@ final class SessionCommands(app: App):
     * Shift-Tab sends) or set the named one. A new REPL starts with only that mode's
     * capabilities; its definitions are gone, the conversation stays. */
   def switchMode(arg: String): Unit =
-    SessionCommands.switchMode(policy, sandbox, agent, predictor, app.models, arg) match
-      case SessionCommands.ModeResult.Invalid(err) => tui.error(err)
-      case SessionCommands.ModeResult.Unchanged(msg) => tui.info(msg)
-      case SessionCommands.ModeResult.Changed(_, msg) =>
-        app.updateStatus()
-        tui.success(msg)
-      case SessionCommands.ModeResult.Failed => ()
+    val target = arg.trim match
+      case "" => chooseMode()
+      case "next" if app.isolatedFrom.isDefined =>
+        tui.info("Shift-Tab stays in isolate mode; /mode leaves it.")
+        None
+      case "next" => Some(policy.mode.next)
+      case named =>
+        try Some(Mode.parse(named))
+        catch
+          case e: IllegalArgumentException =>
+            tui.error(Debug.message(e))
+            None
+    target.foreach: m =>
+      if m == policy.mode then tui.info(s"mode: ${m.describe}")
+      else if m == Mode.Isolate then
+        // The session moves to the project's copy; Main starts it there with this conversation.
+        val entered =
+          try Some(app.isolatedArgs())
+          catch
+            case e: IllegalStateException =>
+              tui.error(Debug.message(e))
+              None
+        entered.foreach(move)
+      else if app.isolatedFrom.isDefined then leaveIsolation(m)
+      else
+        SessionCommands.switchMode(policy, sandbox, agent, predictor, app.models, m.label) match
+          case SessionCommands.ModeResult.Invalid(err) => tui.error(err)
+          case SessionCommands.ModeResult.Unchanged(msg) => tui.info(msg)
+          case SessionCommands.ModeResult.Changed(_, msg) =>
+            app.updateStatus()
+            tui.success(msg)
+          case SessionCommands.ModeResult.Failed => ()
 
   /** The mode the user picks from a menu opening on the current one; `None` when they leave it. */
   private def chooseMode(): Option[Mode] =
@@ -177,7 +204,7 @@ final class SessionCommands(app: App):
   /** Move the session with `args`, carrying the conversation. It is saved first, in case the
     * session there ends before taking it (a quit at the copy's trust prompt). */
   private def move(args: atc.Cli.Args): Nothing =
-    val saved = agent.snapshot
+    val saved = SessionCommands.currentSnapshot(agent, app.sessionRoot, tui.customTitle)
     if saved.nonEmpty then
       try SessionStore.checkpoint(autoSaveFile, saved)
       catch case NonFatal(error) => Debug.trace(error)
@@ -218,7 +245,7 @@ final class SessionCommands(app: App):
   /** Write the changes `preview` showed, as the copy was then. */
   private def applyNow(isolation: Isolation, preview: Isolation.Preview): Unit =
     report(
-      isolation.apply(preview.tree),
+      isolation.apply(preview),
       List(
         "Applied" -> "Applied",
         "Deleted" -> "Deleted",
@@ -320,21 +347,28 @@ final class SessionCommands(app: App):
 
   /** Apply this directory's startup preference before warming the REPL. */
   def offerResume(): Unit =
-    SessionCommands.startInteractive(autoSaveFile, cwd, Config.globalDir, app.models, restore, tui.warn, tui.success):
-      (saved, rememberLabel) =>
-        val age = SessionStore.formatRelativeAge(Files.getLastModifiedTime(autoSaveFile).nn.toInstant.nn)
-        val title = saved.title.fold("")(t => s"$t · ")
-        val meta = s"${title}Saved $age · ${Format.plural(saved.history.size, "message")} · ${saved.model}"
-        val snippet =
-          if saved.task.goal.nonEmpty then s"Goal: ${saved.task.goal}"
-          else saved.userRequests.lastOption.fold("")(text => s"Last request: $text")
-        tui.preview(if snippet.isEmpty then meta else s"$meta — $snippet")
-        tui.chooseWithToggle(SessionCommands.ResumeQuestion, SessionCommands.ResumeOptions, rememberLabel)
+    SessionCommands.startInteractive(
+      autoSaveFile,
+      cwd,
+      Config.globalDir,
+      app.models,
+      saved => restore(saved),
+      tui.warn,
+      tui.success
+    ): (saved, rememberLabel) =>
+      val age = SessionStore.formatRelativeAge(Files.getLastModifiedTime(autoSaveFile).nn.toInstant.nn)
+      val title = saved.title.fold("")(t => s"$t · ")
+      val meta = s"${title}Saved $age · ${Format.plural(saved.history.size, "message")} · ${saved.model}"
+      val snippet =
+        if saved.task.goal.nonEmpty then s"Goal: ${saved.task.goal}"
+        else saved.userRequests.lastOption.fold("")(text => s"Last request: $text")
+      tui.preview(if snippet.isEmpty then meta else s"$meta — $snippet")
+      tui.chooseWithToggle(SessionCommands.ResumeQuestion, SessionCommands.ResumeOptions, rememberLabel)
 
   /** After a turn: keep the conversation for [[offerResume]]. An empty conversation
     * leaves the previous save in place. True when the conversation was written. */
   def checkpoint(): Boolean =
-    SessionCommands.checkpoint(autoSaveFile, agent, cwd, tui.error, tui.customTitle)
+    SessionCommands.checkpoint(autoSaveFile, agent, app.sessionRoot, tui.error, tui.customTitle)
 
   /** At the end: save once more and say where the conversation is kept. */
   def saveOnExit(): Unit =
@@ -344,8 +378,11 @@ final class SessionCommands(app: App):
     * mode). A mode the REPL takes in place is set before the fresh REPL starts; entering or
     * leaving isolate mode moves the session once the conversation is restored. */
   private def restore(saved: SessionSnapshot, withMode: Boolean = true): Unit =
+    // A saved session may predate a tighter startup policy.
     val savedMode = Option.when(withMode && app.cliMode.isEmpty)(saved.mode).flatten
-      .flatMap(label => scala.util.Try(Mode.parse(label)).toOption).filter(_ != policy.mode)
+      .flatMap(label => scala.util.Try(Mode.parse(label)).toOption)
+      .map(mode => app.config.mode.map(Mode.parse).fold(mode)(mode.min))
+      .filter(_ != policy.mode)
     val inPlace = savedMode.filter(m => m != Mode.Isolate && app.isolatedFrom.isEmpty)
     val previous = policy.mode
     inPlace.foreach(m => policy.mode = m)
@@ -358,6 +395,11 @@ final class SessionCommands(app: App):
       app.updateStatus()
       modelHint.foreach(tui.info)
       tui.success(successMsg)
+      inPlace.foreach: m =>
+        app.models.useMode(m)
+        tui.info(s"mode -> ${m.describe}, as in the saved session")
+      savedMode.filterNot(inPlace.contains).foreach(m => switchMode(m.label))
+    else policy.mode = previous
 
 object SessionCommands:
   private val PreviewMaxChars = 48
@@ -450,6 +492,7 @@ object SessionCommands:
         catch case e: IllegalArgumentException => Left(Debug.message(e))
     target match
       case Left(err) => ModeResult.Invalid(err)
+      case Right(Mode.Isolate) => ModeResult.Invalid("Use the terminal for isolate mode and /apply.")
       case Right(m) if m == policy.mode => ModeResult.Unchanged(s"mode: ${m.describe}")
       case Right(m) =>
         val previous = policy.mode

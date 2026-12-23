@@ -6,7 +6,7 @@ import atc.lib.{Classified, Exec, FileSystem, IOCap, Memory, Network, Todo, User
 import atc.memory.MemoryStore
 import atc.perms.*
 import atc.platform.PlatformPath
-import atc.sandbox.{ReplSession, SandboxConfig}
+import atc.sandbox.{ReplSession, SandboxConfig, SandboxSession}
 
 import java.io.IOException
 import java.nio.file.{Files, LinkOption, Path}
@@ -28,6 +28,7 @@ final class TestEnv(
   commands: List[String] = List("echo"),
   hosts: List[String] = Nil,
   prefix: String = "atc-test",
+  at: Option[Path] = None,
   denyCommands: List[String] = Nil,
   denyHosts: List[String] = Nil,
   environmentRules: List[EnvironmentRule] = Nil,
@@ -35,9 +36,10 @@ final class TestEnv(
   skills: () => List[atc.skills.Skill] = () => Nil,
   skillGlobalDir: Path = TestEnv.tempDir("atc-test-global"),
   reservedSkillNames: Set[String] = atc.commands.SlashCommand.reservedNames,
+  commandSandbox: CommandSandbox = CommandSandbox.Unconfined("tests"),
   memoryRules: List[MemoryRule] = TestEnv.defaultMemoryRules,
 ):
-  val root: Path = TestEnv.tempDir(prefix).toRealPath().nn
+  val root: Path = at.getOrElse(TestEnv.tempDir(prefix)).toRealPath().nn
 
   val prompter: ScriptedPrompter = ScriptedPrompter()
   export prompter.{decisions, decisions_=, defaultDecision, defaultDecision_=, onRequest, onRequest_=, requests}
@@ -83,7 +85,7 @@ final class TestEnv(
   val output: HostOutput = new HostOutput:
     def print(agentText: String, userText: String): Unit = agentOut.synchronized:
       agentOut.append(agentText)
-      session.foreach(_.printAgent(agentText))
+      session.foreach(_.recordAgentPrint(agentText))
       userOut.append(if agentText == userText then userText else s"<$userText>")
     override def commandRunning(commandLine: String): Unit = liveCommands.synchronized(liveCommands += commandLine)
     override def whileCommandRuns[T](body: => T): T =
@@ -149,6 +151,7 @@ final class TestEnv(
     skillGlobalDir = skillGlobalDir,
     reservedSkillNames = reservedSkillNames,
     memoryStoreOpt = Some(memoryStore),
+    commandSandbox = commandSandbox,
   )
 
   /** Root capabilities for calling the host directly from tests. */

@@ -442,8 +442,8 @@ private[ui] final class PromptReader(screen: Screen, historyPath: Path, alerts: 
 
 private[ui] object PromptReader:
   /** The line `readLine` returns when the user presses Shift-Tab on an empty
-    * prompt: the app treats it as the `/mode` command (cycle the sandbox mode). */
-  val CycleModeLine: String = SlashCommand.Mode.name
+    * prompt: the app treats it as the `/mode next` command (cycle the sandbox mode). */
+  val CycleModeLine: String = SlashCommand.Mode.name + " next"
 
   /** How a placeholder for pasted text is drawn, to tell it from text that was typed. */
   private val PlaceholderStyle = AttributedStyle.DEFAULT.foreground(AttributedStyle.CYAN).nn
