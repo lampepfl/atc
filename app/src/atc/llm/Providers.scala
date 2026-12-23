@@ -8,6 +8,7 @@ import com.openai.core.{RequestOptions, Timeout}
 import com.openai.core.http.{HttpClient, HttpRequest}
 
 import java.io.IOException
+import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Duration
 import java.util.{Locale, UUID}
 import java.util.concurrent.locks.ReentrantLock
@@ -86,17 +87,83 @@ private[atc] object Providers:
   /** As [[transcript]], also returning any live images from the latest user message (or trailing
     * tool results) so a freshly started CLI session still sees them visually, while older images
     * remain in the transcript as compact metadata placeholders. */
-  private[atc] def transcriptWithImages(history: List[Msg]): (String, List[ImageInput]) = history match
-    case List(Msg.User(text, images)) => (text, images)
-    case List(message) => (message.userText.getOrElse(formatTranscript(history)), Nil)
+  /** With `maxBytes`, the text stays within that many UTF-8 bytes: the oldest transcript entries
+    * are left out first (with a note saying how many), and the latest message keeps its start and end. */
+  private[atc] def transcriptWithImages(
+    history: List[Msg],
+    maxBytes: Option[Int] = None,
+  ): (String, List[ImageInput]) = history match
+    case List(Msg.User(text, images)) => (fitPrompt(text, maxBytes), images)
+    case List(message) =>
+      (message.userText.map(fitPrompt(_, maxBytes)).getOrElse(formatTranscript(history, maxBytes)), Nil)
     case _ =>
       val liveImages = history.lastOption match
         case Some(Msg.User(_, images)) => images
         case Some(Msg.ToolResults(results)) => results.flatMap(_.images)
         case _ => Nil
-      (formatTranscript(history, omitLastToolImagePlaceholders = liveImages.nonEmpty), liveImages)
+      (formatTranscript(history, maxBytes, omitLastToolImagePlaceholders = liveImages.nonEmpty), liveImages)
 
-  private def formatTranscript(history: List[Msg], omitLastToolImagePlaceholders: Boolean = false): String =
+  /** `text`, cut in the middle when it exceeds `maxBytes` UTF-8 bytes. */
+  private[atc] def fitPrompt(text: String, maxBytes: Option[Int]): String =
+    maxBytes.fold(text)(truncateMiddle(text, _))
+
+  /** `text` within `maxBytes` UTF-8 bytes, keeping its start and end around a note of what was left out. */
+  private[atc] def truncateMiddle(text: String, maxBytes: Int): String =
+    val total = utf8Bytes(text)
+    if total <= maxBytes then text
+    else
+      val room = maxBytes - MarkerReserve
+      if room <= 0 then prefixWithin(text, maxBytes.max(0))
+      else
+        val head = prefixWithin(text, room / 2)
+        val tail = suffixWithin(text, room - utf8Bytes(head))
+        val omitted = total - utf8Bytes(head) - utf8Bytes(tail)
+        s"$head\n\n[... $omitted bytes omitted to fit the prompt size limit ...]\n\n$tail"
+
+  /** Room for the note [[truncateMiddle]] and [[formatTranscript]] insert. */
+  private val MarkerReserve = 120
+
+  /** Below this many bytes of room, an older entry is left out rather than cut to a fragment. */
+  private val MinPartialEntry = 2000
+
+  private def utf8Bytes(text: String): Int = text.getBytes(UTF_8).length
+
+  private def utf8Length(codePoint: Int): Int =
+    if codePoint < 0x80 then 1 else if codePoint < 0x800 then 2 else if codePoint < 0x10000 then 3 else 4
+
+  /** The longest prefix of `text` within `maxBytes` UTF-8 bytes, never splitting a code point. */
+  private def prefixWithin(text: String, maxBytes: Int): String =
+    var end = 0
+    var used = 0
+    var full = false
+    while !full && end < text.length do
+      val cp = text.codePointAt(end)
+      val n = utf8Length(cp)
+      if used + n > maxBytes then full = true
+      else
+        used += n
+        end += Character.charCount(cp)
+    text.substring(0, end).nn
+
+  /** The longest suffix of `text` within `maxBytes` UTF-8 bytes, never splitting a code point. */
+  private def suffixWithin(text: String, maxBytes: Int): String =
+    var start = text.length
+    var used = 0
+    var full = false
+    while !full && start > 0 do
+      val cp = text.codePointBefore(start)
+      val n = utf8Length(cp)
+      if used + n > maxBytes then full = true
+      else
+        used += n
+        start -= Character.charCount(cp)
+    text.substring(start).nn
+
+  private def formatTranscript(
+    history: List[Msg],
+    maxBytes: Option[Int] = None,
+    omitLastToolImagePlaceholders: Boolean = false,
+  ): String =
     val latest = history.lastOption.flatMap(_.userText)
     val earlier = if latest.isDefined then history.init else history
     val lastIdx = earlier.length - 1
@@ -117,7 +184,32 @@ private[atc] object Providers:
       case Some(text) if text.nonEmpty => s"[user, the latest message]\n$text"
       case Some(_) => "[user, the latest message]\n[See attached image(s)]"
       case None => "Continue from where the transcript ends."
-    (TranscriptIntro :: (entries :+ ending)).mkString("\n\n")
+    val full = (TranscriptIntro :: (entries :+ ending)).mkString("\n\n")
+    maxBytes match
+      case Some(limit) if utf8Bytes(full) > limit => fitTranscript(entries, ending, limit)
+      case _ => full
+
+  /** The transcript within `maxBytes`: the intro, a note of how many older entries were left out,
+    * the newest entries that fit (the oldest of them possibly cut in the middle), and the ending,
+    * which holds the latest message and comes first. Some CLIs (`agy`) silently cut an over-long
+    * prompt's end, which would drop the recent history and the latest message instead. */
+  private def fitTranscript(entries: List[String], ending: String, maxBytes: Int): String =
+    val sep = 2
+    val frame = utf8Bytes(TranscriptIntro) + sep + MarkerReserve + sep
+    val fittedEnding = truncateMiddle(ending, maxBytes - frame)
+    @scala.annotation.tailrec
+    def keep(older: List[String], kept: List[String], room: Int): List[String] = older match
+      case newest :: rest =>
+        val size = utf8Bytes(newest) + sep
+        if size <= room then keep(rest, newest :: kept, room - size)
+        else if room - sep >= MinPartialEntry then truncateMiddle(newest, room - sep) :: kept
+        else kept
+      case Nil => kept
+    val kept = keep(entries.reverse, Nil, maxBytes - frame - utf8Bytes(fittedEnding))
+    val omitted = entries.size - kept.size
+    val note = Option.when(omitted > 0):
+      s"[$omitted earlier transcript entries were omitted to fit the prompt size limit]"
+    (TranscriptIntro :: note.toList ++ (kept :+ fittedEnding)).mkString("\n\n")
 
   private val TranscriptIntro =
     "This conversation continues from an earlier session, whose transcript follows. The tool calls in it " +

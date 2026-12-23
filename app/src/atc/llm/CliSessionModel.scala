@@ -25,6 +25,9 @@ private[llm] abstract class CliSessionModel[H <: CliSessionModel.SessionHandle](
   /** Spawn and initialize a fresh CLI session handle. */
   protected def startSession(system: String, tools: List[ToolSpec], thinking: Boolean): H
 
+  /** The most UTF-8 bytes one prompt may hold, for CLIs that silently cut longer ones. */
+  protected def promptLimit: Option[Int] = None
+
   /** Optional hook executed inside [[ModelRequest.withResource]] right before sending the prompt. */
   protected def beforePrompt(handle: H, fresh: Boolean): Unit = ()
 
@@ -88,7 +91,7 @@ private[llm] abstract class CliSessionModel[H <: CliSessionModel.SessionHandle](
         if rejected then
           started.handle.close()
           throw IllegalStateException(closedMessage)
-        val (text, images) = Providers.transcriptWithImages(history)
+        val (text, images) = Providers.transcriptWithImages(history, promptLimit)
         (started, Input.Prompt(text, images), true)
     val guard = Providers.CancelGuard(() => end(Some(active.handle)))
     var completed = false
@@ -135,7 +138,7 @@ private[llm] abstract class CliSessionModel[H <: CliSessionModel.SessionHandle](
               Some(Input.Results(results))
             case added if s.pending.isEmpty && added.forall(_.userText.isDefined) =>
               Some(Input.Prompt(
-                added.flatMap(_.userText).filter(_.nonEmpty).mkString("\n\n"),
+                Providers.fitPrompt(added.flatMap(_.userText).filter(_.nonEmpty).mkString("\n\n"), promptLimit),
                 added.flatMap(_.userImages),
               ))
             case _ => None
@@ -144,7 +147,7 @@ private[llm] abstract class CliSessionModel[H <: CliSessionModel.SessionHandle](
   def simple(system: Option[String], prompt: String, thinking: Boolean): Reply =
     val handle = startSession(system.getOrElse(Providers.DefaultInstructions), Nil, thinking)
     try
-      handle.prompt(prompt)
+      handle.prompt(Providers.fitPrompt(prompt, promptLimit))
       val completion = readResponse(handle, StreamSink(_ => ()), () => false, None, fromToolResults = false)
       Reply(completion.text, completion.usage)
     finally handle.close()

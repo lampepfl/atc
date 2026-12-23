@@ -326,6 +326,12 @@ private[atc] object AntigravityCli:
 
   private val RequestTimeoutSeconds = 60L
 
+  /** `agy` silently cuts a user input step beyond its 64k-token cap (counted as 3 bytes per
+    * token, so about 190 KB; some versions cut at about 150 KB), keeping its start and dropping
+    * its end, which in a transcript holds the recent history and the latest message. ATC keeps
+    * each prompt below the lowest cap observed, so it decides itself what is left out. */
+  val MaxPromptBytes: Int = 140_000
+
   val AuthErrorMessage: String =
     "Antigravity is not signed in; run `agy` (or `agy acp --login`) in a terminal, then try again"
 
