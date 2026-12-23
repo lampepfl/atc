@@ -51,20 +51,22 @@ print_help() {
 atc: install, update and run ATC
 
 Usage:
-  atc [atc-args...]        Run ATC with the downloaded release jars (same as 'atc run').
-  atc run [atc-args...]    Run ATC; every argument but -Xmx/-Xms is passed to it ('atc run --help').
-  atc setup                Install this wrapper into ~/.local/bin, put ~/.local/bin on
-                           PATH, check for Java 21+ and download the latest release.
-  atc update               Download the latest release jars when they are missing or
-                           out of date.
-  atc self update          Replace this wrapper with the latest one from GitHub (an
-                           interactive start also offers this, at most once a day).
-  atc self uninstall       Remove the wrapper, the downloaded jars and the PATH snippet
-                           (~/.atc/config.json and keys.properties are kept).
-  atc dev <checkout>       Developers: install the jars a checkout's './mill dist' built
-                           (<checkout>/${DIST_SUBDIR}/) in place of the release, so 'atc'
-                           runs the local build; 'atc update' restores the release.
-  atc help                 Show this help.
+  atc [atc-args...]                Run ATC with the downloaded release jars (same as 'atc run').
+  atc run [atc-args...]            Run ATC; every argument but -Xmx/-Xms is passed to it ('atc run --help').
+  atc setup                        Install this wrapper into ~/.local/bin, put ~/.local/bin on
+                                   PATH, check for Java 21+ and download the latest release.
+  atc update                       Download the latest release jars when they are missing or
+                                   out of date.
+  atc self update                  Replace this wrapper with the latest one from GitHub (an
+                                   interactive start also offers this, at most once a day).
+  atc self uninstall               Remove the wrapper, the downloaded jars and the PATH snippet
+                                   (~/.atc/config.json and keys.properties are kept).
+  atc rebuild-cache [heap-args...] Manually create or rebuild the ATC JVM startup cache and exit.
+                                   Accepts optional -Xmx/-Xms JVM heap flags.
+  atc dev <checkout>               Developers: install the jars a checkout's './mill dist' built
+                                   (<checkout>/${DIST_SUBDIR}/) in place of the release, so 'atc'
+                                   runs the local build; 'atc update' restores the release.
+  atc help                         Show this help.
 
 Locations:
   Wrapper:   ${INSTALL_PATH}
