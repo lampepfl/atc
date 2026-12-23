@@ -391,7 +391,9 @@ and commands' standard streams remain connected through the helper, including th
 evaluator's binary protocol. Windows `.cmd`/`.bat` launchers run through a confined
 `cmd.exe`; embedded quotes, `%`, `!`, and line breaks in their arguments are refused.
 Classpath JAR manifests are expanded before confinement so launcher JARs can still
-reach the application classes and dependencies they name.
+reach the application classes and dependencies they name. On Windows, the evaluator
+loads its JVM options from a Java argument file in its read-only work directory so
+large development classpaths do not consume the request's environment budget twice.
 
 Project copies preserve ordinary files and symbolic links without traversing them.
 Creating a symbolic link may require Windows Developer Mode or the appropriate

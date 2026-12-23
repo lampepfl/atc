@@ -206,6 +206,8 @@ private[atc] object WindowsMxc:
         if process.isAlive then process.destroyForcibly()
         process.getInputStream.nn.close()
     catch
+      case e: SecurityException => Left(e.getMessage.nn)
+      case e: java.io.IOException => Left(s"could not start or read the MXC capability probe: ${e.getMessage}")
       case NonFatal(_) =>
         Left("could not obtain a valid MXC capability probe (Windows 11 with native PSEC is required)")
 

@@ -31,6 +31,19 @@ class EvaluatorSuite extends munit.FunSuite:
     val launcher = jar("launcher.jar", "dependency.jar classes%20with%20spaces/ missing.jar")
     assertEquals(EvaluatorSession.classpathEntries(launcher.toString), List(launcher, dependency, classes))
 
+  test("Java argument files preserve classpaths, backslashes, quotes, Unicode and line breaks"):
+    val root = Files.createTempDirectory("atc-java-args").nn.toRealPath().nn
+    val value = "C:\\path with spaces\\\"quoted\" # literal\tvalue\nnext λ"
+    val argv = ProcessFixture.javaCommand("atc.TestProcess", List("echo", value))
+    val argfile = EvaluatorSession.javaArgumentsFile(root, argv.tail)
+    val result = ProcessFixture.run(
+      ProcessBuilder(argv.head, argfile).directory(root.toFile).nn,
+      "Java argument file",
+      30_000
+    )
+    assertEquals(result.exitCode, 0, result.stderr)
+    assertEquals(result.stdout, value + "\n")
+
   private def withSession[T](env: TestEnv, mode: Mode = Mode.Full, timeout: Option[Long] = Some(60_000L))(
     body: EvaluatorSession => T
   ): T =

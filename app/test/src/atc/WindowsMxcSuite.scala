@@ -179,6 +179,8 @@ class WindowsMxcSuite extends munit.FunSuite:
     assertEquals(WindowsMxc.probe(executor, ujson.Obj("version" -> "1.0.0")), Right(()))
     Files.writeString(executor, script.replace(json, ujson.write(ujson.Obj("tier" -> "appcontainer"))))
     assert(WindowsMxc.probe(executor, ujson.Obj()).isLeft)
+    val oversized = WindowsMxc.probe(executor, ujson.Obj("data" -> ("x" * 40_000)))
+    assert(oversized.left.toOption.exists(_.contains("transport limit")), oversized.toString)
 
   test("capability detection fails closed for missing features and fallback tiers"):
     assertEquals(WindowsMxc.probeRefusal(supportedProbe), None)
@@ -259,15 +261,16 @@ class WindowsMxcSuite extends munit.FunSuite:
     import env.given
     val exe = Path.of(ProcessEnvironment.get("SystemRoot").get, "System32/WindowsPowerShell/v1.0/powershell.exe").nn
     val script =
-      s"$$p = Start-Process -FilePath ${literal(exe)} -ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 60' -PassThru; $$p.Id; Start-Sleep -Seconds 60"
+      s"$$p = Start-Process -FilePath ${literal(exe)} -ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 60' -NoNewWindow -PassThru; [Console]::Out.WriteLine($$p.Id); [Console]::Out.Flush(); Start-Sleep -Seconds 60"
     val process = env.host.spawn(ProcessFixture.line(exe.toString, "-NoProfile", "-NonInteractive", "-Command", script))
     try
       val pid = process.readUntil("\n", 20_000).trim.toLong
-      process.kill()
-      val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10)
       def alive = java.lang.ProcessHandle.of(pid).nn.orElse(null) match
         case null => false
         case handle => handle.isAlive
+      assert(alive, "the descendant must be running before cancellation")
+      process.kill()
+      val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10)
       while alive && System.nanoTime() < deadline do Thread.sleep(25)
       assert(!alive, "the sandbox descendant survived cancellation")
     finally env.host.killProcesses()

@@ -162,8 +162,7 @@ object EvaluatorSession:
     val launch = sandbox.evaluator(java, readable).getOrElse:
       if sandbox.confined then throw IllegalStateException(s"${sandbox.describe} cannot confine the evaluator")
       CommandSandbox.EvaluatorLaunch(Nil, _.start().nn)
-    val command = launch.prefix ++ List(
-      java.toString,
+    val arguments = List(
       "-Xss4m",
       "-Xms32m",
       "-Xmx1g",
@@ -178,6 +177,10 @@ object EvaluatorSession:
       classpath.mkString(Platform.pathListSeparator),
       "atc.evaluator.EvaluatorMain",
     )
+    // A development classpath can exceed Windows' command/environment limits after
+    // manifest expansion. The evaluator already has read-only access to its work dir.
+    val command = launch.prefix ++ List(java.toString) ++
+      (if Platform.isWindows then List(javaArgumentsFile(work, arguments)) else arguments)
     val builder = ProcessBuilder(command.asJava).directory(work.toFile).nn
     builder.environment().nn.clear() // no keys, and nothing else, reach the evaluator
     val process = launch.start(builder)
@@ -235,6 +238,15 @@ object EvaluatorSession:
     Option(classpath).toList.flatMap(_.split(Platform.pathListSeparator).toList).filter(_.nonEmpty)
       .foreach(value => add(Paths.get(value).nn))
     seen.toList
+
+  /** Java argument-file quoting is distinct from shell and CreateProcess quoting. */
+  private[atc] def javaArgumentsFile(work: Path, arguments: List[String]): String =
+    val path = work.resolve("java.args").nn
+    val text = arguments.map: argument =>
+      "\"" + argument.replace("\\", "\\\\").replace("\"", "\\\"")
+        .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t").replace("\f", "\\f") + "\""
+    Files.writeString(path, text.mkString("", "\n", "\n"), UTF_8, java.nio.file.StandardOpenOption.CREATE_NEW)
+    s"@$path"
 
   /** A short temporary directory the evaluator starts in. */
   private def tempRoot: Path =
