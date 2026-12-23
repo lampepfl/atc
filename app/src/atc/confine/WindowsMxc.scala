@@ -177,12 +177,14 @@ private[atc] object WindowsMxc:
     env.putAll(bootstrap.asJava)
     env.put(ConfigVariable, encoded)
 
-  private def probe(executor: Path, request: ujson.Obj): Either[String, Unit] =
+  private[atc] def probe(executor: Path, request: ujson.Obj): Either[String, Unit] =
     try
       val builder = ProcessBuilder().directory(executor.toAbsolutePath.nn.getParent.nn.toFile).nn
       wrap(executor, builder, request)
-      builder.command().nn.add("--probe")
-      val process = builder.redirectErrorStream(true).start().nn
+      // ProcessBuilder retains the list passed to command; a Scala List's Java view
+      // cannot be appended to. Keep diagnostics out of the JSON response as well.
+      builder.command((builder.command().nn.asScala.toList :+ "--probe").asJava)
+      val process = builder.redirectError(ProcessBuilder.Redirect.DISCARD).start().nn
       process.getOutputStream.nn.close()
       val timer = Threads.daemon("atc-mxc-probe"): () =>
         try
@@ -195,10 +197,8 @@ private[atc] object WindowsMxc:
         val bytes = process.getInputStream.nn.readNBytes(MaxProbeBytes + 1).nn
         if bytes.length > MaxProbeBytes then Left("capability probe output was too large")
         else if !process.waitFor(10, TimeUnit.SECONDS) then Left("capability probe timed out")
-        else
-          val result = ujson.read(String(bytes, UTF_8))
-          probeRefusal(result).toLeft(()).flatMap: _ =>
-            Either.cond(process.exitValue() == 0, (), "capability probe failed")
+        else if process.exitValue() != 0 then Left(s"capability probe exited with code ${process.exitValue()}")
+        else probeRefusal(ujson.read(String(bytes, UTF_8))).toLeft(())
       finally
         timer.interrupt()
         if process.isAlive then process.destroyForcibly()

@@ -164,10 +164,8 @@ jobs:
         name: windows-test-results
         path: |
           ${{ runner.temp }}/mxc-probe.json
-          out/app/test/test.dest/test-report.xml
-          out/app/test/test.dest/worker-*.log
-          out/app/test/testOnly.dest/test-report.xml
-          out/app/test/testOnly.dest/worker-*.log
+          out/app/test/**/test-report.xml
+          out/app/test/**/worker-*.log
         if-no-files-found: warn
         retention-days: 14
 

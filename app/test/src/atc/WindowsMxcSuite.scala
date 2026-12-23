@@ -147,6 +147,34 @@ class WindowsMxcSuite extends munit.FunSuite:
     ),
   )
 
+  test("the capability probe launches with its request and parses stdout independently of diagnostics"):
+    val root = temp()
+    val executor = root.resolve(if Platform.isWindows then "probe.cmd" else "probe.sh").nn
+    val json = ujson.write(supportedProbe)
+    val script =
+      if Platform.isWindows then
+        s"""@echo off
+           |if not "%~1"=="--config-env" exit /b 2
+           |if not "%~2"=="--probe" exit /b 3
+           |if not defined MXC_CONFIG_BASE64 exit /b 4
+           |echo probe diagnostic 1>&2
+           |echo $json
+           |exit /b 0
+           |""".stripMargin.replace("\n", "\r\n")
+      else
+        s"""#!/bin/sh
+           |[ "$$1" = "--config-env" ] || exit 2
+           |[ "$$2" = "--probe" ] || exit 3
+           |[ -n "$$MXC_CONFIG_BASE64" ] || exit 4
+           |echo probe diagnostic >&2
+           |printf '%s\\n' '$json'
+           |""".stripMargin
+    Files.writeString(executor, script)
+    if !Platform.isWindows then assert(executor.toFile.setExecutable(true))
+    assertEquals(WindowsMxc.probe(executor, ujson.Obj("version" -> "1.0.0")), Right(()))
+    Files.writeString(executor, script.replace(json, ujson.write(ujson.Obj("tier" -> "appcontainer"))))
+    assert(WindowsMxc.probe(executor, ujson.Obj()).isLeft)
+
   test("capability detection fails closed for missing features and fallback tiers"):
     assertEquals(WindowsMxc.probeRefusal(supportedProbe), None)
     for tier <- List("appcontainer", "appcontainer-dacl", "unknown") do
