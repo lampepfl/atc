@@ -64,7 +64,7 @@ class WindowsMxcSuite extends munit.FunSuite:
     assert(entries(policy, "readonlyPaths")(root.toString))
     assert(entries(policy, "deniedPaths")(root.getRoot.toString))
 
-  test("glob restrictions include ignored dependencies and exact missing paths"):
+  test("Windows masks ignored dependencies but does not emit nonexistent PSEC paths"):
     val root = temp()
     val secret = root.resolve("node_modules/pkg/.env").nn
     Files.createDirectories(secret.getParent)
@@ -78,7 +78,12 @@ class WindowsMxcSuite extends munit.FunSuite:
     )
     val policy = WindowsMxc.filesystem(p, temp())
     assert(entries(policy, "deniedPaths")(secret.toString))
-    assert(entries(policy, "deniedPaths")(missing.toString))
+    assert(!entries(policy, "deniedPaths")(missing.toString))
+    val future = missing.resolve("future").nn
+    val withMissingGrants = p.copy(readable = List(future), writable = List(root, future), locks = List(future))
+    val rendered = WindowsMxc.filesystem(withMissingGrants, temp())
+    assert(!entries(rendered, "readonlyPaths")(future.toString))
+    assert(!entries(rendered, "readwritePaths")(future.toString))
 
   test("the evaluator policy has no project grant, writable root or network"):
     val work = temp()

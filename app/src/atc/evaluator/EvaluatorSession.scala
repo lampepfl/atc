@@ -11,7 +11,10 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path, Paths}
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
+import java.util.jar.{Attributes, JarFile}
+import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
+import scala.util.Using
 import scala.util.control.NonFatal
 
 /** The agent's REPL in a separate evaluator process, started confined by the OS sandbox.
@@ -136,8 +139,8 @@ object EvaluatorSession:
     val java = PlatformPath.canonical(
       Paths.get(System.getProperty("java.home"), "bin", if Platform.isWindows then "java.exe" else "java").nn
     )
-    val classpath = entries(System.getProperty("java.class.path"))
-    val library = entries(System.getProperty("atc.lib.classpath"))
+    val classpath = classpathEntries(System.getProperty("java.class.path"))
+    val library = classpathEntries(System.getProperty("atc.lib.classpath"))
     val work = PlatformPath.canonical(Files.createTempDirectory(tempRoot, "atc-evaluator-").nn)
     try launchEvaluator(config, host, sandbox, java, classpath, library, work)
     catch
@@ -213,9 +216,25 @@ object EvaluatorSession:
         throw IOException(s"unexpected output instead of the greeting: ${String(greeting, UTF_8).take(80)}")
     finally timer.interrupt()
 
-  private def entries(classpath: String | Null): List[Path] =
+  /** Windows launchers shorten their command line with a JAR whose manifest names
+    * the real classpath. Grant those entries too, resolving relative manifest URLs
+    * against their JAR, or the confined JVM cannot load even EvaluatorMain. */
+  private[atc] def classpathEntries(classpath: String | Null): List[Path] =
+    val seen = mutable.LinkedHashSet.empty[Path]
+    def add(path: Path): Unit =
+      if Files.exists(path) then
+        val real = PlatformPath.canonical(path)
+        if seen.add(real) && Files.isRegularFile(real) && real.toString.endsWith(".jar") then
+          val manifestPath = Using.resource(JarFile(real.toFile)): jar =>
+            Option(jar.getManifest).flatMap(m => Option(m.getMainAttributes.nn.getValue(Attributes.Name.CLASS_PATH)))
+          for entry <- manifestPath.toList.flatMap(_.split("\\s+")).filter(_.nonEmpty) do
+            val uri = real.toUri.nn.resolve(entry).nn
+            if uri.getScheme != "file" then
+              throw IllegalArgumentException("The evaluator classpath must contain local files only")
+            add(Paths.get(uri).nn)
     Option(classpath).toList.flatMap(_.split(Platform.pathListSeparator).toList).filter(_.nonEmpty)
-      .map(p => Paths.get(p).nn).filter(Files.exists(_)).map(PlatformPath.canonical)
+      .foreach(value => add(Paths.get(value).nn))
+    seen.toList
 
   /** A short temporary directory the evaluator starts in. */
   private def tempRoot: Path =

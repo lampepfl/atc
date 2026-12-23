@@ -7,6 +7,7 @@ import atc.platform.{Platform, PlatformPath}
 import atc.sandbox.SandboxConfig
 
 import java.nio.file.{Files, Paths}
+import java.util.jar.{Attributes, JarOutputStream, Manifest}
 import scala.jdk.CollectionConverters.*
 
 /** The agent's REPL in a separate evaluator process: every API call crosses to the host,
@@ -15,6 +16,20 @@ class EvaluatorSuite extends munit.FunSuite:
   override val munitTimeout = scala.concurrent.duration.Duration(5, "min")
 
   private lazy val sandbox: CommandSandbox = CommandSandbox.detect("auto")
+
+  test("the evaluator expands manifest classpaths with relative URLs, spaces and cycles"):
+    val root = Files.createTempDirectory("atc-classpath").nn.toRealPath().nn
+    val classes = Files.createDirectories(root.resolve("classes with spaces")).nn
+    def jar(name: String, classpath: String): java.nio.file.Path =
+      val manifest = Manifest()
+      manifest.getMainAttributes.nn.put(Attributes.Name.MANIFEST_VERSION, "1.0")
+      manifest.getMainAttributes.nn.put(Attributes.Name.CLASS_PATH, classpath)
+      val path = root.resolve(name).nn
+      JarOutputStream(Files.newOutputStream(path), manifest).close()
+      path
+    val dependency = jar("dependency.jar", "launcher.jar")
+    val launcher = jar("launcher.jar", "dependency.jar classes%20with%20spaces/ missing.jar")
+    assertEquals(EvaluatorSession.classpathEntries(launcher.toString), List(launcher, dependency, classes))
 
   private def withSession[T](env: TestEnv, mode: Mode = Mode.Full, timeout: Option[Long] = Some(60_000L))(
     body: EvaluatorSession => T

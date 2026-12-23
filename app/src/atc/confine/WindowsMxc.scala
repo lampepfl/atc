@@ -5,7 +5,7 @@ import atc.confine.SandboxPlan.{Level, Restriction, Target}
 import atc.platform.{Platform, PlatformPath, WindowsExecutable}
 
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{Files, Path, Paths}
+import java.nio.file.{Files, LinkOption, Path, Paths}
 import java.util.{Base64, Locale}
 import java.util.concurrent.TimeUnit
 import scala.jdk.CollectionConverters.*
@@ -59,8 +59,8 @@ private[atc] object WindowsMxc:
       case NonFatal(_) =>
         Left("Windows MXC is unavailable: install wxc-exec.exe on PATH or set ATC_MXC_EXEC to its absolute path")
 
-  /** Concrete restrictions include missing exact paths; MXC validates their support itself.
-    * Glob restrictions, as on Linux, cover the matches present at launch. */
+  /** Keep logical restrictions while filtering grants; emit only existing paths because
+    * native PSEC rejects missing entries. Like Linux, masks cover paths present at launch. */
   def filesystem(plan: SandboxPlan, tmp: Path): ujson.Obj =
     val exact = plan.restrictions.collect { case Restriction(level, Target.Exact(path)) => (level, path) }
     val restrictions = (exact ++ SandboxPlan.masks(plan)).distinct
@@ -68,14 +68,16 @@ private[atc] object WindowsMxc:
     val readOnly = restrictions.collect { case (Level.ReadOnly, path) => path }
     def under(path: Path, roots: List[Path]) = roots.exists(PlatformPath.within(path, _))
     val requestedWrites = (plan.writable ++ plan.cache ++ plan.locks :+ tmp).distinct
-    val writes = requestedWrites.filterNot(path => under(path, hidden ++ readOnly))
+    val writes = requestedWrites.filter(existing).filterNot(path => under(path, hidden ++ readOnly))
     if writes.exists(_.getParent == null) then
       throw SecurityException("Access denied: Windows MXC writable grants must name a directory below a volume root")
     val granted = (plan.readable ++ plan.toolchain ++ systemPaths ++ requestedWrites).distinct
-    val reads = granted
+    val reads = granted.filter(existing)
       .filterNot(path => under(path, hidden) || under(path, writes))
-    val restrictedReads = readOnly.filter(path => under(path, granted) && !under(path, hidden))
-    filePolicy((reads ++ restrictedReads).distinct, writes, hidden)
+    val restrictedReads = readOnly.filter(path => existing(path) && under(path, granted) && !under(path, hidden))
+    filePolicy((reads ++ restrictedReads).distinct, writes, hidden.filter(existing))
+
+  private def existing(path: Path): Boolean = Files.exists(path, LinkOption.NOFOLLOW_LINKS)
 
   /** An explicit deny on each volume also removes implicit ALL_APPLICATION_PACKAGES
     * access. More-specific grants reopen only the roots in this request. */

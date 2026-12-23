@@ -210,8 +210,9 @@ classified input require a [classified block](#classified-blocks).
   and restrictions come from the same plan as Unix; explicit volume denies remove
   ambient application-package grants, and more-specific paths grant the requested
   access. Child grants beneath protected paths are removed or made read-only so they
-  cannot reopen a restriction. Exact restrictions include missing paths; globs are
-  expanded over the files present at launch, as on Linux.
+  cannot reopen a restriction. Native PSEC rejects missing paths, so only existing
+  grants and restrictions are emitted; globs are expanded at launch, as on Linux.
+  A restricted name created later is not covered by that command's snapshot.
   Commands and the evaluator are offline. `withNetwork` commands are refused because
   MXC's identity-less proxy route requires bidirectional host-loopback access; ATC
   has not implemented a proxy with a package or AppContainer identity. Host HTTP
@@ -389,6 +390,8 @@ Requests exceeding the Windows environment transport limit are refused. The JVM'
 and commands' standard streams remain connected through the helper, including the
 evaluator's binary protocol. Windows `.cmd`/`.bat` launchers run through a confined
 `cmd.exe`; embedded quotes, `%`, `!`, and line breaks in their arguments are refused.
+Classpath JAR manifests are expanded before confinement so launcher JARs can still
+reach the application classes and dependencies they name.
 
 Project copies preserve ordinary files and symbolic links without traversing them.
 Creating a symbolic link may require Windows Developer Mode or the appropriate
