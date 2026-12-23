@@ -5,7 +5,10 @@ import atc.platform.{Platform, PlatformPath}
 
 import java.nio.channels.{FileChannel, OverlappingFileLockException}
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{Files, LinkOption, Path, Paths, StandardCopyOption, StandardOpenOption}
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.{
+  FileVisitResult, Files, LinkOption, Path, Paths, SimpleFileVisitor, StandardCopyOption, StandardOpenOption
+}
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
 import scala.jdk.CollectionConverters.*
@@ -243,10 +246,52 @@ object Isolation:
           deleteTree(target)
           run(List("/bin/cp", "-R", "-p", source.toString, target.toString))
         }
-      else if Platform.isWindows then false
+      else if Platform.isWindows then
+        copyTree(source, target)
+        true
       else run(List("cp", "-a", "--reflink=auto", source.toString, target.toString))
     if !cloned then throw IllegalStateException(s"could not copy $source to $target")
 
+  /** Windows has no cp/reflink equivalent in the launcher. Never follow links into the
+    * original project or elsewhere, or copy an unrecognized reparse point as a directory. */
+  private[atc] def copyTree(source: Path, target: Path): Unit =
+    Files.walkFileTree(
+      source,
+      new SimpleFileVisitor[Path]:
+        private def copy(path: Path, attrs: BasicFileAttributes): Unit =
+          if attrs.isOther then throw java.io.IOException(s"Cannot safely copy special file or reparse point: $path")
+          Files.copy(
+            path,
+            target.resolve(source.relativize(path)),
+            LinkOption.NOFOLLOW_LINKS,
+            StandardCopyOption.COPY_ATTRIBUTES
+          )
+        override def preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult =
+          copy(dir, attrs)
+          FileVisitResult.CONTINUE
+        override def visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult =
+          copy(file, attrs)
+          FileVisitResult.CONTINUE
+        override def postVisitDirectory(dir: Path, error: java.io.IOException | Null): FileVisitResult =
+          if error != null then throw error
+          Files.setLastModifiedTime(target.resolve(source.relativize(dir)), Files.getLastModifiedTime(dir))
+          FileVisitResult.CONTINUE
+    )
+
   def deleteTree(root: Path): Unit =
     if Files.exists(root, java.nio.file.LinkOption.NOFOLLOW_LINKS) then
-      Using.resource(Files.walk(root).nn)(_.iterator.nn.asScala.toList).reverse.foreach(Files.deleteIfExists)
+      Using.resource(Files.walk(root).nn)(_.iterator.nn.asScala.toList).reverse.foreach: path =>
+        try Files.deleteIfExists(path)
+        catch
+          case e: java.nio.file.AccessDeniedException
+              if Platform.isWindows && Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) =>
+            // Git's copied objects can carry DOS read-only. Clear only that bit on
+            // files being removed, never on a symlink's target in the original tree.
+            val view = Files.getFileAttributeView(
+              path,
+              classOf[java.nio.file.attribute.DosFileAttributeView],
+              LinkOption.NOFOLLOW_LINKS
+            ).nn
+            if !view.readAttributes().nn.isReadOnly then throw e
+            view.setReadOnly(false)
+            Files.deleteIfExists(path)

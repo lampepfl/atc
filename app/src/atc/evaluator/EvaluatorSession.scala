@@ -133,7 +133,9 @@ object EvaluatorSession:
   /** Start an evaluator process for `host`, confined by `sandbox` when that confines commands
     * (unconfined otherwise, as in tests), and load the preamble. */
   def start(config: SandboxConfig, host: Host, sandbox: CommandSandbox): EvaluatorSession =
-    val java = PlatformPath.canonical(Paths.get(System.getProperty("java.home"), "bin", "java").nn)
+    val java = PlatformPath.canonical(
+      Paths.get(System.getProperty("java.home"), "bin", if Platform.isWindows then "java.exe" else "java").nn
+    )
     val classpath = entries(System.getProperty("java.class.path"))
     val library = entries(System.getProperty("atc.lib.classpath"))
     val work = PlatformPath.canonical(Files.createTempDirectory(tempRoot, "atc-evaluator-").nn)

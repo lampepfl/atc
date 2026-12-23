@@ -1,10 +1,9 @@
 package atc.confine
 
-import atc.confine.SandboxPlan.{Level, Restriction, Target}
-import atc.platform.{PathGlob, PlatformPath}
+import atc.confine.SandboxPlan.Level
+import atc.platform.PlatformPath
 
-import java.nio.file.attribute.BasicFileAttributes
-import java.nio.file.{FileVisitResult, Files, LinkOption, Path, Paths, SimpleFileVisitor}
+import java.nio.file.{Files, LinkOption, Path, Paths}
 import java.util.concurrent.TimeUnit
 import scala.jdk.CollectionConverters.*
 import scala.util.control.NonFatal
@@ -163,47 +162,4 @@ private[atc] object Bubblewrap:
       case _ if Files.isDirectory(source, LinkOption.NOFOLLOW_LINKS) => List("--tmpfs", shown, "--remount-ro", shown)
       case _ => List("--ro-bind", "/dev/null", shown)
 
-  /** Expand globs over all granted roots, including dependencies and read-only trees.
-    * Missing a match would make that path visible to a command. */
-  def masks(plan: SandboxPlan): List[(Level, Path)] =
-    val exact = plan.restrictions.collect:
-      case Restriction(level, Target.Exact(path)) if Files.exists(path, LinkOption.NOFOLLOW_LINKS) => (level, path)
-    val patterns = plan.restrictions.collect:
-      case Restriction(level, Target.Component(glob)) =>
-        val pattern = PathGlob.pattern(glob)
-        (level, (p: Path) => Option(p.getFileName).exists(name => pattern.matcher(name.toString).matches()))
-      case Restriction(level, Target.Anchored(root, glob)) =>
-        val pattern = PathGlob.pattern(glob)
-        (
-          level,
-          (p: Path) => p.startsWith(root) && pattern.matcher(PlatformPath.portable(root.relativize(p).nn)).matches()
-        )
-    val roots = (plan.writable ++ plan.readable).distinct
-    val found = List.newBuilder[(Level, Path)]
-    if patterns.nonEmpty then
-      // Scan only the outermost roots. A read-only directory can contain stricter
-      // restrictions, so only an entirely masked directory prunes the traversal.
-      for root <- roots if !roots.exists(other => other != root && root.startsWith(other)) && Files.exists(root) do
-        Files.walkFileTree(
-          root,
-          new SimpleFileVisitor[Path]:
-            private def check(path: Path): FileVisitResult =
-              val level =
-                patterns.iterator.collect { case (level, matches) if matches(path) => level }.minByOption(_.ordinal)
-              level.foreach(l => found += ((l, path)))
-              if level.exists(_ != Level.ReadOnly) then FileVisitResult.SKIP_SUBTREE else FileVisitResult.CONTINUE
-            override def preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult = check(dir)
-            override def visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult =
-              check(file)
-              FileVisitResult.CONTINUE
-            override def visitFileFailed(file: Path, error: java.io.IOException): FileVisitResult =
-              error match
-                case _: java.nio.file.NoSuchFileException => FileVisitResult.CONTINUE
-                case _ => throw error
-        )
-    // A later read-only bind must never bring a hidden file or subtree back into view.
-    val levels = (exact ++ found.result()).groupMapReduce(_._2)(_._1)((a, b) => if a.ordinal < b.ordinal then a else b)
-    def covered(path: Path): Boolean =
-      val parent = path.getParent
-      parent != null && (levels.get(parent).exists(_ != Level.ReadOnly) || covered(parent))
-    levels.iterator.collect { case (path, level) if !covered(path) => (level, path) }.toList
+  def masks(plan: SandboxPlan): List[(Level, Path)] = SandboxPlan.masks(plan)

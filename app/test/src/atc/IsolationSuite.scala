@@ -17,9 +17,45 @@ class IsolationSuite extends munit.FunSuite:
 
   override def beforeEach(context: BeforeEach): Unit =
     assume(gitAvailable, "git is not installed")
-    assume(!Platform.isWindows, "copies are made with cp")
 
   private def tempDir(prefix: String): Path = Files.createTempDirectory(prefix).nn.toRealPath().nn
+
+  test("the Windows copy implementation keeps nested files and independent bytes"):
+    val source = tempDir("atc-copy-source")
+    val target = tempDir("atc-copy-parent").resolve("copy").nn
+    val nested = Files.createDirectories(source.resolve("nested/empty")).nn
+    Files.writeString(source.resolve("nested/file.txt"), "before")
+    Isolation.copyTree(source, target)
+    assert(Files.isDirectory(target.resolve("nested/empty")))
+    Files.writeString(target.resolve("nested/file.txt"), "after")
+    assertEquals(Files.readString(source.resolve("nested/file.txt")), "before")
+    assertEquals(Files.getLastModifiedTime(target.resolve("nested/empty")), Files.getLastModifiedTime(nested))
+
+  test("the Windows copy implementation preserves links without traversing them"):
+    assume(!Platform.isWindows, "creating symbolic links may require Windows Developer Mode")
+    val source = tempDir("atc-copy-links")
+    val outside = tempDir("atc-copy-outside")
+    Files.writeString(outside.resolve("private.txt"), "outside")
+    Files.createSymbolicLink(source.resolve("link"), outside)
+    Files.createSymbolicLink(source.resolve("broken"), Path.of("missing"))
+    val target = tempDir("atc-copy-target").resolve("copy").nn
+    Isolation.copyTree(source, target)
+    assert(Files.isSymbolicLink(target.resolve("link")))
+    assertEquals(Files.readSymbolicLink(target.resolve("link")), outside)
+    assertEquals(Files.readSymbolicLink(target.resolve("broken")), Path.of("missing"))
+
+  test("Windows can remove copied read-only git objects without changing their source"):
+    assume(Platform.isWindows, "DOS read-only attributes")
+    val source = tempDir("atc-copy-readonly")
+    val file = Files.writeString(source.resolve("object"), "object").nn
+    Files.setAttribute(file, "dos:readonly", true)
+    try
+      val target = tempDir("atc-copy-parent").resolve("copy").nn
+      Isolation.copyTree(source, target)
+      Isolation.deleteTree(target)
+      assert(!Files.exists(target))
+      assertEquals(Files.getAttribute(file, "dos:readonly"), java.lang.Boolean.TRUE)
+    finally Files.setAttribute(file, "dos:readonly", false)
 
   private final class Setup(excluded: String => Boolean = _ => false):
     val project: Path = tempDir("atc-isolate-project")

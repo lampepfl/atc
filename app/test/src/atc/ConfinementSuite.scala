@@ -137,7 +137,10 @@ class ConfinementSuite extends munit.FunSuite:
 
   // ── running commands ────────────────────────────────────────────
 
-  private lazy val sandbox: CommandSandbox = CommandSandbox.detect("auto")
+  // These execution fixtures use Unix programs. Windows has native PowerShell
+  // enforcement checks in WindowsMxcSuite, while the plan tests above are portable.
+  private lazy val sandbox: CommandSandbox =
+    if Platform.isWindows then CommandSandbox.Unconfined("Unix command fixtures") else CommandSandbox.detect("auto")
 
   /** A host whose commands run in the platform's sandbox; skips when there is none. */
   private def confined(mode: Mode = Mode.Local): TestEnv =

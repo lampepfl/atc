@@ -11,8 +11,8 @@ import scala.jdk.CollectionConverters.*
 import scala.util.Using
 import scala.util.control.NonFatal
 
-/** How the commands the agent runs are confined: under Seatbelt on macOS, under
-  * bubblewrap on Linux, or not at all. The `osSandbox` setting chooses
+/** How the commands the agent runs are confined: under Seatbelt on macOS,
+  * bubblewrap on Linux, MXC on Windows, or not at all. The `osSandbox` setting chooses
   * between confining when the platform can (`auto`), refusing commands when it
   * cannot (`required`) and not confining (`off`). */
 sealed trait CommandSandbox:
@@ -95,7 +95,7 @@ object CommandSandbox:
   def detect(setting: String, mirror: Option[(Path, Path)]): CommandSandbox =
     lazy val backend: Either[String, CommandSandbox] =
       if Platform.isMac then Either.cond(Seatbelt.available, SeatbeltSandbox(), "sandbox-exec cannot run here")
-      else if Platform.isWindows then Left("Windows has no command sandbox yet")
+      else if Platform.isWindows then WindowsMxc.detect().map(WindowsSandbox(_))
       else
         Either.cond(
           Bubblewrap.available,
@@ -134,6 +134,8 @@ object CommandSandbox:
         case None =>
           val base =
             if Platform.isMac then home.resolve("Library/Caches").nn
+            else if Platform.isWindows then
+              Option(System.getenv("LOCALAPPDATA")).map(Paths.get(_).nn).getOrElse(home.resolve("AppData/Local"))
             else Option(System.getenv("XDG_CACHE_HOME")).map(Paths.get(_).nn).getOrElse(home.resolve(".cache"))
           base.resolve("atc-sandbox").nn
       if !Files.isDirectory(dir) then
@@ -167,7 +169,7 @@ object CommandSandbox:
     val environment = stage.environment().nn
     AgentVariables.foreach(environment.remove)
     // A read-only command cannot read the user's git configuration; git would stop at it.
-    if readOnly then environment.put("GIT_CONFIG_GLOBAL", "/dev/null")
+    if readOnly then environment.put("GIT_CONFIG_GLOBAL", Platform.nullDevice.toString)
     environment.put("TMPDIR", tmp)
     environment.put("TMPPREFIX", s"$tmp/zsh")
     environment.put("MPLCONFIGDIR", cache.resolve("matplotlib").toString)
@@ -235,6 +237,49 @@ object CommandSandbox:
           configure(stage, prefix, tmp.toString, cache, proxy.map(_.port), readOnly = !writable)
           // The JVM on macOS ignores TMPDIR and would write into the user's shared temporary directory.
           appendOption(stage.environment().nn, "JAVA_TOOL_OPTIONS", s"-Djava.io.tmpdir=$tmp")
+
+  private final class WindowsSandbox(executor: Path) extends CommandSandbox:
+    def confined: Boolean = true
+    def describe: String = "sandboxed with Windows MXC"
+    override def notice: Option[String] = Some("sandboxed with Windows MXC; networked commands are unavailable")
+    override def evaluator(java: Path, readable: List[Path]): Option[EvaluatorLaunch] =
+      Some(EvaluatorLaunch(
+        Nil,
+        stage =>
+          val request = WindowsMxc.evaluatorRequest(stage, readable)
+          WindowsMxc.requireSupport(executor, request)
+          WindowsMxc.wrap(executor, stage, request)
+          stage.start().nn
+      ))
+    def prepare(
+      stages: List[ProcessBuilder],
+      policy: Policy,
+      scope: ScopeId,
+      network: Option[ScopeId],
+      writable: Boolean,
+      cwd: Path,
+      line: String,
+    ): Launch =
+      // MXC's identity-less proxy mode opens host loopback in both directions. ATC
+      // cannot offer that as an outbound-only Network capability.
+      if network.nonEmpty then throw SecurityException(WindowsMxc.NetworkUnavailable)
+      val sandboxPlan = plan(policy, scope, network, writable, cwd)
+      val tmp = PlatformPath.canonical(Files.createTempDirectory("atc-command-").nn)
+      var requests = List.empty[ujson.Obj]
+      prepared(
+        builders =>
+          requests.foreach(WindowsMxc.requireSupport(executor, _))
+          startHere(builders)
+        ,
+        deleteTree(tmp)
+      ):
+        requests = stages.map: stage =>
+          val cache = sandboxPlan.cache.getOrElse(tmp.resolve("cache").nn)
+          configure(stage, Nil, tmp.toString, cache, None, readOnly = !writable)
+          appendOption(stage.environment().nn, "JAVA_TOOL_OPTIONS", s"\"-Djava.io.tmpdir=$tmp\"")
+          val request = WindowsMxc.commandRequest(stage, sandboxPlan, tmp)
+          WindowsMxc.wrap(executor, stage, request)
+          request
 
   /** `socat`, when present, forwards the sandbox's loopback proxy port to the host's proxy. */
   private final class BubblewrapSandbox(socat: Option[Path], mirror: Option[(Path, Path)]) extends CommandSandbox:

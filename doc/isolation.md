@@ -112,8 +112,8 @@ only.
 With OS confinement, each pipeline stage runs under a sandbox generated at launch from the capabilities
 passed to `exec`, the current scope's grants and the policy. The policy is first rendered as
 concrete lists (readable roots, writable roots, masked paths, network mode), which a backend
-turns into a Seatbelt profile (macOS) or bubblewrap arguments (Linux); planned for Windows:
-`srt` settings.
+turns into a Seatbelt profile (macOS), bubblewrap arguments (Linux), or an MXC
+ProcessContainer request (Windows 11).
 
 | Capability passed to `exec` | Process authority |
 |---|---|
@@ -203,10 +203,19 @@ classified input require a [classified block](#classified-blocks).
   roots before launch. A new restricted path created by the command will have no mask.
   ATC starts bubblewrap on a long-lived thread because the parent-death signal fires
   when the thread that launched it exits.
-- Windows (planned): Anthropic's sandbox runtime (`srt`) through one long-running helper process per
-  session, since the `srt` CLI costs 170 to 250 ms per command (Node start-up, module loading,
-  proxy and monitor set-up). It needs a one-time elevated install and runs commands as a
-  dedicated user.
+- Windows: Microsoft's native `wxc-exec.exe`, using the stable MXC `1.0.0` JSON
+  contract and explicitly selecting `processcontainer`. ATC probes the exact request
+  before starting any pipeline stage and refuses unsupported policies. The executor
+  owns a kill-on-close job containing the command and its descendants. File grants
+  and restrictions come from the same plan as Unix; explicit volume denies remove
+  ambient application-package grants, and more-specific paths grant the requested
+  access. Child grants beneath protected paths are removed or made read-only so they
+  cannot reopen a restriction. Exact restrictions include missing paths; globs are
+  expanded over the files present at launch, as on Linux.
+  Commands and the evaluator are offline. `withNetwork` commands are refused because
+  MXC's identity-less proxy route requires bidirectional host-loopback access; ATC
+  has not implemented a proxy with a package or AppContainer identity. Host HTTP
+  operations in full mode continue to use their existing permission checks.
 
 ### L3: checkpoints
 
@@ -247,7 +256,7 @@ directory fails with `EXDEV`.
 | A fault in capture checking or safe mode | L1 policy, L2, L3 |
 | A malicious permitted command or test | L2, L3 |
 | A policy that grants too much | L3 review and revert, protected paths |
-| No OS sandbox (Windows before `srt`, Linux without user namespaces) | L0, the host's policy checks, L3; commands and the REPL run unconfined in ATC, and ATC says so |
+| No OS sandbox (Windows without usable MXC, Linux without user namespaces) | L0, the host's policy checks, L3; commands and the REPL run unconfined in ATC, and ATC says so |
 | A damaged checkpoint store | L0 to L2 |
 
 ## The agent API with the sandbox
@@ -337,9 +346,10 @@ rejects as well. The agent is told why; the rejected requests are listed for the
 end of the turn, to grant for the next one. Deny lists and locked rules are unchanged.
 
 Isolate keeps one copy per project at a fixed location (an APFS clone on macOS, a reflink or
-plain copy on Linux), kept between sessions so that build caches stay warm; the session moves
+plain copy on Linux, a file copy on Windows), kept between sessions so that build caches stay warm; the session moves
 to the copy, and the original project is locked out of it. On macOS commands see the copy at its own path.
-On Linux bubblewrap also mounts it at the original project path. `/apply` writes only
+On Linux bubblewrap also mounts it at the original project path. Windows commands see
+the copy's own path. `/apply` writes only
 the tree shown in the preview. It merges non-overlapping edits and leaves conflicting
 changes pending. `/discard` resets recorded changes in the copy and refreshes it
 from the project. Ignored build output may persist. Both operations use the same
@@ -349,9 +359,66 @@ Git-backed store as [checkpoints](#l3-checkpoints).
 
 | Layer | macOS | Linux | Windows |
 |---|---|---|---|
-| L1 evaluator | Seatbelt profile | bubblewrap | Unavailable |
-| L2 commands | Seatbelt | bubblewrap | Unavailable |
-| L3 checkpoints | git store; isolate mode's copy | git store; isolate mode's copy | git store |
+| L1 evaluator | Seatbelt profile | bubblewrap | MXC ProcessContainer |
+| L2 commands | Seatbelt | bubblewrap | MXC ProcessContainer, offline |
+| L3 checkpoints | git store; isolate mode's copy | git store; isolate mode's copy | git store; isolate mode's copy |
+
+### Windows 11 setup
+
+Use a current Windows 11 installation with native PSEC/BaseContainer support and
+Microsoft's [MXC release binaries](https://github.com/microsoft/mxc/releases/tag/v1.3.0)
+(version 1.3.0 or later). Extract `wxc-exec.exe` and its accompanying runtime files
+for the machine's architecture into a trusted directory outside the project. Put
+that directory on `PATH`, or set an absolute executable path before starting ATC:
+
+```powershell
+$env:ATC_MXC_EXEC = 'C:\Tools\mxc\wxc-exec.exe'
+atc --mode isolate
+```
+
+No Node.js runtime, separate Windows account, permanent ACL changes, or elevated
+sandbox setup is needed. ATC checks native capability support, rather than relying
+on a Windows build number alone. Unsupported hosts follow `osSandbox`'s existing
+`auto`/`required` behavior; isolate mode and read-only/classified commands always
+require confinement. A command failure never retries outside MXC. Windows 10 and
+Windows 11 installations without the required APIs cannot use this backend.
+
+The native helper receives its request through `MXC_CONFIG_BASE64`; the payload
+is not parsed by a host shell and is excluded from the child's explicit environment.
+Requests exceeding the Windows environment transport limit are refused. The JVM's
+and commands' standard streams remain connected through the helper, including the
+evaluator's binary protocol. Windows `.cmd`/`.bat` launchers run through a confined
+`cmd.exe`; embedded quotes, `%`, `!`, and line breaks in their arguments are refused.
+
+Project copies preserve ordinary files and symbolic links without traversing them.
+Creating a symbolic link may require Windows Developer Mode or the appropriate
+privilege; an unsupported reparse point or copy failure stops entry into isolate mode.
+
+The implementation choice follows [Codex's MXC backend](https://github.com/openai/codex/tree/main/codex-rs/mxc-sandbox).
+Its older restricted-token backend cannot enforce denied reads, while the elevated
+backend and Anthropic's `srt-win` require persistent account/ACL setup. MXC provides
+per-process policy and native lifetime enforcement without that setup. See Microsoft's
+[filesystem](https://github.com/microsoft/mxc/blob/main/docs/backends/process-container/filesystem.md)
+and [networking](https://github.com/microsoft/mxc/blob/main/docs/backends/process-container/networking.md)
+contracts for the platform semantics.
+
+Portable tests cover request construction, restriction precedence, quoting, capability
+refusal, and copying. On a supported Windows host, run the native checks with:
+
+```powershell
+$env:ATC_REQUIRE_MXC_TESTS = '1'
+.\mill.bat --no-daemon app.test.testOnly atc.WindowsMxcSuite atc.IsolationSuite atc.EvaluatorSuite
+```
+
+`ATC_REQUIRE_MXC_TESTS=1` turns missing MXC support into a failure in the native suite;
+the evaluator suite enforces the same requirement. Otherwise those tests skip on
+unsupported machines. The Windows entry in the shared [Scala CI matrix](../.github/workflows/scala.yml)
+uses GitHub's `windows-11-arm` image and runs the full application, wrapper, and VS Code
+test suites alongside Linux and macOS. Its setup installs the pinned ARM64 MXC runtime
+with an archive checksum check, and its application tests require native confinement.
+It uploads the capability probe and test reports. An unsupported runner fails the job
+rather than reporting skipped enforcement tests as a pass. This supplies native ARM64
+coverage; x64 enforcement still needs a supported Windows 11 x64 machine.
 
 ## Spike measurements
 
@@ -372,6 +439,11 @@ Desktop for Linux.
 
 ## Residual risks
 
+- On Windows, MXC leaves Win32k enabled so PowerShell and the JVM can start. Clipboard
+  access and synthetic input are blocked, but a command can open windows. MXC also
+  supplies private per-container temporary/application data, even for the evaluator.
+  File rules govern path names; an independently allowed hard link can reach the same
+  bytes as a denied name. Native enforcement requires testing on a supported Windows host.
 - Classified content is protected by the compiler only, with or without L1.
 - Committed classified files remain readable through git objects by any process that may
   read `.git`.

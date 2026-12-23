@@ -424,8 +424,9 @@ reference, `env`/`denyEnv` rules, and merge semantics.
 - **Practical limits:**
   - *You are trusted; the model is not.* ATC defends against mistaken or prompt-injected models, not
     permissive user grants.
-  - ATC uses bubblewrap on Linux and Seatbelt on macOS to confine the evaluator and commands.
-    Confined commands run offline by default. Linux needs `socat` for the network proxy.
+  - ATC uses bubblewrap on Linux, Seatbelt on macOS, and [MXC on supported Windows 11 systems](doc/isolation.md#windows-11-setup)
+    to confine the evaluator and commands. Confined commands run offline by default.
+    Linux needs `socat` for the network proxy; Windows commands currently stay offline.
     With the default `"osSandbox": "auto"`, missing OS support leaves permitted commands
     running with your privileges and Scala running in the host JVM. Set `"osSandbox": "required"`
     to refuse that fallback. See [isolation limits](doc/isolation.md#residual-risks).

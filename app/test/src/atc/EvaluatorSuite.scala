@@ -19,8 +19,9 @@ class EvaluatorSuite extends munit.FunSuite:
   private def withSession[T](env: TestEnv, mode: Mode = Mode.Full, timeout: Option[Long] = Some(60_000L))(
     body: EvaluatorSession => T
   ): T =
-    // ATC starts an evaluator only under an OS sandbox, which it does not have on Windows yet.
-    assume(!Platform.isWindows, "no evaluator process on Windows")
+    if Platform.isWindows && ProcessEnvironment.get("ATC_REQUIRE_MXC_TESTS").contains("1") then
+      assert(sandbox.confined, sandbox.describe)
+    assume(!Platform.isWindows || sandbox.confined, "Windows MXC is unavailable")
     env.policy.mode = mode
     val session = EvaluatorSession.start(SandboxConfig(true, mode, timeout), env.host, sandbox)
     env.session = Some(session) // host-side prints go to the evaluator, as in the application
@@ -36,7 +37,8 @@ class EvaluatorSuite extends munit.FunSuite:
       val written = session.run("""write("b.txt", "written"); println("done")""")
       assert(written.success && written.output.contains("done"), written.render)
       assertEquals(env.contents("b.txt"), "written")
-      val denied = session.run("""read("/etc/hosts")""")
+      val outside = ujson.write(TestEnv.outsideDir().resolve("private.txt").toString)
+      val denied = session.run(s"read($outside)")
       assert(!denied.success && denied.render.contains("Access denied"), denied.render)
 
   test("the evaluator forwards named inputs, images, scoped memory and environment overrides"):
@@ -241,15 +243,21 @@ class EvaluatorSuite extends munit.FunSuite:
          |    catch (Throwable e) { System.out.println(what + " denied"); }
          |  }
          |  public static void main(String[] args) {
-         |    attempt("home", () -> java.nio.file.Files.readString(java.nio.file.Path.of("$secret")));
+         |    attempt("home", () -> java.nio.file.Files.readString(java.nio.file.Path.of(${ujson.write(
+          secret.toString
+        )})));
          |    attempt("network", () -> new java.net.Socket("1.1.1.1", 443));
-         |    attempt("write", () -> java.nio.file.Files.writeString(java.nio.file.Path.of("$work", "out.txt"), "x"));
+         |    attempt("write", () -> java.nio.file.Files.writeString(java.nio.file.Path.of(${ujson.write(
+          work.toString
+        )}, "out.txt"), "x"));
          |    attempt("exec", () -> new ProcessBuilder("/bin/echo").start().waitFor());
          |  }
          |}""".stripMargin,
     )
     try
-      val java = PlatformPath.canonical(Paths.get(System.getProperty("java.home"), "bin", "java").nn)
+      val java = PlatformPath.canonical(
+        Paths.get(System.getProperty("java.home"), "bin", if Platform.isWindows then "java.exe" else "java").nn
+      )
       val javaHome = PlatformPath.canonical(Paths.get(System.getProperty("java.home")).nn)
       val launch = sandbox.evaluator(java, List(javaHome, work)).get
       val builder = ProcessBuilder((launch.prefix ++ List(java.toString, "-Xlog:disable", probe.toString)).asJava)
