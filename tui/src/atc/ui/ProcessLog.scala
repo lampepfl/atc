@@ -1,5 +1,7 @@
 package atc.ui
 
+import atc.TextFiles
+
 import scala.collection.mutable
 
 import Ansi.Cyan
@@ -26,7 +28,7 @@ private[ui] final class ProcessLog(
   def enqueue(text: String): Unit = if !isClosed() then
     frame:
       if pending.size >= 100 then pending.dequeue()
-      pending.enqueue(text.take(2000))
+      pending.enqueue(TextFiles.takeChars(text, 2000))
       flush()
 
   /** Flush queued notifications into the active tool block or as rendered lines. Must hold `screen`'s lock. */

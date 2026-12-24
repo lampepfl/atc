@@ -152,7 +152,13 @@ final class MarkdownStream(
     val hang =
       if style.lineKind == LineKind.Quote && prefix.nonEmpty then sgr(Dim) + glyphs.quote + " "
       else " " * prefixWidth
-    wrapper.startLine(prefixWidth, hang, Screen.displayWidth(hang))
+    val initialSgr =
+      if style.hasStyle then
+        val sb = java.lang.StringBuilder()
+        style.appendCurrent(sb)
+        sb.toString
+      else ""
+    wrapper.startLine(prefixWidth, hang, Screen.displayWidth(hang), initialSgr)
     prefix
 
   private def linePrefix(line: String): String =
@@ -208,7 +214,7 @@ final class MarkdownStream(
 
   /** Close inline styles at the end of a line so mistakes stay local. */
   private def endLine(out: java.lang.StringBuilder): Unit =
-    wrapper.endWord(out, style)
+    wrapper.endWord(out)
     if style.hasStyle then out.append(Reset)
     style.resetLine()
     wrapper.reset()
@@ -220,7 +226,7 @@ final class MarkdownStream(
     else
       val rendered = java.lang.StringBuilder(text.length)
       appendSpans(text, rendered)
-      wrapper.flow(rendered.toString, out, style)
+      wrapper.flow(rendered.toString, out)
 
   /** Highlight a fenced code line using lines since any open block comment or string
     * (up to [[OpenFenceContext]]), or the last [[FenceContext]] lines otherwise, keeping
@@ -417,10 +423,15 @@ object MarkdownStream:
     /** Spaces before the held word: written with it, or dropped when it starts a new row. */
     private var spaces = 0
 
-    def startLine(prefixWidth: Int, hangText: String, hangWidth: Int): Unit =
+    private var activeSgr = ""
+    private var sgrAfterWord = ""
+
+    def startLine(prefixWidth: Int, hangText: String, hangWidth: Int, initialSgr: String): Unit =
       col = prefixWidth
       hang = hangText
       hangCells = hangWidth
+      activeSgr = initialSgr
+      sgrAfterWord = initialSgr
 
     def reset(): Unit =
       col = 0
@@ -429,22 +440,25 @@ object MarkdownStream:
       word.setLength(0)
       wordCells = 0
       spaces = 0
+      activeSgr = ""
+      sgrAfterWord = ""
 
     /** Lay rendered text out in rows of `columns` cells, breaking before a word that does not
-      * fit; style sequences take no cells and travel with their word. */
-    def flow(rendered: String, out: java.lang.StringBuilder, style: InlineStyle): Unit =
+      * fit; style sequences take no cells and track active SGR state at each break point. */
+    def flow(rendered: String, out: java.lang.StringBuilder): Unit =
       var i = 0
       val n = rendered.length
       while i < n do
         val styleEnd = Screen.sgrEnd(rendered, i)
         if styleEnd > 0 then
           word.append(rendered, i, styleEnd)
+          sgrAfterWord = Screen.applySgr(sgrAfterWord, rendered, i, styleEnd)
           i = styleEnd
         else
           val cp = rendered.codePointAt(i)
           val size = Character.charCount(cp)
           if cp == ' ' then
-            endWord(out, style)
+            endWord(out)
             spaces += 1
           else
             word.append(rendered, i, i + size)
@@ -453,13 +467,13 @@ object MarkdownStream:
 
     /** Write the held word after its spaces, or start a new row with it when it does not fit on
       * this one. Spaces with no word after them end the line and are dropped. */
-    def endWord(out: java.lang.StringBuilder, style: InlineStyle): Unit =
+    def endWord(out: java.lang.StringBuilder): Unit =
       val hasWord = word.length > 0
       val wrap = wordCells > 0 && col > hangCells && col + spaces + wordCells > columns()
       if wrap then
-        if style.hasStyle then out.append(Ansi.Reset)
+        if activeSgr.nonEmpty then out.append(Ansi.Reset)
         out.append('\n').append(hang)
-        if style.hasStyle then style.appendCurrent(out)
+        if activeSgr.nonEmpty then out.append(activeSgr)
       else if hasWord then
         var k = 0
         while k < spaces do
@@ -467,6 +481,7 @@ object MarkdownStream:
           k += 1
       col = (if wrap then hangCells else col + (if hasWord then spaces else 0)) + wordCells
       if hasWord then out.append(word)
+      activeSgr = sgrAfterWord
       word.setLength(0)
       wordCells = 0
       spaces = 0

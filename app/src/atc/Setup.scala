@@ -2,19 +2,19 @@ package atc
 
 import atc.config.{Config, Configuration, KeyBindings, ModelListStore, ProjectTrust, ProviderPreset}
 import atc.llm.{ChatGPTAuth, ChatModel}
+import atc.perms.PermissionRequest
 import atc.platform.{Platform, PlatformPath}
 import atc.platform.PlatformPath./
 import atc.commands.MenuUi
 
 import java.nio.file.{Files, LinkOption, Path}
-import java.util.concurrent.CompletableFuture
 
 /** Pre-session bootstrap: first-run provider setup, starter project configuration,
   * and untrusted project grant confirmation. */
 object Setup:
-  /** The menus of setup, and its question whether to trust a project's config. */
+  /** UI callbacks for setup menus and project-trust prompts. */
   private[atc] trait Ui extends MenuUi:
-    /** `trust`, `quit`, or anything else (also none) to run without the grants. */
+    /** Returns `"trust"`, `"quit"`, or another value (or `None`) to run without the grants. */
     def askTrust(summary: ProjectTrust.PromptSummary): Option[String]
 
   /** Load configuration layers, prompting to create missing files or trust project
@@ -30,11 +30,16 @@ object Setup:
     *    those grants, or exit. Non-interactive runs omit them unless `--approve-all` is set.
     *
     * Throws [[SessionCore.Exit]] when the user opts to edit the starter config manually or quit. */
-  def load(args: Cli.Args, ui: Ui, globalDir: Path = Config.globalDir): Configuration =
+  def load(
+    args: Cli.Args,
+    ui: Ui,
+    globalDir: Path = Config.globalDir,
+    auth: ChatGPTAuth = ChatGPTAuth.default,
+  ): Configuration =
     val interactive = args.prompt.isEmpty
     val globalPath = globalDir / "config.json"
     val globalKeysPath = globalDir / Config.KeysFile
-    val bundledGlobal = firstRunOnboarding(args, ui, globalDir, globalPath, globalKeysPath, interactive)
+    val bundledGlobal = firstRunOnboarding(args, ui, globalDir, globalPath, globalKeysPath, interactive, auth)
 
     def loadConfig(): Configuration =
       Config.load(args.cwd, args.config, globalPath, bundledGlobal = bundledGlobal, trustProject = args.approveAll)
@@ -65,6 +70,7 @@ object Setup:
     globalPath: Path,
     globalKeysPath: Path,
     interactive: Boolean,
+    auth: ChatGPTAuth,
   ): Boolean =
     val globalMissing = !Files.isRegularFile(globalPath)
     // A `-c` file may define the providers itself, so only a plain start asks.
@@ -75,7 +81,7 @@ object Setup:
         if ui.menusAvailable then
           // Only the user's own keys: a project's key file is not trusted yet.
           val keys = KeyBindings.load(List(globalKeysPath))
-          FirstRun.run(ui, ProviderPreset.all, keys, ChatModel.listModels(_, keys.names.toSet), signIn)
+          FirstRun.run(ui, ProviderPreset.all, keys, ChatModel.listModels(_, keys.names.toSet), signIn(_, _, auth))
         else if ui.confirm("Write the starter config and key bindings there?") then
           FirstRun.Outcome.ConfigureYourself
         else FirstRun.Outcome.NotNow
@@ -153,7 +159,7 @@ object Setup:
           val state = if summary.changed then "has changed since you trusted it" else "is not yet trusted"
           val config = PlatformPath.display(summary.file)
           ui.warn(s"$config $state, so its extra grants are skipped for this run (pass --approve-all to apply them):")
-          summary.rows.foreach(row => ui.println("  " + row.map(_.text).mkString("  ")))
+          summary.rows.foreach(row => ui.println("  " + row.map(part => PermissionRequest.visible(part.text)).mkString))
           summary.notes.foreach(ui.info)
           current
         else
@@ -166,13 +172,13 @@ object Setup:
               ui.info("Running without untrusted project grants; the agent will ask for commands and hosts as needed.")
               current
 
-  /** Save what setting up a provider produced besides its config entry: the key
-    * the user typed, and the model list fetched with it. */
+  /** Save auxiliary artifacts produced during provider setup: any bound API key
+    * and the fetched model list. */
   def saveKeyAndModels(ready: FirstRun.Outcome.Ready, globalDir: Path = Config.globalDir): Unit =
     val keysPath = globalDir / Config.KeysFile
     for name <- ready.provider.keyVariable; value <- ready.key do KeyBindings.bind(keysPath, name, value)
     ModelListStore.in(globalDir).save(ready.endpoint, ready.models)
 
-  /** Sign in with a ChatGPT plan, keeping a sign-in already saved unless `again`. */
-  def signIn(ui: FirstRun.Ui, again: Boolean): Boolean =
-    FirstRun.signIn(ui, ChatGPTAuth.default, Platform.openBrowser, again)
+  /** Sign in with a ChatGPT account, reusing an existing sign-in unless `again` is true. */
+  def signIn(ui: FirstRun.Ui, again: Boolean, auth: ChatGPTAuth = ChatGPTAuth.default): Boolean =
+    FirstRun.signIn(ui, auth, Platform.openBrowser, again)

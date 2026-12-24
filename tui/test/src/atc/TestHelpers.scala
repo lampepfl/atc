@@ -8,8 +8,8 @@ object TestHelpers:
     munit.Location
   ): Unit =
     val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
-    while !condition && System.nanoTime() < deadline do Thread.sleep(pollMs)
+    while !condition && deadline - System.nanoTime() > 0 do Thread.sleep(pollMs)
     if !condition then munit.Assertions.fail(s"timed out waiting for $what")
 
-  /** A new directory below the system's temporary one. */
+  /** Create a canonical temporary directory under the system temp root. */
   def tempDir(prefix: String): Path = Files.createTempDirectory(prefix).nn.toRealPath().nn

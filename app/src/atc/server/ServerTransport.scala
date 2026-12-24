@@ -86,7 +86,7 @@ private[server] enum ServerAction:
   case InitProject
   case GetState
   case WakeMonitor
-  /** `action`, whose end the client is told of with a `request_done`. */
+  /** Wraps `action` so `takeAction` emits `request_done` with `requestId` once it (and any follow-up turns) finish. */
   case Tracked(action: ServerAction, requestId: String)
   case Quit
 
@@ -211,10 +211,10 @@ private[server] final class ServerTransport(
   def offerAction(action: ServerAction): Unit =
     val _ = actions.sendOrClosed(action)
 
-  /** The request the action last taken belongs to; used by the loop thread only. */
+  /** Tracks the `requestId` of the action currently being handled; accessed only on the loop thread. */
   private var activeRequest: Option[String] = None
 
-  /** The next action. Taking it says that the one before is over, with whatever followed from it. */
+  /** Dequeue the next action, first emitting `request_done` for the previously tracked action (if any). */
   def takeAction(): ServerAction =
     activeRequest.foreach(id => emit(ServerEvent.RequestDone(id)))
     activeRequest = None
@@ -245,8 +245,8 @@ private[server] final class ServerTransport(
     readerThread.foreach(_.interrupt())
 
   /** Serialize interactive prompts (for example from concurrent `parallel` tool calls) and
-    * wait for the matching `expectedResponseType`, or `None` if cancelled or closed, or once
-    * `until` completes and so makes the question pointless. */
+    * wait for the matching `expectedResponseType`, returning `None` if cancelled, closed, or
+    * superseded when `until` completes. */
   def requestPopup(
     expectedResponseType: String,
     generation: Option[Long] = None,
@@ -286,7 +286,7 @@ private[server] final class ServerTransport(
           pendingRequests.remove(id)
           ()
 
-  /** Take back one question that no longer needs an answer. */
+  /** Withdraw a pending prompt that is no longer needed. */
   private def withdraw(id: String): Unit =
     val pending = pendingRequests.remove(id)
     if pending != null then
@@ -517,7 +517,8 @@ private[server] final class ServerTransport(
       case "get_state" => offerTracked(ServerAction.GetState)
       case "hold_monitors" => requireSession(_.holdMonitors())
       case "complete" =>
-        // Reads skill and memory files, so it runs off the reader as well.
+        // Reads skill and memory files, so run off `atc-server-reader`.
+        val reqId = str("requestId")
         val words = strList("words")
         submitAsync(controlExecutor): () =>
           val candidates =
@@ -526,14 +527,27 @@ private[server] final class ServerTransport(
               case NonFatal(e) =>
                 Debug.trace(e)
                 Nil
-          emit(ServerEvent.Completions(str("requestId"), candidates))
+          emit(ServerEvent.Completions(reqId, candidates))
       case "load_images" =>
-        val request = ImageLoading.Request(strList("paths"), strOpt("text"), bool("clipboard"), bool("allowClassified"))
+        val reqId = str("requestId")
+        val request = ImageLoading.Request(
+          strList("paths"),
+          strOpt("text"),
+          bool("clipboard"),
+          bool("allowClassified"),
+          bool("literal"),
+        )
         submitAsync(controlExecutor): () =>
-          val loaded = sessionControl match
-            case Some(session) => session.loadImages(request)
-            case None => ImageLoading.Loaded(error = Some("No session is running yet."))
-          emit(loaded.event(str("requestId")))
+          val loaded =
+            try
+              sessionControl match
+                case Some(session) => session.loadImages(request)
+                case None => ImageLoading.Loaded(error = Some("No session is running yet."))
+            catch
+              case NonFatal(e) =>
+                Debug.trace(e)
+                ImageLoading.Loaded(error = Some(Debug.message(e)))
+          emit(loaded.event(reqId))
       case "quit" => initiateShutdown()
       case other =>
         emit(ServerEvent.Warn(s"Unknown protocol message type '$other'"))
@@ -548,10 +562,11 @@ private[server] final class ServerTransport(
       case _ => true
     val gen = cancelGeneration.get()
     def offer(action: ServerAction): Unit = offerAction(requestId.fold(action)(ServerAction.Tracked(action, _)))
-    // A prompt that joined the running turn has no end of its own.
+    // A prompt queued as steering into the active turn completes immediately as a request.
+    def done(): Unit = requestId.foreach(id => emit(ServerEvent.RequestDone(id)))
     def steered(): Unit =
       offerAction(ServerAction.WakeMonitor)
-      requestId.foreach(id => emit(ServerEvent.RequestDone(id)))
+      done()
     if !hasImages then
       turnStateLock.withLock:
         sessionControl match
@@ -565,11 +580,15 @@ private[server] final class ServerTransport(
       turnStateLock.withLock:
         if sessionControl.isDefined && busyFlag then
           enqueueSteerDecode: () =>
-            if !isCancelled(gen) then
+            if isCancelled(gen) then done()
+            else
               ServerProtocol.parseImagesValue(rawImages, () => isCancelled(gen)) match
-                case Left(err) => if !isCancelled(gen) then emit(ServerEvent.Error(err))
+                case Left(err) =>
+                  if !isCancelled(gen) then emit(ServerEvent.Error(err))
+                  done()
                 case Right(images) =>
-                  if !isCancelled(gen) then
+                  if isCancelled(gen) then done()
+                  else
                     turnStateLock.withLock:
                       sessionControl match
                         case Some(session) if busyFlag =>
@@ -602,7 +621,7 @@ private[atc] object ServerTransport:
     def killProcess(target: String): Unit
     def stopMonitor(target: String): Unit
     def checkPathPolicy(requestId: String, path: String): Unit
-    /** Keep monitor messages from starting turns until the user's next request. */
+    /** Prevent background monitors from starting new turns until the next user request. */
     def holdMonitors(): Unit
     def complete(words: List[String]): List[String]
     def loadImages(request: ImageLoading.Request): ImageLoading.Loaded

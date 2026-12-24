@@ -4,8 +4,8 @@ import upickle.implicits.key
 
 import Wire.ReadWriter
 
-/** What the server tells a client. A `*Request` with an `id` waits for the response that
-  * repeats the id, until a `PromptCancelled` names it. */
+/** Events emitted by the server to a client. Each `*Request` carries an `id` and waits for the
+  * matching response carrying that `id`, unless withdrawn by `PromptCancelled`. */
 sealed trait ServerEvent derives ReadWriter
 
 object ServerEvent:
@@ -21,7 +21,7 @@ object ServerEvent:
     imageLimits: ImageLimits,
   ) extends ServerEvent
 
-  /** The whole session state; a later one has a higher `revision`. */
+  /** Full session state snapshot; later snapshots have strictly higher `revision` numbers. */
   @key("state") final case class State(
     revision: Long,
     mode: String,
@@ -59,7 +59,7 @@ object ServerEvent:
     defaultModel: Option[String] = None,
     defaultEffort: Option[String] = None,
     parentProjectConfig: Option[String] = None,
-    /** Whether the user lets atc name the terminal tab. */
+    /** Whether ATC is allowed to update the terminal tab title. */
     terminalTitle: Boolean = true,
   ) extends ServerEvent
 
@@ -107,7 +107,7 @@ object ServerEvent:
   @key("sessions_list") final case class SessionsList(sessions: List[SavedSession], requestId: Option[String] = None)
       extends ServerEvent
   @key("title") final case class Title(title: String) extends ServerEvent
-  /** The predicted next request; `None` withdraws it. */
+  /** Predicted next user input, or `None` to clear it. */
   @key("suggestion") final case class Suggestion(text: Option[String]) extends ServerEvent
 
   // ── turns ─────────────────────────────────────────────────────────
@@ -137,23 +137,23 @@ object ServerEvent:
     path: String,
     summary: String,
     preview: String,
-    /** Whether `preview` is a diff rather than a note saying why there is none. */
+    /** Whether `preview` is a diff rather than an explanatory note. */
     hasDiff: Boolean = true,
   ) extends ServerEvent
   @key("tool_end") final case class ToolEnd(
     id: Int,
     success: Boolean,
     millis: Long,
-    /** What the REPL wrote besides the prints already sent. */
+    /** REPL diagnostics, value echoes, and traces beyond the `tool_print` chunks already sent. */
     output: String,
     error: Option[String] = None,
     images: Option[List[ImageInfo]] = None,
-    /** All output the model reads, where it is more than `output`. */
+    /** Full model-visible output when it differs from `output`. */
     modelOutput: Option[String] = None,
   ) extends ServerEvent
   @key("input_accepted") final case class InputAccepted(text: String, images: Option[List[ImageInfo]] = None)
       extends ServerEvent
-  /** Corrections an interrupted turn never used, for the user to edit or send again. */
+  /** Unconsumed steering input from an interrupted turn, returned to the user's draft buffer. */
   @key("input_returned") final case class InputReturned(text: String) extends ServerEvent
   @key("monitor_message") final case class MonitorMessage(text: String) extends ServerEvent
   @key("process_event") final case class ProcessEvent(text: String) extends ServerEvent
@@ -168,13 +168,13 @@ object ServerEvent:
   @key("output_block") final case class OutputBlock(title: String, content: String, language: String)
       extends ServerEvent
 
-  // ── answers to a client's requests ────────────────────────────────
+  // ── responses to client requests ──────────────────────────────────
 
-  /** The action a client sent with this `requestId` is over, with any turns it started. */
+  /** Signals that the tracked action with `requestId` (and any turns it started) has completed. */
   @key("request_done") final case class RequestDone(requestId: String) extends ServerEvent
   @key("completions") final case class Completions(requestId: String, candidates: List[String]) extends ServerEvent
-  /** The images a `LoadImages` asked for. `classified` names files the user has to confirm
-    * first; `matched` is false when a pasted text names no image file. */
+  /** Result of a `LoadImages` request. `classified` lists paths requiring user confirmation
+    * before loading; `matched` is false when pasted text does not look like image paths. */
   @key("images_loaded") final case class ImagesLoaded(
     requestId: String,
     images: List[ImageInfo] = Nil,
@@ -191,10 +191,10 @@ object ServerEvent:
     withinWorkspace: Boolean,
   ) extends ServerEvent
 
-  // ── questions to the user ─────────────────────────────────────────
+  // ── prompts for the user ──────────────────────────────────────────
 
   @key("prompt_cancelled") final case class PromptCancelled(ids: List[String], reason: String) extends ServerEvent
-  /** `saveTarget`: the project config an "always" answer is saved to, when it can be. */
+  /** `saveTarget`: project config path where an "always" grant can be saved, if writable. */
   @key("permission_request") final case class PermissionRequest(
     id: String,
     kind: String,
@@ -214,9 +214,9 @@ object ServerEvent:
     question: String,
     options: List[String],
     multiple: Boolean,
-    /** The label of the box that remembers the startup answer, for that question only. */
+    /** Checkbox label for remembering the startup choice (set only on the startup prompt). */
     startupRememberLabel: Option[String] = None,
-    /** What the question is about: the session it offers to resume. */
+    /** Optional preview context for the prompt (such as the saved session offered for resume). */
     detail: Option[String] = None,
   ) extends ServerEvent
   @key("skill_request") final case class SkillRequest(
@@ -239,9 +239,10 @@ object ServerEvent:
     notes: List[String],
   ) extends ServerEvent
 
-  // Sent only to a client that asked for menus (`atc --server --client menus`).
+  // Sent to terminal clients: `menu_request` for `--client menus`, and `confirm_request` /
+  // `input_request` for both `--client menus` and `--client plain`.
 
-  /** A menu of a slash command or of setup. */
+  /** Interactive menu for a slash command or first-run setup. */
   @key("menu_request") final case class MenuRequest(
     id: String,
     title: String,
@@ -251,6 +252,6 @@ object ServerEvent:
     checked: List[Int] = Nil,
   ) extends ServerEvent
   @key("confirm_request") final case class ConfirmRequest(id: String, question: String) extends ServerEvent
-  /** A line of text, or a secret that must not be echoed or kept. */
+  /** Single-line text prompt, or a secret prompt whose input is masked and not saved to history. */
   @key("input_request") final case class InputRequest(id: String, question: String, secret: Boolean = false)
       extends ServerEvent

@@ -137,8 +137,9 @@ export class ComposerController {
     this.dom.promptInput.focus();
   }
 
-  /** Put corrections the agent never used back, before what has been typed since. */
+  /** Prepend unconsumed steering input ahead of any text typed since. */
   returnText(text: string): void {
+    if (!text) return;
     const typed = this.dom.promptInput.value;
     this.replaceInput(typed ? `${text}\n${typed}` : text);
   }

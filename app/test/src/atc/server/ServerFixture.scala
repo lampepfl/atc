@@ -61,7 +61,11 @@ private[server] trait ServerFixture extends munit.Assertions:
       val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSec)
       var matched = false
       while !matched do
-        val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()).max(1L)
+        val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+        assert(
+          remainingMs > 0,
+          s"Timed out waiting for matching event. Collected so far: ${buf.map(_("type").str)}",
+        )
         val ev = events.poll(remainingMs, TimeUnit.MILLISECONDS)
         assert(ev != null, s"Timed out waiting for matching event. Collected so far: ${buf.map(_("type").str)}")
         val obj = ev.nn
@@ -69,10 +73,11 @@ private[server] trait ServerFixture extends munit.Assertions:
         if predicate(obj) then matched = true
       buf.toList
 
-    /** Wait for a server that ends by itself. */
+    /** Wait for a server that exits on its own. */
     def awaitExit(): Unit =
       serverThread.join(30000)
       assert(!serverThread.isAlive, "the server is still running")
+      failure.foreach(throw _)
 
     def close(expectExitCode: Option[Int] = Some(0)): Unit =
       try send(ujson.Obj("type" -> "quit"))

@@ -1,19 +1,18 @@
 package atc.server
 
-import atc.{Cli, ProcessFixture, ScalaSource, SessionCore, TestEnv, TestImages, TestPipe}
+import atc.{Cli, ProcessFixture, ScalaSource, SessionCore, TestEnv, TestImages}
 import atc.agent.{AgentMessages, SessionSnapshot, SessionStore, StreamRate}
 import atc.commands.ConfigCommands
 import atc.config.{ModelConfig, ModelSpec, ProviderEdits}
 import atc.lib.{TaskNotes, Todo, TodoStatus}
 import atc.llm.{ImageInput, Images, LocalServer, Msg, ToolCall, ToolResult}
 import atc.perms.{Access, Decision, ExecRequest, FileRequest, MemoryRequest, NetRequest, Perm, PermissionRequest}
-import atc.protocol.{ServerEvent, Wire}
+import atc.protocol.Wire
 import atc.skills.{DiffLineKind, SkillDiffLine, SkillFileAction, SkillFilePreview, SkillWritePreview}
 
-import java.io.{ByteArrayOutputStream, OutputStream, PrintStream, StringReader}
-import java.nio.charset.StandardCharsets.UTF_8
+import java.io.StringReader
 import java.nio.file.{Files, Path}
-import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import scala.util.control.NonFatal
 

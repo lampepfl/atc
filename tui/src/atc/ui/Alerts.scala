@@ -9,12 +9,13 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import scala.util.control.NonFatal
 
-/** Notifications for moments when atc waits for the user, and the terminal
+/** Notifications for moments when ATC waits for the user, and the terminal
   * focus they depend on. An alert is sent only after a wait in which the user
   * neither typed nor had the terminal focused: [[Alerts.QuestionDelayMillis]] for
   * a question or permission request, [[Alerts.TurnDelayMillis]] for a finished
   * turn. `emit` writes control text to the terminal (for terminal notifications
-  * and the bell). Focus counts only once the terminal has reported it: a terminal may claim focus reporting (any `xterm*` type) and send none. */
+  * and the bell). Focus counts only once the terminal has reported it: a terminal
+  * may claim focus reporting (any `xterm*` type) and send none. */
 private[ui] final class Alerts(
   plain: Boolean,
   emit: String => Unit,
@@ -52,19 +53,16 @@ private[ui] final class Alerts(
               try
                 val _ = stateChanged.awaitNanos(remaining)
               catch case _: InterruptedException => ()
-          if closed || (pending.isEmpty && due.isEmpty) then
-            workerRunning = false
-            running = false
+          if closed || (pending.isEmpty && due.isEmpty) then running = false
           due
         toSend.foreach: body =>
           try send(body)
           catch case NonFatal(e) => Debug.trace(e)
     finally
       stateLock.withLock:
-        workerRunning = false
         if !closed && pending.isDefined then
-          workerRunning = true
           val _ = Background.start("atc-alert")(loop())
+        else workerRunning = false
 
   /** Tell the user that a question or permission request waits for them. */
   def alert(body: String): Unit = schedule(body, questionDelayMillis)

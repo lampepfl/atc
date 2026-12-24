@@ -169,7 +169,7 @@ object SlashCommand:
     case SandboxPerms extends Section("Sandbox & permissions")
     case ToolsBackground extends Section("Tools & background")
 
-  /** Primary command names in `/help` order; aliases are offered when the typed prefix
+  /** Primary command names in declaration order; aliases are offered when the typed prefix
     * matches an alias rather than the primary name. */
   val names: List[String] = values.toList.map(_.name)
 
@@ -177,8 +177,8 @@ object SlashCommand:
   val reservedNames: Set[String] =
     values.toList.flatMap(c => c.name :: c.aliases.toList).map(_.lowerCase).toSet
 
-  /** Commands with their aliases, grouped by section for `/help`, then the `skills`, each a
-    * usage and what it does. */
+  /** Commands with their aliases, grouped by section for `/help`, followed by any `skills`
+    * (`(usage, help)` pairs). */
   def helpSections(skills: List[(String, String)] = Nil): List[(String, List[(String, String)])] =
     val builtIn = Section.values.toList.map: sec =>
       sec.title -> values.toList.filter(_.section == sec).map(c => c.helpUsage -> c.help)
@@ -206,9 +206,9 @@ object SlashCommand:
     val lower = typed.lowerCase
     values.find(_.answersTo(lower))
 
-  /** The command a typed line names (case-insensitively), with its argument:
-    * the rest of the line, trimmed. `Left(typed)` when nothing answers to it. */
+  /** Parse a typed command line case-insensitively into `(command, trimmedArg)`.
+    * Returns `Left(typed)` when no command or alias matches. */
   def parse(line: String): Either[String, (SlashCommand, String)] =
     val (head, arg) = splitFirst(line)
     val typed = head.lowerCase
-    values.find(_.answersTo(typed)).toRight(typed).map(_ -> arg)
+    resolve(typed).toRight(typed).map(_ -> arg)

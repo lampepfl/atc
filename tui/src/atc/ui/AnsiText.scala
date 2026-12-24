@@ -27,8 +27,7 @@ private[ui] object AnsiText:
     while i < text.length do
       val end = Screen.sgrEnd(text, i)
       if end > 0 then
-        val next = Screen.nextSgr(text, i, end)
-        active = if next.isEmpty then "" else active + next
+        active = Screen.applySgr(active, text, i, end)
         i = end
       else
         plain.append(text.charAt(i))

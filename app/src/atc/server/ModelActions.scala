@@ -12,6 +12,7 @@ import atc.ui.Format
 
 import java.nio.file.{Files, Path}
 import java.util.Locale
+import java.util.concurrent.{TimeUnit, TimeoutException}
 import scala.util.Try
 import scala.util.control.NonFatal
 
@@ -36,8 +37,14 @@ private[server] final class ModelActions(
     refreshSkills()
     state.refreshCatalogsAsync()
 
-  /** Run discovery off the session loop. Rebind active clients only between turns. */
-  def refreshModels(name: String): Unit =
+  /** Emit a fresh state snapshot, optionally bumping the cached catalog list version first. */
+  def notifyStateChanged(bumpLists: Boolean = false): Unit =
+    if bumpLists then state.bumpListVersion()
+    state.emitState()
+
+  /** Run discovery off the session loop, or wait up to [[ModelCatalog.ListWait]] for terminal
+    * clients so `/providers` menus and `/providers refresh` show fresh results immediately. */
+  def refreshModels(name: String, waitForResult: Boolean = false): Unit =
     val catalog = models.catalog
     if state.modelRefreshStatus.exists(_.running) then
       transport.emit(ServerEvent.Info("Model refresh already in progress."))
@@ -50,8 +57,28 @@ private[server] final class ModelActions(
         case Right(pending) =>
           val message = if name.isEmpty then "Refreshing all provider models…" else s"Refreshing models for $name…"
           state.setModelRefresh(Some(ModelRefreshInfo(running = true, message, warning = false)))
+          if waitForResult then transport.emit(ServerEvent.Info(message))
           state.emitState()
-          val _ = pending.thenAccept(result => transport.offerAction(ServerAction.ModelsRefreshed(catalog, result)))
+          if waitForResult then
+            try
+              val result = pending.get(ModelCatalog.ListWait.toMillis, TimeUnit.MILLISECONDS).nn
+              finishModelRefresh(catalog, result)
+            catch
+              case _: TimeoutException =>
+                transport.emit(ServerEvent.Info("Some model lists are still refreshing in the background."))
+                val _ =
+                  pending.thenAccept(result => transport.offerAction(ServerAction.ModelsRefreshed(catalog, result)))
+              case _: InterruptedException =>
+                Thread.interrupted()
+                val _ =
+                  pending.thenAccept(result => transport.offerAction(ServerAction.ModelsRefreshed(catalog, result)))
+              case NonFatal(e) =>
+                val err = Debug.message(e)
+                state.setModelRefresh(Some(ModelRefreshInfo(running = false, err, warning = true)))
+                transport.emit(ServerEvent.Warn(err))
+                state.emitState()
+          else
+            val _ = pending.thenAccept(result => transport.offerAction(ServerAction.ModelsRefreshed(catalog, result)))
 
   def finishModelRefresh(catalog: ModelCatalog, result: ModelCatalog.RefreshResult): Unit =
     val status =
@@ -137,11 +164,11 @@ private[server] final class ModelActions(
       case Left(err) =>
         transport.emit(ServerEvent.Error(err))
 
-  /** The model of `provider` the session or the config uses, with the role it plays. */
-  private def usedModel(provider: String): Option[(ModelSpec, String)] =
+  /** Model belonging to `provider` currently referenced by the session or config, with its role. */
+  def usedModel(provider: String): Option[(ModelSpec, String)] =
     SessionCore.modelsInUse(models, agent).find(_._1.provider == provider)
 
-  /** Turn a provider on or off; whether that is its state now. */
+  /** Enable or disable a provider. Returns true if it is now in the requested state. */
   def toggleProvider(name: String, enabled: Boolean): Boolean =
     models.configuration.settings.providers.get(name) match
       case None =>
@@ -163,8 +190,8 @@ private[server] final class ModelActions(
               emitOnError = true,
             )
 
-  /** Offer only the models `selectedIds` names, or every one the provider lists (`mode` "all");
-    * whether the provider offers them now. */
+  /** Restrict a provider to `selectedIds`, or drop its model entries (`mode == "all"`) to offer
+    * every listed model. Returns true if the change succeeded. */
   def shortlistProviderModels(name: String, mode: String, selectedIds: List[String]): Boolean =
     models.configuration.settings.providers.get(name) match
       case None =>
@@ -186,7 +213,7 @@ private[server] final class ModelActions(
           val selectedSet = selectedIds.toSet
           shortlist(name, p, choices, choices.filter(c => selectedSet.contains(c.id)).toSet)
 
-  /** Offer the `chosen` ones of a provider's `choices`, unless that drops a model in use. */
+  /** Restrict a provider to `chosen` entries unless doing so would disable an active model. */
   def shortlist(
     name: String,
     provider: ProviderConfig,
@@ -268,7 +295,7 @@ private[server] final class ModelActions(
       onError = msg => transport.emit(ServerEvent.Error(msg)),
     )
 
-  /** Write `edits` to their files (or to `into`) and reload the models; whether that worked. */
+  /** Write `edits` to their owning config files (or `into`) and reload models; returns true on success. */
   def applyProviderEdit(
     edits: List[ProviderEdits.Edit],
     done: String,

@@ -2,14 +2,17 @@ package atc.protocol
 
 import Wire.ReadWriter
 
-// The records inside protocol messages. Their field names are the wire format, which
-// `vscode/src/protocol.ts` mirrors.
+// Data records embedded in protocol messages. Their field names define the wire format,
+// mirrored by `vscode/src/protocol.ts`.
 
-final case class Usage(input: Long = 0, output: Long = 0, cacheRead: Long = 0) derives ReadWriter:
+final case class Usage(input: Long, output: Long, cacheRead: Long) derives ReadWriter:
   def +(that: Usage): Usage = Usage(input + that.input, output + that.output, cacheRead + that.cacheRead)
 
 object Usage:
-  /** The tokens one purpose (the agent, compaction, predictions) has used. */
+  val Zero: Usage = Usage(0, 0, 0)
+  def apply(): Usage = Zero
+
+  /** Tokens used for a single purpose (agent turns, compaction, or input prediction). */
   final case class ByPurpose(purpose: String, input: Long, output: Long, cacheRead: Long) derives ReadWriter:
     def usage: Usage = Usage(input, output, cacheRead)
 
@@ -216,7 +219,7 @@ final case class SandboxInfo(
   executionTimeoutMs: Option[Long],
 ) derives ReadWriter
 
-/** An image a message carries, as a `data:` URI. */
+/** An image attached to a message, encoded as a `data:` URI. */
 final case class ImageInfo(
   label: String,
   mediaType: String,
@@ -225,13 +228,13 @@ final case class ImageInfo(
   byteSize: Int,
   dataUri: String,
 ) derives ReadWriter:
-  /** The Base64 text of [[dataUri]]. */
+  /** The Base64 payload of [[dataUri]]. */
   def data: String = dataUri.substring(dataUri.indexOf(',') + 1)
   def attachment: ImageAttachment = ImageAttachment(mediaType, data, Some(label))
 
 final case class ImageAttachment(mediaType: String, data: String, label: Option[String] = None) derives ReadWriter
 
-/** A named text a tool call sent beside its code. */
+/** Named text payload passed alongside a tool call's code. */
 final case class ToolText(name: String, chars: Int, content: Option[String] = None) derives ReadWriter
 
 final case class FileRequestInfo(path: String, access: String, current: String, alsoChanges: List[String])
@@ -239,9 +242,9 @@ final case class FileRequestInfo(path: String, access: String, current: String, 
 final case class MemoryRequestInfo(namespace: String, access: String, current: String, alsoChanges: List[String])
     derives ReadWriter
 
-/** One line of a skill's diff; `kind` is `hunk`, `context`, `added` or `removed`. */
+/** One line of a skill diff; `kind` is `hunk`, `context`, `added`, or `removed`. */
 final case class SkillLine(kind: String, text: String) derives ReadWriter
-/** One file of a proposed skill; `action` is `create`, `update`, `delete` or `unchanged`. */
+/** One file of a proposed skill; `action` is `create`, `update`, `delete`, or `unchanged`. */
 final case class SkillFile(
   relativePath: String,
   action: String,
@@ -250,7 +253,7 @@ final case class SkillFile(
   lines: List[SkillLine],
 ) derives ReadWriter
 
-/** Part of a trust request's diff row; `kind` is `plain`, `added` or `removed`. */
+/** Span inside a trust-request diff row; `kind` is `plain`, `added`, or `removed`. */
 final case class DiffSpan(kind: String, text: String) derives ReadWriter
 
 final case class SavedSession(
@@ -268,8 +271,8 @@ final case class SavedSession(
 final case class RestoredCall(id: String, name: String, code: String, texts: List[ToolText]) derives ReadWriter
 final case class RestoredResult(callId: String, output: String, isError: Boolean) derives ReadWriter
 
-/** A message of a resumed conversation; `role` is `user`, `continuation`, `monitor`,
-  * `assistant` or `tools`, which say what the other fields hold. */
+/** A message in a resumed conversation; `role` (`user`, `continuation`, `monitor`,
+  * `assistant`, or `tools`) determines which of the other fields are populated. */
 final case class RestoredMessage(
   role: String,
   text: Option[String] = None,

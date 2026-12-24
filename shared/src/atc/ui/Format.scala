@@ -44,7 +44,8 @@ object Format:
     val (sign, digits) = n.toString.span(_ == '-')
     sign + digits.reverse.grouped(3).mkString(",").reverse
 
-  /** `value` rounded to one decimal, with a point in every locale. */
+  /** Format `value` rounded to one decimal place using `.` in every locale. */
   def oneDecimal(value: Double): String =
     val tenths = math.round(value * 10)
-    s"${tenths / 10}.${tenths % 10}"
+    val sign = if tenths < 0 then "-" else ""
+    s"$sign${math.abs(tenths / 10)}.${math.abs(tenths % 10)}"

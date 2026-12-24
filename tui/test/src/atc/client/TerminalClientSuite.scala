@@ -44,7 +44,10 @@ class TerminalClientSuite extends munit.FunSuite:
       id
     def endTurn(id: Option[String], label: String = "finished"): Unit =
       server.emit(TurnEnd(label, label, 0, 1.0, 0, Usage(), ContextInfo(1000)), RequestDone(id.get))
-    def join(): Unit = main.join(10000)
+    def join()(using munit.Location): Unit =
+      main.join(10000)
+      assert(!main.isAlive, "TerminalClient main thread did not exit within 10s")
+      tui.close()
 
   /** A session past its start; it is ended afterwards unless the test did. */
   private def session(
@@ -160,25 +163,31 @@ class TerminalClientSuite extends munit.FunSuite:
 
   test("an untrusted project config is shown, and Enter alone does not trust it"):
     val s = Session(ClientOptions(), plain = false)
-    s.server.emit(TrustRequest(
-      "t1",
-      "project config",
-      ".atc/config.json",
-      changed = true,
-      List(List(DiffSpan("plain", "commands: "), DiffSpan("added", "rm *\u001b[2J"))),
-      Nil,
-    ))
-    s.shows("has changed since you trusted it")
-    s.shows("+ rm *[2J")
-    s.shows("Run without these grants")
-    s.terminal.send("\r")
-    assertEquals(s.server.next[M.TrustResponse].choice, "without")
-    s.server.begin()
-    s.terminal.send("exit\r")
-    s.server.next[M.Quit]
-    s.server.finish()
-    s.join()
-    assertEquals(s.code, Some(0))
+    try
+      s.server.emit(TrustRequest(
+        "t1",
+        "project config",
+        ".atc/config.json",
+        changed = true,
+        List(List(DiffSpan("plain", "commands: "), DiffSpan("added", "+ rm *\u001b[2J"))),
+        Nil,
+      ))
+      s.shows("has changed since you trusted it")
+      s.shows("+ rm *[2J")
+      assert(!s.screen.contains("+ + rm"), s.screen)
+      s.shows("Run without these grants")
+      s.terminal.send("\r")
+      assertEquals(s.server.next[M.TrustResponse].choice, "without")
+      s.server.begin()
+      s.terminal.send("exit\r")
+      s.server.next[M.Quit]
+      s.server.finish()
+      s.join()
+      assertEquals(s.code, Some(0))
+    finally
+      s.server.finish()
+      s.terminal.end()
+      s.join()
 
   test("/output, /todos and /help are answered here; other commands go to the server"):
     session(): s =>
@@ -277,21 +286,69 @@ class TerminalClientSuite extends munit.FunSuite:
 
   test("Ctrl-C while the server starts stops it"):
     val s = Session(ClientOptions(), plain = false)
-    s.terminal.send("\u0003")
-    TestHelpers.eventually("the end of the server")(s.server.destroyed)
-    s.join()
-    assertEquals(s.code, Some(130))
+    try
+      s.terminal.send("\u0003")
+      TestHelpers.eventually("the end of the server")(s.server.destroyed)
+      s.join()
+      assertEquals(s.code, Some(130))
+    finally
+      s.server.finish()
+      s.terminal.end()
+      s.join()
 
   test("a scripted run writes the answer to its own stream, and exits with the server's code"):
     val s = Session(ClientOptions(prompt = true), plain = true)
-    s.server.emit(Ready(1, "1.2.3", "/work/project", FakeServer.state, Nil, Nil, ImageLimits(2, 1000, 2000)))
-    s.server.emit(TurnStart("go", "user"), Delta("The answer.\n"), AssistantEnd(), Error("the model failed"))
-    s.server.emit(TurnEnd("failed", "failed", 1, 1.0, 0, Usage(), ContextInfo(1000)))
-    s.server.finish(1)
-    s.join()
-    assertEquals(s.answer.toString(UTF_8), "The answer.\n")
-    assert(s.screen.contains("the model failed") && !s.screen.contains("The answer."), s.screen)
-    assertEquals(s.code, Some(1))
+    try
+      s.server.emit(Ready(1, "1.2.3", "/work/project", FakeServer.state, Nil, Nil, ImageLimits(2, 1000, 2000)))
+      s.server.emit(TurnStart("go", "user"), Delta("The answer.\n"), AssistantEnd(), Error("the model failed"))
+      s.server.emit(TurnEnd("failed", "failed", 1, 1.0, 0, Usage(), ContextInfo(1000)))
+      s.server.finish(1)
+      s.join()
+      assertEquals(s.answer.toString(UTF_8), "The answer.\n")
+      assert(s.screen.contains("the model failed") && !s.screen.contains("The answer."), s.screen)
+      assertEquals(s.code, Some(1))
+    finally
+      s.server.finish(1)
+      s.terminal.end()
+      s.join()
+
+  test("a monitor turn starting while Tab completion is pending does not deadlock"):
+    session(): s =>
+      s.shows("Ctrl-D quit")
+      s.terminal.send("/model \t")
+      val req = s.server.next[M.Complete]
+      // Server emits a monitor turn before answering Completions: client must release prompt cleanly.
+      s.server.emit(TurnStart("[monitor]", "monitor"), MonitorMessage("build done"))
+      s.shows("build done")
+      s.server.emit(
+        Completions(req.requestId, List("echo")),
+        TurnEnd("finished", "finished", 0, 1.0, 0, Usage(), ContextInfo(1000))
+      )
+      s.shows("finished in")
+      s.terminal.send("echo\r")
+      val cmd = s.server.next[M.Command]
+      assertEquals(cmd.line, "/model echo")
+      s.done(cmd.requestId)
+
+  test("classified /image confirmation still prompts after a previous popup was withdrawn"):
+    session(): s =>
+      val id = s.turn("go")
+      s.server.emit(AskRequest("q1", "Withdraw me?", List("a", "b"), multiple = false))
+      s.shows("Withdraw me?")
+      s.server.emit(PromptCancelled(List("q1"), "cancelled"))
+      s.endTurn(id)
+      s.shows("finished in")
+      // Now request a classified image: confirmation must wait for user input instead of self-cancelling.
+      s.terminal.send("/image secret.png\r")
+      val first = s.server.next[M.LoadImages]
+      s.server.emit(ImagesLoaded(first.requestId, classified = List("secret.png")))
+      s.shows("Attach to send to the main model anyway?")
+      s.terminal.send("1")
+      val second = s.server.next[M.LoadImages]
+      assert(second.allowClassified, "expected user confirmation to re-request with allowClassified=true")
+      val img = ImageInfo("secret.png", "image/png", 2, 2, 50, "data:image/png;base64,AAAA")
+      s.server.emit(ImagesLoaded(second.requestId, List(img)))
+      s.shows("Attached #1: secret.png")
 
   test("without a terminal, lines are prompts, and monitors are held while one is read"):
     session(plain = true): s =>

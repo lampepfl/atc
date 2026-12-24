@@ -55,7 +55,7 @@ private[atc] object SessionCore:
         )
     else request => interactive(request)
 
-  /** The `-i` images of a scripted run. A classified one needs `--approve-all`. */
+  /** Load `-i` images for a scripted (`-p`) run; classified files require `--approve-all`. */
   def scriptedImages(args: Cli.Args, policy: Policy): List[ImageInput] =
     args.images.map: path =>
       val canonical = PlatformPath.canonical(path)
@@ -66,11 +66,11 @@ private[atc] object SessionCore:
         )
       Images.fromFile(canonical, shown)
 
-  /** How to make the working directory readable, for users of the command line. */
+  /** Advice for making the working directory readable from the CLI. */
   val UnreadableCwdAdvice: String =
     "Run `atc --init` to give this project a config, or add a rule to ~/.atc/config.json."
 
-  /** Says which model answers a scripted run that named none, since nothing else shows it. */
+  /** Notice naming the auto-selected model in a scripted run when no model was configured. */
   def unnamedModelNote(models: Models, agent: Agent): String =
     s"Using ${models.describe(agent.model)}: no model was named with -m or in a config."
 
@@ -143,7 +143,8 @@ private[atc] object SessionCore:
     def onSkillsChanged(): Unit = ()
     def onSuggestion(text: Option[String]): Unit = ()
 
-  /** Shared runtime bundle (`policy`, `host`, `sandbox`, `agent`, `predictor`) wired once for both. */
+  /** Shared runtime bundle (`policy`, `host`, `sandbox`, `agent`, `predictor`) wired once for
+    * [[atc.server.AgentServer]] and [[HeadlessRun]]. */
   final class Runtime(
     args: Cli.Args,
     cwd: Path,

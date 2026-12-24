@@ -6,8 +6,8 @@ import atc.protocol.ServerEvent
 
 import java.util.concurrent.CompletableFuture
 
-/** Commands' and setup's menus and questions, drawn by the terminal client. A question that is
-  * cancelled, or that the client leaves, has no answer. */
+/** Menus and prompts for setup and slash commands, delegated to the terminal client.
+  * Returns `None` (or `false`) if cancelled or disconnected. */
 private[server] final class ClientUi(transport: ServerTransport, val menusAvailable: Boolean) extends Setup.Ui:
   def chooseIndex(title: String, options: List[String], initial: Int): Option[Int] =
     menu(options)(ServerEvent.MenuRequest(_, title, options, initial)).flatMap(_.headOption)
@@ -16,7 +16,7 @@ private[server] final class ClientUi(transport: ServerTransport, val menusAvaila
     menu(options)(ServerEvent.MenuRequest(_, title, options, multiple = true, checked = checked.toList.sorted))
       .map(_.toSet)
 
-  /** The rows a client answers with, dropping any the menu does not have. */
+  /** Request a menu selection from the client, ignoring any out-of-range indices. */
   private def menu(options: List[String])(request: String => ServerEvent): Option[List[Int]] =
     if !menusAvailable || options.isEmpty then None
     else

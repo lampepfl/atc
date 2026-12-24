@@ -2,10 +2,10 @@
 
 Back to [Development guide](development.md).
 
-ATC is an agent server and its clients. The server (`app/`, on the JVM) owns the model, the
-sandbox, the permissions and the session, and speaks one JSONL protocol; the terminal client
-(`tui/`) and the VS Code extension (`vscode/`) each start a server of their own and draw what
-it says.
+ATC consists of an agent server and its clients. The server (`app/`, on the JVM) owns the model,
+sandbox, permission policy, and session state, exposing a single JSONL protocol. Both the
+terminal client (`tui/`) and the VS Code extension (`vscode/`) spawn their own server process
+and render its events.
 
 ```text
 atc (launcher) ─→ atc-tui (Scala Native) ─ spawns ─→ java -jar atc.jar --server --client menus
@@ -15,30 +15,32 @@ VS Code extension ─────────── spawns ───────
 
 ## The agent server
 
-`atc --server` (or its older name `--ide`) runs `atc.server.AgentServer` over UTF-8
+`atc --server` (alias `--ide`) runs `atc.server.AgentServer` over UTF-8
 newline-delimited JSON on stdin/stdout. `Main` captures the original streams and redirects
 `System.out` to `System.err` before starting the server, so REPL output-capture swaps or stray
-library prints never corrupt the framing.
+library prints never corrupt JSONL framing.
 
-`shared/src/atc/protocol/` is the protocol: `ServerEvent` and `ClientMessage` are upickle case
-classes tagged by `type`, `Model.scala` has the records inside them, and
-`vscode/src/protocol.ts` mirrors them (`vscode/test/unit.test.mjs` compares the two). A client
-skips event types it does not know, and new fields are optional, so an extension keeps working
-with a server that is a little newer or older. The terminal program comes from the same release
-as the jars.
+The wire protocol lives in `shared/src/atc/protocol/`: `ServerEvent` and `ClientMessage` are
+uPickle case classes tagged by `type`, `Model.scala` defines the nested records, and
+`vscode/src/protocol.ts` mirrors them (`vscode/test/unit.test.mjs` verifies discriminator parity).
+Clients ignore unknown event types and new fields remain optional so the VS Code extension stays
+compatible across minor server version skew; the native terminal binary ships alongside the JARs
+in each release.
 
-`--client` tells the server what its client can do:
+`--client` tells the server what UI capabilities the connected client provides:
 
-| `--client` | Client | What differs |
+| `--client` | Client | Behavior |
 |---|---|---|
-| `panels` (default) | VS Code | A bare `/model`, `/config`, … opens a panel (`open_panel`); first-run setup is `setup_required` and its panels |
-| `menus` | `atc-tui` on a terminal | The server asks with `menu_request`, `confirm_request` and `input_request`, which also drive first-run setup (`ServerMenus`) |
-| `plain` | `atc-tui` with `-p`, a pipe or a dumb terminal | Commands print their lists; `-p` answers once, asks nobody, and exits with the turn's outcome |
+| `panels` (default) | VS Code | Bare `/model`, `/config`, … emit `open_panel`; first-run setup uses `setup_required` and webview panels |
+| `menus` | `atc-tui` on an interactive TTY | The server drives menus and first-run setup via `menu_request`, `confirm_request`, and `input_request` (`ServerMenus`) |
+| `plain` | `atc-tui` with `-p`, piped stdio, or a dumb terminal | Commands print plain lists; `-p` runs one non-interactive turn without prompting and exits with the turn's outcome |
 
-An action sent with a `requestId` is answered by `request_done` once it is over, with any turns
-it started; the terminal client reads its next prompt then. `complete` and `load_images` have
-replies of their own. The server reads image files and the clipboard, because it knows which
-files are `classified`; those come back named instead of loaded until the user confirms.
+Tracked actions (`prompt`, `run_scala`, `command`, `get_state`) sent with a `requestId` receive
+`request_done` once the action and any turns it triggered complete, telling the terminal client
+when to open the next prompt. `complete` and `load_images` reply directly with `completions` and
+`images_loaded`. Image files and clipboard contents are loaded on the server so classified-file
+policy checks are enforced centrally; classified paths are returned by name without being read
+until the user confirms.
 
 The modules under `app/src/atc/server/`:
 
@@ -59,13 +61,13 @@ The modules under `app/src/atc/server/`:
   coalescing background emission), `ModelActions` (mode/model/effort/provider updates),
   `ServerCommands` and `ServerMenus` (slash commands and grant/skill/memory/process/monitor
   control), and `ServerAgentUi` (`AgentUI` event bridge).
-- `ServerProtocol` & `StateEncoding` — build events from the server's own types: blocking
-  prompts and the structured state (`policy`, `sessionGrants`, `skills`, `settingSpecs`,
+- `ServerProtocol` & `StateEncoding` — encode server domain types into protocol events: blocking
+  prompts and structured session state (`policy`, `sessionGrants`, `skills`, `settingSpecs`,
   reasoning efforts, attachment limits).
 
-Security boundaries are the server's, so they hold for every client: untrusted project configs
-emit `trust_request` before `ready` and fail closed unless explicitly trusted (or
-`--approve-all`); permission prompts escape every model-supplied value through
+Security boundaries live in the server so they hold identically across every client: untrusted
+project configs emit `trust_request` before `ready` and fail closed unless explicitly trusted
+(or `--approve-all`); permission prompts escape every model-supplied value through
 `PermissionRequest.visible`, pause the REPL timeout clock, and serialize concurrent `parallel`
 prompts; an unknown answer denies; skill creation never accepts session-wide grants;
 destructive memory clears/deletes require confirmation; and `tool_print` tags `Classified`
@@ -73,36 +75,39 @@ output separately from model-visible `Classified(***)`.
 
 ## The terminal client
 
-`tui/` compiles for Scala Native and for the JVM. Sources in `src/` keep to what both accept (a
-released compiler, no JLine, no Ox or virtual threads, no `java.util.Locale`); what differs is
-in `src-native/`, `src-jvm/` and the C file with the terminal calls
-(`resources-native/scala-native/atc_terminal.c`).
+`tui/` compiles for both Scala Native and the JVM. Shared sources in `src/` stay within the
+subset accepted by both compilers (a released Scala compiler, no JLine, no Ox or virtual threads,
+and no `java.util.Locale`). Platform-specific code lives in `src-native/`, `src-jvm/`, and the
+C terminal shim (`resources-native/scala-native/atc_terminal.c`).
 
-- **Native program (`atc-tui`, `NativeMain`):** started by the launcher as
-  `atc-tui <server command> -- [atc options]`. `ClientOptions` picks out the few options that
-  concern the client; what needs no UI (`--help`, `--init`, `--server`, `--output json`, …) is
-  handed over with `execvp`. The server is a child process (`ChildServer`). Its standard error is the
-  client's own in plain mode; otherwise the client keeps the end of it, to show when a server
-  stops unexpectedly.
-- **JVM variant (`Main.runTui`):** the same client with JLine's terminal access
-  (`JvmTerminal`) and the server on a thread of the same process (`InProcessServer`), joined by
-  pipes with the same protocol. It runs on Windows, for `java -jar atc.jar` without
-  `--server`, and where a release has no native program (`ATC_TUI=jvm` asks for it).
+- **Native binary (`atc-tui`, `NativeMain`):** invoked by the launcher as
+  `atc-tui <server command> -- [atc options]`. `ClientOptions` extracts the client-relevant
+  flags; invocations that need no terminal UI (`--help`, `--init`, `--server`, `--output json`, …)
+  replace the process with the server command via `execvp`. Otherwise the server runs as a child
+  process (`ChildServer`). In plain mode (or when stderr is redirected), server stderr is
+  inherited; otherwise the client buffers the tail of stderr and displays it if the server exits
+  unexpectedly.
+- **JVM variant (`Main.runTui`):** runs the same client over JLine (`JvmTerminal`) with the
+  server on a daemon thread in the same JVM (`InProcessServer`), connected by pipes carrying the
+  same JSONL protocol. Used on Windows, when invoking `java -jar atc.jar` directly without
+  `--server`, when a platform has no native binary, or when `ATC_TUI=jvm` is set.
 
-`TerminalClient` has three threads: the main one reads the prompt and otherwise waits until the
-server is idle, one draws events as they come, and one shows the server's questions in turn, so
-that a question can wait or be withdrawn while events go on. Only one of them reads the terminal
-at a time: a question or a turn that begins while the prompt is being read first ends that read
-(`takeTerminal`), and what was typed becomes the draft of a correction. A plain input cannot be
-interrupted like that, so the client sends `hold_monitors` before each read. `/help`, `/todos`,
-`/output`, `/image` and `/quit` are about the terminal and stay in the client.
+`TerminalClient` coordinates three threads: the main thread reads prompts when idle and waits
+while the server works, the event thread renders incoming server events, and the prompt thread
+displays server-initiated dialogs sequentially so a dialog can wait or be withdrawn while events
+keep streaming. Only one thread reads the terminal at a time: when a dialog or background turn
+starts while the main thread is at the prompt, `takeTerminal` interrupts that prompt read and
+carries any partial input forward as a steering draft. Because non-interactive (`plain`) reads
+cannot be interrupted, the client sends `hold_monitors` before each read. Terminal-local commands
+(`/help`, `/todos`, `/output`, `/image`, and `/quit`) are handled directly in the client.
 
 `Tui` coordinates turn lifecycle, prose rendering, input, and popup framing across focused
 components under `tui/src/atc/ui/`:
 
-- `Terminal` — keys in, text out. An interactive terminal stays in raw mode while it is open,
-  reporting pastes and (in terminals known to support it) focus, so Ctrl-C and Ctrl-Z arrive as
-  keys. SIGTERM and SIGHUP restore the terminal and end the session in order.
+- `Terminal` — decoded key input and text/escape output. An interactive terminal stays in raw
+  mode while open, enabling bracketed paste and (where supported) focus reporting so Ctrl-C and
+  Ctrl-Z arrive as keys. `SIGINT`, `SIGTERM`, and `SIGHUP` restore the terminal and shut down
+  cleanly.
 - `Screen` — line-boundary tracking (`markNewline`), ANSI styles, terminal width caching,
   `LiveRegion`, and the spinner; its monitor is the TUI's lock.
 - `Banner` — startup ATC tower emblem, title, aligned metadata rows, and key hints
@@ -138,7 +143,7 @@ cancels block input. During a turn, `KeyReader` collects corrections and unsent 
 (supporting Backspace, Ctrl-W to delete the last word, and Ctrl-U or lone Esc to discard the
 draft) and handles escape sequences, stopping on timeout or EOF. Menu reads pause `KeyReader`.
 
-Slash-command menus follow a consistent navigation model, kept by the server's `MenuUi`. Single-selection
+Slash-command menus follow a consistent navigation model defined by the server's `MenuUi`. Single-selection
 pickers (`/model`, `/effort`, `/perms revoke`) apply the chosen option and close.
 Repeating menus (`/providers`, `/config`, `/memory`, `/skills`) use `menuLoop`, rebuilding
 rows after each edit to reflect updated state and ending with a `Done` entry. Nested submenus
@@ -163,8 +168,8 @@ rows automatically and accept `1` through `N` as direct selection shortcuts. Men
 focus reports and redraw on terminal resize. Bracketed paste is always on, so pasted newlines or digits cannot act as confirmations, and both Enter and number shortcuts are
 ignored for 300 ms after opening (`ListMenu.EnterDelayNanos`, injectable for tests and
 restarted by premature confirmations or unsolicited typing in non-filterable menus) so stray
-input typed as a permission dialog opens cannot accidentally approve an option. A menu whose
-question the server withdraws closes by itself. Permission detail
+input typed as a permission dialog opens cannot accidentally approve an option. If the server
+withdraws a pending prompt (`prompt_cancelled`), its menu closes automatically. Permission detail
 rows dim field labels, keep `reason:` values unstyled, tint target paths or commands yellow,
 and bold-highlight `note:` warnings. Project trust dialogs default to running without
 untrusted grants and display each classified model's resolved `provider/alias` and model ID.
@@ -213,8 +218,8 @@ The server sends fresh samples in the optional `tokensPerSecond` field on `think
 events. The footer and the sidebar clear the reading on a search, a stall or the end of a
 response. Provider-reported usage and cost accounting are unchanged.
 
-The terminal's size is measured at each poll for keys, so a resize updates the footer even while
-a menu has paused the turn's key reader. `Screen` caches the dimensions until then. Streaming text flushes once per incoming update.
+The terminal size is polled on each key read so resizes update the footer even while a menu has
+paused the turn's key reader. `Screen` caches dimensions between polls. Streaming text flushes once per incoming update.
 `LiveRegion.redraw` compares rows against the previous view, repaints from the first changed
 row, fits every row to one terminal row (`Screen.fit` stops scanning once full), and erases
 individual lines rather than to end-of-screen so the footer is never disturbed.

@@ -24,7 +24,7 @@ class ToolBlockSuite extends munit.FunSuite:
     val screen = mutable.ArrayBuffer("")
     var row = 0
     var i = 0
-    // Parameters, intermediate bytes (`$` in JLine's `ESC[?2026$p` probe), final byte.
+    // Parameters, optional intermediate bytes, and final byte.
     val csi = "\u001b\\[([0-9;?]*)[ -/]*([@-~])".r
     while i < text.length do
       text.charAt(i) match

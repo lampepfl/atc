@@ -12,8 +12,8 @@ import java.nio.file.{Files, Path}
 import scala.annotation.tailrec
 import scala.util.control.NonFatal
 
-/** The agent behind a client: a bidirectional JSONL server on stdin and stdout
-  * (`atc --server`) for the terminal UI and editor extensions.
+/** Bidirectional JSONL agent server on stdin and stdout (`atc --server`), shared by the
+  * terminal client and editor extensions.
   *
   * Coordinates [[ServerTransport]] (non-blocking stdio framing and prompt futures),
   * [[Onboarding]] (configuration loading, trust prompts, and provider setup),
@@ -39,13 +39,15 @@ private[atc] final class AgentServer(
   transport.onCancel = () => onboarding.clearProbedModels()
   transport.onShutdown = () => onboarding.closeChatGptLogin()
 
-  /** Serve until `quit` or stdin EOF, or for the one turn of a `-p` run; the exit code. */
+  /** Serve until `quit` or stdin EOF, or execute the single turn of a `-p` run; returns the exit code. */
   def run(): Int =
     transport.start()
     try
       val session = onboarding.terminal match
-        // A terminal client is asked question by question, which ends with a configuration.
-        case Some(ui) => Some(newSession(Setup.load(args, ui, globalDir)))
+        // Terminal clients step through setup via interactive menus and prompts.
+        case Some(ui) =>
+          val config = Setup.load(args, ui, globalDir, chatGptAuth)
+          Option.unless(transport.isClosing)(newSession(config))
         case None => sessionAfterPanels()
       session.fold(0)(serve)
     finally
@@ -77,7 +79,7 @@ private[atc] final class AgentServer(
 
   /** When no global config exists yet (with no `-c` override) or no model is usable, an
     * editor's setup panel configures a provider first and the session follows seamlessly.
-    * `None` when the user left it. */
+    * Returns `None` if the client closes or quits before setup completes. */
   private def sessionAfterPanels(): Option[ServerSession] =
     @tailrec def attempt(configuration: Configuration, setup: Option[(String, Option[String])]): Option[ServerSession] =
       if transport.isClosing then None

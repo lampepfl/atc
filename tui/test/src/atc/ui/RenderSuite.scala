@@ -245,3 +245,23 @@ class RenderSuite extends munit.FunSuite:
     assert(MarkdownStream.couldStillBeMarker(java.lang.StringBuilder("  - ")))
     assert(MarkdownStream.couldStillBeMarker(java.lang.StringBuilder("| col")))
     assert(!MarkdownStream.couldStillBeMarker(java.lang.StringBuilder("Hello world")))
+
+  test("Highlight handles trailing backslash before newline, backticks, unicode chars, and scientific numbers"):
+    val lines = Highlight.scala("val s = \"a\\\nval x = 1")
+    assertEquals(lines.size, 2)
+    assert(lines(1).contains(Ansi.styled("val", Ansi.Yellow)), lines)
+
+    val bt = Highlight.scala("val `if` = 1e-5")
+    assert(!bt.head.contains(Ansi.styled("if", Ansi.Yellow)), bt)
+    assert(bt.head.contains(Ansi.styled("1e-5", Ansi.Red)), bt)
+
+    val uChar = Highlight.scala("val c = '\\u0041'")
+    assert(uChar.head.contains(Ansi.styled("'\\u0041'", Ansi.Red)), uChar)
+
+  test("MarkdownStream wrapping tracks inline style at the wrap point without bleeding future bold"):
+    val m = MarkdownStream(glyphs, code => (code, false), () => 10)
+    val out = m.push("aaaa bbbb **bold**\n") + m.finish()
+    val lines = out.stripSuffix("\n").split("\n", -1).toList
+    assert(lines.size >= 2, lines)
+    // "bbbb" appears before **bold**, so it must not inherit Bold styling on wrap.
+    assert(!lines.exists(l => l.contains(s"${Ansi.sgr(Ansi.Bold)}bbbb")), lines)

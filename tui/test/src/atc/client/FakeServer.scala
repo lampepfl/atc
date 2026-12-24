@@ -23,16 +23,18 @@ final class FakeServer extends AgentProcess:
       val one = new Array[Byte](1)
       if read(one, 0, 1) < 0 then -1 else one(0) & 0xff
     override def read(into: Array[Byte], from: Int, length: Int): Int =
-      if !over && at == line.length then
-        line = sent.take()
-        at = 0
-        over = line.isEmpty
-      if over then -1
+      if length == 0 then 0
       else
-        val n = length.min(line.length - at)
-        System.arraycopy(line, at, into, from, n)
-        at += n
-        n
+        if !over && at == line.length then
+          line = sent.take()
+          at = 0
+          over = line.isEmpty
+        if over then -1
+        else
+          val n = length.min(line.length - at)
+          System.arraycopy(line, at, into, from, n)
+          at += n
+          n
 
   val messages: OutputStream = new OutputStream:
     private val line = java.io.ByteArrayOutputStream()

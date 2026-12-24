@@ -1,5 +1,6 @@
 package atc.ui
 
+import atc.TextFiles
 import atc.protocol.ServerEvent.FileChanged
 
 import scala.collection.mutable
@@ -135,7 +136,7 @@ private[ui] final class ToolBlock(
   /** What a command the agent runs writes, kept for `/output` but not part of the tool result. */
   def commandOutput(text: String): Unit =
     val room = TailBuffer.MaxChars - liveCaptured.length
-    if room > 0 then liveCaptured.append(text.take(room))
+    if room > 0 then liveCaptured.append(TextFiles.takeChars(text, room))
     if text.length > room then liveTruncated = true
     emit(Ansi.sanitize(text))
 

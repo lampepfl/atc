@@ -22,7 +22,7 @@ private[server] trait StateEncoding:
       window = breakdown.window,
       fixedTokens = Some(breakdown.fixedTokens),
       historyTokens = Some(breakdown.historyTokens),
-      outputReserve = breakdown.outputReserve.map(_.toLong),
+      outputReserve = breakdown.outputReserve,
       calibration = Some(breakdown.calibration),
     )
 

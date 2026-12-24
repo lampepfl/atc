@@ -22,7 +22,7 @@ object Highlight:
     while i < ansi.length do
       val styleEnd = Screen.sgrEnd(ansi, i)
       if styleEnd > 0 then
-        active = Screen.nextSgr(ansi, i, styleEnd)
+        active = Screen.applySgr(active, ansi, i, styleEnd)
         i = styleEnd
       else
         if ansi.charAt(i) == '\n' then
@@ -91,6 +91,9 @@ object Highlight:
     val out = java.lang.StringBuilder(code.length * 2)
     val n = code.length
     def at(k: Int): Char = if k < n then code.charAt(k) else '\u0000'
+    def isAsciiDigit(c: Char): Boolean = c >= '0' && c <= '9'
+    def isHexDigit(c: Char): Boolean =
+      isAsciiDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
     def isPart(c: Char): Boolean = Character.isLetterOrDigit(c) || c == '_' || c == '$'
     def endOfLine(from: Int): Int =
       val end = code.indexOf('\n', from)
@@ -113,7 +116,8 @@ object Highlight:
           k
       else
         var k = from + 1
-        while k < n && at(k) != '"' && at(k) != '\n' do k += (if at(k) == '\\' then 2 else 1)
+        while k < n && at(k) != '"' && at(k) != '\n' do
+          k += (if at(k) == '\\' && at(k + 1) != '\n' then 2 else 1)
         (if at(k) == '"' then k + 1 else k).min(n)
     var i = 0
     var defines = false // the last word was one of `Definitions`
@@ -123,11 +127,29 @@ object Highlight:
         if code.startsWith("//", i) then (endOfLine(i), Ansi.Dim)
         else if code.startsWith("/*", i) then (endOfComment(i), Ansi.Dim)
         else if c == '"' then (endOfString(i), Ansi.Green)
-        else if c == '\'' && at(i + 1) == '\\' && at(i + 3) == '\'' then (i + 4, Ansi.Red)
-        else if c == '\'' && at(i + 2) == '\'' then (i + 3, Ansi.Red)
-        else if c.isDigit then
+        else if c == '`' then
+          var k = i + 1
+          while k < n && at(k) != '`' && at(k) != '\n' do k += 1
+          val stop = if at(k) == '`' then k + 1 else k
+          val color = if defines then Ansi.Cyan else 0
+          defines = false
+          (stop, color)
+        else if c == '\'' && at(i + 1) == '\\' && at(i + 2) == 'u' &&
+          (3 to 6).forall(off => isHexDigit(at(i + off))) && at(i + 7) == '\''
+        then (i + 8, Ansi.Red)
+        else if c == '\'' && at(i + 1) == '\\' && at(i + 2) != '\n' && at(i + 3) == '\'' then (i + 4, Ansi.Red)
+        else if c == '\'' && at(i + 1) != '\\' && at(i + 1) != '\n' && at(i + 1) != '\'' && at(i + 2) == '\'' then
+          (i + 3, Ansi.Red)
+        else if isAsciiDigit(c) then
           var k = i
-          while k < n && (isPart(at(k)) || (at(k) == '.' && at(k + 1).isDigit)) do k += 1
+          while k < n && (
+              isPart(at(k)) ||
+                (at(k) == '.' && isAsciiDigit(at(k + 1))) ||
+                (k > i && (at(k) == '+' || at(k) == '-') && (at(k - 1) == 'e' || at(k - 1) == 'E') &&
+                  isAsciiDigit(at(k + 1)))
+            )
+          do k += 1
+          defines = false
           (k, Ansi.Red)
         else if isPart(c) || (c == '@' && isPart(at(i + 1))) then
           var k = i + 1

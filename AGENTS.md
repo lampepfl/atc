@@ -7,9 +7,9 @@ Guide for coding agents and contributors working on **ATC (Agent with Tracked Ca
 ATC is a safety-first interactive coding agent for the terminal and VS Code. Instead of running raw shell strings directly, the agent executes small Scala 3 snippets in a persistent in-process REPL against a capability-typed API for files, processes, HTTP requests, persistent memory, skills, and user interaction.
 
 - **Static checks (`lib/`):** Scala 3 capture checking and safe mode restrict which capabilities code can use or retain and block ambient JDK APIs. Secret files and memories remain wrapped in `Classified[T]`.
-- **Runtime enforcement (`app/`):** The host enforces deny-by-default permission policies, path/scope boundaries, and secret isolation, while driving the LLM loop and the agent server (`--server`, or `--ide`), whose JSONL protocol every client uses.
-- **Terminal client (`tui/`):** Scala Native program `atc-tui` that starts the server and draws its events. It also compiles for the JVM, where the jar runs it in one process with the server (Windows, or no native build).
-- **Shared code (`shared/`):** The wire protocol and small helpers, compiled for the JVM and Scala Native.
+- **Runtime enforcement (`app/`):** The host enforces deny-by-default permission policies, path/scope boundaries, and secret isolation, while driving the LLM loop and the agent server (`--server`, alias `--ide`), whose JSONL protocol every client uses.
+- **Terminal client (`tui/`):** Scala Native binary `atc-tui` that spawns the agent server and renders its events. It also compiles for the JVM, where the JAR runs it in-process beside the server (on Windows or when no native build is available).
+- **Shared code (`shared/`):** Wire protocol and small helpers, compiled for both the JVM and Scala Native.
 - **VS Code extension (`vscode/`):** TypeScript extension host and webview talking to `atc --ide`.
 - **Launchers & docs:** Unix/Windows wrappers (`atc`, `atc.ps1`, `start.sh`, `start.ps1`), wrapper tests (`tests/`), user docs ([README.md](README.md)), and detailed architecture/design docs ([doc/development.md](doc/development.md)).
 
@@ -52,7 +52,7 @@ Use the `echo` provider for local testing without API keys (`run: 1 + 1` exercis
 ### Clean, maintainable, and pragmatic design
 - **Keep code clean and well-organized:** Keep classes, functions, and packages cohesive and place new code in the existing owning package.
 - **Design for reuse, avoid over-engineering:** Reuse existing shared abstractions (`SessionCore`, `HostPaths`, `Platform`/`PlatformPath`, `ScalaSource`, `StateRef`, `LatestTask`, `Locks`) before adding new ones. Solve the concrete problem cleanly—do not introduce speculative layers, extra indirection, or premature abstractions.
-- **Sources shared with Scala Native** (`shared/src`, `tui/src`) must compile with its released compiler too: no JLine, Ox, virtual threads or `java.util.Locale` (use `Letters.lowerCase`).
+- **Sources shared with Scala Native** (`shared/src`, `tui/src`) must also compile with a released Scala compiler (`Versions.scalaForNative`): avoid JLine, Ox, virtual threads, and `java.util.Locale` (use `Letters.lowerCase`).
 - **Prefer immutable state and clear boundaries:** Keep Scala string literals (`ScalaSource.stringLiteral`), JSON encoding, shell quoting, and terminal escaping strictly separate.
 
 ### Comments

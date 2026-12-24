@@ -266,7 +266,7 @@ export interface StateEvent {
   cwdReadable: boolean;
   projectConfigExists: boolean;
   parentProjectConfig?: string;
-  /** Whether the user lets atc name the terminal tab. */
+  /** Whether ATC is allowed to update the terminal tab title (defaults to true when omitted). */
   terminalTitle?: boolean;
   hasAutoSave: boolean;
   busy: boolean;
@@ -376,7 +376,7 @@ export interface AskRequestEvent {
   multiple: boolean;
   /** Startup has two fixed choices and an optional preference to save. */
   startupRememberLabel?: string;
-  /** What the question is about: the session it offers to resume. */
+  /** Optional preview context for the prompt (such as the saved session offered for resume). */
   detail?: string;
 }
 
@@ -470,40 +470,47 @@ export interface ImageAttachmentInfo {
   dataUri: string;
 }
 
+export interface ToolTextInfo {
+  name: string;
+  chars: number;
+  content?: string;
+}
+
 export interface RestoredMessage {
   role: 'user' | 'continuation' | 'monitor' | 'assistant' | 'tools';
   text?: string;
   images?: ImageAttachmentInfo[];
   imageLabels?: string[];
   imageCount?: number;
-  calls?: Array<{ id: string; name: string; code: string; texts?: Array<{ name: string; chars: number }> }>;
+  calls?: Array<{ id: string; name: string; code: string; texts?: ToolTextInfo[] }>;
   results?: Array<{ callId: string; output: string; isError: boolean }>;
 }
 
-/** Events the extension never receives: answers to a `requestId` or to a request it does not
- * send, and questions for a client started with `--client menus`. */
+/** Events not used by the VS Code extension: responses to terminal-only requests and
+ * interactive prompts sent to terminal clients (`--client menus` / `plain`). */
 export type TerminalEvent =
   | { type: 'request_done'; requestId: string }
   | { type: 'completions'; requestId: string; candidates: string[] }
   | {
       type: 'images_loaded';
       requestId: string;
-      images: ImageAttachmentInfo[];
+      images?: ImageAttachmentInfo[];
       error?: string;
-      classified: string[];
-      matched: boolean;
+      classified?: string[];
+      /** Defaults to true when omitted. */
+      matched?: boolean;
     }
   | {
       type: 'menu_request';
       id: string;
       title: string;
       options: string[];
-      initial: number;
-      multiple: boolean;
-      checked: number[];
+      initial?: number;
+      multiple?: boolean;
+      checked?: number[];
     }
   | { type: 'confirm_request'; id: string; question: string }
-  | { type: 'input_request'; id: string; question: string; secret: boolean };
+  | { type: 'input_request'; id: string; question: string; secret?: boolean };
 
 export type ServerEvent =
   | ReadyEvent
@@ -526,11 +533,12 @@ export type ServerEvent =
       id: number;
       title: string;
       code: string;
-      texts: Array<{ name: string; chars: number }>;
+      texts: ToolTextInfo[];
     }
   | { type: 'tool_print'; text: string; classified: boolean }
   | { type: 'command_running'; command: string }
   | { type: 'command_output'; text: string }
+  /** `hasDiff` defaults to true when omitted. */
   | { type: 'file_changed'; path: string; summary: string; preview: string; hasDiff?: boolean }
   | {
       type: 'tool_end';
@@ -543,7 +551,7 @@ export type ServerEvent =
       modelOutput?: string;
     }
   | { type: 'input_accepted'; text: string; images?: ImageAttachmentInfo[] }
-  /** Corrections an interrupted turn never used. */
+  /** Unconsumed steering input from an interrupted turn, returned to the draft buffer. */
   | { type: 'input_returned'; text: string }
   | { type: 'monitor_message'; text: string }
   | { type: 'process_event'; text: string }
@@ -672,6 +680,7 @@ export type ClientMessage =
       text?: string;
       clipboard?: boolean;
       allowClassified?: boolean;
+      literal?: boolean;
     }
   | { type: 'menu_response'; id: string; selected: number[] | null }
   | { type: 'confirm_response'; id: string; yes: boolean }

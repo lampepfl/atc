@@ -53,7 +53,7 @@ object TextFiles:
     else s
 
   /** Reject JSON nested deeper than `maxDepth` before recursive AST parsing or formatting
-    * can overflow the JVM stack on crafted inputs. */
+    * can overflow the call stack on crafted inputs. */
   def checkJsonDepth(text: String, maxDepth: Int): Unit =
     checkJsonDepth(text, maxDepth, "JSON")
 

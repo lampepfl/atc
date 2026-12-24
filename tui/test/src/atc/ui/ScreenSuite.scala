@@ -115,3 +115,62 @@ class ScreenSuite extends munit.FunSuite:
     val afterStop = out.size()
     Thread.sleep(200)
     assertEquals(out.size(), afterStop)
+
+  test("ByteTerminal rejects invalid UTF-8 and preserves following ASCII bytes"):
+    val term = TestTerminal.open()
+    // Overlong 2-byte Ctrl-C (0xC0 0x83), stray continuation (0x80), UTF-16 surrogate (0xED 0xA0 0x80),
+    // truncated 2-byte sequence followed by 'a' (0xC3 'a'), and valid 4-byte emoji '😀' (0xF0 0x9F 0x98 0x80).
+    term.sendBytes(
+      Array(
+        0xc0.toByte,
+        0x83.toByte,
+        0x80.toByte,
+        0xed.toByte,
+        0xa0.toByte,
+        0x80.toByte,
+        0xc3.toByte,
+        'a'.toByte,
+        0xf0.toByte,
+        0x9f.toByte,
+        0x98.toByte,
+        0x80.toByte,
+      )
+    )
+    term.end()
+    val got = Iterator.continually(term.read(100L)).takeWhile(_ != Terminal.Eof).toList
+    // 0xC0 -> U+FFFD, 0x83 -> U+FFFD, 0x80 -> U+FFFD, 0xED 0xA0 0x80 -> U+FFFD, 0xC3+'a' -> U+FFFD + 'a', emoji -> 0x1F600
+    assertEquals(got, List(0xfffd, 0xfffd, 0xfffd, 0xfffd, 0xfffd, 'a'.toInt, 0x1f600))
+
+  test("splitLinesCarrying preserves stacked SGR attributes across line breaks"):
+    val stacked = s"${Ansi.sgr(Ansi.Bold)}${Ansi.sgr(Ansi.Cyan)}line1\nline2${Ansi.Reset}"
+    val lines = Screen.splitLinesCarrying(stacked)
+    assertEquals(
+      lines,
+      List(
+        s"${Ansi.sgr(Ansi.Bold)}${Ansi.sgr(Ansi.Cyan)}line1${Ansi.Reset}",
+        s"${Ansi.sgr(Ansi.Bold)}${Ansi.sgr(Ansi.Cyan)}line2${Ansi.Reset}",
+      ),
+    )
+
+  test("Footer avoids invalid scroll regions at height 1 and closes cleanly after resized()"):
+    val out = ByteArrayOutputStream()
+    val term = TestTerminal.open(80, 10, out)
+    val screen = Screen(term, Glyphs.unicode)
+    val footer = Footer(screen)
+    footer.draw("ok")
+    footer.resized()
+    footer.close()
+    assert(out.toString(UTF_8).contains(s"${Ansi.Esc}[r"), out.toString(UTF_8))
+    out.reset()
+    term.size = (80, 1)
+    screen.resized()
+    footer.draw("tiny")
+    assert(!out.toString(UTF_8).contains("[1;0r"), out.toString(UTF_8))
+
+  test("LineBuffer handles supplementary Unicode words and clamped deleteBefore"):
+    val buf = LineBuffer()
+    buf.set("hello 😀 world")
+    buf.wordLeft()
+    assertEquals(buf.cursor, "hello 😀 ".length)
+    buf.deleteBefore(100)
+    assertEquals(buf.toString, "world")

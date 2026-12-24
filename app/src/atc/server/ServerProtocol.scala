@@ -16,13 +16,13 @@ import atc.skills.{DiffLineKind, SkillFileAction, SkillWritePreview}
 import java.time.Instant
 import java.util.Locale
 
-/** Builds the events of the server's JSONL protocol from the session's own types, and reads
-  * what clients answer. The messages themselves are [[ServerEvent]] and [[ClientMessage]].
+/** Builds JSONL protocol events from server-side domain types and decodes client responses.
+  * The wire message types live in [[ServerEvent]] and [[ClientMessage]].
   *
   * Every message in either direction is a single UTF-8 JSON object terminated by `\n`,
   * carrying a string `"type"` discriminator. Server-to-client blocking prompts carry
   * a unique `"id"` matched by the client's corresponding `*_response` message.
-  * The parts of a `state` event are built in [[StateEncoding]]. */
+  * `state` event fragments are encoded in [[StateEncoding]]. */
 private[atc] object ServerProtocol extends StateEncoding:
   val ProtocolVersion: Int = 1
 
@@ -114,7 +114,7 @@ private[atc] object ServerProtocol extends StateEncoding:
     ).flatten.mkString(", ")
 
   /** Split trailing `[image: ...]` placeholder lines written by [[SessionStore]] back into
-    * clean user text and placeholder labels for restored IDE chat bubbles. */
+    * clean user text and placeholder labels for restored chat messages. */
   private def extractSavedImagePlaceholders(text: String): (String, List[String]) =
     if !text.endsWith("]") || !text.contains("[image: ") then (text, Nil)
     else
@@ -225,7 +225,7 @@ private[atc] object ServerProtocol extends StateEncoding:
   def askRequest(id: String, question: String, options: List[String], multiple: Boolean): ServerEvent.AskRequest =
     ServerEvent.AskRequest(id, visible(question), options.map(visible), multiple)
 
-  /** Whether to resume the last session, described by `detail`. */
+  /** Prompt whether to resume the last session, with `detail` summarizing the saved snapshot. */
   def startupRequest(id: String, rememberLabel: String, detail: String): ServerEvent =
     askRequest(id, SessionCommands.ResumeQuestion, SessionCommands.ResumeOptions, multiple = false)
       .copy(startupRememberLabel = Some(visible(rememberLabel)), detail = Some(visible(detail)))
@@ -264,7 +264,7 @@ private[atc] object ServerProtocol extends StateEncoding:
     val path = visible(PlatformPath.display(summary.file))
     ServerEvent.TrustRequest(id, summary.what, path, summary.changed, rows, summary.notes.map(visible))
 
-  /** Ask whether to trust a project's config: `trust`, `quit`, or running without its grants. */
+  /** Prompt whether to trust a project's config (`trust`, `quit`, or `without`). */
   def askTrust(transport: ServerTransport, summary: ProjectTrust.PromptSummary): Option[String] =
     transport.requestBlocking("trust_response")(trustRequest(_, summary))
       .flatMap(_.value.get("choice").flatMap(_.strOpt)).map(_.trim.toLowerCase(Locale.ROOT))

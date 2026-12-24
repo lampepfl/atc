@@ -6,7 +6,7 @@ import atc.agent.TurnOutcome
 import atc.commands.SlashCommand
 import atc.concurrent.Locks.withLock
 import atc.protocol.{ClientMessage, ServerEvent, TodoItem}
-import atc.ui.{Ansi, Background, Format, Notifier, Tui}
+import atc.ui.{Background, Format, Notifier, Tui}
 
 import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
 import java.util.concurrent.atomic.AtomicLong
@@ -15,14 +15,17 @@ import scala.annotation.tailrec
 import scala.collection.mutable
 import scala.util.control.NonFatal
 
-/** The terminal UI of a server: draws its events and sends it what the user types.
+/** Terminal client for an agent server: renders incoming JSONL events and forwards user input.
   *
-  * Three threads take part. The main one (`run`) reads the prompt, and between prompts waits
-  * until the server is idle. One reads events and draws them as they come. One shows the
-  * server's questions in turn, so that a question can wait for the user, or be withdrawn,
-  * while events go on. Only one of them reads the terminal at a time: a question or a turn
-  * that begins while the main thread is at the prompt first ends that read
-  * ([[takeTerminal]]), and what was typed goes on as the draft of a correction. */
+  * Three threads coordinate here:
+  *  - The main thread (`run`) reads prompts when idle and waits while the server works.
+  *  - The event thread (`atc-events`) reads and renders server events as they arrive.
+  *  - The prompt thread (`atc-questions`) displays server-initiated dialogs sequentially so
+  *    a dialog can block or be withdrawn while events keep streaming.
+  *
+  * Only one thread reads from the terminal at a time. When a turn or dialog starts while the
+  * main thread is at the prompt, [[takeTerminal]] interrupts that prompt read and preserves
+  * any partial input as the steering draft. */
 final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOptions):
   import TerminalClient.*
 
@@ -30,30 +33,32 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
 
   private val lock = ReentrantLock()
   private val changed = lock.newCondition().nn
-  // Guarded by `lock`; every change signals `changed`.
-  /** The request whose end (`request_done`) the main thread waits for. */
+  // Guarded by `lock`; every mutation signals `changed`.
+  /** Request ID whose `request_done` the main thread is waiting on. */
   private var request = Option.empty[String]
   private var turnOpen = false
-  /** Questions received and not dealt with yet, the one shown included. */
+  /** Pending server questions not yet completed, including the currently displayed one. */
   private var questions = 0
   private var shownQuestion = Option.empty[String]
+  private val pendingQuestions = mutable.Set[String]()
   private val withdrawn = mutable.Set[String]()
   private var atPrompt = false
+  private var terminalWaiters = 0
   private var serverEnded = false
   private var leaving = false
-  private val replies = mutable.Map[String, ServerEvent]()
+  private val replies = mutable.Map[String, Option[ServerEvent]]()
 
   @volatile private var ready = Option.empty[ServerEvent.Ready]
   @volatile private var state = Option.empty[ServerEvent.State]
   @volatile private var todos = List.empty[TodoItem]
-  /** Whether the server said why it stops, or the user stopped it. */
+  /** Whether the server emitted an error before exiting or the user triggered shutdown. */
   @volatile private var endExplained = false
   @volatile private var stopped = false
-  /** The server ended an interactive session, not the user. */
+  /** True when the server terminated an interactive session before the user quit. */
   private var serverLeft = false
-  /** The name of the working directory; set on the event thread, as `ownCode` is. */
+  /** Basename of the working directory; updated only on the event thread (along with `ownCode`). */
   private var directory = ""
-  /** The open turn runs the user's own code (`/run`). */
+  /** True while the active turn is executing user-supplied `/run` Scala code. */
   private var ownCode = false
 
   private def update[A](body: => A): A = lock.withLock:
@@ -69,11 +74,19 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
   private val ids = AtomicLong()
   private def nextId(): String = s"c${ids.incrementAndGet()}"
 
-  // ── running ───────────────────────────────────────────────────────
+  // ── lifecycle ─────────────────────────────────────────────────────
 
-  private val images = StagedImages(tui, load => ask(load, ImageMillis))
+  private val images = StagedImages(
+    tui,
+    load = req => ask(req, ImageMillis),
+    confirmClassified = question =>
+      if lock.withLock(over) then false
+      else
+        tui.clearDismissal()
+        tui.confirm(question),
+  )
 
-  /** Serve the user until they or the server end the session; the exit code. */
+  /** Drive the interactive or `-p` session until the user or server ends it; returns the exit code. */
   def run(): Int =
     tui.onInterrupt = () => interrupt()
     tui.onEof = () => update { leaving = true }
@@ -84,33 +97,43 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
     tui.onPasteImage = () => images.paste()
     tui.onPastedPaths = text => images.pastedPaths(text)
     tui.remainingImageSlots = () => images.room
-    Background.start("atc-events"):
+    val eventThread = Background.start("atc-events"):
       try connection.receive(event => guarded(handle(event)))
       finally
-        update { serverEnded = true }
-        tui.dismissPopup()
-        tui.wake()
-    Background.start("atc-questions")(answerQuestions())
-    if options.prompt then tui.whileWaiting(await(serverEnded))
-    else
-      tui.whileWaiting(await(ready.isDefined || over))
-      if ready.isDefined then
-        // Answered once the server's startup is over, which may ask to resume a session.
-        sendRequest(id => ClientMessage.GetState(Some(id)))
-        settle()
-        if options.images.nonEmpty then images.attach(options.images)
-        converse()
-      serverLeft = lock.withLock(serverEnded)
-      update { leaving = true }
-      connection.send(ClientMessage.Quit())
-      tui.whileWaiting(await(serverEnded))
+        update:
+          serverEnded = true
+          tui.dismissPopup()
+          tui.wake()
+        waiting.put(None)
+    val questionThread = Background.start("atc-questions")(answerQuestions())
+    try
+      if options.prompt then tui.whileWaiting(await(serverEnded))
+      else
+        tui.whileWaiting(await(ready.isDefined || over))
+        if ready.isDefined then
+          // Wait for server startup (including any resume prompt) to complete before reading input.
+          sendRequest(id => ClientMessage.GetState(Some(id)))
+          settle()
+          if options.images.nonEmpty && !lock.withLock(over) then images.attachCli(options.images)
+          if !lock.withLock(over) then converse()
+        serverLeft = lock.withLock(serverEnded)
+        update { leaving = true }
+        connection.send(ClientMessage.Quit())
+        connection.close()
+        tui.whileWaiting(await(serverEnded))
+    finally
+      connection.close()
+      try eventThread.join(2000)
+      catch case _: InterruptedException => ()
+      try questionThread.join(2000)
+      catch case _: InterruptedException => ()
     finish()
 
   private def finish(): Int =
     val code = server.exitCode()
     if stopped then 130
     else
-      // An open session ends when the user leaves it; before that, setup may end the server.
+      // Once ready, only a user quit is expected; before ready, setup may exit cleanly (code 0) or emit an Error.
       val unexpected = serverLeft && (ready.isDefined || (code != 0 && !endExplained))
       if unexpected then
         if ready.isDefined then tui.error(s"The agent server stopped unexpectedly (exit code $code).")
@@ -121,10 +144,10 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
     try action
     catch case NonFatal(e) => Debug.trace(e)
 
-  /** Wait until the server is done with what it was asked, reading keys meanwhile. */
+  /** Wait until the server is idle, keeping the mid-turn key reader active. */
   private def settle(): Unit = tui.whileWaiting(await(idle || over))
 
-  /** Run `read` once the main thread may read the terminal; `None` when the session is over. */
+  /** Run `read` once the main thread owns the terminal, returning `None` if the session has ended. */
   @tailrec private def withPrompt[A](read: => Option[A]): Option[A] =
     settle()
     val free = update:
@@ -134,17 +157,24 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
         tui.clearWake()
         true
     if free then
-      // Without a terminal a read cannot be ended, so nothing may start by itself during it.
+      // Without an interactive terminal a prompt read cannot be interrupted, so hold monitors until submission.
       if !tui.menusAvailable then connection.send(ClientMessage.HoldMonitors())
       try read
       finally update { atPrompt = false }
     else if lock.withLock(over) then None
     else withPrompt(read)
 
-  /** Have the main thread leave the prompt, before something else uses the terminal. */
-  private def takeTerminal(): Unit = if tui.menusAvailable && lock.withLock(atPrompt) then
-    tui.wake()
-    await(!atPrompt || serverEnded)
+  /** Interrupt the main thread's prompt read and wait for it to release the terminal. */
+  private def takeTerminal(): Unit = if tui.menusAvailable then
+    val mustWait = update:
+      if atPrompt then
+        terminalWaiters += 1
+        tui.wake()
+        true
+      else false
+    if mustWait then
+      try await(!atPrompt || serverEnded)
+      finally update { terminalWaiters -= 1 }
 
   @tailrec private def converse(): Unit =
     val goesOn = withPrompt(tui.readInput(promptText)) match
@@ -155,14 +185,14 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
       case Some(Tui.Input.Sent(text, pasted)) => submit(text, pasted)
     if goesOn && !lock.withLock(over) then converse()
 
-  /** The input prompt names the mode unless it is the full one, plus any staged image count. */
+  /** Prompt prefix showing non-full sandbox modes and any staged image count. */
   private def promptText: String =
     val count = images.count
     val tag = if count == 0 then "" else s"[${Format.plural(count, "image")}] "
     val mode = state.map(_.mode).filter(_ != Tui.FullMode).fold("")(_ + " ")
     s"$mode$tag> "
 
-  /** Act on a line from the prompt; false when it ends the session. */
+  /** Handle a submitted prompt line; returns `false` if it ends the session. */
   private def submit(text: String, pasted: List[atc.protocol.ImageInfo]): Boolean =
     val line = text.trim
     if pasted.isEmpty && line.isEmpty then
@@ -171,7 +201,7 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
           s"${Format.plural(images.count, "image")} staged — type a message to send, or /image clear to discard."
         )
       true
-    // Typed out of habit; not listed in /help.
+    // Common shell/editor exit words accepted out of habit (not listed in /help).
     else if pasted.isEmpty && QuitWords.contains(line.lowerCase) then false
     else if pasted.isEmpty && SlashCommand.isCommandLine(line) then command(line)
     else
@@ -188,10 +218,10 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
       val sent = Option.when(attached.nonEmpty)(attached.map(_.attachment))
       sendRequest(id => ClientMessage.Prompt(text, sent, Some(id)))
 
-  /** Run a slash command: here what is about this terminal, anything else on the server. */
+  /** Handle terminal-local slash commands directly and forward all other commands to the server. */
   private def command(line: String): Boolean =
     import SlashCommand as Cmd
-    val local = SlashCommand.parse(line) match
+    SlashCommand.parse(line) match
       case Right((Cmd.Quit, _)) => return false
       case Right((Cmd.Help, _)) => tui.showHelpSections(SlashCommand.helpSections(skillHelp))
       case Right((Cmd.Todos, _)) => tui.showTodosNow(todos)
@@ -200,7 +230,7 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
       case Right((Cmd.Run, arg)) =>
         val code = if arg.nonEmpty then arg else readCode()
         if code.trim.nonEmpty then sendRequest(id => ClientMessage.RunScala(code, Some(id)))
-      // The images waiting go with the skill's prompt.
+      // Forward staged images along with skill invocations.
       case Left(typed) if images.count > 0 && isSkill(typed) => sendPrompt(line, images.staged)
       case _ => sendRequest(id => ClientMessage.Command(line, Some(id)))
     true
@@ -209,13 +239,14 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
   private def skillHelp: List[(String, String)] =
     state.fold(Nil)(_.commands.filter(_.isSkill).map(c => c.usage -> c.help))
 
-  /** The block of code typed after a bare `/run`; empty when cancelled (Ctrl-C, Ctrl-D). */
+  /** Read a multi-line Scala snippet after a bare `/run`; returns empty if cancelled. */
   private def readCode(): String =
     tui.info("Scala code; Enter on an empty line runs it, Ctrl-C cancels")
-    tui.suggest(None) // no ghost text while typing code
-    withPrompt(tui.readBlock(promptText)).getOrElse("")
+    tui.suggest(None) // suppress ghost text while editing code
+    val mode = state.map(_.mode).filter(_ != Tui.FullMode).fold("")(_ + " ")
+    withPrompt(tui.readBlock(s"$mode> ")).getOrElse("")
 
-  /** `/output [id|last] [line]`: list the retained tool results, or show one from a line on. */
+  /** `/output [id|last] [line]`: list retained tool results or show one starting at `line`. */
   private def showOutput(arg: String): Unit =
     val history = tui.outputHistory
     def positive(word: String): Boolean = word.toIntOption.exists(_ >= 1)
@@ -229,20 +260,28 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
 
   // ── requests ──────────────────────────────────────────────────────
 
-  /** Send an action that the next prompt waits for. */
+  /** Send a tracked action whose `request_done` the next prompt waits for. */
   private def sendRequest(message: String => ClientMessage): Unit =
     val id = nextId()
     update { request = Some(id) }
     connection.send(message(id))
 
-  /** Ask the server for an answer of its own, such as completions; `None` when it gives none. */
+  /** Send an auxiliary request (`Complete` or `LoadImages`) and await its reply up to `millis`.
+    * Aborts immediately if `takeTerminal` needs the terminal while at the prompt, avoiding deadlock
+    * with `atc-events`. */
   private def ask(message: String => ClientMessage, millis: Long): Option[ServerEvent] =
     val id = nextId()
+    update { replies(id) = None }
     connection.send(message(id))
     lock.withLock:
-      var left = TimeUnit.MILLISECONDS.toNanos(millis)
-      while !replies.contains(id) && !serverEnded && left > 0 do left = changed.awaitNanos(left)
-      replies.remove(id)
+      try
+        var left = TimeUnit.MILLISECONDS.toNanos(millis)
+        while replies.get(id).flatten.isEmpty && !serverEnded && !(atPrompt && terminalWaiters > 0) && left > 0 do
+          left = changed.awaitNanos(left)
+        replies.get(id).flatten
+      finally
+        replies.remove(id)
+        ()
 
   private def complete(words: List[String]): List[String] =
     words.headOption.filter(_ => words.size > 1).flatMap(SlashCommand.resolve) match
@@ -253,16 +292,16 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
           case Some(found: ServerEvent.Completions) => found.candidates
           case _ => Nil
 
-  /** A line typed while the agent works is a correction for it. A slash command is not one:
-    * sent on, `/mode read` would reach the model as text and change nothing. */
+  /** Forward mid-turn text as a steering message; reject slash commands locally so they do not
+    * reach the model as plain text. */
   private def steer(line: String): Unit =
     if SlashCommand.isCommandLine(line) then
       val name = line.trim.takeWhile(!_.isWhitespace)
       tui.info(s"$name was not run: commands run between turns. Ctrl-C stops this turn.")
     else connection.send(ClientMessage.Steer(line))
 
-  /** Ctrl-C while the server works. Before the session is up and once it is ending there is
-    * nothing to cancel but the server itself. */
+  /** Handle Ctrl-C while waiting on the server: cancel the active turn once ready, or kill the
+    * server process during startup or shutdown. */
   private def interrupt(): Unit =
     if ready.isEmpty || lock.withLock(leaving) then
       stopped = true
@@ -277,8 +316,8 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
       case e: Ready => begin(e)
       case e: State => applyState(e)
       case RequestDone(id) => update(if request.contains(id) then request = None)
-      case e: Completions => update(replies(e.requestId) = e)
-      case e: ImagesLoaded => update(replies(e.requestId) = e)
+      case e: Completions => update(if replies.contains(e.requestId) then replies(e.requestId) = Some(e))
+      case e: ImagesLoaded => update(if replies.contains(e.requestId) then replies(e.requestId) = Some(e))
 
       case TurnStart(_, source, _) => beginWork(source == "run")
       case e: TurnEnd =>
@@ -336,7 +375,7 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
       case PromptCancelled(ids, _) => withdraw(ids)
       case q: (PermissionRequest | AskRequest | SkillRequest | ContinueRequest | TrustRequest | MenuRequest |
             ConfirmRequest | InputRequest) => enqueue(q)
-      // For clients with panels of their own.
+      // Events meant for editor extensions with dedicated panels.
       case _: (SetupRequired | ConfigWritten | ProviderModels | ProviderSaved | ChatGptLoginStarted |
             ChatGptLoginResult | SessionsList | PathPolicy) => ()
 
@@ -347,16 +386,17 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
     if !options.prompt then showBanner(event)
     update { ready = Some(event) }
 
-  /** A turn begins, or other work the footer shows and Ctrl-C stops. */
+  /** Enter active work (an agent turn, `/run`, or compaction) so the footer animates and Ctrl-C cancels. */
   private def beginWork(own: Boolean): Unit =
+    val alreadyBusy = tui.isBusy
     update { turnOpen = true }
-    takeTerminal()
+    if !alreadyBusy then takeTerminal()
     ownCode = own
-    tui.beginTurn()
+    if !alreadyBusy then tui.beginTurn()
 
   private def endWork(stats: Option[Tui.TurnStats]): Unit =
-    tui.endTurn(stats)
-    update { turnOpen = false }
+    try if tui.isBusy || stats.isDefined then tui.endTurn(stats)
+    finally update { turnOpen = false }
 
   private def applyState(next: ServerEvent.State): Unit =
     state = Some(next)
@@ -370,7 +410,7 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
     tui.commandList = next.commands.map(c => Tui.CommandEntry(c.usage, c.help, c.aliases))
     if !options.prompt then
       next.settings.get("notifications").foreach(value => tui.notifier = Notifier.fromSetting(value))
-    // Compacting the conversation is work without a turn, which only the state tells.
+    // Compaction runs outside `turn_start`/`turn_end`, so track busy transitions from `state` too.
     if next.busy && !tui.isBusy then beginWork(own = false)
     else if !next.busy && tui.isBusy then endWork(None)
 
@@ -380,7 +420,7 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
     tui.clearOutputHistory()
     images.clear()
 
-  /** `/cost` and `/perms`: the server says which, and its state has the content. */
+  /** Render `/cost` and `/perms` panels from the latest state snapshot. */
   private def showPanel(panel: String, now: ServerEvent.State): Unit = panel match
     case "cost" =>
       val threshold = now.settings.get("autoCompactThreshold").flatMap(_.toDoubleOption).getOrElse(0.0)
@@ -424,44 +464,52 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
 
   // ── questions ─────────────────────────────────────────────────────
 
-  private val waiting = LinkedBlockingQueue[Question]()
+  private val waiting = LinkedBlockingQueue[Option[Question]]()
 
   private def enqueue(question: Question): Unit =
-    update { questions += 1 }
-    waiting.put(question)
+    val id = idOf(question)
+    update:
+      questions += 1
+      pendingQuestions += id
+    waiting.put(Some(question))
 
-  private def withdraw(ids: List[String]): Unit =
-    val shown = update:
-      withdrawn ++= ids
-      shownQuestion.exists(ids.contains)
-    if shown then tui.dismissPopup()
+  private def withdraw(ids: List[String]): Unit = update:
+    for id <- ids if pendingQuestions.contains(id) do withdrawn += id
+    if shownQuestion.exists(ids.contains) then tui.dismissPopup()
 
-  /** Show the questions one after the other. One withdrawn meanwhile gets no answer. */
+  /** Display queued server prompts sequentially; exits cleanly on `None` when the server ends. */
   private def answerQuestions(): Unit =
-    while true do
-      val question = waiting.take().nn
-      val id = idOf(question)
-      takeTerminal()
-      val wanted = update:
-        if withdrawn.contains(id) || serverEnded then false
-        else
-          shownQuestion = Some(id)
-          tui.clearDismissal()
-          true
-      if wanted then
-        val reply =
-          try show(question)
-          catch
-            case NonFatal(e) =>
-              Debug.trace(e)
-              ClientMessage.Cancel() // takes the question back, so that the server does not wait
-        val stillWanted = update:
-          shownQuestion = None
-          !withdrawn.contains(id)
-        if stillWanted then connection.send(reply)
-      update:
-        withdrawn -= id
-        questions -= 1
+    var running = true
+    while running do
+      waiting.take().nn match
+        case None => running = false
+        case Some(question) =>
+          val id = idOf(question)
+          val active = lock.withLock(!withdrawn.contains(id) && !serverEnded)
+          if active then
+            takeTerminal()
+            val wanted = update:
+              if withdrawn.contains(id) || serverEnded then false
+              else
+                shownQuestion = Some(id)
+                tui.clearDismissal()
+                true
+            if wanted then
+              val reply =
+                try show(question)
+                catch
+                  case NonFatal(e) =>
+                    Debug.trace(e)
+                    ClientMessage.Cancel() // cancel the server prompt so it does not wait forever
+              val stillWanted = update:
+                shownQuestion = None
+                tui.clearDismissal()
+                !withdrawn.contains(id)
+              if stillWanted then connection.send(reply)
+          update:
+            pendingQuestions -= id
+            withdrawn -= id
+            questions -= 1
 
   private def show(question: Question): ClientMessage =
     import ServerEvent.*
@@ -499,11 +547,11 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
     q.diff.foreach(row => tui.diffLine(row.map(Tui.DiffSpan.of)))
     q.notes.foreach(tui.info)
     val question = "Trust this project's config?"
-    // The menu opens on running without them: Enter alone must not trust a config
-    // the user has not read.
+    // Pre-select "Run without these grants" so pressing Enter blindly never trusts an unread config.
     val answers = List("Trust it" -> "trust", "Run without these grants" -> "without", "Quit" -> "quit")
     if tui.menusAvailable then
-      tui.chooseIndex(question, answers.map(_._1), initial = 1).fold("without")(index => answers(index)._2)
+      tui.chooseIndex(question, answers.map(_._1), initial = 1, escape = "run without")
+        .fold("without")(index => answers(index)._2)
     else if tui.confirm(question) then "trust"
     else "without"
 
@@ -523,9 +571,9 @@ private object TerminalClient:
     case q: ConfirmRequest => q.id
     case q: InputRequest => q.id
 
-  /** Bare lines that quit like `/quit`: what shells and editors use. */
+  /** Common bare exit words accepted like `/quit`. */
   private val QuitWords: Set[String] = Set(":q", "exit", "quit")
   private val DefaultEffort = "default"
-  /** How long Tab waits for the server, and how long reading images may take. */
+  /** Timeouts for Tab completions and image loading requests. */
   private val CompletionMillis = 2_000L
   private val ImageMillis = 60_000L

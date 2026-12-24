@@ -26,9 +26,9 @@ object Commands:
     providerNames: () => List[String] = () => Nil,
   )
 
-  /** Completion candidates for `words` using lazy suppliers in `source`. A command is
-    * named as [[SlashCommand.parse]] reads it, so its aliases complete too. The arguments of
-    * `/image` and `/output` name things only the client has, which completes them itself. */
+  /** Completion candidates for `words` using lazy suppliers in `source`. Commands are resolved
+    * via [[SlashCommand.parse]] so aliases complete too. Arguments to `/image` and `/output`
+    * refer to client-local state, so the client completes them itself. */
   def complete(words: List[String], source: CompletionSource = CompletionSource()): List[String] = words match
     case typed :: Nil =>
       val lower = typed.toLowerCase(Locale.ROOT)
@@ -49,7 +49,7 @@ object Commands:
           case (Cmd.ClassifiedModel, _ :: Nil) => "none" +: source.classifiedLabels()
           case (Cmd.Mode, _ :: Nil) => Mode.values.toList.map(_.label)
           case (Cmd.Perms, _ :: Nil) => List("revoke")
-          case (Cmd.Perms, sub :: _ :: Nil) if sub.toLowerCase(Locale.ROOT) == "revoke" => source.grantTargets()
+          case (Cmd.Perms, sub :: _ :: Nil) if sub.equalsIgnoreCase("revoke") => source.grantTargets()
           case (Cmd.Skills, _ :: Nil) => SkillCommands.Subcommands
           case (Cmd.Skills, sub :: _ :: Nil) if SkillTargetSubs(sub.toLowerCase(Locale.ROOT)) =>
             source.skillTargets(sub)
@@ -58,7 +58,7 @@ object Commands:
             source.memoryTargets(sub)
           case (Cmd.Kill, _ :: Nil) => source.processIds()
           case (Cmd.Monitors, _ :: Nil) => List("stop")
-          case (Cmd.Monitors, sub :: _ :: Nil) if sub.toLowerCase(Locale.ROOT) == "stop" => source.monitorIds()
+          case (Cmd.Monitors, sub :: _ :: Nil) if sub.equalsIgnoreCase("stop") => source.monitorIds()
           case (Cmd.Config, _ :: Nil) => "show" :: ConfigCommands.Setting.values.toList.map(_.key)
           case (Cmd.Config, key :: _ :: Nil) => ConfigCommands.Setting.named(key).fold(Nil)(_.choices)
           case (Cmd.Config, key :: _ :: _ :: Nil) =>

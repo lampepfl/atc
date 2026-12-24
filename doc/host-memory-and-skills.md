@@ -161,8 +161,8 @@ the oldest). The queue drains alongside user steering messages before each model
 monitor-specific bridge marker when closing an interrupted exchange. Unlike user steering,
 monitor messages never cancel an in-flight model request, skip remaining tool calls in a
 batch, or extend a turn that produced a final answer. Between turns, `ServerSession` starts a new
-turn for pending monitor messages. A terminal client at its prompt then ends that read, and
-what was typed so far stays as the draft of a correction. After an unfinished turn (interrupted, budget-limited, blocked, or failed) or
+turn for pending monitor messages. When a terminal client is sitting at its prompt, it interrupts
+that read and carries any partial input forward as a steering draft. After an unfinished turn (interrupted, budget-limited, blocked, or failed) or
 Ctrl-C at the prompt, monitor messages wait for the next user message so Ctrl-C silences
 noisy monitors and failing models are not retried automatically. Non-interactive `-p` runs
 exit immediately after their single turn.

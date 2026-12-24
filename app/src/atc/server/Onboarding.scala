@@ -1,7 +1,7 @@
 package atc.server
 
 import atc.protocol.{ProviderInfo, ProviderPresetInfo, ServerEvent}
-import atc.{Cli, Debug, Main, Models, SessionCore, Threads}
+import atc.{Cli, Debug, FirstRun, Main, Models, SessionCore, Setup, Threads}
 import atc.concurrent.StateRef
 import atc.config.{
   Config,
@@ -41,7 +41,7 @@ private[server] final class Onboarding(
 ):
   import ProviderChanges.*
 
-  /** Setup's and commands' menus when the client is a terminal; editors have their own panels. */
+  /** Menu and prompt UI for terminal clients; editor clients use their own panels. */
   val terminal: Option[ClientUi] =
     Option.when(args.client != Cli.Client.Panels)(ClientUi(transport, args.client == Cli.Client.Menus))
 
@@ -79,6 +79,9 @@ private[server] final class Onboarding(
 
   def chatGptEmailOpt: Option[String] =
     chatGptAuth.load().map(saved => saved.email.getOrElse("signed in"))
+
+  /** Run browser OAuth sign-in using this server's `chatGptAuth` store (respecting `globalDir`). */
+  def signIn(ui: FirstRun.Ui, again: Boolean): Boolean = Setup.signIn(ui, again, chatGptAuth)
 
   def presetInfos(keys: KeyBindings, configured: Set[String], email: Option[String]): List[ProviderPresetInfo] =
     ProviderPreset.all.toList.map(ServerProtocol.providerPresetInfo(_, keys, configured, email))
@@ -155,7 +158,7 @@ private[server] final class Onboarding(
     )
 
   /** Load configuration layers with the same security checks as [[atc.Setup.load]]:
-    * foreign project configs are ignored, key-file permission warnings surface as IDE
+    * foreign project configs are ignored, key-file permission warnings surface as server
     * warnings, and untrusted project grants require confirmation via `trust_request`. */
   def loadConfiguration(): Configuration =
     val globalMissing = !Files.isRegularFile(globalPath)
@@ -207,7 +210,7 @@ private[server] final class Onboarding(
 
     configuration
 
-  /** Interactive onboarding loop shown before an [[ServerSession]] starts when no
+  /** Interactive onboarding loop shown before a [[ServerSession]] starts when no
     * `~/.atc/config.json` exists yet or no usable model is configured. */
   def runSetupLoop(
     initialConfig: Configuration,

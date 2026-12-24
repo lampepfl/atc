@@ -127,7 +127,9 @@ private[ui] final class PromptReader(
           if kind != Kind.Secret && text.endsWith("\\") then more(text.dropRight(1) + "\n", "| ")
           else if kind.isRequest && Continuation.pending(text, blockMode).isDefined then more(text + "\n", "| ")
           else Outcome.Line(text)
-    more(buffer.toString, promptText)
+    val result = more(buffer.toString, promptText)
+    screen.withLock(screen.markNewline())
+    result
 
   private def readKeys(): Outcome =
     screen.withLock:
@@ -179,14 +181,14 @@ private[ui] final class PromptReader(
         val searched = search.isDefined && searchKey(name)
         if searched then None
         else
-          if name != "\t" && name != ShiftTab then completing = None
+          if name != "\t" && name != ShiftTab then screen.withLock { completing = None }
           act(name)
 
   private def act(name: String): Option[Outcome] = name match
     case "\r" | "\n" => enter(name)
     case "\u001b[13;2u" | "\u001b[27;2;13~" | "\u001b\r" => // Shift+Enter and Alt+Enter
       if kind == Kind.Secret then None else edit(buffer.insert("\n"))
-    case "\u0003" => Some(Outcome.Interrupted)
+    case "\u0003" | "\u001b\u0003" => Some(Outcome.Interrupted)
     case "\u0004" => if buffer.length == 0 then Some(Outcome.Eof) else edit(buffer.delete())
     case "\t" =>
       if !edited(popup.cycleSelection(buffer, mainPrompt, 1)) && !edited(acceptGhost()) then complete(1)
@@ -202,7 +204,9 @@ private[ui] final class PromptReader(
     // Alt-V helps on Windows Terminal, where Ctrl-V pastes text.
     case "\u0016" | "\u001bv" => if mainPrompt then pasteImage(); None
     case "\u001b[200~" => paste(); None
-    case "\u0012" => if kind.isRequest then screen.withLock { search = Some(Search("", historyAt)) }; None
+    case "\u0012" =>
+      if kind.isRequest then screen.withLock { search = Some(Search("", history.entries.size, buffer.toString)) }
+      None
     case "\u001b[A" | "\u001bOA" | "\u0010" => arrow(-1, buffer.up())
     case "\u001b[B" | "\u001bOB" | "\u000e" => arrow(1, buffer.down())
     case "\u001b[C" | "\u001bOC" | "\u0006" =>
@@ -284,36 +288,54 @@ private[ui] final class PromptReader(
           popup.markRecalled(buffer.toString, mainPrompt)
     None
 
-  /** Ctrl-R: `query` typed to find an entry of the history, the latest before `from` first. */
+  /** Ctrl-R reverse history search: finds the latest entry before `from` containing `query`. */
   private def searchKey(name: String): Boolean =
-    val Search(query, from) = search.getOrElse(Search("", historyAt))
-    def find(query: String, before: Int): Unit =
-      val at = history.entries.lastIndexWhere(_.contains(query), before - 1)
-      if at >= 0 && query.nonEmpty then
-        historyAt = at
-        buffer.set(history.entries(at))
-        popup.markRecalled(buffer.toString, mainPrompt)
-        search = Some(Search(query, at + 1))
-      else search = Some(Search(query, before))
-    def leave(): Unit = search = None
     screen.withLock:
+      val Search(query, from, saved) = search.getOrElse(Search("", history.entries.size, buffer.toString))
+      def find(nextQuery: String, before: Int, keepPositionOnMiss: Boolean): Unit =
+        val at = if nextQuery.isEmpty then -1 else history.entries.lastIndexWhere(_.contains(nextQuery), before - 1)
+        if at >= 0 then
+          historyAt = at
+          buffer.set(history.entries(at))
+          popup.markRecalled(buffer.toString, mainPrompt)
+          search = Some(Search(nextQuery, at + 1, saved))
+        else if nextQuery.isEmpty then
+          buffer.set(saved)
+          search = Some(Search("", history.entries.size, saved))
+        else search = Some(Search(nextQuery, if keepPositionOnMiss then from else before, saved))
+      def leave(): Unit = search = None
       name match
-        case "\u0012" => find(query, (from - 1).max(0)); true
-        case "\u007f" | "\u0008" => find(query.dropRight(1), history.entries.size); true
-        case "\u0007" | Esc | "\u0003" => leave(); buffer.set(""); true
-        case text if !Character.isISOControl(text.head) => find(query + text, from); true
-        case _ => leave(); false
+        case "\u0012" =>
+          if from > 1 then find(query, from - 1, keepPositionOnMiss = true)
+          true
+        case "\u007f" | "\u0008" =>
+          val shorter =
+            if query.isEmpty then "" else query.substring(0, query.offsetByCodePoints(query.length, -1))
+          find(shorter, history.entries.size, keepPositionOnMiss = false)
+          true
+        case "\u0007" | Esc | "\u0003" | "\u001b\u0003" =>
+          leave()
+          buffer.set(saved)
+          true
+        case text if !Character.isISOControl(text.codePointAt(0)) =>
+          find(query + text, from, keepPositionOnMiss = false)
+          true
+        case _ =>
+          leave()
+          false
 
   // ── completion ────────────────────────────────────────────────────
 
-  /** Tab on a command's argument: what its candidates share, then each of them in turn. */
-  private def complete(delta: Int): Unit = completing match
+  /** Tab on a command's argument: fill shared prefix, then cycle through candidates. */
+  private def complete(delta: Int): Unit = screen.withLock(completing) match
     case Some(c) =>
-      val index = Math.floorMod(c.index + delta, c.candidates.size)
+      val index =
+        if c.index < 0 && delta < 0 then c.candidates.size - 1
+        else Math.floorMod(c.index + delta, c.candidates.size)
       edit:
         buffer.deleteBefore(buffer.cursor - c.start)
         buffer.insert(c.candidates(index))
-      completing = Some(c.copy(index = index))
+        completing = Some(c.copy(index = index))
     case None if mainPrompt && buffer.toString.startsWith("/") =>
       val before = buffer.beforeCursor
       val start = before.lastIndexWhere(_.isWhitespace) + 1
@@ -322,12 +344,14 @@ private[ui] final class PromptReader(
       val candidates = completions(words).map(Ansi.sanitizeInline).distinct
         .filter(_.regionMatches(true, 0, word, 0, word.length)).toVector
       if candidates.nonEmpty then
-        val shared = candidates.reduce((a, b) => a.zip(b).takeWhile(_ == _).map(_._1).mkString)
+        val rawShared = candidates.reduce((a, b) => a.zip(b).takeWhile(_ == _).map(_._1).mkString)
+        val shared =
+          if rawShared.nonEmpty && rawShared.last.isHighSurrogate then rawShared.dropRight(1) else rawShared
         edit:
           if candidates.size == 1 || shared.length > word.length then
             buffer.deleteBefore(word.length)
             buffer.insert(if candidates.size == 1 then shared + " " else shared)
-        if candidates.size > 1 then completing = Some(Completing(start, candidates, -1))
+          if candidates.size > 1 then completing = Some(Completing(start, candidates, -1))
     case None => ()
 
   // ── pastes ────────────────────────────────────────────────────────
@@ -343,7 +367,8 @@ private[ui] final class PromptReader(
             case "[201~" => pasting = false
             case _ => ()
         case c => text.appendCodePoint(c)
-    val chunk = Ansi.sanitize(text.toString.replace("\r\n", "\n").replace('\r', '\n'))
+    val rawChunk = Ansi.sanitize(text.toString.replace("\r\n", "\n").replace('\r', '\n'))
+    val chunk = if kind == Kind.Secret then rawChunk.replace("\n", "") else rawChunk
     val images =
       if mainPrompt && !buffer.beforeCursor.trim.startsWith("/") then onPastedPaths(chunk) else None
     images match
@@ -352,10 +377,10 @@ private[ui] final class PromptReader(
         edit(buffer.insert(chunk))
         warn(warning)
       case _ =>
-        // Not in a code block, which is there to be read and edited, nor in a secret, whose
-        // every character shows as `*`.
-        val shown = if kind.collapsesPastes then pasted.collapse(chunk).getOrElse(chunk) else chunk
-        val _ = edit(buffer.insert(shown))
+        // Collapse long pastes inside `edit` so `pasted`'s map is mutated only under `screen`'s lock.
+        val _ = edit:
+          val shown = if kind.collapsesPastes then pasted.collapse(chunk).getOrElse(chunk) else chunk
+          buffer.insert(shown)
 
   private def warn(text: String): Unit =
     above(screen.write(styled(s"${screen.g.warn} ${Ansi.sanitize(text)}", Ansi.Yellow) + "\n"))
@@ -426,8 +451,8 @@ private[ui] final class PromptReader(
     val after = rows.toIndexedSeq
     for i <- 0 until count do
       if i > 0 then update.append('\n')
-      if i >= after.size then update.append(s"$Esc[2K")
-      else if i >= before.size || before(i) != after(i) then update.append(s"$Esc[2K").append(after(i))
+      if i >= after.size then update.append(Ansi.ClearLine)
+      else if i >= before.size || before(i) != after(i) then update.append(Ansi.ClearLine).append(after(i))
     val row = cursorRow - first
     update.append(up(count - 1 - row)).append('\r')
     if cursorColumn > 0 then update.append(s"$Esc[${cursorColumn}C")
@@ -436,9 +461,11 @@ private[ui] final class PromptReader(
     drawn = rows
     drawnRow = row
 
-  /** The rows of the prompt, its text and what is listed under it, and the cursor's place. */
+  /** Lay out the prompt, input text, ghost text, and popup rows, along with the cursor position. */
   private def layout(closing: Boolean): (List[String], Int, Int) =
-    val prompt = search.fold(promptText)(s => styled(s"history search: ${s.query} ", Cyan) + styled("> ", Cyan, Bold))
+    val rawPrompt =
+      search.fold(promptText)(s => styled(s"history search: ${s.query} ", Cyan) + styled("> ", Cyan, Bold))
+    val prompt = if search.isDefined then screen.fit(rawPrompt, 2) else rawPrompt
     val promptWidth = Screen.displayWidth(prompt)
     val bar = " " * (promptWidth - 2).max(0) + styled("| ", Cyan, Bold)
     val text = buffer.toString
@@ -467,7 +494,7 @@ private[ui] final class PromptReader(
       if cp == '\n' then breakRow(bar, promptWidth)
       else if !Character.isISOControl(cp) || cp == '\t' then
         restyle(code)
-        if column + Screen.cellWidth(cp, column) > screen.width - 1 then breakRow("", 0)
+        if column > 0 && column + Screen.cellWidth(cp, column) > screen.width - 1 then breakRow("", 0)
         column += Screen.cellWidth(cp, column)
         row.append(String(Character.toChars(cp)))
     var i = 0
@@ -523,7 +550,7 @@ private[ui] object PromptReader:
     def keepsHistory: Boolean = isRequest
     def collapsesPastes: Boolean = this == Main || this == Answer
 
-  private final case class Search(query: String, from: Int)
+  private final case class Search(query: String, from: Int, saved: String)
   /** Tab goes through `candidates` for the word at `start`; `index` is -1 before the first. */
   private final case class Completing(start: Int, candidates: Vector[String], index: Int)
 

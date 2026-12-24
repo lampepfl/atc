@@ -28,7 +28,7 @@ import scala.util.Try
 import scala.util.control.NonFatal
 
 /** Serialized `state` snapshot builder, static-fragment cache, and coalescing background
-  * publisher for an [[ServerSession]].
+  * publisher for a [[ServerSession]].
   *
   * Every `state` emission increments a strictly monotonic `revision` under `publishLock`,
   * ensuring background updates can never overtake a newer `turn_end` snapshot. */

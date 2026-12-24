@@ -47,8 +47,8 @@ private[server] final class ServerCommands(
   terminal: Option[MenuUi],
   ops: ServerCommands.SessionOps,
 ):
-  /** What a command without its argument does for a terminal client; other clients have
-    * panels of their own, which `open_panel` shows. */
+  /** Interactive menus for terminal clients when a command is invoked without arguments;
+    * editor clients use `open_panel` instead. */
   private lazy val menus: Option[ServerMenus] = terminal.map: ui =>
     ServerMenus(
       ui = ui,
@@ -74,7 +74,7 @@ private[server] final class ServerCommands(
         def deleteSkill(skill: Skill): Unit = ServerCommands.this.deleteSkill(skill),
     )
 
-  /** Show a menu to a terminal client, `panel` to any other. */
+  /** Show a terminal menu if available, otherwise ask the client to open `panel`. */
   private def menuOrPanel(panel: String)(menu: ServerMenus => Unit): Unit = menus match
     case Some(shown) => menu(shown)
     case None =>
@@ -98,12 +98,12 @@ private[server] final class ServerCommands(
   /** Tab completion candidates for the words of a command line. */
   def complete(words: List[String]): List[String] = Commands.complete(words, completionSource)
 
-  /** The prompt of the skill that `line` names, for a message that has images as well. */
-  def expandSkill(line: String): Option[String] =
+  /** Expand the skill invoked by `line` (used when a skill is sent alongside attached images). */
+  def expandSkill(line: String): Option[(Skill, String)] =
     if !SlashCommand.isCommandLine(line) then None
     else
       val (name, arg) = SlashCommand.splitFirst(line)
-      Skills.active(ops.refreshSkills()).find(_.slashName == name.toLowerCase(Locale.ROOT)).map(_.expand(arg))
+      Skills.active(ops.refreshSkills()).find(_.slashName == name.toLowerCase(Locale.ROOT)).map(s => s -> s.expand(arg))
 
   /** Returns `false` when `/quit` ends the session. */
   def runSlashCommand(line: String, generation: Long): Boolean =
@@ -140,7 +140,8 @@ private[server] final class ServerCommands(
             case Cmd.Providers =>
               val (sub, name) = SlashCommand.splitFirst(arg)
               if sub.isEmpty then menuOrPanel("providers")(_.providers())
-              else if sub.equalsIgnoreCase("refresh") then modelActions.refreshModels(name)
+              else if sub.equalsIgnoreCase("refresh") then
+                modelActions.refreshModels(name, waitForResult = terminal.isDefined)
               else transport.emit(ServerEvent.Error(s"Usage: ${cmd.usage}"))
             case Cmd.Effort =>
               if arg.isEmpty && menus.isDefined then menus.foreach(_.effort())
@@ -182,6 +183,8 @@ private[server] final class ServerCommands(
             case Cmd.Title =>
               ops.setTitle(arg)
               transport.emit(ServerEvent.Info(s"title: ${ops.effectiveTitle}"))
+              if terminal.isDefined && !models.configuration.settings.terminalTitle then
+                transport.emit(ServerEvent.Info("Terminal tab titles are not enabled here (see `terminalTitle`)."))
               state.emitState()
             case Cmd.Ps => transport.emit(ServerProtocol.outputBlock("Background Processes", host.processSummary))
             case Cmd.Kill => killProcess(arg, asyncState = false)
@@ -206,7 +209,7 @@ private[server] final class ServerCommands(
               if arg.nonEmpty then ops.resumeSession(arg)
               else
                 menus match
-                  case Some(shown) => shown.savedSession().foreach(path => ops.resumeSession(path.toString))
+                  case Some(shown) => shown.savedSession().foreach(ops.resumeSessionPath)
                   case None => ops.listSessions(None)
             case Cmd.Quit => ()
         catch
@@ -303,13 +306,13 @@ private[server] final class ServerCommands(
       case sub :: number :: Nil if sub.equalsIgnoreCase("revoke") =>
         revokeGrant(None, None, None, number.toIntOption, all = false, asyncState = false)
       case _ =>
-        transport.emit(ServerEvent.Error("Usage: /perms [revoke <number|all>]"))
+        transport.emit(ServerEvent.Error(s"Usage: ${SlashCommand.Perms.usage}"))
 
   private def runSkillsCommand(arg: String, generation: Long): Unit =
-    val all = ops.refreshSkills()
     SlashCommand.words(arg) match
       case Nil => menuOrPanel("skills")(_.skills())
       case sub :: Nil if sub.equalsIgnoreCase("list") =>
+        val all = ops.refreshSkills()
         transport.emit(ServerProtocol.outputBlock("Skills", SkillCommands.formatList(all, cwd)))
       case sub :: Nil
           if sub.equalsIgnoreCase("enable") || sub.equalsIgnoreCase("disable") || sub.equalsIgnoreCase("delete") =>
@@ -318,15 +321,15 @@ private[server] final class ServerCommands(
             if sub.equalsIgnoreCase("delete") then confirmAndDelete(skill, generation)
             else setSkillEnabled(skill, enabled = sub.equalsIgnoreCase("enable"))
       case sub :: target :: Nil if sub.equalsIgnoreCase("enable") =>
-        SkillManager.resolveTarget(all, target) match
+        SkillManager.resolveTarget(ops.refreshSkills(), target) match
           case Left(err) => transport.emit(ServerEvent.Error(err))
           case Right(skill) => setSkillEnabled(skill, enabled = true)
       case sub :: target :: Nil if sub.equalsIgnoreCase("disable") =>
-        SkillManager.resolveTarget(all, target) match
+        SkillManager.resolveTarget(ops.refreshSkills(), target) match
           case Left(err) => transport.emit(ServerEvent.Error(err))
           case Right(skill) => setSkillEnabled(skill, enabled = false)
       case sub :: target :: Nil if sub.equalsIgnoreCase("delete") =>
-        SkillManager.resolveTarget(all, target) match
+        SkillManager.resolveTarget(ops.refreshSkills(), target) match
           case Left(err) => transport.emit(ServerEvent.Error(err))
           case Right(skill) => confirmAndDelete(skill, generation)
       case _ =>
@@ -337,9 +340,9 @@ private[server] final class ServerCommands(
     else transport.emit(ServerEvent.Info("Cancelled."))
 
   private def confirmWithUser(question: String, confirmLabel: String, generation: Long): Boolean =
-    if terminal.isDefined then terminal.exists(_.confirm(question))
-    else
-      sandbox.withClockPaused:
+    terminal match
+      case Some(ui) => ui.confirm(question)
+      case None =>
         transport.requestPopup("ask_response", Some(generation))(id =>
           ServerProtocol.askRequest(id, question, List(confirmLabel, "Cancel"), multiple = false)
         )
@@ -401,7 +404,7 @@ private[server] final class ServerCommands(
               case value :: scope :: Nil => changeSetting(setting, value, Some(scope))
               case _ => transport.emit(ServerEvent.Error(setting.usage))
 
-  /** Set `setting` where `scope` says; without one, where the user chooses or in its first scope. */
+  /** Update `setting` in `scope`, prompting for a scope (or using the first available) if omitted. */
   private def changeSetting(setting: ConfigCommands.Setting, value: String, scope: Option[String]): Unit =
     setting.parse(value) match
       case Left(problem) => transport.emit(ServerEvent.Error(problem))
@@ -425,17 +428,23 @@ private[server] final class ServerCommands(
                 case Left(err) => transport.emit(ServerEvent.Error(err))
 
   private def showTask(): Unit =
-    StatusCommands.formatTask(host.currentTaskNotes, host.currentTodos.size, includeTodosHint = false) match
+    StatusCommands.formatTask(
+      host.currentTaskNotes,
+      host.currentTodos.size,
+      includeTodosHint = terminal.isDefined
+    ) match
       case Left(info) => transport.emit(ServerEvent.Info(info))
       case Right(text) => transport.emit(ServerProtocol.outputBlock("Task Notes", text))
 
   private def runMemoryCommand(arg: String, generation: Long): Unit =
     val trimmed = arg.trim
     if trimmed.isEmpty then
-      val all = memoryStore.allForUser()
-      if menus.isDefined then menus.foreach(_.memories())
-      else if all.isEmpty then transport.emit(ServerEvent.Info(MemoryCommands.EmptyMessage))
-      else transport.emit(ServerProtocol.outputBlock("Memories", MemoryCommands.formatList(all, policy)))
+      menus match
+        case Some(shown) => shown.memories()
+        case None =>
+          val all = memoryStore.allForUser()
+          if all.isEmpty then transport.emit(ServerEvent.Info(MemoryCommands.EmptyMessage))
+          else transport.emit(ServerProtocol.outputBlock("Memories", MemoryCommands.formatList(all, policy)))
     else
       val (head, rest) = SlashCommand.splitFirst(trimmed)
       head.toLowerCase(Locale.ROOT) match
@@ -484,7 +493,7 @@ private[server] final class ServerCommands(
         case _ =>
           transport.emit(ServerEvent.Error(MemoryCommands.Usage))
 
-  /** The memory at `key`, or the one picked from a menu titled `title` when no key is given. */
+  /** Look up memory by `key`, or open a picker titled `title` when `key` is omitted on a terminal client. */
   private def memoryNamed(key: String, sub: String, title: String): Option[StoredMemory] =
     if key.isEmpty && menus.isDefined then menus.flatMap(_.pickMemory(title))
     else
@@ -508,3 +517,4 @@ private[server] object ServerCommands:
     def saveSession(arg: String): Unit
     def listSessions(requestId: Option[String]): Unit
     def resumeSession(arg: String): Unit
+    def resumeSessionPath(path: Path): Unit

@@ -19,13 +19,13 @@ private[atc] object Cli:
       case "json" => Json
       case other => throw IllegalArgumentException(s"Unknown output format '$other' (expected text|json)")
 
-  /** Who a server (`--server`) talks to, which decides how it asks what a command leaves open. */
+  /** Client type for `--server`, determining how interactive commands and setup prompt the user. */
   enum Client:
-    /** An editor with panels of its own for models, providers, skills and settings. */
+    /** An editor extension with its own panels for models, providers, skills, and settings. */
     case Panels
-    /** The terminal UI, which draws the server's menus. */
+    /** An interactive terminal client that renders server-driven menus and prompts. */
     case Menus
-    /** The terminal UI without a real terminal: no menus, and no session kept between runs. */
+    /** A non-interactive or piped terminal client: no menus and no session persistence. */
     case Plain
 
   object Client:

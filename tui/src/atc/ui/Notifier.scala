@@ -6,6 +6,7 @@ import atc.Debug
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.Base64
+import java.util.concurrent.TimeUnit
 import scala.util.control.NonFatal
 
 import Ansi.{Bel, Esc}
@@ -39,12 +40,15 @@ enum Notifier:
         val command = Notifier.systemCommand(t, b)
         val _ = Background.start("atc-notify"):
           try
-            val process = ProcessBuilder(command*)
-              .directory(File(java.lang.System.getProperty("user.home")))
+            val builder = ProcessBuilder(command*)
               .redirectOutput(ProcessBuilder.Redirect.DISCARD)
               .redirectError(ProcessBuilder.Redirect.DISCARD)
-              .start()
-            process.getOutputStream.close()
+            Option(java.lang.System.getProperty("user.home")).filter(_.nonEmpty).foreach(h =>
+              builder.directory(File(h))
+            )
+            val process = builder.start().nn
+            process.getOutputStream.nn.close()
+            if !process.waitFor(10, TimeUnit.SECONDS) then process.destroyForcibly()
           catch
             case NonFatal(e) =>
               Debug.log(s"notification command ${command.head} failed: $e")

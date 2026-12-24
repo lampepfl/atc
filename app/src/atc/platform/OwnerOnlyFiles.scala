@@ -23,7 +23,7 @@ import scala.jdk.CollectionConverters.*
 import scala.util.Using
 import scala.util.control.NonFatal
 
-/** Files that can hold secrets: API keys, tokens, prompts, and saved sessions. A file created
+/** Files that can hold secrets: API keys, tokens, and saved sessions. A file created
   * by these methods is readable and writable by its owner only on POSIX filesystems, and uses
   * the filesystem's default access elsewhere. */
 private[atc] object OwnerOnlyFiles:

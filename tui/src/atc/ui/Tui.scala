@@ -3,6 +3,7 @@ package atc.ui
 import atc.{Debug, TextFiles}
 import atc.agent.TurnOutcome
 import atc.concurrent.Locks.withInterruptibleLock
+import atc.concurrent.StateRef
 import atc.protocol.{ContextInfo, GrantInfo, ImageInfo, PolicyInfo, RestoredMessage, RestoredResult, TodoItem, ToolText}
 import atc.protocol.{Usage, DiffSpan as WireSpan}
 import atc.protocol.ServerEvent.{FileChanged, PermissionRequest, SkillRequest}
@@ -36,9 +37,15 @@ final class Tui(
   import screen.{Indent, blankLine, ensureNewline, frame, g, styled, width, write, writeGuttered}
 
   private val alerts = Alerts(plain, text => screen.frame(screen.writeStyle(text)))
-  /** The question of the open pop-up was withdrawn. */
+  /** Set when the open popup's server prompt has been withdrawn. */
   private val dismissed = AtomicBoolean(false)
-  private val prompt = PromptReader(screen, historyFile.map(PromptHistory.secure), alerts, () => dismissed.get())
+  private val safeHistory: Option[Path] = historyFile.flatMap: path =>
+    try Some(PromptHistory.secure(path))
+    catch
+      case NonFatal(e) =>
+        Debug.trace(e)
+        None
+  private val prompt = PromptReader(screen, safeHistory, alerts, () => dismissed.get())
 
   /** Notifies the user when a turn ends or a question waits (config `notifications`). */
   def notifier: Notifier = alerts.notifier
@@ -185,7 +192,8 @@ final class Tui(
   def monitorMessage(text: String): Unit = frame:
     beginBlock()
     val shown =
-      if text.length <= Tui.MonitorShownChars then text else TextFiles.takeChars(text, Tui.MonitorShownChars) + " …"
+      if text.length <= Tui.MonitorShownChars then text
+      else TextFiles.takeChars(text, Tui.MonitorShownChars) + s" ${g.ellipsis}"
     write(styled(s"${g.arrow} ${Ansi.sanitize(shown)}", Cyan) + "\n")
     statusLine.refresh()
 
@@ -199,11 +207,25 @@ final class Tui(
       alerts.alert(s"$reached Continue?")
       statusLine.withOperation("waiting for confirmation")(dialogs.confirm(question))
 
-  /** The terminal's size changed, or the program goes on after Ctrl-Z. */
+  /** Redraw sized components after a terminal resize. */
   terminal.onResize = () =>
     frame:
       screen.resized()
       redrawSized()
+      prompt.redisplay(anew = true)
+
+  /** Release the scroll region before returning control to the shell on Ctrl-Z. */
+  terminal.onBeforeSuspend = () =>
+    frame:
+      statusLine.suspend()
+
+  /** Re-establish the footer and redraw after resuming from Ctrl-Z. */
+  terminal.onResume = () =>
+    frame:
+      screen.resized()
+      statusLine.redraw()
+      thinking.resize()
+      tool.resize()
       prompt.redisplay(anew = true)
 
   /** Redraw what depends on the terminal's size. */
@@ -573,13 +595,13 @@ final class Tui(
     if plain || options.isEmpty then None
     else popupBlock("question", title)(dialogs.menuWithToggle(title, options, toggle))
 
-  /** A single-choice pop-up, the menu opening on the option at `initial`: the index chosen.
-    * `None` when there is no terminal for menus, no options, or the user left it. */
-  def chooseIndex(title: String, options: List[String], initial: Int = 0): Option[Int] =
+  /** Single-choice popup opening on `initial`; returns the chosen index, or `None` if dismissed
+    * or when menus are unavailable. */
+  def chooseIndex(title: String, options: List[String], initial: Int = 0, escape: String = "back"): Option[Int] =
     if plain || options.isEmpty then None
     else
       popupBlock("question", title):
-        dialogs.menuIndex(title, options, escape = "back", initial)
+        dialogs.menuIndex(title, options, escape = escape, initial)
 
   /** A multi-choice pop-up with the `checked` options ticked at first: the
     * indices ticked when confirmed, `None` when left with Esc or without menus. */
@@ -650,8 +672,8 @@ final class Tui(
         case Tui.Input.Woken(_) => None
     finally prompt.blockMode = false
 
-  /** Text the next prompt starts with, before any keys typed ahead. */
-  @volatile private var nextDraft = ""
+  /** Draft text queued for the next prompt before any turn type-ahead. */
+  private val nextDraft = StateRef("")
 
   /** How many spawned processes and monitors are live, for the footer. */
   def backgroundChanged(processes: Int, monitors: Int): Unit = frame:
@@ -662,20 +684,18 @@ final class Tui(
   /** Ctrl-C at the main prompt, where it otherwise only clears the line. */
   @volatile var onPromptInterrupt: () => Unit = () => ()
 
-  /** End the main prompt's read, as a turn starts without the user. What was typed goes on
-    * as a correction for that turn. */
+  /** Interrupt the active prompt read when a server turn or dialog needs the terminal. */
   def wake(): Unit = prompt.wake()
-  /** Forget a [[wake]] that no read took. */
+  /** Clear a pending [[wake]] that was not consumed by a prompt read. */
   def clearWake(): Unit = prompt.clearWake()
 
-  /** Start the next prompt with `text`, for the user to edit or send. */
+  /** Queue `text` as the initial draft for the next prompt. */
   def draft(text: String): Unit =
-    nextDraft = List(nextDraft, text).filter(_.nonEmpty).mkString("\n")
+    nextDraft.update(cur => List(cur, text).filter(_.nonEmpty).mkString("\n"))
 
   private def readBuffer(promptText: String): Option[Tui.Input] =
-    // A line apart, as queued corrections are joined.
-    val typed = List(nextDraft, keys.takeTypeAhead()).filter(_.nonEmpty).mkString("\n")
-    nextDraft = ""
+    // Separate queued drafts by a newline, matching how steering messages are joined.
+    val typed = List(nextDraft.getAndSet(""), keys.takeTypeAhead()).filter(_.nonEmpty).mkString("\n")
     frame:
       statusLine.draft = ""
       statusLine.refresh()
@@ -686,7 +706,7 @@ final class Tui(
           Some(Tui.Input.Sent(text, images))
         case Outcome.Woken(partial) =>
           val (text, images) = prompt.extractPastedImages(partial)
-          keys.continueWith(text)
+          if !prompt.blockMode then keys.continueWith(text)
           Some(Tui.Input.Woken(images))
         case Outcome.Interrupted if prompt.blockMode => None
         case Outcome.Interrupted =>
@@ -761,8 +781,8 @@ object Tui:
 
   object DiffSpan:
     def of(span: WireSpan): DiffSpan = span.kind match
-      case "added" => Added(span.text)
-      case "removed" => Removed(span.text)
+      case "added" => Added(span.text.stripPrefix("+ "))
+      case "removed" => Removed(span.text.stripPrefix("- "))
       case _ => Plain(span.text)
 
   private[ui] def formatDiffLine(spans: List[DiffSpan], style: (String, Int) => String): String =

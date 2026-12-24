@@ -299,14 +299,16 @@ private[ui] object StatusViews:
     val bodyRoom = (screen.width - screen.GutterWidth - 1).max(16)
     val out = List.newBuilder[String]
 
-    val modeStyled = styled(mode, Tui.modeColor(mode).getOrElse(Cyan), Bold)
-    val oneLineSub = s"$modeStyled$sep${styled(modeDescription, Dim)}"
+    val cleanMode = Ansi.sanitizeInline(mode)
+    val cleanModeDesc = Ansi.sanitizeInline(modeDescription)
+    val modeStyled = styled(cleanMode, Tui.modeColor(cleanMode).getOrElse(Cyan), Bold)
+    val oneLineSub = s"$modeStyled$sep${styled(cleanModeDesc, Dim)}"
     val oneLineHeader = s"${styled("Permissions", Bold)}  $oneLineSub"
     if Screen.displayWidth(oneLineHeader) <= bodyRoom then
       out ++= headerLine(screen, "Permissions", oneLineSub, Yellow)
     else
       out ++= headerLine(screen, "Permissions", modeStyled, Yellow)
-      out ++= wrapGuttered(screen, styled(modeDescription, Dim))
+      out ++= wrapGuttered(screen, styled(cleanModeDesc, Dim))
     out += blankGutter(screen)
 
     if approveAll then

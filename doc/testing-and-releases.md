@@ -89,10 +89,10 @@ Coding conventions:
 
 The Unix `atc` wrapper installs to `~/.local/bin` and keeps the JARs and the startup cache
 in `~/.atc/jars`; `ATC_INSTALL_DIR` and `ATC_CACHE_DIR` override those locations. Release
-downloads require SHA-256 digests for every file. A release also has the native terminal
-program for each platform it is built on (`atc-tui-<os>-<arch>`), which is optional: without
-one for this platform, or with one that does not start here (an older C library), the wrapper
-starts the client in the JARs. Metadata uses jq when available and a
+downloads require SHA-256 digests for every asset. Releases also include a native terminal
+binary per supported platform (`atc-tui-<os>-<arch>`), which is optional: if a release has no
+binary for the current platform, or the binary cannot start on this host (for example due to an
+older glibc), the wrapper falls back to the in-JVM terminal client. Metadata uses jq when available and a
 field-order-dependent fallback otherwise. A cache marker records `release-id|tag`; verified
 updates replace it with the downloaded artifacts. While the JARs are moved into place the
 marker reads `incomplete`, which a launch refuses, so an interrupted update cannot start a new
@@ -183,13 +183,13 @@ the `shared` and `tui` suites as native code. Linux also checks Scala formatting
 Unix jobs run the Bash wrapper tests (`tests/atc_test.sh`), and the Windows job runs the
 PowerShell wrapper tests (`tests/atc_test.ps1`) under Windows PowerShell and PowerShell 7.
 Published release tags must match `Versions.atc` and `vscode/package.json` (with an optional
-`v` prefix). After the platform jobs succeed, `build-release-jars`, `build-release-tui` and
-`build-release-vsix` build the two JARs, a native terminal program for each platform (on the
-oldest runner images, for older C libraries) and the `.vsix` package in separate cache-free
-jobs with read-only access. `build-release-tui` also runs for pull requests, so that a
-platform that no longer builds shows before a release. `publish-release`, the only job with `contents: write`, uploads
-the assets, the JARs last because the wrappers wait for those, to the
-GitHub release without running project code. Once `publish-release` succeeds,
+`v` prefix). After the platform jobs succeed, `build-release-jars`, `build-release-tui`, and
+`build-release-vsix` build the two JARs, one native terminal binary per supported platform (on
+the oldest runner images for glibc/macOS compatibility), and the `.vsix` package in separate
+cache-free jobs with read-only access. `build-release-tui` also runs on pull requests so build
+regressions on release-only targets are caught before cutting a release. `publish-release`, the
+only job with `contents: write`, uploads all assets to the GitHub release without running project
+code—uploading the JARs last so launchers never observe a partial release. Once `publish-release` succeeds,
 `publish-vscode-marketplace` (scoped to the `vscode-marketplace` GitHub environment with
 `id-token: write` only, and running no project code) publishes the exact packaged `.vsix` to
 the Visual Studio Marketplace via OIDC Trusted Publishing

@@ -36,6 +36,7 @@ private[ui] final class CommandPopup:
     val query = cycleBase.getOrElse(buffer)
     val rows = if mainPrompt then matchingCommands(query, commandList) else Nil
     if edited then selected = rows.indexWhere(row => matchesCompletion(row, buffer)).max(0)
+    else if selected >= rows.size then selected = 0
     (if recalled then Nil else rows, selected)
 
   /** Mark the current buffer as recalled from history so the popup stays hidden until edited. */

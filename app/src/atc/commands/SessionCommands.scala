@@ -21,7 +21,7 @@ object SessionCommands:
   private[atc] val ResumeLabel = "Resume last session"
   private[atc] val ResumeOptions = List(ResumeLabel, "Start fresh")
 
-  /** Report the project preference after restoring, since the IDE replaces its timeline on resume. */
+  /** Report the project preference after restoring, since clients replace their timeline on resume. */
   private[atc] def startInteractive(
     path: => Path,
     cwd: Path,
@@ -50,7 +50,7 @@ object SessionCommands:
         else warn(s"$message An explicit config overrides it.")
       catch case NonFatal(error) => warn(s"Could not save the startup preference: ${Debug.message(error)}")
 
-  /** The saved session the startup question offers, on one line. */
+  /** One-line summary of the saved session offered by the startup resume prompt. */
   def describeSaved(saved: SessionSnapshot, path: Path): String =
     val age = SessionStore.formatRelativeAge(Files.getLastModifiedTime(path).nn.toInstant.nn)
     val title = saved.title.fold("")(t => s"$t · ")

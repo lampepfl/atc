@@ -1,9 +1,9 @@
 package atc.server
 
-import atc.{Debug, FirstRun, Models, SessionCore, Setup}
+import atc.{Debug, FirstRun, Models, SessionCore}
 import atc.agent.Agent
 import atc.commands.{ConfigCommands, MemoryCommands, MenuUi, ModelCommands, SessionCommands, SkillCommands}
-import atc.config.{ModelCatalog, ModelConfig, ModelSpec, ProviderConfig, ProviderEdits, ProviderPreset}
+import atc.config.{Config, ModelCatalog, ModelConfig, ModelSpec, ProviderConfig, ProviderEdits, ProviderPreset}
 import atc.llm.ChatModel
 import atc.memory.{MemoryStore, StoredMemory}
 import atc.perms.{Policy, SessionGrant}
@@ -19,9 +19,9 @@ import java.util.Locale
 import scala.annotation.tailrec
 import scala.util.control.NonFatal
 
-/** What the slash commands do for a terminal client when they are given no argument: menus to
-  * choose from, or a printed list on a terminal that cannot draw them. What is chosen goes
-  * through the same actions as a typed argument or a panel's message. */
+/** Interactive menus for slash commands invoked without arguments on terminal clients, falling
+  * back to printed lists when menus are unavailable. Selections dispatch through the same
+  * server actions as explicit CLI arguments and editor panels. */
 private[server] final class ServerMenus(
   ui: MenuUi,
   cwd: Path,
@@ -41,9 +41,8 @@ private[server] final class ServerMenus(
   private def rows(catalog: ModelCatalog, all: List[ModelSpec], showModelId: Boolean = false): List[String] =
     ModelCommands.formatRows(all, agent.model.ref, agent.classifiedModel.map(_.ref), showModelId, catalog.unavailable)
 
-  /** Pick a model from `catalog`, after the `none` row when there is one: `Some(None)`
-    * when that was chosen. The menu opens on the model `inUse` (the `none` row when there
-    * is none). Without a menu the list is printed instead, so the user can name one. */
+  /** Pick a model from `catalog`, optionally preceded by a `none` row (`Some(None)` when chosen).
+    * Opens on `inUse` (or `none` when absent). Prints the list when menus are unavailable. */
   private def pick(
     catalog: ModelCatalog,
     title: String,
@@ -58,7 +57,7 @@ private[server] final class ServerMenus(
       case Some(0) if none.isDefined => Some(None)
       case Some(index) => all.lift(index - none.size).map(Some(_))
       case None =>
-        if !ui.menusAvailable then ui.println(listed.map("  " + _).mkString("\n"))
+        if !ui.menusAvailable && listed.nonEmpty then ui.println(listed.map("  " + _).mkString("\n"))
         None
 
   def model(): Unit =
@@ -103,7 +102,7 @@ private[server] final class ServerMenus(
       Setting.values.toList.map: s =>
         s"${s.key.padTo(keyWidth, ' ')}  ${s.current(current).padTo(valueWidth, ' ')}  ${s.help}" -> (() => setting(s))
 
-  /** Pick a value, then where to keep it; Back from the second returns to the first. */
+  /** Pick a value and then a config scope; selecting Back on the scope step returns to the value list. */
   @tailrec
   def setting(setting: ConfigCommands.Setting): Unit =
     val current = setting.current(models.configuration.settings)
@@ -118,7 +117,7 @@ private[server] final class ServerMenus(
             case Some(scope) => actions.applySetting(setting, value, scope)
             case None => this.setting(setting)
 
-  /** Where to keep `value`: the setting's first available scope when there is no menu to ask with. */
+  /** Prompt for the scope where `value` should be saved, or return the first available scope without menus. */
   def settingScope(setting: ConfigCommands.Setting, value: String): Option[String] =
     val scopes = setting.scopes(models.configuration, cwd, globalPath)
     if !ui.menusAvailable then scopes.headOption.map(_.name)
@@ -136,7 +135,7 @@ private[server] final class ServerMenus(
 
   // ── saved sessions ────────────────────────────────────────────────
 
-  /** Choose a saved session, this directory's first; without menus, take this directory's. */
+  /** Pick a saved session (this directory's first), or return this directory's auto-save without menus. */
   def savedSession(): Option[Path] =
     if !ui.menusAvailable then
       if Files.exists(autoSaveFile) then Some(autoSaveFile)
@@ -157,7 +156,8 @@ private[server] final class ServerMenus(
 
   def skills(): Unit =
     val all = loadAllSkills()
-    if all.isEmpty || !ui.menusAvailable then ui.println(SkillCommands.formatList(all, cwd))
+    if all.isEmpty then ui.info(SkillCommands.EmptyMessage)
+    else if !ui.menusAvailable then ui.println(SkillCommands.formatList(all, cwd))
     else
       ui.menuLoop("Skills", exitWhenEmpty = true): () =>
         val all = loadAllSkills()
@@ -226,13 +226,12 @@ private[server] final class ServerMenus(
 
   // ── providers ─────────────────────────────────────────────────────
 
-  /** The provider list, back to it after each change until the user leaves it. A provider or
-    * model in use cannot be turned off, so the session and the config never name one that is gone. */
+  /** Repeating provider menu; active providers and models cannot be disabled while in use. */
   def providers(): Unit =
     if ui.menusAvailable then ui.menuLoop("Providers")(() => providerRows())
     else ui.println(providerRows().map("  " + _._1).mkString("\n"))
 
-  /** A row per provider, followed by actions for the whole catalog. */
+  /** One row per configured provider, followed by catalog-wide actions. */
   private def providerRows(): List[(String, () => Unit)] =
     val settings = models.configuration.settings
     val names = settings.providers.keys.toList.sorted
@@ -252,13 +251,11 @@ private[server] final class ServerMenus(
       s"${name.padTo(width, ' ')}  $status  $offered" -> (() => providerActions(name))
     val addable = ProviderPreset.all.filterNot(p => settings.providers.contains(p.name))
     configured ++ List(
-      "Refresh all models" -> (() => modelActions.refreshModels("")),
+      "Refresh all models" -> (() => modelActions.refreshModels("", waitForResult = true)),
       "Add a provider" -> (() => addProvider(addable)),
     )
 
-  /** The actions on one provider, until one of them is carried out (back to the
-    * provider list, which shows the change) or the user goes back. An action
-    * returns whether it was carried out. */
+  /** Actions submenu for one provider; stays open until an action succeeds or the user goes back. */
   @tailrec
   private def providerActions(name: String): Unit =
     models.configuration.settings.providers.get(name) match
@@ -269,24 +266,31 @@ private[server] final class ServerMenus(
         // Dropping the entries removes every alias of the provider, so none of its models may be in use.
         val showAll = "Offer every model it lists (drop its model entries)" ->
           (() =>
-            val files = SessionCore
-              .providerEditFiles(models.configuration.layers, ProviderEdits.showAll(name), globalPath)
-              .keys.toList.map(PlatformPath.display).sorted.mkString(" and ")
-            val entriesLabel = Format.plural(p.models.size, "model entry", "model entries")
-            val question = s"Remove $name's $entriesLabel (and their settings) from $files?"
-            ui.chooseOrBack(question, List("Drop them")).isDefined &&
-            modelActions.shortlistProviderModels(name, "all", Nil)
+            modelActions.usedModel(name) match
+              case Some((m, role)) =>
+                ui.error(s"${m.ref} is $role; switch to another model before dropping model entries.")
+                false
+              case None =>
+                val files = SessionCore
+                  .providerEditFiles(models.configuration.layers, ProviderEdits.showAll(name), globalPath)
+                  .keys.toList.map(PlatformPath.display).sorted.mkString(" and ")
+                val entriesLabel = Format.plural(p.models.size, "model entry", "model entries")
+                val question = s"Remove $name's $entriesLabel (and their settings) from $files?"
+                ui.chooseOrBack(question, List("Drop them")).isDefined &&
+                modelActions.shortlistProviderModels(name, "all", Nil)
           )
         val signIn = "Sign in with ChatGPT" ->
           (() =>
-            val signedIn = Setup.signIn(ui, again = true)
-            if signedIn then modelActions.reloadModels()
+            val signedIn = onboarding.signIn(ui, again = true)
+            if signedIn then
+              modelActions.reloadModels()
+              modelActions.notifyStateChanged()
             signedIn
           )
         val offered = List(toggle, "Select models" -> (() => chooseModels(name, p))) ++
           Option.when(models.catalog.refreshable.exists(_.provider == name))("Refresh models" ->
             (() =>
-              modelActions.refreshModels(name)
+              modelActions.refreshModels(name, waitForResult = true)
               true
             )) ++
           Option.when(p.models.nonEmpty)(showAll) ++
@@ -298,12 +302,12 @@ private[server] final class ServerMenus(
   private def listModels(spec: ModelSpec): List[ModelSpec] =
     ChatModel.listModels(spec, models.configuration.hiddenEnvironmentVariables)
 
-  /** Tick the models to offer. A provider without entries starts with only the
-    * models in use ticked; ticking none keeps offering everything it lists.
-    * Whether the choice was confirmed and kept. */
+  /** Multi-select picker for a provider's models. Returns true if changes were saved. */
   private def chooseModels(name: String, p: ProviderConfig): Boolean =
     import ProviderEdits.Choice
+    var probed = false
     val listed = ModelCatalog.endpoint(name, p, models.configuration.keys).fold(Nil): spec =>
+      probed = true
       ui.info(s"Fetching models from $name...")
       try
         val fetched = listModels(spec)
@@ -329,20 +333,23 @@ private[server] final class ServerMenus(
         case c => used.exists((model, _) => c.matches(model))
     .toSet
     if choices.isEmpty then
+      if probed then modelActions.notifyStateChanged(bumpLists = true)
       ui.error(s"$name has no models to choose from")
       false
     else
-      ui.chooseMany(s"Models for $name", labels, checked).exists: ticked =>
+      val saved = ui.chooseMany(s"Models for $name", labels, checked).exists: ticked =>
         modelActions.shortlist(name, p, choices, ticked.map(choices))
+      if !saved && probed then modelActions.notifyStateChanged(bumpLists = true)
+      saved
 
-  /** The presets not configured yet, then a server at an address the user gives. A custom
-    * server's name may be neither a configured provider's nor a preset's, which stays addable. */
+  /** Offer unconfigured presets followed by custom server types. Custom names cannot collide
+    * with existing providers or built-in presets. */
   private def addProvider(addable: List[ProviderPreset]): Unit =
     val labels = addable.map(_.label) ++ FirstRun.CustomServers.map(_.label)
     ui.chooseOrBack("Add a provider", labels).foreach: index =>
       val keys = models.configuration.keys
       val outcome = addable.lift(index) match
-        case Some(preset) => FirstRun.provider(ui, preset, keys, listModels, Some(Setup.signIn))
+        case Some(preset) => FirstRun.provider(ui, preset, keys, listModels, Some(onboarding.signIn))
         case None =>
           val taken = models.configuration.settings.providers.keySet ++ ProviderPreset.all.map(_.name)
           FirstRun.custom(ui, FirstRun.CustomServers(index - addable.size), taken, keys, listModels)
@@ -351,24 +358,37 @@ private[server] final class ServerMenus(
         case None => ui.info("No provider added.")
 
   private def saveProvider(ready: FirstRun.Outcome.Ready): Unit =
-    // The key is bound first, since the reload builds the new model with it; a failed
-    // edit restores the key file (or deletes it if it did not exist before).
+    // Bind the key first so reload constructs the new model with it; any failure rolls back
+    // the key file (or deletes it if it did not exist before).
     val keyFile = onboarding.globalKeysPath
     val binding = for variable <- ready.provider.keyVariable; value <- ready.key yield variable -> value
-    val edit = ProviderEdits.Edit(List("providers", ready.provider.name), Some(writeJs(ready.provider.config)))
+    val globalMissing = !Files.isRegularFile(globalPath)
     val saved = SessionCore.withBoundKey(
       keyFile,
       binding,
       onRestoreError = e => ui.error(s"Could not restore ${PlatformPath.display(keyFile)}: ${Debug.message(e)}"),
     ):
       models.lists.save(ready.endpoint, ready.models)
-      if modelActions.applyProviderEdit(List(edit), s"${ready.provider.label} added", into = Some(globalPath)) then
-        Right(())
-      else Left("failed")
+      if globalMissing then
+        try
+          Config.writeGlobalConfig(globalPath, List(ready.provider))
+          modelActions.reloadModels()
+          ui.success(s"${ready.provider.label} added (saved to ${PlatformPath.display(globalPath)})")
+          modelActions.notifyStateChanged()
+          Right(())
+        catch
+          case NonFatal(e) =>
+            ui.error(s"Nothing changed: ${Debug.message(e)}")
+            Left("failed")
+      else
+        val edit = ProviderEdits.Edit(List("providers", ready.provider.name), Some(writeJs(ready.provider.config)))
+        if modelActions.applyProviderEdit(List(edit), s"${ready.provider.label} added", into = Some(globalPath)) then
+          Right(())
+        else Left("failed")
     if saved.isRight then modelActions.switchModel(ready.model.ref, "")
 
 private[server] object ServerMenus:
-  /** The command handlers a menu's choice runs. */
+  /** Command callbacks invoked by menu selections. */
   trait Actions:
     def showConfig(): Unit
     def applySetting(setting: ConfigCommands.Setting, value: String, scope: String): Unit

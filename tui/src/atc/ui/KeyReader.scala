@@ -75,10 +75,10 @@ private[ui] final class KeyReader(
   private def charStepBack(sb: StringBuilder, end: Int): Int =
     if end >= 2 && Character.isSurrogatePair(sb.charAt(end - 2), sb.charAt(end - 1)) then 2 else 1
 
-  /** Remove trailing spaces/tabs and the preceding word from the unsent draft. */
+  /** Remove trailing whitespace and the preceding word from the unsent draft. */
   private def deleteLastWord(): Unit = typeAheadLock.withLock:
     var end = typeAhead.length
-    while end > 0 && (typeAhead.charAt(end - 1) == ' ' || typeAhead.charAt(end - 1) == '\t') do end -= 1
+    while end > 0 && typeAhead.charAt(end - 1).isWhitespace do end -= 1
     while end > 0 && !typeAhead.charAt(end - 1).isWhitespace do
       end -= charStepBack(typeAhead, end)
     typeAhead.setLength(end)
@@ -167,6 +167,9 @@ private[ui] final class KeyReader(
                     case "" if !pasting =>
                       alerts.touch()
                       typeAheadLock.withLock(typeAhead.clear())
+                    case "[13;2u" | "[27;2;13~" | "\r" if !pasting =>
+                      alerts.touch()
+                      typeAheadLock.withLock(typeAhead.append('\n'))
                     case sequence =>
                       alerts.touch()
                       if sequence == "[200~" then pasting = true
@@ -176,8 +179,7 @@ private[ui] final class KeyReader(
                     if typeAhead.nonEmpty then
                       val end = typeAhead.length
                       typeAhead.setLength(end - charStepBack(typeAhead, end))
-                // ch.toChar alone would truncate a non-BMP code point; UTF-16 units
-                // (a reader that delivers surrogates) pass through reassembled.
+                // ch.toChar alone would truncate a non-BMP code point.
                 case ch if ch > 0xffff => typeAheadLock.withLock(typeAhead.append(String(Character.toChars(ch))))
                 case ch if (ch >= 32 && ch != 127 && (ch < 0x80 || ch > 0x9f)) || ch == '\t' =>
                   typeAheadLock.withLock(typeAhead.append(ch.toChar))
@@ -203,17 +205,19 @@ private[ui] object KeyReader:
   private val CtrlC = 3
   private val PollMillis = 40L
 
-  /** Consume CSI/SS3 bytes after ESC, stopping on a final byte, EOF or timeout. */
+  /** Consume CSI/SS3 bytes after ESC, stopping on a final byte, unexpected control, EOF, or timeout. */
   private[ui] def readEscapeSequence(read: () => Int): String =
     val result = StringBuilder()
     def next(): Int =
-      val char = read()
-      if char >= 0 then result.append(char.toChar)
-      char
+      val cp = read()
+      if cp >= 0 then result.append(String(Character.toChars(cp)))
+      cp
     next() match
       case '[' =>
-        var char = next()
-        while result.length < 64 && char >= 0 && !(char >= 0x40 && char <= 0x7e) do char = next()
-      case 'O' => next(); ()
+        var cp = next()
+        // CSI parameter and intermediate bytes occupy 0x20..0x3f; final bytes are 0x40..0x7e.
+        while result.length < 64 && cp >= 0x20 && cp <= 0x3f do cp = next()
+      case 'O' =>
+        val _ = next()
       case _ => ()
     result.toString

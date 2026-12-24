@@ -4,12 +4,14 @@ import upickle.implicits.key
 
 import Wire.ReadWriter
 
-/** What a client asks of the server. The server reads these leniently, field by field
-  * (`ServerTransport`): a missing field counts as empty, and an unknown answer to a
-  * permission request denies it. This model lists the messages the terminal client sends;
-  * `vscode/src/protocol.ts` has the ones for the extension's panels as well.
+/** Messages sent from a client to the server. The server decodes these leniently, field by field
+  * (`ServerTransport`): missing fields default to empty, and an unknown answer to a permission
+  * request denies it. This hierarchy defines the messages sent by the terminal client;
+  * `vscode/src/protocol.ts` also includes the extension's panel messages.
   *
-  * An action sent with a `requestId` is answered with `RequestDone` once it is over. */
+  * Tracked actions (`Prompt`, `RunScala`, `Command`, `GetState`) sent with a `requestId` receive
+  * a matching `RequestDone` once they (and any turns they trigger) finish; `Complete` and
+  * `LoadImages` reply with `Completions` and `ImagesLoaded` respectively. */
 sealed trait ClientMessage derives ReadWriter
 
 object ClientMessage:
@@ -23,22 +25,24 @@ object ClientMessage:
   @key("run_scala") final case class RunScala(code: String, requestId: Option[String] = None) extends ClientMessage
   @key("command") final case class Command(line: String, requestId: Option[String] = None) extends ClientMessage
   @key("get_state") final case class GetState(requestId: Option[String] = None) extends ClientMessage
-  /** Keep monitors from starting turns until the user's next request. */
+  /** Prevent background monitors from starting new turns until the next user request. */
   @key("hold_monitors") final case class HoldMonitors() extends ClientMessage
   @key("quit") final case class Quit() extends ClientMessage
 
   @key("complete") final case class Complete(requestId: String, words: List[String]) extends ClientMessage
-  /** Read images for a prompt from `paths`, the clipboard, or the files a pasted `text` names.
-    * The server reads them because it knows which files are classified. */
+  /** Load images for a prompt from `paths`, the clipboard, or file paths pasted in `text`.
+    * Performed on the server so classified-file policy checks are enforced consistently. */
   @key("load_images") final case class LoadImages(
     requestId: String,
     paths: List[String] = Nil,
     text: Option[String] = None,
     clipboard: Boolean = false,
     allowClassified: Boolean = false,
+    /** When true, `paths` are literal filesystem paths (e.g. CLI `-i`), not shell-escaped text. */
+    literal: Boolean = false,
   ) extends ClientMessage
 
-  /** `decision`: `allow_once`, `allow_session`, `allow_always`, `deny` or `revise`. */
+  /** `decision`: `allow_once`, `allow_session`, `allow_always`, `deny`, or `revise`. */
   @key("permission_response") final case class PermissionResponse(
     id: String,
     decision: String,
@@ -52,9 +56,9 @@ object ClientMessage:
   @key("ask_response") final case class AskResponse(id: String, answer: Option[String], remember: Boolean = false)
       extends ClientMessage
   @key("continue_response") final case class ContinueResponse(id: String, allow: Boolean) extends ClientMessage
-  /** `choice`: `trust`, `without` or `quit`. */
+  /** `choice`: `trust`, `without`, or `quit`. */
   @key("trust_response") final case class TrustResponse(id: String, choice: String) extends ClientMessage
-  /** The rows chosen in a menu, or ticked in one with several; `None` when it was left. */
+  /** Selected row indices (single or multi-select), or `None` if the menu was dismissed. */
   @key("menu_response") final case class MenuResponse(id: String, selected: Option[List[Int]]) extends ClientMessage
   @key("confirm_response") final case class ConfirmResponse(id: String, yes: Boolean) extends ClientMessage
   @key("input_response") final case class InputResponse(id: String, text: Option[String]) extends ClientMessage

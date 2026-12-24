@@ -185,7 +185,13 @@ private[ui] final class StatusLine(
           row.draw(text)
           lastFooter = text
 
-  /** Draw the footer again from nothing, after the screen was cleared under it. */
+  /** Tear down the footer scroll region before suspending via Ctrl-Z. */
+  def suspend(): Unit = screen.withLock:
+    footer.foreach(_.close())
+    footerSize = (0, 0)
+    lastFooter = ""
+
+  /** Draw the footer again from scratch after the screen was cleared or resumed. */
   def redraw(): Unit = screen.withLock:
     footer.foreach(_.reset())
     footerSize = (0, 0)
@@ -250,7 +256,7 @@ private[ui] final class StatusLine(
         if queued <= 0 then ""
         else s"$sep${screen.styled(s"${Format.plural(queued, "message")} queued", Ansi.Yellow)}"
       if s.draft.nonEmpty then
-        val snippet = TextFiles.takeRightChars(Ansi.sanitizeInline(s.draft), (width - 38).max(10))
+        val snippet = StatusLine.takeRightCells(Ansi.sanitizeInline(s.draft), (width - 38).max(10))
         s"${screen.styled("Update:", Ansi.Cyan, Ansi.Bold)} $snippet$sep" +
           s"${screen.styled("Enter", Ansi.Cyan)} ${screen.styled("send", Ansi.Dim)}$sep" +
           s"${screen.styled("Esc", Ansi.Cyan)} ${screen.styled("clear", Ansi.Dim)}$waitingText"
@@ -273,12 +279,11 @@ private[ui] final class StatusLine(
           placeRight(left, ctx, streamRate.current)
         else placeRight(s"$ctxText$live$exp", ctx)
 
-  /** Restore the terminal's title and the tmux window's name, clear the program status and
-    * take the footer down; later updates draw nothing. */
+  /** Restore the terminal title and tmux window name, clear program status, and remove the
+    * footer; later updates are ignored. */
   def close(): Unit =
-    state.update(_.copy(closed = true))
-    window.foreach(_.close())
     screen.withLock:
+      state.update(_.copy(closed = true))
       if !plain then
         if titlePushed then
           screen.writeStyle(s"${Ansi.Esc}[23;0t")
@@ -286,6 +291,7 @@ private[ui] final class StatusLine(
         screen.writeStyle(s"${Ansi.Esc}]7501;state=clear${Ansi.Bel}")
       screen.flush()
       footer.foreach(_.close())
+    window.foreach(_.close())
 
 private[ui] object StatusLine:
   /** A Program Status Protocol report's fields. */
@@ -311,6 +317,18 @@ private[ui] object StatusLine:
   ):
     def withSyncedTitle: ViewState =
       copy(titleBase = Option.when(showTerminalTitle)(sessionTitle))
+
+  /** Suffix of `text` fitting within `maxCells` terminal display cells without splitting surrogates. */
+  private def takeRightCells(text: String, maxCells: Int): String =
+    var cells = 0
+    var i = text.length
+    while i > 0 do
+      val cp = text.codePointBefore(i)
+      val w = CharWidth.of(cp)
+      if cells + w > maxCells then return text.substring(i)
+      cells += w
+      i -= Character.charCount(cp)
+    text
 
   /** A Program Status Protocol report (OSC 7501): `key=value` pairs, the message on one
     * line and Base64-encoded. Terminals without the protocol ignore it. */

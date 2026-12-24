@@ -28,9 +28,9 @@ compiler upgrades must pass the capability and sandbox suites.
 ./mill __.checkFormat
 ./mill __.reformat
 ./mill shared.jvm.test + tui.jvm.test          # protocol and terminal client on the JVM
-./mill shared.native.test + tui.native.test    # and as native code
+./mill shared.native.test + tui.native.test    # same suites compiled as native code
 ./mill dist
-./mill distTui               # the native terminal program
+./mill distTui               # native terminal client binary
 bash tests/atc_test.sh
 ./tests/atc_test.ps1          # Windows PowerShell / PowerShell 7
 npm --prefix vscode run typecheck
@@ -49,18 +49,18 @@ The Unix `atc` wrapper and the Windows `atc.ps1` wrapper download them and start
 themselves. The version comes from `atc/version.txt` in the application JAR.
 
 `distTui` links the terminal client with Scala Native as `out/distTui.dest/atc-tui-<os>-<arch>`
-for the machine it runs on. It needs [clang](https://scala-native.org/en/stable/user/setup.html)
-and Linux or macOS. Without it everything still runs: the JARs contain the same client for the
-JVM. The native modules use a released Scala compiler (`Versions.scalaForNative`), because
-Scala Native publishes no compiler plugin for the pinned nightly.
+for the host platform. It requires [clang](https://scala-native.org/en/stable/user/setup.html)
+on Linux or macOS. Without a native binary everything still runs: the JARs include the same
+terminal client for the JVM. Native modules use a released Scala compiler (`Versions.scalaForNative`)
+because Scala Native does not publish a compiler plugin for the pinned nightly.
 
 `./start.sh` and `.\start.ps1` rebuild stale distributions, load `.env`, and launch ATC
-through the wrapper. `start.sh` also builds the native terminal program when clang is
-installed, and invokes `atc run` with `ATC_CACHE_DIR` pointing at the
+through the wrapper. `start.sh` also builds the native terminal client when `clang` is
+installed, then invokes `atc run` with `ATC_CACHE_DIR` pointing at the
 distribution, while `start.ps1` sources `atc.ps1` and calls `Start-Atc`. Before building,
 both scripts read only `ATC_SKIP_BUILD` from the environment file so a Mill daemon started
 during the build never inherits API keys. A distribution is considered stale when any file
-under `build.mill`, `app/src`, `app/resources`, `lib/src`, `shared` or `tui` (tests aside) is newer than
+under `build.mill`, `app/src`, `app/resources`, `lib/src`, `shared`, or `tui` (excluding tests) is newer than
 `out/dist.dest/build.stamp`, written after each successful build (the stamp is used because
 Mill skips rewriting JARs whose inputs are unchanged). Environment files contain literal
 `KEY=value` pairs without shell expansion, and non-empty exported variables take
@@ -74,7 +74,7 @@ while ATC retains the caller's launch directory unless `-C` overrides it.
 | `ATC_SKIP_BUILD=1` | Skip the start script's rebuild check |
 | `ATC_JAVA_OPTS` | Additional JVM flags for every launcher, applied after defaults and before CLI `-Xmx`/`-Xms` |
 | `-Xmx<size>`, `-Xms<size>` (launcher arguments) | JVM heap flags stripped from application arguments by `atc` and `atc.ps1` (never from option values such as `-p`) and passed last to `java` so they take precedence |
-| `ATC_TUI` | The native terminal program to use, or `jvm` for the client in the JARs (`atc`, `start.sh`) |
+| `ATC_TUI` | Path to a native terminal client binary, or `jvm` to run the in-JVM client (`atc`, `start.sh`) |
 | `ATC_STARTUP_CACHE=0` | Disable the JVM startup cache (`atc`, `start.sh`) |
 | `ATC_DEBUG` | Enable stack traces and stream/terminal diagnostics (terminal control sequences are stripped from logged text) |
 | `ATC_ASCII` | Select ASCII terminal glyphs |

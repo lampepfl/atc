@@ -108,7 +108,7 @@ describe('format helpers', () => {
 });
 
 describe('JsonlLineSplitter and AtcClient protocol handling', () => {
-  it('defaults to 64 MiB max line length matching IdeServer', () => {
+  it('defaults to 64 MiB max line length matching ServerTransport', () => {
     assert.equal(DEFAULT_MAX_LINE_CHARS, 64 * 1024 * 1024);
   });
 
@@ -1205,6 +1205,10 @@ describe('IDE protocol Scala <-> TypeScript parity', () => {
       path.join(repoRoot, 'shared', 'src', 'atc', 'protocol', 'ServerEvent.scala'),
       'utf8'
     );
+    const clientMessagesScala = fs.readFileSync(
+      path.join(repoRoot, 'shared', 'src', 'atc', 'protocol', 'ClientMessage.scala'),
+      'utf8'
+    );
     const transportScala = fs.readFileSync(
       path.join(repoRoot, 'app', 'src', 'atc', 'server', 'ServerTransport.scala'),
       'utf8'
@@ -1243,12 +1247,18 @@ describe('IDE protocol Scala <-> TypeScript parity', () => {
     const msgMatchBlock = transportScala.match(/msgType match([\s\S]*?)case other =>/)?.[1];
     assert.ok(msgMatchBlock, 'Expected msgType match in ServerTransport.scala');
     const scalaClientTypes = new Set();
-    for (const caseMatch of msgMatchBlock.matchAll(/^\s*case\s+([^=]+?)\s*=>/gm)) {
+    for (const caseMatch of msgMatchBlock.matchAll(/^ {6}case\s+([^=]+?)\s*=>/gm)) {
       for (const lit of caseMatch[1].matchAll(/"([a-z0-9_]+)"/g)) {
         scalaClientTypes.add(lit[1]);
       }
     }
     assert.deepEqual([...scalaClientTypes].sort(), [...tsClientTypes].sort());
+
+    // 3. Every @key in shared ClientMessage.scala is handled by ServerTransport.scala
+    const missingFromTransport = [...clientMessagesScala.matchAll(/@key\("([a-z0-9_]+)"\)/g)]
+      .map((m) => m[1])
+      .filter((k) => !scalaClientTypes.has(k));
+    assert.deepEqual(missingFromTransport, []);
   });
 });
 

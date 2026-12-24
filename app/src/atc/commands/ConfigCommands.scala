@@ -117,7 +117,7 @@ object ConfigCommands:
       case CompactKeepRatio => fraction(config.compactKeepRatio)
       case ApiReference => config.apiReference
 
-    /** The config value `text` stands for, or why it is not one. */
+    /** Parse `text` as a JSON config value for this setting, or return an error message. */
     def parse(text: String): Either[String, ujson.Value] =
       val typed = text.trim.toLowerCase(Locale.ROOT)
       this match

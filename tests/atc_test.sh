@@ -958,7 +958,7 @@ if have_sha256_tool; then
   write_mock_tui "$TEST_TMP/my-tui" 2
   run_out="$(PATH="$tui_bin:$PATH" ATC_STARTUP_CACHE=0 ATC_TUI="$TEST_TMP/my-tui" main 2>/dev/null)"
   assert_contains "ATC_TUI names another program" "tui=<java>" "$run_out"
-  assert_contains "an ATC_TUI that is no program is an error" "ATC_TUI is not a program" \
+  assert_contains "invalid ATC_TUI fails clearly" "ATC_TUI is not an executable file" \
     "$(PATH="$tui_bin:$PATH" ATC_STARTUP_CACHE=0 ATC_TUI=/nope stderr_of main)"
 
   # An older wrapper downloaded this release without the program.

@@ -304,7 +304,7 @@ object Screen:
       val styleEnd = sgrEnd(text, i)
       if styleEnd > 0 then
         out.append(text, i, styleEnd)
-        active = nextSgr(text, i, styleEnd)
+        active = applySgr(active, text, i, styleEnd)
         i = styleEnd
       else
         val cp = text.codePointAt(i)
@@ -338,11 +338,11 @@ object Screen:
         i += Character.charCount(cp)
     w
 
-  /** The end of the SGR sequence (`ESC [ … m`) starting at `i`, or -1 when there is none. */
+  /** The end of the SGR sequence (`ESC [ ... m`) starting at `i`, or -1 when there is none. */
   private[ui] def sgrEnd(s: String, i: Int): Int =
     if i + 1 < s.length && s.charAt(i) == '\u001b' && s.charAt(i + 1) == '[' then
       var k = i + 2
-      while k < s.length && (s.charAt(k).isDigit || s.charAt(k) == ';') do k += 1
+      while k < s.length && { val c = s.charAt(k); (c >= '0' && c <= '9') || c == ';' } do k += 1
       if k < s.length && s.charAt(k) == 'm' then k + 1 else -1
     else -1
 
@@ -360,7 +360,7 @@ object Screen:
         val styleEnd = sgrEnd(text, i)
         if styleEnd > 0 then
           current.append(text, i, styleEnd)
-          active = nextSgr(text, i, styleEnd)
+          active = applySgr(active, text, i, styleEnd)
           i = styleEnd
         else if text.charAt(i) == '\n' then
           if active.nonEmpty then current.append(Reset)
@@ -375,11 +375,14 @@ object Screen:
       lines += current.toString
       lines.result()
 
-  /** Active SGR sequence after applying `s[start, end)`: empty for reset (`ESC[0m` or `ESC[m`). */
-  private[ui] def nextSgr(s: String, start: Int, end: Int): String =
+  /** Update the active SGR state after applying `s[start, end)`: clears on `ESC[m`/`ESC[0m`,
+    * replaces prior state on `ESC[0;...m`, and otherwise stacks onto `active`. */
+  private[ui] def applySgr(active: String, s: String, start: Int, end: Int): String =
     val isReset = (end == start + 3 && s.charAt(start + 2) == 'm') ||
       (end == start + Reset.length && s.startsWith(Reset, start))
-    if isReset then "" else s.substring(start, end)
+    if isReset then ""
+    else if end > start + 4 && s.startsWith(s"${Ansi.Esc}[0;", start) then s.substring(start, end)
+    else active + s.substring(start, end)
 
 /** Coalesces rapid live-region redraws to at most one per `intervalNanos` (~30 fps). */
 private[ui] final class RedrawThrottle(intervalNanos: Long = RedrawThrottle.DefaultIntervalNanos):

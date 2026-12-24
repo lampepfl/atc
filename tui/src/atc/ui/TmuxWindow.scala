@@ -8,15 +8,13 @@ import java.util.concurrent.{Executor, LinkedBlockingQueue, TimeUnit}
 import scala.util.Using
 import scala.util.control.NonFatal
 
-/** The name of the tmux window atc runs in, which tmux shows as the window's tab. tmux
-  * names a window after the command of its pane (`automatic-rename`), and a title set with OSC 0 only becomes the pane's title, which the default
-  * status line does not show. So atc names the window itself (`rename-window`), as long as
-  * tmux was the one naming it: a window the user named keeps its name. Naming a window
-  * turns `automatic-rename` off for it, and `restore` turns it back on.
+/** Manages the tmux window name shown as the tab label when running inside tmux.
+  * Because tmux defaults to `automatic-rename` and OSC 0 only updates the pane title (which the
+  * default status line omits), ATC invokes `rename-window` directly when `automatic-rename` is on
+  * and leaves user-named windows untouched. `restore` re-enables `automatic-rename` on exit.
   *
-  * `run` runs a tmux command and gives its output, `None` when it failed. The commands go
-  * to `executor` one after another, so the caller, which holds the screen's lock, never
-  * waits for tmux. */
+  * `run` executes a tmux command and returns its stdout (`None` on failure). Commands are queued
+  * on `executor` so callers holding `Screen`'s lock never block on tmux. */
 private[ui] final class TmuxWindow(
   pane: String,
   run: List[String] => Option[String],
@@ -88,11 +86,11 @@ private[ui] object TmuxWindow:
     * is a word or nothing, so it is read once the command has ended. */
   private def tmux(arguments: List[String]): Option[String] =
     try
-      val process = ProcessBuilder(("tmux" :: arguments)*)
-        .directory(File(System.getProperty("user.home")))
+      val builder = ProcessBuilder(("tmux" :: arguments)*)
         .redirectError(ProcessBuilder.Redirect.DISCARD)
-        .start()
-      process.getOutputStream.close()
+      Option(System.getProperty("user.home")).filter(_.nonEmpty).foreach(h => builder.directory(File(h)))
+      val process = builder.start().nn
+      process.getOutputStream.nn.close()
       Using.resource(process.getInputStream.nn): in =>
         if process.waitFor(TimeoutMillis, TimeUnit.MILLISECONDS) then
           Option.when(process.exitValue == 0)(String(in.readAllBytes(), UTF_8))

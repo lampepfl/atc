@@ -28,7 +28,7 @@ object Debug:
   def message(error: Throwable): String =
     val text = Option(error.getMessage).filter(_.nonEmpty)
     error match
-      case file: FileSystemException if file.getReason == null =>
+      case file: FileSystemException if Option(file.getReason).forall(_.isEmpty) =>
         val problem = file match
           case _: NoSuchFileException => "no such file or directory"
           case _: FileAlreadyExistsException => "already exists"
@@ -44,9 +44,10 @@ object Debug:
     Option(System.getenv("ATC_DEBUG")).exists(v => !DisabledValues.contains(v.trim.lowerCase))
   /** The process's own stderr: the REPL redirects `System.err` while it evaluates, and
     * a line logged then from another thread would land in its output. */
-  private val stderr =
+  private lazy val stderr =
     java.io.PrintStream(java.io.FileOutputStream(java.io.FileDescriptor.err), true, StandardCharsets.UTF_8)
-  inline def log(inline message: String): Unit = if enabled then stderr.println(line(message))
+  private[atc] def writeLine(message: String): Unit = stderr.println(line(message))
+  inline def log(inline message: String): Unit = if enabled then writeLine(message)
   def trace(e: Throwable): Unit = if enabled then
     val text = java.io.StringWriter()
     Using.resource(java.io.PrintWriter(text))(e.printStackTrace)

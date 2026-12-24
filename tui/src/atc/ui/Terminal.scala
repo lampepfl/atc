@@ -6,63 +6,70 @@ import java.io.{BufferedReader, InputStream, InputStreamReader, IOException, Out
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.concurrent.atomic.AtomicReference
 
-/** The terminal under the UI: keys in, text and control sequences out. An interactive one is
-  * in raw mode for as long as it is open, reporting pastes and (where it can) its focus, so a
-  * Ctrl-C arrives as a key and nothing typed is echoed by the terminal driver.
+/** Abstraction over the underlying terminal: decoded key input and text/escape output.
+  * An interactive terminal stays in raw mode while open, reporting bracketed pastes and
+  * (where supported) focus changes so Ctrl-C and Ctrl-Z arrive as keys without driver echo.
   *
-  * One thread reads at a time; writes are ordered by [[Screen]]'s lock. */
+  * Only one thread reads at a time; writes are serialized by [[Screen]]'s lock. */
 abstract class Terminal:
-  /** Not a real terminal (piped, `-p`, `TERM=dumb`): lines in, no colours or cursor movement. */
+  /** Non-interactive terminal (piped, `-p`, or `TERM=dumb`): line-based input, no color or cursor control. */
   def plain: Boolean
-  /** Whether the terminal shows Unicode. */
+  /** Whether the terminal supports Unicode glyphs. */
   def unicode: Boolean
-  /** Whether the terminal can report focus changes (`ESC[I` / `ESC[O`). */
+  /** Whether the terminal reports focus changes (`ESC[I` / `ESC[O`). */
   def reportsFocus: Boolean = false
-  /** Whether the terminal has scroll regions, which keep the footer in place. */
+  /** Whether the terminal supports scroll regions for pinning the footer. */
   def hasScrollRegion: Boolean = !plain
-  /** Columns and rows; 0 when unknown. */
+  /** Columns and rows, or `(0, 0)` when unknown. */
   def size: (Int, Int)
 
   def write(text: String): Unit
   def flush(): Unit
 
-  /** The next code point typed, waiting at most `timeoutMillis`: [[Terminal.Expired]] when
-    * there is none, [[Terminal.Eof]] at the end of the input. */
+  /** Read the next Unicode code point, waiting up to `timeoutMillis`. Returns [[Terminal.Expired]]
+    * on timeout or [[Terminal.Eof]] at end of input. */
   protected def poll(timeoutMillis: Long): Int
 
-  /** A line from a [[plain]] terminal; `None` at the end of the input. */
+  /** Read one line from a [[plain]] terminal, or `None` at EOF. */
   def readLine(): Option[String] = None
 
-  /** Called on the reading thread when the terminal's size changed, or when the program goes
-    * on after Ctrl-Z, with a screen that has to be drawn again. */
+  /** Invoked on the reader thread when the terminal size changes. */
   @volatile var onResize: () => Unit = () => ()
+  /** Invoked just before suspending via Ctrl-Z (e.g. to clear scroll regions before returning to the shell). */
+  @volatile var onBeforeSuspend: () => Unit = () => ()
+  /** Invoked after resuming from Ctrl-Z to redraw the terminal UI. */
+  @volatile var onResume: () => Unit = () => ()
   private var lastSize = (0, 0)
   private def noticeResize(): Unit =
     val now = size
-    if now != lastSize then
+    if now != (0, 0) && now != lastSize then
       val first = lastSize == (0, 0)
       lastSize = now
       if !first then onResize()
 
   private val givenBack = AtomicReference(List.empty[Int])
-  /** Give `keys` back: the next reads return them again, before anything new. */
+  /** Push `keys` back so subsequent [[read]] calls return them before reading new input. */
   final def unread(keys: List[Int]): Unit = if keys.nonEmpty then
     val _ = givenBack.updateAndGet(keys ::: _)
 
-  /** Read a key: a code point, [[Terminal.Expired]] after `timeoutMillis`, or [[Terminal.Eof]].
-    * Ctrl-Z stops the program instead of arriving as a key. */
+  /** Read a code point, [[Terminal.Expired]] after `timeoutMillis`, or [[Terminal.Eof]].
+    * Ctrl-Z suspends the job on terminals that support it instead of returning as a key. */
   final def read(timeoutMillis: Long): Int =
     noticeResize()
     val again = givenBack.getAndUpdate(_.drop(1))
     if again.nonEmpty then again.head
     else
       val key = poll(timeoutMillis)
-      if key == Terminal.CtrlZ && suspend() then
-        onResize()
+      if key == Terminal.CtrlZ && canSuspend then
+        onBeforeSuspend()
+        if suspend() then onResume()
         Terminal.Expired
       else key
 
-  /** Hand the terminal back to the shell until the job continues; false where jobs cannot stop. */
+  /** Whether this terminal supports POSIX job suspension on Ctrl-Z. */
+  protected def canSuspend: Boolean = false
+
+  /** Hand the terminal back to the shell until resumed (`fg`); returns false if unsupported. */
   protected def suspend(): Boolean = false
 
   def close(): Unit
@@ -72,19 +79,19 @@ object Terminal:
   val Expired: Int = -2
   private val CtrlZ = 26
 
-  /** What an interactive terminal is asked to report while it is open, and its undoing. */
+  /** Terminal reporting modes enabled while an interactive terminal is open, and their cleanup. */
   private[ui] def reportsOn(focus: Boolean): String = Ansi.PasteOn + (if focus then Ansi.FocusOn else "")
   private[ui] def reportsOff(focus: Boolean): String =
     (if focus then Ansi.FocusOff else "") + Ansi.PasteOff + Ansi.ShowCursor
 
-  /** Whether terminals of type `term` report focus. */
+  /** Whether terminals of type `term` support focus reporting. */
   private[ui] def reportsFocus(term: String): Boolean = term.startsWith("xterm")
 
-  /** Whether terminals of type `term` are too plain for menus. */
+  /** Whether `term` indicates a dumb/non-interactive terminal unsuitable for menus. */
   private[ui] def isDumb(term: String): Boolean = term.isEmpty || term.startsWith("dumb")
 
-/** A terminal that is no terminal: lines in, text out. `echo` writes each line read, for
-  * input that is piped and so not shown by a terminal driver. */
+/** Line-oriented non-interactive terminal (piped stdin/stdout, `-p`, or `TERM=dumb`).
+  * When `echo` is true, each read line is echoed back so piped input remains visible in logs. */
 final class PlainTerminal(in: InputStream, out: OutputStream, val unicode: Boolean = true, echo: Boolean = true)
     extends Terminal:
   private lazy val reader = BufferedReader(InputStreamReader(in, UTF_8))
@@ -102,7 +109,7 @@ final class PlainTerminal(in: InputStream, out: OutputStream, val unicode: Boole
   protected def poll(timeoutMillis: Long): Int = Terminal.Eof
   def close(): Unit = output.flush()
 
-/** Buffered UTF-8 text on a byte stream, whatever the platform's encoding is. */
+/** Buffered UTF-8 text writer over a raw byte stream, independent of the platform default encoding. */
 final class Utf8Output(out: OutputStream):
   private val pending = java.lang.StringBuilder()
   def write(text: String): Unit =
@@ -111,35 +118,50 @@ final class Utf8Output(out: OutputStream):
     if pending.length > 0 then
       val bytes = pending.toString.getBytes(UTF_8)
       pending.setLength(0)
-      // Whoever read this may be gone (`atc -p … | head`): the turn still runs to its end.
+      // Downstream readers may close early (`atc -p ... | head`); keep running to turn end.
       try
         out.write(bytes)
         out.flush()
       catch case e: IOException => Debug.trace(e)
 
-/** A terminal whose keys arrive as UTF-8 bytes. */
+/** Terminal whose raw input arrives as a UTF-8 byte stream. */
 private[ui] abstract class ByteTerminal extends Terminal:
-  /** The next byte, [[Terminal.Expired]] or [[Terminal.Eof]]. */
+  private var pushedByte: Int = -1
+
+  /** Next raw unsigned byte (`0..255`), [[Terminal.Expired]], or [[Terminal.Eof]]. */
   protected def nextByte(timeoutMillis: Long): Int
 
+  private def readByte(timeoutMillis: Long): Int =
+    if pushedByte >= 0 then
+      val byte = pushedByte
+      pushedByte = -1
+      byte
+    else nextByte(timeoutMillis)
+
   protected final def poll(timeoutMillis: Long): Int =
-    val first = nextByte(timeoutMillis)
-    if first < 0xc0 then first
+    val first = readByte(timeoutMillis)
+    if first < 0x80 then first // ASCII (0..0x7f), Eof (-1), or Expired (-2)
+    else if first < 0xc2 || first > 0xf4 then ByteTerminal.Replacement
     else
-      val more = if first >= 0xf0 then 3 else if first >= 0xe0 then 2 else 1
+      val (more, minCp) =
+        if first >= 0xf0 then (3, 0x10000)
+        else if first >= 0xe0 then (2, 0x800)
+        else (1, 0x80)
       var cp = first & (0x3f >> more)
       var left = more
-      while left > 0 do
-        val byte = nextByte(ByteTerminal.RestMillis)
+      var valid = true
+      while left > 0 && valid do
+        val byte = readByte(ByteTerminal.RestMillis)
         if byte >= 0x80 && byte < 0xc0 then
           cp = (cp << 6) | (byte & 0x3f)
           left -= 1
         else
-          cp = ByteTerminal.Replacement
-          left = 0
-      if Character.isValidCodePoint(cp) then cp else ByteTerminal.Replacement
+          if byte >= 0 then pushedByte = byte
+          valid = false
+      if valid && cp >= minCp && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff) then cp
+      else ByteTerminal.Replacement
 
 private[ui] object ByteTerminal:
-  /** How long the rest of a character may take. */
+  /** Maximum wait for trailing bytes of a multi-byte UTF-8 sequence. */
   private val RestMillis = 100L
   private val Replacement = 0xfffd

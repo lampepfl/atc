@@ -2,19 +2,20 @@ package atc.client
 
 import java.io.{InputStream, OutputStream}
 
-/** A running server: `atc --server` as a child process, or one in this process. */
+/** A running agent server (`atc --server`), either as a child process or in-process on the JVM. */
 trait AgentProcess:
-  /** The events it writes, and the messages it reads. */
+  /** Incoming JSONL event stream from the server. */
   def events: InputStream
+  /** Outgoing JSONL message stream to the server. */
   def messages: OutputStream
-  /** Wait for its end: the exit code. */
+  /** Block until the server exits and return its exit code. */
   def exitCode(): Int
-  /** End it without waiting for its cleanup. */
+  /** Terminate the server immediately without waiting for graceful shutdown. */
   def destroy(): Unit
-  /** The last of what it wrote to its standard error, where that is not shown already. */
+  /** Trailing stderr lines captured from the server when stderr is not inherited. */
   def lastWords: String = ""
 
 object AgentProcess:
-  /** The kind of client a server is told it has (`--client`). */
+  /** Client modes passed via `--client` to `atc --server`. */
   val Menus = "menus"
   val Plain = "plain"

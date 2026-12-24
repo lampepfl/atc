@@ -2,7 +2,6 @@ package atc
 
 import atc.client.{AgentProcess, ClientOptions, Launch}
 import atc.config.{Config, ProjectTrust}
-import atc.platform.PlatformPath./
 import atc.protocol.ServerEvent
 import atc.server.{AgentServer, ServerTransport}
 import atc.ui.{Ansi, JvmTerminal}
@@ -28,7 +27,7 @@ object Main:
        |  -i, --image <file>    attach an image file (repeatable; use with -p or interactive start)
        |      --output <fmt>    output format for -p: text (default) | json (JSONL events on stdout)
        |      --server          serve a UI or an editor plugin: JSONL protocol on stdin/stdout (alias: --ide)
-       |      --client <kind>   the UI of --server: panels (editors; the default) | menus | plain
+       |      --client <kind>   client type for --server: panels (editors; default) | menus | plain
        |      --mode <mode>     sandbox mode: readonly | local | full (default: the config's "mode", else full)
        |      --approve-all     auto-approve permission requests (trusted setups only)
        |      --init            write a starter ./.atc/config.json (project layer) and exit
@@ -101,7 +100,7 @@ object Main:
     val reporter = JsonReporter(captureUtf8Stdout())
     reporting(reporter.error)(HeadlessRun(args, reporter, System.err.nn))
 
-  /** The exit code of `body`; a failure is told to the client as well as on stderr. */
+  /** Run `body` and return its exit code; failures are reported via `tell` and, when `log` is true, to stderr. */
   private def reporting(tell: String => Unit, log: Boolean = true)(body: => Int): Int =
     try body
     catch
@@ -113,7 +112,7 @@ object Main:
         Debug.trace(e)
         1
 
-  /** The terminal UI in this process, for where the native one is not available. */
+  /** Run the terminal UI in-process when the native client is unavailable. */
   private def runTui(args: Cli.Args): Int =
     val options = ClientOptions(prompt = args.prompt.isDefined, images = args.images.map(_.toString))
     val in = System.in.nn

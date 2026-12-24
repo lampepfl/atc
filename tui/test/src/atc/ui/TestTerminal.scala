@@ -16,22 +16,41 @@ final class TestTerminal(
   @volatile private var ended = false
   private val screen = Utf8Output(output)
 
-  /** Type `text`, as the bytes a terminal sends. */
-  def send(text: String): Unit = text.getBytes(UTF_8).foreach(byte => keys.put(byte & 0xff))
-  /** Nothing more will be typed: reads see the end of the input. */
+  /** Type `text` as UTF-8 bytes sent by a terminal. */
+  def send(text: String): Unit = sendBytes(text.getBytes(UTF_8))
+  /** Enqueue raw unsigned bytes directly (useful for testing malformed UTF-8 sequences). */
+  def sendBytes(bytes: Array[Byte]): Unit = bytes.foreach(byte => keys.put(byte & 0xff))
+  /** Signal end of input. */
   def end(): Unit = keys.put(Terminal.Eof)
 
+  private var pushedReadLineByte = -1
+
   protected def nextByte(timeoutMillis: Long): Int =
-    if ended then Terminal.Eof
+    if pushedReadLineByte >= 0 then
+      val b = pushedReadLineByte
+      pushedReadLineByte = -1
+      b
+    else if ended then Terminal.Eof
     else
       val key = Option(keys.poll(timeoutMillis, TimeUnit.MILLISECONDS)).fold(Terminal.Expired)(identity)
       if key == Terminal.Eof then ended = true
       key
 
   override def readLine(): Option[String] =
-    val bytes = Iterator.continually(nextByte(5000L)).takeWhile(byte => byte >= 0 && byte != '\r' && byte != '\n')
-    val line = String(bytes.map(_.toByte).toArray, UTF_8)
-    Option.unless(line.isEmpty && ended)(line)
+    val buf = ByteArrayOutputStream()
+    var last = 0
+    var reading = true
+    while reading do
+      val b = nextByte(5000L)
+      if b < 0 || b == '\r' || b == '\n' then
+        last = b
+        reading = false
+      else buf.write(b)
+    if last == '\r' then
+      val after = nextByte(50L)
+      if after >= 0 && after != '\n' then pushedReadLineByte = after
+    if buf.size == 0 && last < 0 then None
+    else Some(String(buf.toByteArray, UTF_8))
 
   val unicode: Boolean = true
   def write(text: String): Unit = screen.write(text)

@@ -8,23 +8,23 @@ import java.io.{BufferedReader, InputStream, InputStreamReader, IOException, Out
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.concurrent.locks.ReentrantLock
 
-/** The two streams to a server (`atc --server`), one JSON message a line on each. */
+/** Bidirectional JSONL connection to an agent server (`atc --server`), one JSON object per line. */
 final class ServerConnection(events: InputStream, messages: OutputStream):
   private val lock = ReentrantLock()
 
-  /** Send `message`; one the server is no longer there to read is dropped. */
+  /** Send `message` to the server, ignoring writes once the pipe has closed. */
   def send(message: ClientMessage): Unit = lock.withLock:
     try
       messages.write((ujson.write(Wire.encode(message)) + "\n").getBytes(UTF_8))
       messages.flush()
     catch case e: IOException => Debug.trace(e)
 
-  /** Tell the server that nothing more will come, which ends it. */
+  /** Close the outgoing stream to signal EOF to the server. */
   def close(): Unit = lock.withLock:
     try messages.close()
     catch case e: IOException => Debug.trace(e)
 
-  /** Hand every event to `handle` until the server ends. */
+  /** Read server events and dispatch each to `handle` until EOF or I/O failure. */
   def receive(handle: ServerEvent => Unit): Unit =
     val reader = BufferedReader(InputStreamReader(events, UTF_8))
     try
@@ -33,3 +33,6 @@ final class ServerConnection(events: InputStream, messages: OutputStream):
           case Right(event) => handle(event)
           case Left(why) => Debug.log(s"skipped a server event: $why")
     catch case e: IOException => Debug.trace(e)
+    finally
+      try reader.close()
+      catch case _: IOException => ()

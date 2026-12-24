@@ -31,8 +31,8 @@ APP_JAR_NAME="atc.jar"
 LIB_JAR_NAME="atc-lib.jar"
 APP_JAR="${CACHE_DIR}/${APP_JAR_NAME}"
 LIB_JAR="${CACHE_DIR}/${LIB_JAR_NAME}"
-# The native terminal program, which starts the agent server in the jars. A release has one
-# for each platform it is built on; elsewhere the jars run a terminal UI of their own.
+# Native terminal client binary that spawns the agent server in the JARs. Releases include one
+# per supported platform; elsewhere the JARs run the JVM terminal UI directly.
 native_tui_name() {
   local os arch
   case "$(uname -s)" in
@@ -100,8 +100,8 @@ Environment:
   ATC_JAVA_OPTS        extra JVM flags for 'atc run'
   ATC_STARTUP_CACHE=0  run without the JVM startup cache (AOT cache on Java 25+,
                        class-data-sharing archive on Java 21-24)
-  ATC_TUI=<path>       the native terminal program to use, or 'jvm' for the terminal UI in
-                       the jars (default: the release's program for this platform)
+  ATC_TUI=<path>       native terminal client binary to use, or 'jvm' for the in-JVM
+                       terminal UI (default: the release binary for this platform)
   ATC_CHECK_UPDATES=0  skip the release and wrapper checks on interactive startup
   ATC_NO_ANIMATION=1   print plain progress lines in setup and update instead of the tower
   GITHUB_TOKEN        raises the GitHub API rate limit for release checks and the
@@ -338,8 +338,10 @@ extract_assets_grep() {
           if [[ -z "$app_url" ]]; then app_url="${BASH_REMATCH[1]}"; app_digest="$current_digest"; fi ;;
         "$LIB_JAR_NAME")
           if [[ -z "$lib_url" ]]; then lib_url="${BASH_REMATCH[1]}"; lib_digest="$current_digest"; fi ;;
-        "${TUI_NAME:-none}")
-          if [[ -z "$tui_url" ]]; then tui_url="${BASH_REMATCH[1]}"; tui_digest="$current_digest"; fi ;;
+        *)
+          if [[ -n "$TUI_NAME" && "$current_name" == "$TUI_NAME" && -z "$tui_url" ]]; then
+            tui_url="${BASH_REMATCH[1]}"; tui_digest="$current_digest"
+          fi ;;
       esac
       current_name=""
       current_digest=""
@@ -381,7 +383,10 @@ extract_asset_sizes_grep() {
       case "$current_name" in
         "$APP_JAR_NAME") [[ -n "$app_size" ]] || app_size="${BASH_REMATCH[1]}" ;;
         "$LIB_JAR_NAME") [[ -n "$lib_size" ]] || lib_size="${BASH_REMATCH[1]}" ;;
-        "${TUI_NAME:-none}") [[ -n "$tui_size" ]] || tui_size="${BASH_REMATCH[1]}" ;;
+        *)
+          if [[ -n "$TUI_NAME" && "$current_name" == "$TUI_NAME" && -z "$tui_size" ]]; then
+            tui_size="${BASH_REMATCH[1]}"
+          fi ;;
       esac
       current_name=""
     fi
@@ -399,13 +404,14 @@ asset_size_of() {
   done <<< "$1"
 }
 
-# The bytes of the files, or 0 when the size of a jar is unknown (the tower then shows no fraction).
+# Total byte size of the release assets, or 0 if either JAR size is unknown (so the tower omits a fraction).
 sum_asset_sizes() {
-  local app lib tui
+  local app lib tui=""
   app="$(asset_size_of "$1" "$APP_JAR_NAME")"
   lib="$(asset_size_of "$1" "$LIB_JAR_NAME")"
-  tui="$(asset_size_of "$1" "${TUI_NAME:-none}")"
-  if [[ "$app" =~ ^[0-9]+$ && "$lib" =~ ^[0-9]+$ ]]; then echo $(( app + lib + ${tui:-0} )); else echo 0; fi
+  [[ -z "$TUI_NAME" ]] || tui="$(asset_size_of "$1" "$TUI_NAME")"
+  [[ "$tui" =~ ^[0-9]+$ ]] || tui=0
+  if [[ "$app" =~ ^[0-9]+$ && "$lib" =~ ^[0-9]+$ ]]; then echo $(( app + lib + tui )); else echo 0; fi
 }
 
 # Megabytes with one decimal: 196141622 -> 196.1.
@@ -1281,23 +1287,23 @@ _tw_flush() {
 # Download
 # ---------------------------------------------------------------------------
 
-# Install the native terminal program from $1, or remove an older one when there is none: it
-# speaks the protocol of the jars it came with. One that does not start here, as with an older
-# C library, is kept without its executable bit; ATC then uses the terminal UI in the jars.
+# Install the native terminal binary from $1, or remove any stale cached binary if this
+# release omits it (it must match the JARs' wire protocol). If the binary cannot run on this
+# host (e.g. an older glibc), keep it non-executable so ATC falls back to the JVM terminal UI.
 install_native_tui() {
   local file="$1" target status=0
   [[ -n "$TUI_NAME" ]] || return 0
   target="${CACHE_DIR}/${TUI_NAME}"
-  if [[ ! -f "$file" ]]; then
+  if [[ -z "$file" || ! -f "$file" ]]; then
     rm -f -- "$target"
     return 0
   fi
   chmod 755 "$file"
-  # Without arguments it says how it is used and exits with 2.
+  # Invoked with no arguments, atc-tui prints usage and exits with status 2.
   "$file" </dev/null >/dev/null 2>&1 || status=$?
   if [[ $status -ne 2 ]]; then
     chmod 644 "$file"
-    info "- ${TUI_NAME} does not run on this system; using the terminal UI in the jars."
+    info_after "- ${TUI_NAME} does not run on this system; using the terminal UI in the jars."
   fi
   mv "$file" "$target" || fail "cannot install ${TUI_NAME}."
 }
@@ -1411,7 +1417,7 @@ download_latest_release() (
   mv "${tmp_dir}/release.txt" "$RELEASE_MARKER" || fail "cannot install the release marker."
   mv "${tmp_dir}/${APP_JAR_NAME}" "$APP_JAR" || fail "cannot install ${APP_JAR_NAME}."
   mv "${tmp_dir}/${LIB_JAR_NAME}" "$LIB_JAR" || fail "cannot install ${LIB_JAR_NAME}."
-  install_native_tui "${tmp_dir}/${TUI_NAME:-none}"
+  install_native_tui "${TUI_NAME:+${tmp_dir}/${TUI_NAME}}"
   printf '%s\n' "$release_key" > "${tmp_dir}/release.txt" || fail "cannot write the release marker."
   mv "${tmp_dir}/release.txt" "$RELEASE_MARKER" || fail "cannot install the release marker."
 
@@ -1727,7 +1733,7 @@ dev_build_stale() {
   local dir="$1" app="$2" stamp="${2%/*}/build.stamp" ref="$2"
   [[ -f "$stamp" ]] && ref="$stamp"
   [[ -n "$(find "$dir/build.mill" "$dir/app/src" "$dir/app/resources" "$dir/lib/src" "$dir/shared" "$dir/tui" \
-    -path '*/test' -prune -o -type f -newer "$ref" -print 2>/dev/null | head -n1)" ]]
+    -path "$dir/*/test" -prune -o -type f -newer "$ref" -print 2>/dev/null | head -n1)" ]]
 }
 
 # The checkout a dev-marked cache came from; empty when the cache holds a release.
@@ -1771,7 +1777,7 @@ install_dev_build() (
   mv "${tmp_dir}/release.txt" "$RELEASE_MARKER"
   mv "${tmp_dir}/${APP_JAR_NAME}" "$APP_JAR"
   mv "${tmp_dir}/${LIB_JAR_NAME}" "$LIB_JAR"
-  install_native_tui "${tmp_dir}/${TUI_NAME:-none}"
+  install_native_tui "${TUI_NAME:+${tmp_dir}/${TUI_NAME}}"
   printf '%s%s\n' "$DEV_MARKER_PREFIX" "$dir" > "${tmp_dir}/release.txt"
   mv "${tmp_dir}/release.txt" "$RELEASE_MARKER"
   rmdir "$tmp_dir"
@@ -1965,7 +1971,7 @@ cmd_uninstall() {
     # Remove known artifacts only. A dev.* or download.* directory name does not
     # establish ownership, especially when ATC_CACHE_DIR points to a shared directory.
     rm -f -- "$RELEASE_MARKER" "$APP_JAR" "$LIB_JAR" "${APP_JAR}.tmp" "${LIB_JAR}.tmp" \
-      "${CACHE_DIR}/self-check" "${CACHE_DIR}/${TUI_NAME:-none}"
+      "${CACHE_DIR}/self-check" ${TUI_NAME:+"${CACHE_DIR}/${TUI_NAME}"}
     rm -f -- "${STARTUP_CACHE_DIR}/atc.aot" "${STARTUP_CACHE_DIR}/atc.jsa" "$STARTUP_CACHE_KEY"
     rmdir -- "$STARTUP_CACHE_DIR" 2>/dev/null || true
     if rmdir -- "$CACHE_DIR" 2>/dev/null; then
@@ -2126,13 +2132,13 @@ cmd_run() {
   set -f
   # shellcheck disable=SC2086
   java_command=(java ${DEFAULT_JVM_OPTS} ${VERSIONED_JVM_OPTS[@]+"${VERSIONED_JVM_OPTS[@]}"} ${STARTUP_CACHE_OPTS[@]+"${STARTUP_CACHE_OPTS[@]}"} ${ATC_JAVA_OPTS:-} ${JVM_OPTS[@]+"${JVM_OPTS[@]}"} -Dfile.encoding=UTF-8 -Datc.lib.classpath="$LIB_JAR" -jar "$APP_JAR")
-  # The terminal program starts the server with this command, and hands what needs no
-  # terminal UI, such as --help or --server, over to it.
-  tui="${ATC_TUI:-${CACHE_DIR}/${TUI_NAME:-none}}"
-  if [[ "$tui" != jvm && -f "$tui" && -x "$tui" ]]; then
+  # The native terminal binary spawns the server with `java_command`, and directly execs
+  # `java_command` for flags that need no terminal UI (such as --help or --server).
+  tui="${ATC_TUI:-${TUI_NAME:+${CACHE_DIR}/${TUI_NAME}}}"
+  if [[ -n "$tui" && "$tui" != jvm && -f "$tui" && -x "$tui" ]]; then
     exec "$tui" "${java_command[@]}" -- "$@"
   fi
-  [[ -z "${ATC_TUI:-}" || "$tui" == jvm ]] || fail "ATC_TUI is not a program: ${ATC_TUI}"
+  [[ -z "${ATC_TUI:-}" || "$tui" == jvm ]] || fail "ATC_TUI is not an executable file: ${ATC_TUI}"
   exec "${java_command[@]}" "$@"
 }
 

@@ -28,7 +28,8 @@ object ModelCommands:
   def applyEffort(model: ChatModel, rawLevel: String): Either[String, String] =
     val choices = effortChoices(model)
     val level = rawLevel.trim.toLowerCase(Locale.ROOT)
-    if !choices.contains(level) then Left(s"${model.ref} supports ${choices.mkString(" | ")}, not '$level'")
+    if choices.isEmpty then Left(s"${model.ref} does not support reasoning effort")
+    else if !choices.contains(level) then Left(s"${model.ref} supports ${choices.mkString(" | ")}, not '$level'")
     else
       model.effort = Option.when(level != ModelConfig.DefaultEffort)(level)
       Right(level)

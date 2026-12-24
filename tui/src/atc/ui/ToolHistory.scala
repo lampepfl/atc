@@ -1,5 +1,6 @@
 package atc.ui
 
+import atc.TextFiles
 import atc.concurrent.StateRef
 import atc.protocol.ServerEvent.FileChanged
 
@@ -13,7 +14,7 @@ private[ui] final class ToolHistory(maxChars: Int = 8 * 1024 * 1024, maxEntries:
   private val state = StateRef(State())
 
   private def cap(text: String, limit: Int): String =
-    if text.length <= limit then text else text.take(limit) + "\n[retained output limit reached]"
+    if text.length <= limit then text else TextFiles.takeChars(text, limit) + "\n[retained output limit reached]"
 
   /** Keep a finished call. The result and the command output share one output limit. */
   def add(

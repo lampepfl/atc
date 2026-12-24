@@ -2,26 +2,29 @@ package atc.server
 
 import atc.{Cli, TestEnv, TestImages}
 import atc.agent.{SessionSnapshot, SessionStore}
-import atc.lib.TaskNotes
+import atc.commands.MenuUi
+import atc.lib.{TaskNotes, Todo, TodoStatus}
 import atc.llm.Msg
 import atc.protocol.{ClientMessage, ServerEvent, Wire}
 
 import java.nio.file.{Files, Path}
 
-/** What the server does for a terminal client: menus for bare commands, the end of each
-  * request, images and completions, and `-p` runs. */
+/** End-to-end tests for terminal-client server behavior: menus for bare commands, `request_done`
+  * tracking, image loading and completions, `-p` runs, and first-run setup. */
 class TerminalClientSuite extends munit.FunSuite, ServerFixture:
   override val munitTimeout = scala.concurrent.duration.Duration(5, "min")
+
+  private def decodeStrict(raw: ujson.Obj): ServerEvent =
+    Wire.decodeEvent(ujson.write(raw)).fold(err => fail(s"Undecodable server event ($err): $raw"), identity)
 
   extension (h: ServerHarness)
     private def tell(message: ClientMessage): Unit = h.send(Wire.encode(message))
     private def until[E <: ServerEvent](pick: PartialFunction[ServerEvent, E]): E =
-      def decoded(raw: ujson.Obj): Option[E] = Wire.decodeEvent(ujson.write(raw)).toOption.flatMap(pick.lift)
+      def decoded(raw: ujson.Obj): Option[E] = pick.lift(decodeStrict(raw))
       decoded(h.collectUntil(decoded(_).isDefined, 20).last).get
-    /** Every event up to the end of the request `id`. */
+    /** Every event up to the `request_done` for `id`. */
     private def finish(id: String): List[ServerEvent] =
-      h.collectUntil(e => e("type").str == "request_done" && e("requestId").str == id, 40)
-        .flatMap(raw => Wire.decodeEvent(ujson.write(raw)).toOption)
+      h.collectUntil(e => e("type").str == "request_done" && e("requestId").str == id, 40).map(decodeStrict)
     private def command(line: String, id: String): Unit = h.tell(ClientMessage.Command(line, Some(id)))
     private def pick(row: String => Boolean): ServerEvent.MenuRequest =
       val menu = h.until { case m: ServerEvent.MenuRequest => m }
@@ -110,6 +113,11 @@ class TerminalClientSuite extends munit.FunSuite, ServerFixture:
       assertEquals(allowed.images.size, 1)
       assertEquals(load(ClientMessage.LoadImages("i4", text = Some("just words"))).matched, false)
       assert(load(ClientMessage.LoadImages("i5", paths = List("none.png"))).error.isDefined)
+      val invalidUri = load(ClientMessage.LoadImages("i6", paths = List("file://[bad")))
+      assertEquals(invalidUri.requestId, "i6")
+      assert(invalidUri.error.isDefined, invalidUri)
+      val pasted = load(ClientMessage.LoadImages("i7", text = Some(project.resolve("shot.png").toString)))
+      assertEquals((pasted.matched, pasted.images.size), (true, 1))
 
   test("without menus nothing is kept between runs, and lists are printed"):
     val (project, globalDir) = setupEchoProject()
@@ -131,14 +139,13 @@ class TerminalClientSuite extends munit.FunSuite, ServerFixture:
       h.finish("p")
     assertEquals(Files.readString(saved), before)
 
-  test("a -p run answers once, asks nobody, and exits with the turn's outcome"):
+  test("a -p run answers once without prompting and exits with the turn's outcome"):
     val (project, globalDir) = setupEchoProject()
-    def run(prompt: String, more: Cli.Args => Cli.Args = identity): (List[ServerEvent], Int) =
-      val args = more(menus(project).copy(client = Cli.Client.Plain, prompt = Some(prompt)))
+    def run(prompt: String): (List[ServerEvent], Int) =
+      val args = menus(project).copy(client = Cli.Client.Plain, prompt = Some(prompt))
       val h = ServerHarness(args, globalDir)
       try
-        val events = h.collectUntil(_("type").str == "turn_end", 90)
-          .flatMap(raw => Wire.decodeEvent(ujson.write(raw)).toOption)
+        val events = h.collectUntil(_("type").str == "turn_end", 90).map(decodeStrict)
         h.awaitExit()
         (events, h.exitCode.get)
       finally h.close(expectExitCode = None)
@@ -148,7 +155,7 @@ class TerminalClientSuite extends munit.FunSuite, ServerFixture:
     val (refused, _) = run("""run: requestExec("curl *", "fetch") { exec("curl x") }""")
     assert(!refused.exists(_.isInstanceOf[ServerEvent.PermissionRequest]))
 
-  test("first run: a scripted choice of menus configures nothing when declined"):
+  test("first run: choosing Configure providers myself writes starter config and exits"):
     val home = TestEnv.tempDir("atc-terminal-first").toRealPath().nn
     val project = TestEnv.tempDir("atc-terminal-first-proj").toRealPath().nn
     val globalDir = home.resolve(".atc").nn
@@ -161,7 +168,60 @@ class TerminalClientSuite extends munit.FunSuite, ServerFixture:
       assert(Files.isRegularFile(globalDir.resolve("config.json")))
     finally h.close(expectExitCode = None)
 
-  test("the server knows every message a client can send"):
+  test("first run: stdin EOF during setup exits cleanly without starting a session"):
+    val home = TestEnv.tempDir("atc-terminal-eof").toRealPath().nn
+    val project = TestEnv.tempDir("atc-terminal-eof-proj").toRealPath().nn
+    val globalDir = home.resolve(".atc").nn
+    val h = ServerHarness(menus(project), globalDir)
+    try
+      h.until { case m: ServerEvent.MenuRequest => m }
+      h.closeEofOnly()
+    finally ()
+
+  test("resume prints Task Notes before Todos for terminal clients"):
+    val (project, globalDir) = setupEchoProject()
+    val saved = SessionStore.autoSavePath(globalDir.getParent.nn, project)
+    SessionStore.checkpoint(
+      saved,
+      SessionSnapshot(
+        List(Msg.User("work")),
+        Nil,
+        Nil,
+        TaskNotes(goal = "finish review"),
+        List(Todo("check order", TodoStatus.InProgress)),
+        "echo/echo",
+      ),
+    )
+    withServer(menus(project).copy(client = Cli.Client.Plain), globalDir): h =>
+      h.command(s"/resume ${saved.toAbsolutePath}", "res")
+      val events = h.finish("res")
+      val taskIdx = events.indexWhere { case o: ServerEvent.OutputBlock => o.title == "Task Notes"; case _ => false }
+      val todoIdx = events.indexWhere { case t: ServerEvent.Todos => t.items.nonEmpty; case _ => false }
+      assert(taskIdx >= 0 && todoIdx > taskIdx, s"expected Task Notes before Todos in $events")
+
+  test("MenuUi.menuLoop clamps cursor on shrinking entries and exits when empty"):
+    val items = scala.collection.mutable.ListBuffer("a", "b", "c")
+    val initials = scala.collection.mutable.ListBuffer.empty[Int]
+    val picks = scala.collection.mutable.Queue(Some(2), Some(1), Some(0))
+    val ui = new MenuUi:
+      def menusAvailable: Boolean = true
+      def chooseIndex(title: String, options: List[String], initial: Int): Option[Int] =
+        initials += initial
+        picks.dequeue()
+      def chooseMany(title: String, options: List[String], checked: Set[Int]): Option[Set[Int]] = None
+      def confirm(question: String): Boolean = false
+      def askText(question: String): Option[String] = None
+      def askSecret(question: String): Option[String] = None
+      def println(text: String): Unit = ()
+      def info(text: String): Unit = ()
+      def success(text: String): Unit = ()
+      def warn(text: String): Unit = ()
+      def error(text: String): Unit = ()
+    ui.menuLoop("Items", exitWhenEmpty = true)(() => items.toList.map(x => x -> (() => { val _ = items -= x })))
+    assertEquals(initials.toList, List(0, 1, 0))
+    assert(items.isEmpty)
+
+  test("the server recognizes every protocol message a client can send"):
     val (project, globalDir) = setupEchoProject()
     withServer(menus(project), globalDir): h =>
       val messages = List[ClientMessage](
@@ -183,7 +243,9 @@ class TerminalClientSuite extends munit.FunSuite, ServerFixture:
       val answers = h.finish("last")
       assert(
         !answers.exists {
-          case e: ServerEvent.Error => e.message.contains("Unknown protocol message"); case _ => false
+          case w: ServerEvent.Warn => w.message.contains("Unknown protocol message")
+          case e: ServerEvent.Error => e.message.contains("Unknown protocol message")
+          case _ => false
         },
         answers,
       )

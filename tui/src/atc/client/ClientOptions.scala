@@ -4,37 +4,44 @@ import atc.CommandLine
 
 import scala.annotation.tailrec
 
-/** What the terminal client reads from atc's command line; everything else is the server's.
+/** CLI options inspected by the terminal client; all other flags are forwarded to the server.
   *
-  * `images` are attached once the session runs, when somebody can be asked about a classified
-  * one; a `-p` run leaves them to the server. */
+  * In interactive mode, `images` are staged after startup so classified files can be confirmed;
+  * `-p` runs leave `-i` handling to the server. */
 final case class ClientOptions(prompt: Boolean = false, images: List[String] = Nil):
-  /** What to start the server with: `args` without what the client does itself. */
+  /** Build the argument list for launching the server, omitting flags handled by the client. */
   def serverArguments(args: List[String], kind: String): List[String] =
-    val rest = if prompt then args else ClientOptions.withoutImages(args)
+    val rest = ClientOptions.stripForwarded(args, stripImages = !prompt)
     List("--server", "--client", kind) ++ rest
 
 object ClientOptions:
-  /** Flags for which there is no terminal UI: the server's program runs alone. */
+  /** Flags that bypass the terminal client and execute the server command directly. */
   private val Alone = Set("--server", "--ide", "--init", "--init-global", "-h", "--help", "-v", "--version")
 
-  /** The options in `args`, or `None` when they ask for no terminal UI. */
+  /** Parse client-relevant flags from `args`, returning `None` when no terminal UI should start. */
   def of(args: List[String]): Option[ClientOptions] =
-    @tailrec def scan(rest: List[String], found: ClientOptions): Option[ClientOptions] = rest match
-      case Nil => Some(found)
-      case arg :: _ if Alone(arg) => None
-      case ("-p" | "--prompt") :: _ :: more => scan(more, found.copy(prompt = true))
-      case ("-i" | "--image") :: file :: more => scan(more, found.copy(images = found.images :+ file))
-      case "--output" :: format :: more => if format.trim.equalsIgnoreCase("json") then None else scan(more, found)
-      case flag :: _ :: more if CommandLine.FlagsWithValues(flag) => scan(more, found)
-      case arg :: more => CommandLine.splitLongOption(arg) match
-          case Some((flag, value)) => scan(flag :: value :: more, found)
-          case None => scan(more, found)
-    scan(args, ClientOptions())
+    @tailrec def scan(rest: List[String], found: ClientOptions, outputJson: Boolean): Option[ClientOptions] =
+      rest match
+        case Nil => Option.unless(outputJson)(found)
+        case arg :: _ if Alone(arg) => None
+        case ("-p" | "--prompt") :: _ :: more => scan(more, found.copy(prompt = true), outputJson)
+        case ("-i" | "--image") :: file :: more =>
+          scan(more, found.copy(images = found.images :+ file), outputJson)
+        case "--output" :: format :: more =>
+          scan(more, found, outputJson = format.trim.equalsIgnoreCase("json"))
+        case flag :: _ :: more if CommandLine.FlagsWithValues(flag) => scan(more, found, outputJson)
+        case arg :: more => CommandLine.splitLongOption(arg) match
+            case Some((flag, value)) => scan(flag :: value :: more, found, outputJson)
+            case None => scan(more, found, outputJson)
+    scan(args, ClientOptions(), outputJson = false)
 
-  private def withoutImages(args: List[String]): List[String] = args match
-    case Nil => Nil
-    case ("-i" | "--image") :: _ :: rest => withoutImages(rest)
-    case flag :: value :: rest if CommandLine.FlagsWithValues(flag) => flag :: value :: withoutImages(rest)
-    case arg :: rest if arg.startsWith("--image=") => withoutImages(rest)
-    case arg :: rest => arg :: withoutImages(rest)
+  private def stripForwarded(args: List[String], stripImages: Boolean): List[String] =
+    @tailrec def loop(rest: List[String], acc: List[String]): List[String] = rest match
+      case Nil => acc.reverse
+      case ("-i" | "--image") :: _ :: more if stripImages => loop(more, acc)
+      case "--client" :: _ :: more => loop(more, acc)
+      case flag :: value :: more if CommandLine.FlagsWithValues(flag) => loop(more, value :: flag :: acc)
+      case arg :: more if stripImages && arg.startsWith("--image=") => loop(more, acc)
+      case arg :: more if arg.startsWith("--client=") => loop(more, acc)
+      case arg :: more => loop(more, arg :: acc)
+    loop(args, Nil)

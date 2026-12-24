@@ -29,8 +29,8 @@ private[ui] final class LineBuffer:
     text = text.substring(0, from) + value + text.substring(until)
     at = from + value.length
 
-  /** Remove the `count` characters before the cursor. */
-  def deleteBefore(count: Int): Unit = replace(at - count, at, "")
+  /** Remove up to `count` UTF-16 code units before the cursor. */
+  def deleteBefore(count: Int): Unit = replace((at - count).max(0), at, "")
 
   /** Run `edit` and remember the text it changed, for `undo`. */
   def undoably(edit: => Unit): Unit =
@@ -51,16 +51,16 @@ private[ui] final class LineBuffer:
   private def lineEnd(i: Int): Int =
     val end = text.indexOf('\n', i)
     if end < 0 then text.length else end
-  private def isWord(i: Int): Boolean = Character.isLetterOrDigit(text.charAt(i))
+  private def isWordCodePoint(cp: Int): Boolean = Character.isLetterOrDigit(cp)
   private def wordStart(isPart: Int => Boolean): Int =
     var i = at
-    while i > 0 && !isPart(i - 1) do i -= 1
-    while i > 0 && isPart(i - 1) do i -= 1
+    while i > 0 && !isPart(text.codePointBefore(i)) do i = before(i)
+    while i > 0 && isPart(text.codePointBefore(i)) do i = before(i)
     i
   private def wordEnd: Int =
     var i = at
-    while i < text.length && !isWord(i) do i += 1
-    while i < text.length && isWord(i) do i += 1
+    while i < text.length && !isWordCodePoint(text.codePointAt(i)) do i = after(i)
+    while i < text.length && isWordCodePoint(text.codePointAt(i)) do i = after(i)
     i
 
   def backspace(): Unit = replace(before(at), at, "")
@@ -69,7 +69,7 @@ private[ui] final class LineBuffer:
   def right(): Unit = at = after(at)
   def home(): Unit = at = lineStart(at)
   def end(): Unit = at = lineEnd(at)
-  def wordLeft(): Unit = at = wordStart(isWord)
+  def wordLeft(): Unit = at = wordStart(isWordCodePoint)
   def wordRight(): Unit = at = wordEnd
 
   /** The cursor one line up or down, at the same column where the line has it; false at the edge. */
@@ -88,8 +88,8 @@ private[ui] final class LineBuffer:
   private def kill(from: Int, until: Int): Unit = if until > from then
     killed = text.substring(from, until)
     replace(from, until, "")
-  def killWord(): Unit = kill(wordStart(i => !text.charAt(i).isWhitespace), at)
-  def killWordBefore(): Unit = kill(wordStart(isWord), at)
+  def killWord(): Unit = kill(wordStart(cp => !Character.isWhitespace(cp)), at)
+  def killWordBefore(): Unit = kill(wordStart(isWordCodePoint), at)
   def killWordAfter(): Unit = { val start = at; kill(start, wordEnd) }
   def killToStart(): Unit = kill(lineStart(at), at)
   /** To the end of the line, or the line break when the cursor is at one. */

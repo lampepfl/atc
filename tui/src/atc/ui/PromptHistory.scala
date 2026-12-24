@@ -3,11 +3,20 @@ package atc.ui
 import atc.Debug
 
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.{Files, LinkOption, Path, StandardOpenOption}
+import java.nio.file.{
+  AtomicMoveNotSupportedException,
+  FileAlreadyExistsException,
+  Files,
+  LinkOption,
+  Path,
+  StandardCopyOption,
+  StandardOpenOption,
+}
 import java.nio.file.attribute.{PosixFileAttributeView, PosixFilePermissions}
+import java.util.concurrent.atomic.AtomicLong
 import scala.util.control.NonFatal
 
-/** The prompts typed so far, oldest first, kept in a file across sessions: a line per prompt,
+/** Persistent prompt history (oldest first), stored one entry per line as
   * `<milliseconds>:<text>` with line breaks and backslashes escaped. */
 private[ui] final class PromptHistory(file: Option[Path]):
   import PromptHistory.*
@@ -15,22 +24,24 @@ private[ui] final class PromptHistory(file: Option[Path]):
   private var kept: Vector[String] = file.fold(Vector.empty)(load)
   def entries: Vector[String] = kept
 
-  /** Remember `text`, unless it repeats the last prompt or starts with a space. */
+  /** Append `text` unless it is blank, starts with a space, or repeats the latest entry. */
   def add(text: String): Unit =
     if text.trim.nonEmpty && !text.startsWith(" ") && !kept.lastOption.contains(text) then
       kept = (kept :+ text).takeRight(MaxEntries)
       file.foreach: path =>
         val line = s"${System.currentTimeMillis}:${escape(text)}\n"
-        attempt(Files.write(path, line.getBytes(UTF_8), StandardOpenOption.CREATE, StandardOpenOption.APPEND))
+        attempt:
+          createOwnerOnly(path)
+          Files.write(path, line.getBytes(UTF_8), StandardOpenOption.APPEND)
 
   private def load(path: Path): Vector[String] =
     try
-      // Lines are decoded together, so a broken character costs that character, not the history.
+      // Decode all lines at once so a corrupted byte affects only its own character.
       val lines = String(Files.readAllBytes(path), UTF_8).linesIterator.filter(_.nonEmpty).toVector
       if lines.size > MaxFileLines then
-        attempt(Files.write(path, lines.takeRight(MaxEntries).mkString("", "\n", "\n").getBytes(UTF_8)))
+        attempt(replaceOwnerOnly(path, lines.takeRight(MaxEntries).mkString("", "\n", "\n").getBytes(UTF_8)))
       lines.takeRight(MaxEntries).map: line =>
-        val time = line.takeWhile(_.isDigit)
+        val time = line.takeWhile(c => c >= '0' && c <= '9')
         unescape(if time.nonEmpty && line.startsWith(":", time.length) then line.substring(time.length + 1) else line)
     catch
       case NonFatal(e) =>
@@ -39,7 +50,7 @@ private[ui] final class PromptHistory(file: Option[Path]):
 
 private[ui] object PromptHistory:
   private val MaxEntries = 1000
-  /** The file is cut back to the last [[MaxEntries]] once it holds more lines than this. */
+  /** Trim the history file back to [[MaxEntries]] once it exceeds this many lines. */
   private val MaxFileLines = 5000
 
   private def attempt(action: => Any): Unit =
@@ -67,10 +78,33 @@ private[ui] object PromptHistory:
     out.toString
 
   private val OwnerOnly = "rw-------"
+  private lazy val OwnerOnlyAttr = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString(OwnerOnly))
+  private val TempSeq = AtomicLong(0L)
 
-  /** Prepare the history file without following a final symlink and make it owner-only on
-    * POSIX systems: prompts can contain secrets. Returning a path under the resolved parent
-    * also prevents a parent symlink from being swapped after this check. */
+  private def createOwnerOnly(path: Path): Unit =
+    if !Files.exists(path, LinkOption.NOFOLLOW_LINKS) then
+      try
+        try Files.createFile(path, OwnerOnlyAttr)
+        catch case _: UnsupportedOperationException => Files.createFile(path)
+      catch case _: FileAlreadyExistsException => ()
+
+  private def replaceOwnerOnly(target: Path, bytes: Array[Byte]): Unit =
+    Option(target.getParent).foreach: parent =>
+      val temp = parent.resolve(s".${target.getFileName}.${System.nanoTime()}-${TempSeq.incrementAndGet()}.tmp").nn
+      var moved = false
+      try
+        createOwnerOnly(temp)
+        Files.write(temp, bytes, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)
+        try Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        catch
+          case _: AtomicMoveNotSupportedException =>
+            Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING)
+        moved = true
+      finally if !moved then attempt(Files.deleteIfExists(temp))
+
+  /** Prepare the history file without following a final symlink and enforce owner-only
+    * permissions on POSIX systems, since prompts may contain secrets. Returning a path under
+    * the resolved parent also prevents parent-symlink swapping after validation. */
   def secure(path: Path): Path =
     val absolute = path.toAbsolutePath.nn.normalize.nn
     val parent = Option(absolute.getParent).getOrElse(
@@ -80,9 +114,7 @@ private[ui] object PromptHistory:
     val resolved = parent.toRealPath().nn.resolve(absolute.getFileName.toString).nn
     if Files.isSymbolicLink(resolved) then
       throw IllegalArgumentException(s"refusing a symbolic link as the history file: $path")
-    if !Files.exists(resolved, LinkOption.NOFOLLOW_LINKS) then
-      try Files.createFile(resolved)
-      catch case _: java.nio.file.FileAlreadyExistsException => () // a concurrent ATC created it; validated below
+    createOwnerOnly(resolved)
     if !Files.isRegularFile(resolved, LinkOption.NOFOLLOW_LINKS) then
       throw IllegalArgumentException(s"history path is not a regular file: $path")
     val posix =

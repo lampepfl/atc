@@ -9,7 +9,7 @@ import java.net.{URI, URISyntaxException}
 import java.util.Locale
 import scala.util.control.NonFatal
 
-/** Validate IDE provider and model changes before onboarding writes any keys or configuration. */
+/** Validate provider and model changes before onboarding writes any keys or configuration. */
 private[server] object ProviderChanges:
   extension (raw: String)
     def trimmedOption: Option[String] =

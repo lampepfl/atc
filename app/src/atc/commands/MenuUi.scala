@@ -2,16 +2,16 @@ package atc.commands
 
 import atc.FirstRun
 
-/** The menus, questions and notices of commands and setup, wherever they are drawn. */
+/** Menus, prompts, and notices required by slash commands and first-run setup. */
 private[atc] trait MenuUi extends FirstRun.Ui:
-  /** Whether menus can be drawn. Without them the choosing methods return `None` at once. */
+  /** Whether interactive menus can be drawn; when false, chooser methods return `None` immediately. */
   def menusAvailable: Boolean
 
-  /** A single-choice menu opening on the option at `initial`: the index chosen, `None` when left. */
+  /** Single-choice menu opening on `initial`; returns the chosen index, or `None` when dismissed. */
   def chooseIndex(title: String, options: List[String], initial: Int = 0): Option[Int]
-  /** A multi-choice menu with the `checked` options ticked at first: those ticked when confirmed. */
+  /** Multi-choice menu with `checked` indices pre-selected; returns selected indices on confirm, or `None` when dismissed. */
   def chooseMany(title: String, options: List[String], checked: Set[Int]): Option[Set[Int]]
-  /** A yes/no question; leaving it means no. */
+  /** Yes/no confirmation prompt; dismissing it returns `false`. */
   def confirm(question: String): Boolean
 
   def println(text: String): Unit
@@ -21,15 +21,14 @@ private[atc] trait MenuUi extends FirstRun.Ui:
   def choose(title: String, options: List[String]): Option[String] =
     chooseIndex(title, options).flatMap(options.lift)
 
-  /** A sub-menu: `options` and a last Back row. The chosen index; `None` for Back or a menu
-    * left, which return to the menu that opened it. */
+  /** Submenu appending a trailing `Back` row. Returns the chosen index, or `None` when
+    * `Back` is chosen or the menu is dismissed. */
   final def chooseOrBack(title: String, options: List[String], initial: Int = 0): Option[Int] =
     chooseIndex(title, options :+ MenuUi.BackLabel, initial).filter(_ < options.size)
 
-  /** A menu the user comes back to after each choice: `entries`, labels with what
-    * choosing them does, are built again every time, and the last row, Done, or leaving
-    * the menu ends it. It comes back with the cursor on the row last chosen (clamped when
-    * entries shrink). When `exitWhenEmpty` is true, an empty entry list closes the menu. */
+  /** Repeating menu that rebuilds `entries` after each action until `Done` is chosen or the
+    * menu is dismissed. Restores the cursor to the last chosen row (clamped if entries shrink),
+    * and closes automatically when `exitWhenEmpty` is true and `entries` becomes empty. */
   final def menuLoop(title: String, exitWhenEmpty: Boolean = false)(entries: () => List[(String, () => Unit)]): Unit =
     var open = true
     var last = 0
@@ -46,7 +45,7 @@ private[atc] trait MenuUi extends FirstRun.Ui:
           case None => open = false
 
 private[atc] object MenuUi:
-  /** Closing entry of a menu that repeats. */
+  /** Closing entry of a repeating menu. */
   val DoneLabel = "Done"
-  /** Closing entry of a sub-menu. */
+  /** Closing entry of a submenu. */
   val BackLabel = "Back"

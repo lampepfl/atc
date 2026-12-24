@@ -9,7 +9,7 @@ import atc.sandbox.ExecutionResult
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
 
-/** Bridges [[AgentUI]] streaming callbacks to IDE protocol JSONL events. */
+/** Bridges [[AgentUI]] streaming callbacks to server protocol JSONL events. */
 private[server] final class ServerAgentUi(
   emit: ServerEvent => Unit,
   nextToolId: AtomicInteger,

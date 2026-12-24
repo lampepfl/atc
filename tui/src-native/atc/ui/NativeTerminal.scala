@@ -1,10 +1,11 @@
 package atc.ui
 
+import atc.Letters.lowerCase
+
 import java.io.OutputStream
 import scala.scalanative.unsafe.*
-import scala.scalanative.unsigned.*
 
-/** The terminal on standard input and output, through `atc_terminal.c`. */
+/** Interactive POSIX terminal on stdin/stdout backed by `atc_terminal.c`. */
 private[atc] final class NativeTerminal private (out: OutputStream, val unicode: Boolean, focus: Boolean)
     extends ByteTerminal:
   private val output = Utf8Output(out)
@@ -22,7 +23,8 @@ private[atc] final class NativeTerminal private (out: OutputStream, val unicode:
   private var filled = 0
   protected def nextByte(timeoutMillis: Long): Int =
     if next >= filled then
-      val n = TerminalCalls.atc_terminal_read(buffer.at(0), buffer.length, timeoutMillis.toInt)
+      val clamped = timeoutMillis.max(0L).min(Int.MaxValue.toLong).toInt
+      val n = TerminalCalls.atc_terminal_read(buffer.at(0), buffer.length, clamped)
       next = 0
       filled = n.max(0)
       if n == 0 then return Terminal.Eof
@@ -32,8 +34,8 @@ private[atc] final class NativeTerminal private (out: OutputStream, val unicode:
       byte
     else Terminal.Expired
 
+  override protected def canSuspend: Boolean = true
   override protected def suspend(): Boolean =
-    flush()
     TerminalCalls.atc_suspend()
     true
 
@@ -42,7 +44,7 @@ private[atc] final class NativeTerminal private (out: OutputStream, val unicode:
     TerminalCalls.atc_terminal_close()
 
 private[atc] object NativeTerminal:
-  /** The terminal, unless input or output is none, or it is too plain for menus. */
+  /** Open the interactive terminal unless stdin/stdout is not a TTY or `TERM` is dumb. */
   def open(out: OutputStream): Option[NativeTerminal] =
     val term = Option(System.getenv("TERM")).getOrElse("")
     if !isTerminal(0) || !isTerminal(1) || Terminal.isDumb(term) then None
@@ -54,18 +56,18 @@ private[atc] object NativeTerminal:
 
   def isTerminal(descriptor: Int): Boolean = scala.scalanative.posix.unistd.isatty(descriptor) == 1
 
-  /** Whether the locale's character encoding is UTF-8, as the C library decides it. */
+  /** Whether the POSIX locale environment variables (`LC_ALL`, `LC_CTYPE`, `LANG`) specify a UTF encoding. */
   def unicodeLocale: Boolean =
     List("LC_ALL", "LC_CTYPE", "LANG").flatMap(name => Option(System.getenv(name))).find(_.nonEmpty)
-      .exists(_.toUpperCase.contains("UTF"))
+      .exists(_.lowerCase.contains("utf"))
 
-  /** The signal that ended the program's input, if one did. */
+  /** Signal number that terminated terminal input, if any. */
   def endedBy: Option[Int] = Some(TerminalCalls.atc_ended_by()).filter(_ != 0)
 
 @extern
 private[atc] object TerminalCalls:
-  def atc_terminal_open(on: CString, off: CString): CInt = extern
-  def atc_terminal_close(): Unit = extern
+  @blocking def atc_terminal_open(on: CString, off: CString): CInt = extern
+  @blocking def atc_terminal_close(): Unit = extern
   def atc_terminal_size(): CInt = extern
   @blocking def atc_terminal_read(into: Ptr[Byte], capacity: CInt, timeout: CInt): CInt = extern
   @blocking def atc_suspend(): Unit = extern

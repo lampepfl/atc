@@ -75,12 +75,12 @@ if [ "${ATC_SKIP_BUILD:-0}" != "1" ]; then
     needs_build=1
   # What the distribution is built from; the tests are not part of it.
   elif [ -n "$(find "$ROOT/build.mill" "$ROOT/app/src" "$ROOT/app/resources" "$ROOT/lib/src" \
-      "$ROOT/shared" "$ROOT/tui" -path '*/test' -prune -o -type f -newer "$STAMP" -print | head -1)" ]; then
+      "$ROOT/shared" "$ROOT/tui" -path "$ROOT/*/test" -prune -o -type f -newer "$STAMP" -print | head -1)" ]; then
     needs_build=1
   fi
 fi
 if [ "$needs_build" = 1 ]; then
-  # The native terminal program needs clang; without it the jars run their own terminal UI.
+  # Building the native terminal client requires clang; without it, the JARs run the JVM UI.
   targets=dist
   if command -v clang >/dev/null 2>&1; then targets='dist + distTui'; fi
   echo "[start.sh] building distribution (./mill $targets)..." >&2
@@ -95,9 +95,12 @@ if [ ! -f "$JAR" ] || [ ! -f "$LIBJAR" ]; then
 fi
 
 if [ -z "${ATC_TUI:-}" ]; then
-  # There is one, for this machine.
+  # Use the locally built native terminal binary when present.
   for tui in "$ROOT"/out/distTui.dest/atc-tui-*; do
-    [ -x "$tui" ] && export ATC_TUI="$tui"
+    if [ -x "$tui" ]; then
+      export ATC_TUI="$tui"
+      break
+    fi
   done
 fi
 

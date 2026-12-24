@@ -257,10 +257,10 @@ jobs:
         path: ${{ runner.temp }}/release-jars/
         if-no-files-found: error
 
-  # The native terminal program, one for each platform. The oldest runner images, so that the
-  # programs also run on systems with an older C library or macOS. Pull requests build them
-  # too: two of the platforms are built nowhere else, and a release is public before its
-  # programs are built.
+  # Build one native terminal binary per supported platform on the oldest available runner
+  # images so the binaries remain compatible with older glibc and macOS versions. Runs on
+  # pull requests too because linux-aarch64 and macos-x86_64 are not built in `build`, and
+  # a GitHub release is published before its binaries finish building.
   build-release-tui:
     if: github.event_name != 'workflow_dispatch'
     name: Build ${{ matrix.name }}
@@ -286,16 +286,16 @@ jobs:
       with:
         java-version: '21'
         distribution: 'temurin'
-    # Ubuntu 22.04 uses clang 14 unless told otherwise; Scala Native needs 15.
+    # Ubuntu 22.04 defaults to clang 14; Scala Native requires clang 15+.
     - name: Set up clang 15
       if: runner.os == 'Linux'
       run: |
         sudo apt-get update
         sudo apt-get install -y clang-15
         echo "LLVM_BIN=/usr/lib/llvm-15/bin" >> "$GITHUB_ENV"
-    - name: Build the native terminal program, and the jars to try it with
+    - name: Build native terminal binary and jars for smoke test
       run: ./mill distTui + dist
-    - name: Show what it needs from the system
+    - name: Inspect dynamic library dependencies
       env:
         NAME: ${{ matrix.name }}
       run: |
@@ -306,7 +306,7 @@ jobs:
           ldd "out/distTui.dest/$NAME"
           echo "newest glibc symbol: $(objdump -T "out/distTui.dest/$NAME" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -1)"
         fi
-    - name: Run one turn with it
+    - name: Run smoke test turn
       env:
         NAME: ${{ matrix.name }}
       run: |
@@ -430,7 +430,7 @@ jobs:
           echo "::error::expected exactly one .vsix asset in assets/, found: ${vsix[*]}"
           exit 1
         fi
-        # The jars go last: a launcher takes the release as complete once it has them.
+        # Upload the JARs last: launchers treat the release as ready once both JARs are present.
         gh release upload "$TAG" assets/atc-tui-*
         gh release upload "$TAG" assets/atc.jar assets/atc-lib.jar "${vsix[0]}"
         gh release view "$TAG" --json assets --jq '.assets[] | "\(.name)\t\(.size) bytes"'

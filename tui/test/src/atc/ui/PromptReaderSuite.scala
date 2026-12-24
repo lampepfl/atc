@@ -113,10 +113,10 @@ class PromptReaderSuite extends munit.FunSuite:
     assert(!out.toString(UTF_8).contains("[Pasted text"), out.toString(UTF_8).replace("\u001b", "ESC"))
 
   test("an answer shows a long paste as a placeholder and a secret does not"):
-    val (answer, answerTerminal, answerOut) = promptOn(s"${paste(pastedLines)}\r")
+    val (answer, _, answerOut) = promptOn(s"${paste(pastedLines)}\r")
     assertEquals(answer.readAnswer("answer> "), Some(pastedLines))
     assert(answerOut.toString(UTF_8).contains("[Pasted text #1: 12 lines]"))
-    val (secret, secretTerminal, secretOut) = promptOn(s"${paste("k" * 900)}\r")
+    val (secret, _, secretOut) = promptOn(s"${paste("k" * 900)}\r")
     assertEquals(secret.readSecret("key> "), Some("k" * 900))
     assert(!secretOut.toString(UTF_8).contains("[Pasted text"))
 
@@ -326,3 +326,21 @@ class PromptReaderSuite extends munit.FunSuite:
     assertEquals(editedRows.map(_.completion), List("/models"))
     assertEquals(editedIdx, 0)
     assertEquals(popup.listState("/mo", mainPrompt = false)._1, Nil)
+
+  test("Ctrl-R searches history from the end and restores the pre-search buffer on cancel"):
+    // Press Ctrl-R, type "first", then Ctrl-G to cancel -> restores "draft".
+    val (p1, _, _) = promptOn("draft\u0012first\u0007\r")
+    p1.history.add("first entry")
+    p1.history.add("second entry")
+    assertEquals(line(p1), "draft")
+
+    // Browse up to oldest entry, then Ctrl-R still finds newer entries.
+    val (p2, _, _) = promptOn("\u001b[A\u001b[A\u0012second\r")
+    p2.history.add("first entry")
+    p2.history.add("second entry")
+    assertEquals(line(p2), "second entry")
+
+  test("Shift-Tab after initial Tab completion selects the last candidate"):
+    val (prompt, _, _) = promptOn("/model \t\u001b[Z\r")
+    prompt.completions = _ => List("alpha", "beta", "gamma")
+    assertEquals(line(prompt), "/model gamma")

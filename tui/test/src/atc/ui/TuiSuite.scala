@@ -53,9 +53,14 @@ class TuiSuite extends munit.FunSuite:
     try
       colorTui.showScala("/** Run a command. */\ndef exec(command: String): Int")
       val rendered = colorOut.toString(StandardCharsets.UTF_8)
-      assert(rendered.contains(Ansi.styled("def", Ansi.Magenta)) || rendered.contains(Ansi.Esc + "["), rendered)
+      assert(rendered.contains(Ansi.styled("def", Ansi.Yellow)), rendered)
       assert(Ansi.Sgr.replaceAllIn(rendered, "").contains("def exec("), rendered)
     finally colorTui.close()
+
+  test("DiffSpan.of strips existing wire prefixes so added/removed lines are not double-prefixed"):
+    assertEquals(Tui.DiffSpan.of(atc.protocol.DiffSpan("added", "+ rm *")).text, "+ rm *")
+    assertEquals(Tui.DiffSpan.of(atc.protocol.DiffSpan("removed", "- ls")).text, "- ls")
+    assertEquals(Tui.DiffSpan.of(atc.protocol.DiffSpan("added", "bare")).text, "+ bare")
 
     val plainOut = ByteArrayOutputStream()
     val plainTui = scripted(plainOut, plainOut)

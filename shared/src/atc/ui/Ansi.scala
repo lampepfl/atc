@@ -15,7 +15,7 @@ object Ansi:
   /** Bracketed paste on and off: the terminal marks a paste with `ESC[200~` and `ESC[201~`. */
   val PasteOn: String = Esc + "[?2004h"
   val PasteOff: String = Esc + "[?2004l"
-  /** Focus reports on and off: `ESC[I` when the terminal gets the focus, `ESC[O` when it loses it. */
+  /** Focus reports on and off: `ESC[I` when the terminal gains focus, `ESC[O` when it loses it. */
   val FocusOn: String = Esc + "[?1004h"
   val FocusOff: String = Esc + "[?1004l"
   val HideCursor: String = Esc + "[?25l"
@@ -46,7 +46,7 @@ object Ansi:
   /** Matches one SGR sequence. */
   val Sgr: Regex = """\u001b\[[0-9;]*m""".r
 
-  /** Strip terminal control from untrusted text (model prose, program output,
+  /** Strip terminal control characters from untrusted text (model prose, program output,
     * file content, paths): C0 controls except `\n` and `\t`, DEL, C1, and the
     * Unicode bidirectional-formatting controls used for visual spoofing. ESC is
     * dropped outright, so an escape sequence straddling two streamed chunks is
@@ -84,12 +84,10 @@ object Ansi:
       sb.toString
 
   private val HeadlineChars = 200
-  private val Spaces = """\s+""".r
 
-  /** `text` as one short line for a title or a notification: single spaces, no control characters. */
+  /** Format `text` as a single short line for a title or notification: collapsed whitespace, no control characters. */
   def headline(text: String): String =
-    val line = Spaces.replaceAllIn(sanitize(text), " ").trim
-    if line.length <= HeadlineChars then line else TextFiles.takeChars(line, HeadlineChars - 1) + "…"
+    TextFiles.truncateEllipsis(TextFiles.collapseWhitespace(sanitize(text)), HeadlineChars)
 
   private inline def isControl(c: Char): Boolean =
     (c < ' ' && c != '\n' && c != '\t') ||

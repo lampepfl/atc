@@ -1,7 +1,5 @@
 package atc.commands
 
-import atc.skills.Skill
-
 /** The slash-command table: what `/help` prints, what Tab offers, and how a
   * typed line resolves (names, aliases, arguments). */
 class SlashCommandSuite extends munit.FunSuite:

@@ -18,7 +18,7 @@ import java.nio.file.{Files, Path}
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import scala.util.control.NonFatal
 
-/** Active IDE session wiring models, permission policy, host, sandbox, and agent.
+/** Active server session wiring models, permission policy, host, sandbox, and agent.
   *
   * Delegates state publishing to [[StatePublisher]], model/provider mutations to
   * [[ModelActions]], and slash-command execution to [[ServerCommands]]. */
@@ -31,21 +31,28 @@ private[server] final class ServerSession(
   transport: ServerTransport,
   onboarding: Onboarding,
 ) extends ServerTransport.SessionControl:
-  /** A `-p` run: one turn, with nobody to answer questions. */
+  /** Non-interactive `-p` run: executes one turn without prompting the user. */
   private val scripted: Boolean = args.prompt.isDefined
-  /** Whether the conversation is kept between runs, offered at the next start, and guessed on:
-    * not for scripts, nor for input piped into a terminal client. */
+  /** Whether the conversation is auto-saved, offered on resume, and eligible for input
+    * predictions (disabled for `-p` runs and non-interactive/piped terminal clients). */
   private val attended: Boolean = !scripted && args.client != Cli.Client.Plain
   private val globalPath: Path = onboarding.globalPath
   val config: Config = configuration.settings
   val models: Models = Models(args, configuration, globalDir)
-  private val (initialModel: ChatModel, initialModelNamed: Boolean) =
-    models.initialWithSource(msg => transport.emit(ServerEvent.Warn(msg)))
-  private val initialClassified: Option[ChatModel] = models.classified(message =>
-    transport.emit(
-      ServerEvent.Warn(s"$message. Classified data is not sent to any model until /classifiedmodel chooses one.")
-    )
-  )
+  private val (initialModel: ChatModel, initialModelNamed: Boolean, initialClassified: Option[ChatModel]) =
+    try
+      val (m, named) = models.initialWithSource(msg => transport.emit(ServerEvent.Warn(msg)))
+      val c = models.classified(message =>
+        transport.emit(
+          ServerEvent.Warn(s"$message. Classified data is not sent to any model until /classifiedmodel chooses one.")
+        )
+      )
+      (m, named, c)
+    catch
+      case NonFatal(e) =>
+        try models.close()
+        catch case NonFatal(_) => ()
+        throw e
 
   @volatile private var monitorsHeld: Boolean = false
   @volatile private var customTitle: Option[String] = None
@@ -207,6 +214,7 @@ private[server] final class ServerSession(
     def saveSession(arg: String): Unit = ServerSession.this.saveSession(arg)
     def listSessions(requestId: Option[String]): Unit = ServerSession.this.listSessions(requestId)
     def resumeSession(arg: String): Unit = ServerSession.this.resumeSession(arg)
+    def resumeSessionPath(path: Path): Unit = ServerSession.this.resumeSessionPath(path)
 
   private val commands = ServerCommands(
     cwd = cwd,
@@ -323,7 +331,7 @@ private[server] final class ServerSession(
           state.emitState(),
       ): (saved, rememberLabel) =>
         val detail = SessionCommands.describeSaved(saved, autoSaveFile)
-        transport.requestPopup("ask_response", Some(transport.activeGeneration))(id =>
+        transport.requestPopup("ask_response")(id =>
           ServerProtocol.startupRequest(id, rememberLabel, detail)
         ).flatMap: reply =>
           reply.value.get("answer").flatMap(_.strOpt).map: answer =>
@@ -342,15 +350,14 @@ private[server] final class ServerSession(
       msg => transport.emit(ServerEvent.Info(msg)),
     )
 
-  /** The whole of a `-p` run: one turn, whose outcome is the exit code. A request the
-    * permissions do not cover fails, and the tool budget is a hard stop. */
+  /** Run a single `-p` turn and return its outcome exit code. Uncovered permission requests
+    * fail closed and the tool budget is a hard stop. */
   def runPrompt(prompt: String): Int =
-    val generation = 0L // a cancel sent while the session was starting stops the turn as well
+    val generation = 0L // a cancel sent during startup stops the turn as well
     val images = SessionCore.scriptedImages(args, policy)
     state.emitReady()
     warnIfCwdUnreadable()
-    // Without a provider set up the model is one of those that need no key, such as a
-    // signed-in Claude Code or Antigravity CLI: say which one answers.
+    // When no provider is configured explicitly, announce which keyless CLI/auto-detected model answers.
     if !initialModelNamed then transport.emit(ServerEvent.Info(SessionCore.unnamedModelNote(models, agent)))
     sandbox.warm()
     runTurn(prompt, "user", generation, images = images).exitCode
@@ -476,7 +483,9 @@ private[server] final class ServerSession(
     else
       monitorsHeld = false
       commands.expandSkill(trimmed) match
-        case Some(prompt) => afterTurn(runTurn(prompt, "skill", gen, displayInput = Some(trimmed), images = images))
+        case Some((skill, prompt)) =>
+          transport.emit(ServerEvent.Info(s"running skill ${skill.slashName}"))
+          afterTurn(runTurn(prompt, "skill", gen, displayInput = Some(trimmed), images = images))
         case None => afterTurn(runTurn(text, "user", gen, images = images))
       true
 
@@ -496,8 +505,8 @@ private[server] final class ServerSession(
 
   // ── turns, REPL & session lifecycle ───────────────────────────────
 
-  /** After an interruption, a correction not used yet goes back to the user: another turn
-    * with it would contact the model right after the user stopped it. */
+  /** Return any unconsumed steering input after an interruption instead of immediately
+    * starting another model turn. */
   private def returnQueuedInput(): Unit =
     val queued = agent.takeQueuedInput()
     if queued.nonEmpty then transport.emit(ServerEvent.InputReturned(queued.mkString("\n")))
@@ -690,16 +699,26 @@ private[server] final class ServerSession(
         transport.emit(ServerEvent.Error(s"Could not resume session: ${Debug.describe(e)}"))
         Debug.trace(e)
 
+  private def resumeSessionPath(target: Path): Unit =
+    try
+      if !Files.exists(target) then
+        transport.emit(ServerEvent.Info(s"Saved session not found: ${PlatformPath.display(target)}"))
+      else restoreSession(SessionStore.read(target))
+    catch
+      case NonFatal(e) =>
+        transport.emit(ServerEvent.Error(s"Could not resume session: ${Debug.describe(e)}"))
+        Debug.trace(e)
+
   private def restoreSession(saved: SessionSnapshot): Unit =
     if startOver() then
       refreshSkills()
       val (modelHint, msg) = SessionCommands.restoreInto(saved, models, agent, host)
       transport.emit(ServerProtocol.historyRestored(saved))
       frontend.onTitleChanged(saved.title.getOrElse(""))
-      transport.emit(ServerProtocol.todos(saved.todos))
       if onboarding.terminal.isDefined then
         StatusCommands.formatTask(saved.task, saved.todos.size, includeTodosHint = false)
           .foreach(text => transport.emit(ServerProtocol.outputBlock("Task Notes", text)))
+      transport.emit(ServerProtocol.todos(saved.todos))
       modelHint.foreach(h => transport.emit(ServerEvent.Info(h)))
       transport.emit(ServerEvent.Success(msg))
       state.emitState()

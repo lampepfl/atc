@@ -23,6 +23,7 @@ private[ui] object MenuKey:
     case 27 =>
       KeyReader.readEscapeSequence(next) match
         case "" => Escape
+        case "\u0003" => Cancel
         case "[A" | "OA" => Up
         case "[B" | "OB" => Down
         case "[5~" => PageUp
@@ -34,7 +35,8 @@ private[ui] object MenuKey:
         case "[200~" => PasteStart
         case "[201~" => PasteEnd
         case _ => Ignore
-    case c if c >= 32 => Text(String(Character.toChars(c)))
+    case c if c >= 32 && Character.isValidCodePoint(c) && !Character.isISOControl(c) =>
+      Text(String(Character.toChars(c)))
     case _ => Ignore
 
 /** What a menu shows and where its cursor is, apart from the terminal: a single choice or
@@ -240,6 +242,9 @@ private[ui] final class ListMenu(
         terminal.read(100L) match
           case Terminal.Expired => ()
           case c if c < 0 => outcome = MenuState.Outcome.Cancelled
+          case c if dismissed() =>
+            terminal.unread(List(c))
+            outcome = MenuState.Outcome.Cancelled
           case '\n' if skipLf => skipLf = false
           case c =>
             skipLf = c == '\r'

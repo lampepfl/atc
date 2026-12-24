@@ -211,7 +211,7 @@ export function dispatchServerEvent(ev: ServerEvent, ctx: EventDispatchContext):
     case 'input_request':
       break;
     default:
-      // Checked when compiling; at run time a newer server may send types this version lacks.
+      // Checked at compile time; at runtime a newer server may emit unknown event types, which are ignored.
       ev satisfies never;
   }
 }

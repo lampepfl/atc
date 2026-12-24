@@ -1,6 +1,6 @@
 package atc
 
-/** What the server's command line and the terminal client's own look at it have in common. */
+/** CLI option definitions shared between the server (`Cli`) and terminal client (`ClientOptions`). */
 object CommandLine:
   val FlagsWithValues: Set[String] =
     Set(
@@ -16,12 +16,13 @@ object CommandLine:
       "--image",
       "--mode",
       "--output",
-      "--client"
+      "--client",
     )
 
-  /** `--flag=value` as the two arguments it stands for. */
+  /** Split `--flag=value` into `(flag, value)` when `flag` is in [[FlagsWithValues]]. */
   def splitLongOption(arg: String): Option[(String, String)] =
     val eq = arg.indexOf('=')
-    if eq > 2 && arg.startsWith("--") && FlagsWithValues(arg.substring(0, eq)) then
-      Some((arg.substring(0, eq), arg.substring(eq + 1)))
+    if eq > 2 && arg.startsWith("--") then
+      val flag = arg.substring(0, eq)
+      Option.when(FlagsWithValues(flag))((flag, arg.substring(eq + 1)))
     else None
