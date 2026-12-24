@@ -208,8 +208,8 @@ jobs:
 
   # Publishing a GitHub release (tag X.Y.Z or vX.Y.Z) builds the distribution jars,
   # the native terminal programs (one job per platform) and the compiled VS Code
-  # extension (.vsix) in separate, cache-free jobs so npm packaging cannot touch the tested CLI jars. Only `publish-release` receives
-  # `contents: write`, and only `publish-vscode-marketplace` receives
+  # extension (.vsix) in separate, cache-free jobs so npm packaging cannot touch the
+  # tested CLI jars. Only `publish-release` receives `contents: write`, and only `publish-vscode-marketplace` receives
   # `id-token: write` (scoped to the `vscode-marketplace` environment for OIDC
   # Trusted Publishing); neither runs project code. Manual `workflow_dispatch`
   # runs only the VSIX build and Marketplace publish for an existing tag.
@@ -258,11 +258,14 @@ jobs:
         if-no-files-found: error
 
   # The native terminal program, one for each platform. The oldest runner images, so that the
-  # programs also run on systems with an older C library or macOS.
+  # programs also run on systems with an older C library or macOS. Pull requests build them
+  # too: two of the platforms are built nowhere else, and a release is public before its
+  # programs are built.
   build-release-tui:
-    if: github.event_name == 'release'
-    needs: build
+    if: github.event_name != 'workflow_dispatch'
+    name: Build ${{ matrix.name }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { os: ubuntu-22.04, name: atc-tui-linux-x86_64 }
@@ -283,16 +286,27 @@ jobs:
       with:
         java-version: '21'
         distribution: 'temurin'
-    - name: Build the native terminal program
-      run: ./mill distTui
-    - name: Check that it starts
+    - name: Build the native terminal program, and the jars to try it with
+      run: ./mill distTui + dist
+    - name: Show what it needs from the system
       env:
         NAME: ${{ matrix.name }}
       run: |
-        status=0
-        "out/distTui.dest/$NAME" || status=$?
-        # Without arguments it says how it is used.
-        test "$status" -eq 2
+        if [ "$RUNNER_OS" = macOS ]; then
+          otool -L "out/distTui.dest/$NAME"
+          vtool -show-build "out/distTui.dest/$NAME"
+        else
+          ldd "out/distTui.dest/$NAME"
+          echo "newest glibc symbol: $(objdump -T "out/distTui.dest/$NAME" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -1)"
+        fi
+    - name: Run one turn with it
+      env:
+        NAME: ${{ matrix.name }}
+      run: |
+        printf '%s\n' '{"providers":{"echo":{"api":"echo","models":{"echo":{}}}},"model":"echo"}' > "$RUNNER_TEMP/echo.json"
+        "out/distTui.dest/$NAME" java -Datc.lib.classpath=out/dist.dest/atc-lib.jar -jar out/dist.dest/atc.jar -- \
+          -c "$RUNNER_TEMP/echo.json" -C "$RUNNER_TEMP" -p 'run: 1 + 1' 2>&1 | tee "$RUNNER_TEMP/turn.txt"
+        grep -q 'res0: Int = 2' "$RUNNER_TEMP/turn.txt"
     - uses: actions/upload-artifact@v7
       with:
         name: release-${{ matrix.name }}

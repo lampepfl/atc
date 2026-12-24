@@ -186,7 +186,8 @@ Published release tags must match `Versions.atc` and `vscode/package.json` (with
 `v` prefix). After the platform jobs succeed, `build-release-jars`, `build-release-tui` and
 `build-release-vsix` build the two JARs, a native terminal program for each platform (on the
 oldest runner images, for older C libraries) and the `.vsix` package in separate cache-free
-jobs with read-only access. `publish-release`, the only job with `contents: write`, uploads
+jobs with read-only access. `build-release-tui` also runs for pull requests, so that a
+platform that no longer builds shows before a release. `publish-release`, the only job with `contents: write`, uploads
 the assets, the JARs last because the wrappers wait for those, to the
 GitHub release without running project code. Once `publish-release` succeeds,
 `publish-vscode-marketplace` (scoped to the `vscode-marketplace` GitHub environment with
