@@ -160,12 +160,16 @@ object Prompts:
       "- listings (`ls`, `walk`, `find`, `grepRecursive`) omit `.git` and `.gitignore` entries; " +
         "ignored files remain readable by explicit path"
     )
+    val commandRules =
+      if environment.commandsConfined then "Commands are OS-confined."
+      else "Commands run unconfined with the user's OS privileges and network."
     val environmentLines = List(
       "## Environment",
       s"- working directory: ${quoted(environment.workingDirectory)}",
       s"- OS: ${quoted(environment.operatingSystem)}",
       s"- REPL: $replDescription",
       s"- user: $userLine",
+      s"- $commandRules",
       s"- classified model (trusted isolated model used by `classifiedChat`): $classifiedLine",
     ) ++ gitignoreLine
     val environmentSection = environmentLines.mkString("\n")

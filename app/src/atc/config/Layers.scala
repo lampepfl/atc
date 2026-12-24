@@ -240,6 +240,7 @@ object Configuration:
     "denyEnv",
     "mode",
     "safeMode",
+    "osSandbox",
     "respectGitignore",
     "executionTimeoutMs",
     "maxToolCalls",
@@ -259,7 +260,7 @@ object Configuration:
     *    its own files. Deny rules restrict all grants.
     *  - **policy settings** come from the *granting* layers (global, `-c`)
     *    merged the same way, and are then narrowed by the project layer:
-    *    limits and the sandbox mode by the stricter value, `safeMode` /
+    *    limits, the sandbox mode and `osSandbox` by the stricter value, `safeMode` /
     *    `respectGitignore` only towards "on".
     *  - **file rules** from every layer are kept with their anchor: a project
     *    layer's rules grant only inside its own folder, and clamp everywhere
@@ -345,6 +346,8 @@ object Configuration:
       mode = onlyIfSet("mode")(stricterMode(base.mode, n.mode))(base.mode),
       safeMode = base.safeMode || (layer.defines("safeMode") && n.safeMode),
       respectGitignore = base.respectGitignore || (layer.defines("respectGitignore") && n.respectGitignore),
+      osSandbox =
+        onlyIfSet("osSandbox")(stricterSandbox(base.osSandbox, n.osSandbox))(base.osSandbox),
       // A missing timeout means "no limit", so it is the *least* strict value.
       executionTimeoutMs =
         if !layer.defines("executionTimeoutMs") then base.executionTimeoutMs
@@ -367,6 +370,14 @@ object Configuration:
   private def stricterMode(a: Option[String], b: Option[String]): Option[String] =
     def parsed(o: Option[String]) = o.map(Mode.parse).getOrElse(Mode.Full)
     Some(parsed(a).min(parsed(b)).label)
+
+  /** The stricter of two `osSandbox` values: off < auto < required. An unknown
+    * value is left for validation to report. */
+  private def stricterSandbox(a: String, b: String): String =
+    val order = Config.OsSandboxOrder
+    val left = order.indexOf(a.toLowerCase(java.util.Locale.ROOT))
+    val right = order.indexOf(b.toLowerCase(java.util.Locale.ROOT))
+    if left < 0 then a else if right < 0 then b else order(left.max(right))
 
   /** List settings extend rather than replace (a later layer can add a deny
     * pattern, and cannot drop one an earlier layer set). */

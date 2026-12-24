@@ -1,6 +1,7 @@
 package atc.host
 
 import atc.Threads
+import atc.confine.CommandSandbox
 import atc.concurrent.StateRef
 import atc.config.Config
 import atc.lib.*
@@ -36,6 +37,8 @@ final class Host(
   private[host] val reservedSkillNames: Set[String] = Set.empty,
   /** User-private persistent memory store backing `MemoryApi`. */
   private[host] val memoryStoreOpt: Option[MemoryStore] = None,
+  /** How commands are confined at the OS level (config `osSandbox`). */
+  val commandSandbox: CommandSandbox = CommandSandbox.Unconfined("not configured"),
 ) extends Interface,
       Derivations,
       HostPaths,

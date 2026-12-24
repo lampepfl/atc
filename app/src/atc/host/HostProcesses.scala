@@ -3,6 +3,7 @@ package atc.host
 import atc.{ProcessEnvironment, ScalaSource, TextFiles}
 import atc.concurrent.Locks.withLock
 import atc.concurrent.StateRef
+import atc.confine.CommandSandbox
 import atc.lib.*
 import atc.perms.{GlobMatcher, ScopeId}
 import atc.platform.{Platform, WindowsExecutable}
@@ -113,6 +114,7 @@ private[host] trait HostProcesses:
     stageLines: List[String],
     line: String,
     rawLine: String,
+    launch: CommandSandbox.Launch,
   )
 
   private def withArgs(command: String, args: Seq[String]): CommandLine.Pipeline =
@@ -242,28 +244,33 @@ private[host] trait HostProcesses:
       val file = path.toFile
       pbs.last.redirectOutput(if pipeline.append then Redirect.appendTo(file) else Redirect.to(file))
     // The user sees the variables once, in front; they apply to every stage.
-    Prepared(pbs, pipeline.stages.map(_.line), (assignments :+ pipeline.line).mkString(" "), pipeline.line)
+    val line = (assignments :+ pipeline.line).mkString(" ")
+    val launch = commandSandbox.prepare(pbs, policy, scopeOf(fs), None, writable = true, dir, line)
+    Prepared(pbs, pipeline.stages.map(_.line), line, pipeline.line, launch)
 
   def exec(command: String, args: Seq[String], options: ExecOptions)(using ex: Exec, fs: FileSystem): ProcessResult =
     execPrepared(prepare(command, args, options, "exec"), options)
 
   private def execPrepared(prepared: Prepared, options: ExecOptions): ProcessResult =
-    if options.timeoutMs <= 0 then
-      throw IllegalArgumentException(s"exec: timeoutMs must be positive (got ${options.timeoutMs})")
-    val port = output
-    val live = new Processes.LiveOutput:
-      def begin(): Unit = port.commandRunning(prepared.line)
-      def output(text: String): Unit = port.commandOutput(text)
-    output.whileCommandRuns(
-      Processes.run(
-        prepared.pbs,
-        prepared.stageLines,
-        prepared.line,
-        options.timeoutMs,
-        Some(live),
-        options.stdin
+    try
+      if options.timeoutMs <= 0 then
+        throw IllegalArgumentException(s"exec: timeoutMs must be positive (got ${options.timeoutMs})")
+      val port = output
+      val live = new Processes.LiveOutput:
+        def begin(): Unit = port.commandRunning(prepared.line)
+        def output(text: String): Unit = port.commandOutput(text)
+      output.whileCommandRuns(
+        Processes.run(
+          prepared.pbs,
+          prepared.stageLines,
+          prepared.line,
+          options.timeoutMs,
+          Some(live),
+          options.stdin,
+          prepared.launch.start,
+        )
       )
-    )
+    finally prepared.launch.cleanup()
 
   // The registry is per host; ids are never reused within a session.
   // `spawnLock` serializes process startup against scope closure and `/kill` so a newly
@@ -288,27 +295,40 @@ private[host] trait HostProcesses:
     val prepared = prepare(command, Nil, options, "spawn")
     val announced = CountDownLatch(1)
     val port = output
-    val started = spawnLock.withLock:
-      policy.requireScopeOpen(scopeOf(ex))
-      checkProcessRoom() // a parallel task may have spawned one while `prepare` ran
-      val id = registry.get.nextId + 1
-      val managed = Processes.ManagedProcess.start(
-        prepared.pbs,
-        prepared.stageLines,
-        prepared.line,
-        options.stdin,
-        closeStdinAfter = false,
-        live = None,
-        keepHead = false,
-        onExit = code =>
-          try announced.await()
-          catch case _: InterruptedException => Thread.currentThread().interrupt()
-          port.processExited(id, code)
-          reportBackground(),
-      )
-      val handle = ProcessImpl(id, managed, port, scopeOf(ex), policy)
-      registry.update(r => r.copy(processes = r.processes.updated(id, handle), nextId = id))
-      handle
+    val cleanupOwned = java.util.concurrent.atomic.AtomicBoolean(false)
+    def claimCleanup(): Unit =
+      if cleanupOwned.compareAndSet(false, true) then ()
+    val started =
+      try
+        spawnLock.withLock:
+          policy.requireScopeOpen(scopeOf(ex))
+          policy.requireScopeOpen(scopeOf(fs))
+          checkProcessRoom() // a parallel task may have spawned one while `prepare` ran
+          val id = registry.get.nextId + 1
+          val managed = Processes.ManagedProcess.start(
+            prepared.pbs,
+            prepared.stageLines,
+            prepared.line,
+            options.stdin,
+            closeStdinAfter = false,
+            live = None,
+            keepHead = false,
+            starter = prepared.launch.start,
+            onExit = code =>
+              prepared.launch.cleanup()
+              try announced.await()
+              catch case _: InterruptedException => Thread.currentThread().interrupt()
+              port.processExited(id, code)
+              reportBackground(),
+          )
+          claimCleanup()
+          val handle = ProcessImpl(id, managed, port, scopeOf(ex), scopeOf(fs), None, policy)
+          registry.update(r => r.copy(processes = r.processes.updated(id, handle), nextId = id))
+          handle
+      catch
+        case e: Throwable =>
+          if cleanupOwned.compareAndSet(false, true) then prepared.launch.cleanup()
+          throw e
     try port.processStarted(started.id, prepared.line)
     finally announced.countDown()
     reportBackground()
@@ -317,7 +337,9 @@ private[host] trait HostProcesses:
   /** Return the live processes visible from the caller's scope. */
   def runningProcesses(using ex: Exec): List[Process] =
     val caller = scopeOf(ex)
-    reapRegistry().processes.values.toList.filter(process => policy.scopeVisibleFrom(caller, process.scope))
+    reapRegistry().processes.values.toList.filter(process =>
+      process.scopesOpen && policy.scopeVisibleFrom(caller, process.scope)
+    )
 
   private def killQuietly(processes: List[ProcessImpl]): Unit =
     if processes.nonEmpty then
@@ -328,7 +350,7 @@ private[host] trait HostProcesses:
   private[host] def killClosedScopeProcesses(): Unit =
     val owned = spawnLock.withLock:
       registry.modify: r =>
-        val (matching, kept) = r.processes.partition((_, p) => !policy.isScopeOpen(p.scope))
+        val (matching, kept) = r.processes.partition((_, p) => !p.scopesOpen)
         (r.copy(processes = kept), matching.values.toList)
     if owned.nonEmpty then
       killQuietly(owned)

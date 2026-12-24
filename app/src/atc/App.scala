@@ -126,6 +126,7 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
   val sandbox: SandboxRepl = runtime.sandbox
   private val conventions: List[(String, String)] = runtime.conventions
   val agent: Agent = runtime.agent
+  private val osSandbox = host.commandSandbox
   /** Guesses the next request after each turn (config `predictInput`), shown as
     * ghost text at the prompt. Interactive runs on a real terminal only. */
   val predictor: InputPredictor = runtime.predictor
@@ -195,6 +196,7 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
     try
       args.prompt match
         case Some(p) =>
+          osSandbox.notice.foreach(startupWarn)
           val cliImages = commands.imageCommands.loadCliImages(args.images, nonInteractive = true)
           json.foreach: reporter =>
             reporter.start(Main.Version, agent.model.ref, policy.mode.label, PlatformPath.display(cwd))
@@ -248,11 +250,13 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
         BannerRow("model", models.describe(agent.model), BannerTone.Accent),
         BannerRow("mode", policy.mode.label, modeTone, s": ${policy.mode.description}"),
         BannerRow("directory", PlatformPath.display(cwd)),
-      ) ++ Option.when(conventions.nonEmpty)(
-        BannerRow("conventions", conventions.map(_._1).mkString(", "))
-      ) ++ Option.when(skillsSummary.nonEmpty)(
-        BannerRow("skills", skillsSummary)
-      ) ++ agent.classifiedModel.map(model => BannerRow("classified model", models.describe(model), BannerTone.Caution))
+      ) ++ osSandbox.notice.map(msg => BannerRow("OS sandbox", msg, BannerTone.Warning))
+        ++ Option.when(conventions.nonEmpty)(
+          BannerRow("conventions", conventions.map(_._1).mkString(", "))
+        ) ++ Option.when(skillsSummary.nonEmpty)(
+          BannerRow("skills", skillsSummary)
+        ) ++
+        agent.classifiedModel.map(model => BannerRow("classified model", models.describe(model), BannerTone.Caution))
         ++ Option.when(args.approveAll)(
           BannerRow("permissions", "every request approved without asking (--approve-all)", BannerTone.Warning)
         ),

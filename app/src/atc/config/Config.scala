@@ -259,6 +259,10 @@ final case class Config(
     * listings and searches; default true. Reading such a path by name still
     * works. This only keeps build output and dependencies out of the way. */
   respectGitignore: Boolean = true,
+  /** How ATC uses the OS sandbox for commands: `auto` (where the platform provides one,
+    * else unconfined with a notice), `required` (refuse commands where it cannot) or `off`.
+    * A project layer may make it stricter only. */
+  osSandbox: String = "auto",
   /** Compile agent code with `import language.experimental.safe`. On unless a
     * *granting* layer turns it off explicitly: it is a latch, so a narrowing
     * layer can switch it on and never back off. */
@@ -311,6 +315,8 @@ final case class Config(
   * [[Configuration.combine]] merges the layers and [[ConfigValidation]] checks the result. */
 object Config:
   val StartupChoices = List("resume", "fresh", "ask")
+  /** Valid `osSandbox` settings, ordered from least strict to strictest. */
+  val OsSandboxOrder = List("off", "auto", "required")
 
   /** `~/.atc`: the global configuration and the state atc keeps between sessions. */
   def globalDir: Path = PlatformPath.userHome / ".atc"

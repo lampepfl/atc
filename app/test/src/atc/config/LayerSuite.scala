@@ -328,6 +328,22 @@ class LayerSuite extends munit.FunSuite:
     // an explicit -c file is the user's own choice, so it may turn it off
     assert(!World(global = """{ "safeMode": true }""", explicit = """{ "safeMode": false }""").settings.safeMode)
 
+  test("a project layer may make the command sandbox stricter, never weaker"):
+    def sandbox(global: String, project: String = "") =
+      World(global = global, project = project).settings.osSandbox
+    assertEquals(sandbox(""), "auto")
+    assertEquals(sandbox("""{ "osSandbox": "REQUIRED" }""", """{ "osSandbox": "Off" }"""), "required")
+    assertEquals(sandbox("""{ "osSandbox": "off" }""", """{ "osSandbox": "Auto" }"""), "auto")
+    assertEquals(sandbox(GrantCwd, """{ "osSandbox": "required" }"""), "required")
+    assertEquals(sandbox(GrantCwd, """{ "osSandbox": "off" }"""), "auto")
+    assertEquals(sandbox("""{ "osSandbox": "off" }"""), "off")
+    assertEquals(sandbox("""{ "osSandbox": "off" }""", """{ "osSandbox": "auto" }"""), "auto")
+    // An invalid osSandbox value in a project layer fails validation even when the global layer is stricter.
+    val bad = intercept[IllegalArgumentException](
+      World(global = """{ "osSandbox": "required" }""", project = """{ "osSandbox": "bogus" }""")
+    )
+    assert(bad.getMessage.nn.contains("bogus"), bad.getMessage)
+
   test("the starting project config grants the project and protects its history"):
     val w = World(global = Config.globalTemplate, project = Config.projectTemplate)
     assertEquals(w.access("src/A.scala"), Access.Write)

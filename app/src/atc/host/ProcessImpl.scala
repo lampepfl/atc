@@ -4,15 +4,20 @@ import atc.lib.{Process, ProcessResult}
 import atc.perms.{Policy, ScopeId}
 
 /** A spawned-process handle with a session ID, output callbacks and permission
-  * scope. Operations require the originating scope to remain open. */
+  * scopes. All grants used at launch must remain open. */
 final class ProcessImpl(
   val id: Int,
   private[host] val managed: Processes.ManagedProcess,
   output: HostOutput,
   val scope: ScopeId,
+  fileScope: ScopeId,
+  networkScope: Option[ScopeId],
   policy: Policy,
 ) extends Process:
-  private def open(): Unit = policy.requireScopeOpen(scope)
+  // File and network grants can expire independently of the command grant.
+  private val scopes = (scope :: fileScope :: networkScope.toList).distinct
+  private[host] def scopesOpen: Boolean = scopes.forall(policy.isScopeOpen)
+  private def open(): Unit = scopes.foreach(policy.requireScopeOpen)
   def commandLine: String = managed.line
   def isAlive: Boolean =
     open()
