@@ -19,6 +19,19 @@ private[atc] object Cli:
       case "json" => Json
       case other => throw IllegalArgumentException(s"Unknown output format '$other' (expected text|json)")
 
+  /** Who a server (`--server`) talks to, which decides how it asks what a command leaves open. */
+  enum Client:
+    /** An editor with panels of its own for models, providers, skills and settings. */
+    case Panels
+    /** The terminal UI, which draws the server's menus. */
+    case Menus
+    /** The terminal UI without a real terminal: no menus, and no session kept between runs. */
+    case Plain
+
+  object Client:
+    def parse(value: String): Client = values.find(_.toString.equalsIgnoreCase(value.trim)).getOrElse:
+      throw IllegalArgumentException(s"Unknown client '$value' (expected panels|menus|plain)")
+
   final case class Args(
     config: Option[Path] = None,
     cwd: Path = LauncherEnvironment.workingDirectory(),
@@ -27,7 +40,8 @@ private[atc] object Cli:
     prompt: Option[String] = None,
     images: List[Path] = Nil,
     output: OutputFormat = OutputFormat.Text,
-    ide: Boolean = false,
+    server: Boolean = false,
+    client: Client = Client.Panels,
     approveAll: Boolean = false,
     init: Boolean = false,
     initGlobal: Boolean = false,
@@ -36,9 +50,6 @@ private[atc] object Cli:
   ):
     def outputJson: Boolean = output == OutputFormat.Json
 
-  private val FlagsWithValues =
-    Set("-c", "--config", "-C", "--cwd", "-m", "--model", "-p", "--prompt", "-i", "--image", "--mode", "--output")
-
   /** Parse first, then resolve paths once. In particular, `-c extra.json -C
     * project` and `-C project -c extra.json` have identical meaning. */
   def parse(arguments: List[String], initial: Args = Args()): Args =
@@ -46,13 +57,6 @@ private[atc] object Cli:
     val base = initial.cwd.toAbsolutePath.nn.normalize.nn
     val cwd = resolve(base, raw.cwd)
     raw.copy(cwd = cwd, config = raw.config.map(resolve(cwd, _)), images = raw.images.map(resolve(cwd, _)))
-
-  private def splitLongOption(arg: String): Option[(String, String)] =
-    val eq = arg.indexOf('=')
-    if eq > 2 && arg.startsWith("--") then
-      val flag = arg.substring(0, eq)
-      if FlagsWithValues(flag) then Some((flag, arg.substring(eq + 1))) else None
-    else None
 
   @tailrec private def parseRaw(arguments: List[String], current: Args): Args = arguments match
     case Nil => current
@@ -66,16 +70,17 @@ private[atc] object Cli:
       parseRaw(rest, current.copy(images = current.images :+ PlatformPath.parse(value)))
     case "--mode" :: value :: rest => parseRaw(rest, current.copy(mode = Some(Mode.parse(value))))
     case "--output" :: value :: rest => parseRaw(rest, current.copy(output = OutputFormat.parse(value)))
-    case "--ide" :: rest => parseRaw(rest, current.copy(ide = true))
+    case "--client" :: value :: rest => parseRaw(rest, current.copy(client = Client.parse(value)))
+    case ("--server" | "--ide") :: rest => parseRaw(rest, current.copy(server = true))
     case "--approve-all" :: rest => parseRaw(rest, current.copy(approveAll = true))
     case "--init" :: rest => parseRaw(rest, current.copy(init = true))
     case "--init-global" :: rest => parseRaw(rest, current.copy(initGlobal = true))
     case ("-h" | "--help") :: rest => parseRaw(rest, current.copy(help = true))
     case ("-v" | "--version") :: rest => parseRaw(rest, current.copy(version = true))
-    case flag :: Nil if FlagsWithValues(flag) =>
+    case flag :: Nil if CommandLine.FlagsWithValues(flag) =>
       throw IllegalArgumentException(s"$flag requires a value (try --help)")
     case arg :: rest =>
-      splitLongOption(arg) match
+      CommandLine.splitLongOption(arg) match
         case Some((flag, value)) => parseRaw(flag :: value :: rest, current)
         case None => throw IllegalArgumentException(s"Unknown argument: $arg (try --help)")
 
@@ -92,17 +97,17 @@ private[atc] object Cli:
         if !Files.isDirectory(args.cwd) then
           throw IllegalArgumentException(s"Working directory is not a directory: ${args.cwd}")
       if args.prompt.exists(_.trim.isEmpty) then throw IllegalArgumentException("-p needs a request (try --help)")
-      if args.ide && args.prompt.isDefined then
-        throw IllegalArgumentException("--ide cannot be used with -p / --prompt (try --help)")
-      if args.ide && args.outputJson then
-        throw IllegalArgumentException("--ide cannot be used with --output json (try --help)")
-      if args.ide && (args.init || args.initGlobal) then
-        throw IllegalArgumentException("--ide cannot be used with --init or --init-global (try --help)")
+      if args.server && args.prompt.isDefined && args.client == Client.Panels then
+        throw IllegalArgumentException("--server cannot be used with -p / --prompt (try --help)")
+      if args.server && args.outputJson then
+        throw IllegalArgumentException("--server cannot be used with --output json (try --help)")
+      if args.server && (args.init || args.initGlobal) then
+        throw IllegalArgumentException("--server cannot be used with --init or --init-global (try --help)")
       if args.outputJson && args.prompt.isEmpty then
         throw IllegalArgumentException("--output json requires -p / --prompt (try --help)")
       if args.images.nonEmpty then
-        if args.ide then
-          throw IllegalArgumentException("-i / --image cannot be used with --ide (try --help)")
+        if args.server && args.prompt.isEmpty then
+          throw IllegalArgumentException("-i / --image cannot be used with --server (try --help)")
         if args.init || args.initGlobal then
           throw IllegalArgumentException("-i / --image cannot be used with --init or --init-global (try --help)")
         if args.images.size > Images.MaxImagesPerMessage then

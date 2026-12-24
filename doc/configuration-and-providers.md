@@ -460,7 +460,7 @@ granting catalogs share fetched lists within a configuration snapshot and apply 
 own web-search settings. Requests run concurrently on virtual threads because discovery
 blocks on HTTP or the Claude Code or Antigravity CLI. HTTP discovery uses
 `Providers.ListTimeout` (20 seconds); CLI discovery sends control/ACP requests, each with
-a 60-second timeout. `App` and `IdeSession` trigger `refresh()` after startup, and `models`
+a 60-second timeout. `ServerSession` triggers `refresh()` after startup, and `models`
 (`/models`) waits up to 30 seconds (`ModelCatalog.ListWait`); providers whose fetch has not
 finished continue using their cached list. Manual refresh reports failures by provider name
 and preserves the cached list. Error details are logged only under `ATC_DEBUG`.

@@ -1198,27 +1198,30 @@ describe('markdown and highlight', () => {
 });
 
 describe('IDE protocol Scala <-> TypeScript parity', () => {
-  it('keeps ServerEvent and ClientMessage discriminators in sync across IdeProtocol/IdeTransport and protocol.ts', () => {
+  it('keeps ServerEvent and ClientMessage discriminators in sync with protocol.ts', () => {
     const repoRoot = path.resolve(__dirname, '..', '..');
     const protocolTs = fs.readFileSync(path.resolve(__dirname, '..', 'src', 'protocol.ts'), 'utf8');
-    const ideProtocolScala = fs.readFileSync(
-      path.join(repoRoot, 'app', 'src', 'atc', 'ide', 'IdeProtocol.scala'),
+    const eventsScala = fs.readFileSync(
+      path.join(repoRoot, 'shared', 'src', 'atc', 'protocol', 'ServerEvent.scala'),
       'utf8'
     );
-    const ideTransportScala = fs.readFileSync(
-      path.join(repoRoot, 'app', 'src', 'atc', 'ide', 'IdeTransport.scala'),
+    const transportScala = fs.readFileSync(
+      path.join(repoRoot, 'app', 'src', 'atc', 'server', 'ServerTransport.scala'),
       'utf8'
     );
 
-    // 1. ServerEvent types in TypeScript vs IdeProtocol.scala
+    // 1. ServerEvent types in TypeScript vs ServerEvent.scala
     const serverBlock = protocolTs.match(/export type ServerEvent =([\s\S]*?);\n\nexport type ClientMessage/)?.[1];
     assert.ok(serverBlock, 'Expected ServerEvent union in protocol.ts');
 
     const tsServerTypes = new Set();
-    for (const m of serverBlock.matchAll(/type:\s*'([^']+)'/g)) {
+    const terminalBlock = protocolTs.match(/export type TerminalEvent =([\s\S]*?);\n\nexport type ServerEvent/)?.[1];
+    assert.ok(terminalBlock, 'Expected TerminalEvent union in protocol.ts');
+    for (const m of (serverBlock + terminalBlock).matchAll(/type:\s*'([^']+)'/g)) {
       tsServerTypes.add(m[1]);
     }
     for (const m of serverBlock.matchAll(/\|\s*([A-Z][A-Za-z0-9]+Event)\b/g)) {
+      if (m[1] === 'TerminalEvent') continue;
       const ifaceMatch = protocolTs.match(
         new RegExp(`export interface ${m[1]}\\s*\\{[\\s\\S]*?\\btype:\\s*'([^']+)'`)
       );
@@ -1227,25 +1230,22 @@ describe('IDE protocol Scala <-> TypeScript parity', () => {
     }
 
     const scalaServerTypes = new Set();
-    for (const m of ideProtocolScala.matchAll(/"type"\s*->\s*(?:ujson\.Str\()?"([a-z0-9_]+)"/g)) {
+    for (const m of eventsScala.matchAll(/@key\("([a-z0-9_]+)"\)/g)) {
       scalaServerTypes.add(m[1]);
     }
     assert.deepEqual([...scalaServerTypes].sort(), [...tsServerTypes].sort());
 
-    // 2. ClientMessage types in TypeScript vs IdeTransport.scala
+    // 2. ClientMessage types in TypeScript vs ServerTransport.scala
     const clientBlock = protocolTs.match(/export type ClientMessage =([\s\S]*?);\n\nexport type ConnectionStatus/)?.[1];
     assert.ok(clientBlock, 'Expected ClientMessage union in protocol.ts');
     const tsClientTypes = new Set([...clientBlock.matchAll(/type:\s*'([^']+)'/g)].map((m) => m[1]));
 
-    const msgMatchBlock = ideTransportScala.match(/msgType match([\s\S]*?)case other =>/)?.[1];
-    assert.ok(msgMatchBlock, 'Expected msgType match in IdeTransport.scala');
+    const msgMatchBlock = transportScala.match(/msgType match([\s\S]*?)case other =>/)?.[1];
+    assert.ok(msgMatchBlock, 'Expected msgType match in ServerTransport.scala');
     const scalaClientTypes = new Set();
-    for (const line of msgMatchBlock.split('\n')) {
-      const caseMatch = line.match(/^\s*case\s+(.+?)\s*=>/);
-      if (caseMatch?.[1]) {
-        for (const lit of caseMatch[1].matchAll(/"([a-z0-9_]+)"/g)) {
-          scalaClientTypes.add(lit[1]);
-        }
+    for (const caseMatch of msgMatchBlock.matchAll(/^\s*case\s+([^=]+?)\s*=>/gm)) {
+      for (const lit of caseMatch[1].matchAll(/"([a-z0-9_]+)"/g)) {
+        scalaClientTypes.add(lit[1]);
       }
     }
     assert.deepEqual([...scalaClientTypes].sort(), [...tsClientTypes].sort());

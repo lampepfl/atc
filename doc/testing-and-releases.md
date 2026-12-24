@@ -26,11 +26,18 @@ Scala tests use munit under `app/test/src/atc`, organized into subpackages mirro
 - `agent/`: pure in-memory loop contracts (`AgentCoreLoopSuite`), REPL-backed loop tests,
   end-to-end echo-model turns, completion policy, context fitting/compaction, prompts,
   tool output, input prediction, and session checkpoints.
-- `commands/` & `ide/`: slash command parsing/completion/execution, config/memory/image/skill
-  command logic, `IdeProtocol` codecs, and end-to-end in-process `IdeServer` JSONL tests.
-- `ui/` & `platform/`: JLine terminal components, layout/wrapping, Markdown/highlighting,
-  menus/dialogs, alerts/notifications, platform path rules, owner-only files, and native
-  process checks.
+- `commands/` & `server/`: slash command parsing/completion/execution, config/memory/skill
+  command logic, and end-to-end in-process server tests for the extension (`AgentServerSuite`)
+  and for terminal clients (`TerminalClientSuite`).
+- `platform/`: platform path rules, owner-only files, and native process checks.
+
+`shared/test` and `tui/test` run on the JVM and as native code from the same sources:
+
+- `shared/test`: the wire format (`WireSuite`).
+- `tui/test/src/atc/ui`: terminal components, layout/wrapping, Markdown/highlighting,
+  menus/dialogs, the line editor, and alerts/notifications, on a `TestTerminal` (keys queued by
+  the test, output in a buffer).
+- `tui/test/src/atc/client`: `TerminalClient` against a scripted `FakeServer`.
 
 Shared test utilities live under `app/test/src/atc`:
 
@@ -46,11 +53,11 @@ Shared test utilities live under `app/test/src/atc`:
 - `agent.AgentFixtures` — `ScriptedModel`, `RecordingUI`, and `completion`.
 - `llm.LocalServer` — local loopback HTTP server (`withServer`, `withHandler`, `start`) so
   provider and network tests never contact the internet.
-- `ui.TestTerminal` — dumb and external JLine terminals for UI suites.
+- `server.ServerFixture` — an in-process agent server driven over JSONL.
 
 Keep tests parallel-safe: never mutate process-global `System.out`, `System.err`, or shared
 system properties in parallel suites (inject streams/lookups or isolate in a child JVM),
-always close `ReplSession` and JLine `Terminal`/`StatusLine`/`Alerts` resources (`Using.resource`
+always close `ReplSession`, `StatusLine` and `Alerts` resources (`Using.resource`
 or `afterAll()`), reuse suite-level REPL sessions where safe, and prefer latches/`eventually`
 and injectable zero delays over blind `Thread.sleep` waits.
 
@@ -82,7 +89,10 @@ Coding conventions:
 
 The Unix `atc` wrapper installs to `~/.local/bin` and keeps the JARs and the startup cache
 in `~/.atc/jars`; `ATC_INSTALL_DIR` and `ATC_CACHE_DIR` override those locations. Release
-downloads require SHA-256 digests for both JARs. Metadata uses jq when available and a
+downloads require SHA-256 digests for every file. A release also has the native terminal
+program for each platform it is built on (`atc-tui-<os>-<arch>`), which is optional: without
+one for this platform, or with one that does not start here (an older C library), the wrapper
+starts the client in the JARs. Metadata uses jq when available and a
 field-order-dependent fallback otherwise. A cache marker records `release-id|tag`; verified
 updates replace it with the downloaded artifacts. While the JARs are moved into place the
 marker reads `incomplete`, which a launch refuses, so an interrupted update cannot start a new
@@ -167,14 +177,17 @@ Java, as before, and keeps the Java segment red.
 CI (`.github/workflows/scala.yml`) builds distributions and runs Scala tests (both full
 `app.test` and isolated `atc.sandbox.ReplInterruptionSuite`) plus the VS Code extension
 typecheck, unit tests, and live `atc.jar --ide` integration tests on Linux, macOS and
-Windows. Linux also checks Scala formatting, verifies that `vscode/package.json` matches
+Windows. Linux and macOS also build the native terminal program, run a turn with it, and run
+the `shared` and `tui` suites as native code. Linux also checks Scala formatting, verifies that `vscode/package.json` matches
 `Versions.atc`, and packages a `.vsix` artifact (`atc-vscode-vsix`) for non-release builds;
 Unix jobs run the Bash wrapper tests (`tests/atc_test.sh`), and the Windows job runs the
 PowerShell wrapper tests (`tests/atc_test.ps1`) under Windows PowerShell and PowerShell 7.
 Published release tags must match `Versions.atc` and `vscode/package.json` (with an optional
-`v` prefix). After the platform jobs succeed, `build-release-jars` and `build-release-vsix`
-build the two JARs and the `.vsix` package in separate cache-free jobs with read-only access.
-`publish-release`, the only job with `contents: write`, uploads all three assets to the
+`v` prefix). After the platform jobs succeed, `build-release-jars`, `build-release-tui` and
+`build-release-vsix` build the two JARs, a native terminal program for each platform (on the
+oldest runner images, for older C libraries) and the `.vsix` package in separate cache-free
+jobs with read-only access. `publish-release`, the only job with `contents: write`, uploads
+the assets, the JARs last because the wrappers wait for those, to the
 GitHub release without running project code. Once `publish-release` succeeds,
 `publish-vscode-marketplace` (scoped to the `vscode-marketplace` GitHub environment with
 `id-token: write` only, and running no project code) publishes the exact packaged `.vsix` to

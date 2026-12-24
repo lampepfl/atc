@@ -17,7 +17,7 @@ import atc.config.{
 }
 import atc.host.{FileChange, Host, HostLlm, HostOutput, HostUi}
 import atc.lib.Todo
-import atc.llm.ChatModel
+import atc.llm.{ChatModel, ImageInput, Images}
 import atc.memory.MemoryStore
 import atc.perms.{Decision, GitIgnore, Mode, PermissionPrompter, PermissionRequest, Policy, ScopeId}
 import atc.platform.{OwnerOnlyFiles, PlatformPath}
@@ -30,7 +30,7 @@ import scala.util.Try
 import scala.util.control.NonFatal
 
 /** UI-free session runtime, permission gating, model-reload, and configuration persistence
-  * helpers shared by the terminal frontend ([[App]]) and the IDE backend. */
+  * helpers shared by the server ([[atc.server.AgentServer]]) and `--output json` runs ([[HeadlessRun]]). */
 private[atc] object SessionCore:
   /** Thrown to end the program cleanly from setup or onboarding before a session runs. */
   final case class Exit(code: Int) extends RuntimeException(s"exit $code")
@@ -54,6 +54,25 @@ private[atc] object SessionCore:
           s"non-interactive run cannot ask for permission ($asked); configure a standing grant or use --approve-all in a trusted setup"
         )
     else request => interactive(request)
+
+  /** The `-i` images of a scripted run. A classified one needs `--approve-all`. */
+  def scriptedImages(args: Cli.Args, policy: Policy): List[ImageInput] =
+    args.images.map: path =>
+      val canonical = PlatformPath.canonical(path)
+      val shown = PlatformPath.display(canonical)
+      if policy.effective(ScopeId.Base, canonical).classified && !args.approveAll then
+        throw IllegalArgumentException(
+          s"'$shown' is marked classified by ATC policy; a non-interactive run sends it to the model only with --approve-all"
+        )
+      Images.fromFile(canonical, shown)
+
+  /** How to make the working directory readable, for users of the command line. */
+  val UnreadableCwdAdvice: String =
+    "Run `atc --init` to give this project a config, or add a rule to ~/.atc/config.json."
+
+  /** Says which model answers a scripted run that named none, since nothing else shows it. */
+  def unnamedModelNote(models: Models, agent: Agent): String =
+    s"Using ${models.describe(agent.model)}: no model was named with -m or in a config."
 
   /** Prompt interactively, offering to save to the project config when `planTarget` finds a
     * writable target. If persisting fails after the user selects `AllowAlways`, report the
@@ -124,9 +143,7 @@ private[atc] object SessionCore:
     def onSkillsChanged(): Unit = ()
     def onSuggestion(text: Option[String]): Unit = ()
 
-  /** Shared runtime bundle (`policy`, `host`, `sandbox`, `agent`, `predictor`) wired once
-    * for both CLI and IDE sessions without duplicating `HostLlm`, `HostOutput`, `Policy`,
-    * or `Agent` setup. */
+  /** Shared runtime bundle (`policy`, `host`, `sandbox`, `agent`, `predictor`) wired once for both. */
   final class Runtime(
     args: Cli.Args,
     cwd: Path,

@@ -1,100 +1,15 @@
 package atc.commands
 
-import atc.{App, Debug, Models}
+import atc.{Debug, Models}
 import atc.config.{Config, ConfigEdits, Configuration, Origin}
 import atc.platform.PlatformPath
 
 import java.nio.file.Path
 import java.util.Locale
-import scala.annotation.tailrec
 import scala.util.control.NonFatal
 
-/** Show the configuration and change settings that leave the sandbox as it is.
-  * Startup preferences apply on the next launch. Other changes take effect immediately. */
-final class ConfigCommands(app: App):
-  import app.{models, tui}
-  import ConfigCommands.*
-
-  /** No argument opens the settings menu (without menus, shows the configuration);
-    * `show` shows it; `<setting> [value [session|project|global]]` changes one. */
-  def run(arg: String): Unit =
-    SlashCommand.words(arg) match
-      case Nil => if tui.menusAvailable then tui.menuLoop("Settings")(() => entries()) else show()
-      case sub :: Nil if sub.equalsIgnoreCase("show") => show()
-      case name :: rest =>
-        Setting.named(name) match
-          case None =>
-            tui.error(s"Unknown setting '$name'. /config changes ${Setting.values.map(_.key).mkString(", ")}")
-          case Some(setting) =>
-            rest match
-              case Nil if tui.menusAvailable => edit(setting)
-              case Nil =>
-                val current = setting.current(models.configuration.settings)
-                tui.info(s"${setting.key}: $current (${setting.choices.mkString(" | ")})")
-              case value :: Nil => set(setting, value, None)
-              case value :: scope :: Nil => set(setting, value, Some(scope))
-              case _ => tui.error(setting.usage)
-
-  /** The layers, the key bindings and the scalar settings in force. */
-  def show(): Unit =
-    tui.println(formatSummary(models.configuration, app.config, app.policy.openScopeCount))
-
-  /** A row per setting, with its value in force, opening [[edit]]. */
-  private def entries(): List[(String, () => Unit)] =
-    val settings = models.configuration.settings
-    val keyWidth = Setting.values.map(_.key.length).max
-    val valueWidth = Setting.values.map(_.current(settings).length).max
-    Setting.values.toList.map: s =>
-      s"${s.key.padTo(keyWidth, ' ')}  ${s.current(settings).padTo(valueWidth, ' ')}  ${s.help}" -> (() => edit(s))
-
-  /** Pick a value, then where to keep it; Back from the second returns to the first. */
-  @tailrec
-  private def edit(setting: Setting): Unit =
-    val current = setting.current(models.configuration.settings)
-    val rows = setting.choices.map(c => if c == current then s"$c  (current)" else c)
-    val initial = setting.choices.indexOf(current).max(0) // the menu opens on the value in use
-    tui.chooseOrBack(s"${setting.key}: ${setting.help}", rows, initial).map(setting.choices) match
-      case None => ()
-      case Some(text) =>
-        setting.parse(text).toOption.flatMap(value => pickScope(setting, text).map(value -> _)) match
-          case Some((value, scope)) => apply(setting, value, scope)
-          case None => edit(setting)
-
-  private def pickScope(setting: Setting, text: String): Option[Scope] =
-    val scopes = available(setting)
-    tui.chooseOrBack(s"Keep ${setting.key} = $text", scopes.map(_.label)).map(scopes)
-
-  /** Without a menu or an explicit scope, use the setting's first available scope. */
-  private def set(setting: Setting, text: String, scope: Option[String]): Unit =
-    setting.parse(text) match
-      case Left(problem) => tui.error(problem)
-      case Right(value) =>
-        val target = scope match
-          case Some(name) =>
-            val scopes = available(setting)
-            val found = scopes.find(_.name == name.toLowerCase(Locale.ROOT))
-            if found.isEmpty then
-              tui.error(s"Invalid scope '$name' (expected ${scopes.map(_.name).mkString(" | ")})")
-            found
-          case None if tui.menusAvailable => pickScope(setting, text.trim)
-          case None => available(setting).headOption
-        target.foreach(apply(setting, value, _))
-
-  /** Scope names available in this working directory (omitting `project` when no project config is active). */
-  def availableScopeNames: List[String] = availableScopes(models.configuration, app.cwd, Config.globalPath).map(_.name)
-
-  private def available(setting: Setting): List[Scope] =
-    setting.scopes(models.configuration, app.cwd, Config.globalPath)
-
-  /** Write the file of `scope`, if it has one, and refresh the effective settings. */
-  private def apply(setting: Setting, value: ujson.Value, scope: Scope): Unit =
-    applySetting(app.cwd, Config.globalDir, models, setting, value, scope.path) { next =>
-      app.useSettings(next)
-      app.updateStatus()
-    } match
-      case Right(msg) => tui.success(msg)
-      case Left(err) => tui.error(err)
-
+/** The settings `/config` changes, which leave the sandbox as it is. Startup preferences apply
+  * on the next launch. Other changes take effect immediately. */
 object ConfigCommands:
   /** The scopes `/config <setting> <value> <scope>` accepts. */
   val ScopeNames: List[String] = List("session", "project", "global")

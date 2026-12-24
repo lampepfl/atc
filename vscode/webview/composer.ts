@@ -137,6 +137,12 @@ export class ComposerController {
     this.dom.promptInput.focus();
   }
 
+  /** Put corrections the agent never used back, before what has been typed since. */
+  returnText(text: string): void {
+    const typed = this.dom.promptInput.value;
+    this.replaceInput(typed ? `${text}\n${typed}` : text);
+  }
+
   insertCodeForRun(code: string): void {
     this.replaceInput(code.includes('\n') ? `/run\n${code}` : `/run ${code}`);
   }

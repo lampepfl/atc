@@ -69,7 +69,7 @@ class SlashCommandSuite extends munit.FunSuite:
     assertEquals(parse("/helpme"), Left("/helpme"))
 
   test("helpSections groups every command with aliases and appends skills"):
-    val skills = List(Skill("review", "Review diff", "check $ARGUMENTS", Skill.Source.Project))
+    val skills = List("/review [args]" -> "Review diff (project)")
     val sections = SlashCommand.helpSections(skills)
     assertEquals(sections.last._1, "Skills")
     assertEquals(sections.last._2, List("/review [args]" -> "Review diff (project)"))
@@ -78,7 +78,7 @@ class SlashCommandSuite extends munit.FunSuite:
     assert(builtInRows.exists(_._1 == "/quit (/exit, /q)"), builtInRows.toString)
     assert(builtInRows.exists(_._1 == "/help (/h, /?)"), builtInRows.toString)
 
-  test("rich completions offer skills, grant indices, process/monitor IDs, and output IDs"):
+  test("rich completions offer skills, grant indices, and process/monitor IDs"):
     val source = Commands.CompletionSource(
       labels = () => List("gpt"),
       efforts = () => List("high"),
@@ -88,7 +88,6 @@ class SlashCommandSuite extends munit.FunSuite:
       grantTargets = () => List("all", "1", "2"),
       processIds = () => List("all", "p1"),
       monitorIds = () => List("all", "m2"),
-      outputIds = () => List("last", "3", "2"),
     )
     def complete(words: String*) = Commands.complete(words.toList, source)
     assert(complete("/rev").contains("/review"))
@@ -96,7 +95,6 @@ class SlashCommandSuite extends munit.FunSuite:
     assertEquals(complete("/permissions", "REVOKE", "1"), List("all", "1", "2"))
     assertEquals(complete("/kill", ""), List("all", "p1"))
     assertEquals(complete("/monitors", "stop", ""), List("all", "m2"))
-    assertEquals(complete("/output", ""), List("last", "3", "2"))
 
   test("/skills parses and completes subcommands and skill targets"):
     assertEquals(parse("/skills"), Right((Skills, "")))
@@ -135,15 +133,9 @@ class SlashCommandSuite extends munit.FunSuite:
       "[atc] 2m ago · 6 msgs · openai/gpt-5 · Polish UX and add JSON output",
     )
 
-  test("/image and /attach parse and complete subcommands and staged image targets"):
+  test("/image and /attach parse, and leave the names of staged images to the client"):
     assertEquals(parse("/image"), Right((Image, "")))
     assertEquals(parse("/attach shot.png"), Right((Image, "shot.png")))
     assertEquals(parse("/image paste"), Right((Image, "paste")))
-    val source = Commands.CompletionSource(
-      imageTargets = sub => if sub.equalsIgnoreCase("rm") then List("all", "1", "2") else Nil
-    )
-    def complete(words: String*) = Commands.complete(words.toList, source)
-    assertEquals(complete("/image", ""), List("paste", "clear", "rm"))
-    assertEquals(complete("/attach", ""), List("paste", "clear", "rm"))
-    assertEquals(complete("/image", "rm", ""), List("all", "1", "2"))
-    assertEquals(complete("/image", "clear", ""), Nil)
+    assertEquals(Commands.complete(List("/image", "")), Nil)
+    assertEquals(Commands.complete(List("/output", "")), Nil)

@@ -1,6 +1,6 @@
 import { ServerEvent, StateEvent, WebviewToHostMessage } from '../src/protocol';
 import { ComposerController } from './composer';
-import { assertNever, WebviewDom } from './dom';
+import { WebviewDom } from './dom';
 import { PromptCardsController } from './prompts';
 import { SettingsUiController } from './settingsUi';
 import { SheetsController } from './sheets';
@@ -124,6 +124,9 @@ export function dispatchServerEvent(ev: ServerEvent, ctx: EventDispatchContext):
     case 'input_accepted':
       ctx.timeline.appendUserMessage(ev.text, 'steer', ev.images);
       break;
+    case 'input_returned':
+      ctx.composer.returnText(ev.text);
+      break;
     case 'monitor_message':
       ctx.timeline.appendMonitorMessage(ev.text);
       break;
@@ -200,8 +203,15 @@ export function dispatchServerEvent(ev: ServerEvent, ctx: EventDispatchContext):
     case 'title':
     case 'sessions_list':
     case 'path_policy':
+    case 'request_done':
+    case 'completions':
+    case 'images_loaded':
+    case 'menu_request':
+    case 'confirm_request':
+    case 'input_request':
       break;
     default:
-      assertNever(ev);
+      // Checked when compiling; at run time a newer server may send types this version lacks.
+      ev satisfies never;
   }
 }

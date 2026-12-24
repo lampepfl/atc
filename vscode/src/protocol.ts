@@ -1,4 +1,7 @@
-/** Shared TypeScript types for ATC's `--ide` JSONL stdio protocol and webview bridge. */
+/**
+ * TypeScript types for the JSONL protocol of ATC's agent server and for the webview bridge.
+ * The Scala side is `shared/src/atc/protocol/`; `unit.test.mjs` compares the two.
+ */
 
 export type SandboxMode = 'read-only' | 'local' | 'full';
 export type ModeArg = 'readonly' | 'local' | 'full';
@@ -263,6 +266,8 @@ export interface StateEvent {
   cwdReadable: boolean;
   projectConfigExists: boolean;
   parentProjectConfig?: string;
+  /** Whether the user lets atc name the terminal tab. */
+  terminalTitle?: boolean;
   hasAutoSave: boolean;
   busy: boolean;
   title: string;
@@ -371,6 +376,8 @@ export interface AskRequestEvent {
   multiple: boolean;
   /** Startup has two fixed choices and an optional preference to save. */
   startupRememberLabel?: string;
+  /** What the question is about: the session it offers to resume. */
+  detail?: string;
 }
 
 export interface SkillDiffLine {
@@ -473,6 +480,31 @@ export interface RestoredMessage {
   results?: Array<{ callId: string; output: string; isError: boolean }>;
 }
 
+/** Events the extension never receives: answers to a `requestId` or to a request it does not
+ * send, and questions for a client started with `--client menus`. */
+export type TerminalEvent =
+  | { type: 'request_done'; requestId: string }
+  | { type: 'completions'; requestId: string; candidates: string[] }
+  | {
+      type: 'images_loaded';
+      requestId: string;
+      images: ImageAttachmentInfo[];
+      error?: string;
+      classified: string[];
+      matched: boolean;
+    }
+  | {
+      type: 'menu_request';
+      id: string;
+      title: string;
+      options: string[];
+      initial: number;
+      multiple: boolean;
+      checked: number[];
+    }
+  | { type: 'confirm_request'; id: string; question: string }
+  | { type: 'input_request'; id: string; question: string; secret: boolean };
+
 export type ServerEvent =
   | ReadyEvent
   | SetupRequiredEvent
@@ -499,7 +531,7 @@ export type ServerEvent =
   | { type: 'tool_print'; text: string; classified: boolean }
   | { type: 'command_running'; command: string }
   | { type: 'command_output'; text: string }
-  | { type: 'file_changed'; path: string; summary: string; preview: string }
+  | { type: 'file_changed'; path: string; summary: string; preview: string; hasDiff?: boolean }
   | {
       type: 'tool_end';
       id: number;
@@ -508,8 +540,11 @@ export type ServerEvent =
       output: string;
       error?: string;
       images?: ImageAttachmentInfo[];
+      modelOutput?: string;
     }
   | { type: 'input_accepted'; text: string; images?: ImageAttachmentInfo[] }
+  /** Corrections an interrupted turn never used. */
+  | { type: 'input_returned'; text: string }
   | { type: 'monitor_message'; text: string }
   | { type: 'process_event'; text: string }
   | { type: 'todos'; items: TodoItem[] }
@@ -533,13 +568,14 @@ export type ServerEvent =
   | PathPolicyEvent
   | { type: 'output_block'; title: string; content: string; language: 'text' | 'scala' | 'markdown' }
   | { type: 'session_cleared' }
-  | { type: 'history_restored'; model: string; messages: RestoredMessage[] }
+  | { type: 'history_restored'; model: string; messages: RestoredMessage[]; title?: string }
   | { type: 'sessions_list'; requestId?: string; sessions: SavedSessionSummary[] }
   | PermissionRequestEvent
   | AskRequestEvent
   | SkillRequestEvent
   | ContinueRequestEvent
-  | TrustRequestEvent;
+  | TrustRequestEvent
+  | TerminalEvent;
 
 export type ClientMessage =
   | { type: 'prompt'; text: string; images?: ImageAttachmentInput[] }
@@ -627,6 +663,19 @@ export type ClientMessage =
   | { type: 'check_path_policy'; requestId: string; path: string }
   | { type: 'init_project' }
   | { type: 'get_state' }
+  | { type: 'hold_monitors' }
+  | { type: 'complete'; requestId: string; words: string[] }
+  | {
+      type: 'load_images';
+      requestId: string;
+      paths?: string[];
+      text?: string;
+      clipboard?: boolean;
+      allowClassified?: boolean;
+    }
+  | { type: 'menu_response'; id: string; selected: number[] | null }
+  | { type: 'confirm_response'; id: string; yes: boolean }
+  | { type: 'input_response'; id: string; text: string | null }
   | { type: 'quit' };
 
 export type ConnectionStatus = 'stopped' | 'starting' | 'ready' | 'error';

@@ -49,6 +49,8 @@ stdenv.mkDerivation (finalAttrs: {
       ../../build.mill
       ../../lib
       ../../app
+      ../../shared
+      ../../tui
       ../../atc
       ../../LICENSE
     ];

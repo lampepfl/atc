@@ -1,0 +1,34 @@
+package atc.client
+
+class ClientOptionsSuite extends munit.FunSuite:
+  test("commands without a terminal UI are the server program's own"):
+    for args <- List(
+        List("--help"),
+        List("-C", "/x", "-v"),
+        List("--server"),
+        List("--ide"),
+        List("--init"),
+        List("--output", "json", "-p", "hi"),
+        List("--output=JSON", "-p", "hi"),
+      )
+    do assertEquals(ClientOptions.of(args), None, args.mkString(" "))
+
+  test("a flag that is another flag's value is text"):
+    assertEquals(ClientOptions.of(List("-p", "--help")), Some(ClientOptions(prompt = true)))
+    assertEquals(ClientOptions.of(List("-C", "-p")), Some(ClientOptions()))
+    assertEquals(ClientOptions.of(List("--prompt=--server")), Some(ClientOptions(prompt = true)))
+
+  test("an interactive client attaches the images itself, a scripted run leaves them to the server"):
+    val args = List("-i", "a.png", "-m", "gpt", "--image=b.png", "-C", "-i")
+    val options = ClientOptions.of(args).get
+    assertEquals(options, ClientOptions(images = List("a.png", "b.png")))
+    assertEquals(options.serverArguments(args, "menus"), List("--server", "--client", "menus", "-m", "gpt", "-C", "-i"))
+    val scripted = List("-p", "look", "-i", "a.png")
+    assertEquals(
+      ClientOptions.of(scripted).get.serverArguments(scripted, "plain"),
+      List("--server", "--client", "plain") ++ scripted,
+    )
+
+  test("what the client does not know goes to the server, which reports it"):
+    val args = List("--nope", "x")
+    assertEquals(ClientOptions.of(args).map(_.serverArguments(args, "menus").drop(3)), Some(args))
