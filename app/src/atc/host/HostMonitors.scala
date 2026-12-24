@@ -4,11 +4,8 @@ import atc.{TextFiles, Threads}
 import atc.concurrent.StateRef
 import atc.lib.*
 
-import ox.sleep
-
 import java.util.Locale
 import scala.collection.immutable.VectorMap
-import scala.concurrent.duration.*
 import scala.util.control.NonFatal
 
 /** Monitors: agent code that runs in the background on a schedule and reports to the agent.
@@ -25,23 +22,27 @@ private[host] trait HostMonitors:
   /** The REPL evaluating agent code now, which a monitor added by that code keeps. */
   @volatile private[atc] var repl: MonitorRepl = MonitorRepl.Unattached
 
-  def addMonitor(name: String, schedule: Schedule)(using UserIO, IOCap)(create: () => Monitor): Int =
+  private[host] def validateMonitor(schedule: Schedule): Unit =
     if schedule.everyMs < Host.MinMonitorIntervalMs then
       throw IllegalArgumentException(
         s"addMonitor: everyMs must be at least ${Host.MinMonitorIntervalMs} (got ${schedule.everyMs})"
       )
     if schedule.delayMs < 0 then throw IllegalArgumentException(s"addMonitor: delayMs must not be negative")
     if schedule.maxRuns < 0 then throw IllegalArgumentException(s"addMonitor: maxRuns must not be negative")
-    def checkRoom(reg: HostMonitors.Registry): Unit =
-      if reg.monitors.size >= Host.MaxMonitors then
-        throw IllegalStateException(
-          s"addMonitor: ${Host.MaxMonitors} monitors are already running (${reg.monitors.keys.map(id => s"m$id").mkString(", ")}); stopMonitor one first"
-        )
-    checkRoom(registry.get)
+    checkMonitorRoom(registry.get)
+
+  private def checkMonitorRoom(reg: HostMonitors.Registry): Unit =
+    if reg.monitors.size >= Host.MaxMonitors then
+      throw IllegalStateException(
+        s"addMonitor: ${Host.MaxMonitors} monitors are already running (${reg.monitors.keys.map(id => s"m$id").mkString(", ")}); stopMonitor one first"
+      )
+
+  def addMonitor(name: String, schedule: Schedule)(using UserIO, IOCap)(create: () => Monitor): Int =
+    validateMonitor(schedule)
     // Agent code, run in the snippet that adds the monitor: what it throws reaches that snippet.
     val made = create()
     val added = registry.modify: reg =>
-      checkRoom(reg) // a `parallel` task may have added one meanwhile
+      checkMonitorRoom(reg) // a `parallel` task may have added one meanwhile
       val currentRepl = repl
       if !currentRepl.readyForMonitor() then
         throw IllegalStateException("addMonitor: the sandbox session is closed")
@@ -116,6 +117,13 @@ private[host] trait HostMonitors:
   private def shutdownMonitor(m: HostMonitors.Scheduled): Unit =
     // Interrupts a run or sleep in progress; a loop in agent code ends only with the REPL's stop flag.
     m.stop()
+    m.monitor match
+      case closeable: AutoCloseable =>
+        Threads.startVirtual("atc-monitor-release")(() =>
+          try closeable.close()
+          catch case NonFatal(_) => ()
+        )
+      case _ => ()
 
   private def end(m: HostMonitors.Scheduled): Unit =
     val removed = registry.modify: reg =>
@@ -126,10 +134,10 @@ private[host] trait HostMonitors:
 
   private def monitorLoop(m: HostMonitors.Scheduled, delayMs: Long, everyMs: Long): Unit =
     try
-      if delayMs > 0L then sleep(delayMs.millis)
+      if delayMs > 0L then Thread.sleep(delayMs)
       while !m.isStopped do
         run(m)
-        if !m.isStopped then sleep(everyMs.millis)
+        if !m.isStopped then Thread.sleep(everyMs)
     catch case _: InterruptedException => ()
 
   /** One run. Nothing may escape: an unhandled error would exit the monitor loop silently. */
@@ -187,7 +195,7 @@ private[atc] object HostMonitors:
     case Failed(error: String)
 
   /** The monitor whose run the current thread serves, 0 for none. `parallel` hands it to its workers. */
-  private[host] val current: ThreadLocal[Int] = ThreadLocal.withInitial(() => 0).nn
+  private[atc] val current: ThreadLocal[Int] = ThreadLocal.withInitial(() => 0).nn
 
   private final case class MonitorState(
     stopped: Boolean = false,

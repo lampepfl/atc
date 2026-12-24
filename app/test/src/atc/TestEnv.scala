@@ -6,7 +6,7 @@ import atc.lib.{Classified, Exec, FileSystem, IOCap, Memory, Network, Todo, User
 import atc.memory.MemoryStore
 import atc.perms.*
 import atc.platform.PlatformPath
-import atc.sandbox.{ReplSession, SandboxConfig}
+import atc.sandbox.{ReplSession, SandboxConfig, SandboxSession}
 
 import java.io.IOException
 import java.nio.file.{Files, LinkOption, Path}
@@ -64,7 +64,7 @@ final class TestEnv(
   val skillProposals: ListBuffer[atc.skills.SkillWritePreview] = ListBuffer()
   var skillDecisions: List[Decision] = Nil
 
-  @volatile var session: Option[ReplSession] = None
+  @volatile var session: Option[SandboxSession] = None
 
   /** Commands that ran long enough to be shown live, and what they wrote while live. */
   val liveCommands: ListBuffer[String] = ListBuffer()
@@ -85,7 +85,7 @@ final class TestEnv(
   val output: HostOutput = new HostOutput:
     def print(agentText: String, userText: String): Unit = agentOut.synchronized:
       agentOut.append(agentText)
-      session.foreach(_.printStream.print(agentText))
+      session.foreach(_.recordAgentPrint(agentText))
       userOut.append(if agentText == userText then userText else s"<$userText>")
     override def commandRunning(commandLine: String): Unit = liveCommands.synchronized(liveCommands += commandLine)
     override def whileCommandRuns[T](body: => T): T =

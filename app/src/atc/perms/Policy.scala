@@ -18,6 +18,8 @@ object ScopeId:
   /** The base scope: the configured rules plus the grants the user made "for the session". */
   val Base: ScopeId = 0L
   private[perms] def apply(id: Long): ScopeId = id
+  private[atc] def fromLong(id: Long): ScopeId = id
+  extension (id: ScopeId) private[atc] def toLong: Long = id
 
 /** How a pattern can match targets strictly beneath a requested path or memory namespace. */
 private[perms] enum Descendant[+K]:

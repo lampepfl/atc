@@ -2,7 +2,7 @@ package atc.agent
 
 import atc.llm.{SdkJson, ToolCall, ToolResult, ToolSpec}
 import atc.perms.{Decision, Policy}
-import atc.sandbox.{ExecutionResult, ReplSession}
+import atc.sandbox.{ExecutionResult, SandboxSession}
 
 /** Executes the tools exposed to the model. The agent loop owns when a tool may
   * run; a runner owns the tool-specific decoding and effects. */
@@ -10,16 +10,15 @@ private[atc] trait ToolRunner:
   def tools: List[ToolSpec]
   def run(call: ToolCall): ToolResult
 
-/** The model's Scala REPL tool, bound to the sandbox session for one turn. */
+/** The model's Scala REPL tool, resolving the session on each call in case the evaluator stopped. */
 private[atc] final class ScalaToolRunner(
-  session: => ReplSession,
+  session: => SandboxSession,
   policy: Policy,
   ui: AgentUI,
   maxOutputChars: Int,
   cancelled: () => Boolean,
 ) extends ToolRunner:
   val tools: List[ToolSpec] = ScalaToolRunner.tools
-  private lazy val repl = session
 
   def run(call: ToolCall): ToolResult = call.name match
     case Prompts.ToolName => runScala(call)
@@ -40,7 +39,7 @@ private[atc] final class ScalaToolRunner(
         case Right(texts) =>
           // Start the sandbox before opening the tool block so a launch failure or cancellation
           // never leaves an unclosed block in the terminal.
-          val current = repl
+          val current = session
           ui.toolStart(code, texts)
           val (result, decisions) = ScalaToolRunner.evaluate(current, policy, ui, code, texts.toMap, cancelled)
           val rendered = ToolOutput.renderForModel(result, maxOutputChars, decisions, code)
@@ -84,7 +83,7 @@ private[atc] object ScalaToolRunner:
     * return it with what the user decided at those prompts. Shared with the user's `/run`.
     * A stop that `cancelled` shows keeps the code from running. */
   def evaluate(
-    session: ReplSession,
+    session: SandboxSession,
     policy: Policy,
     ui: AgentUI,
     code: String,

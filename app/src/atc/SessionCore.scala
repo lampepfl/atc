@@ -175,9 +175,9 @@ private[atc] object SessionCore:
 
     private val output: HostOutput = new HostOutput:
       override def fileChanged(change: FileChange): Unit = frontend.onFileChanged(change)
-      def print(agentText: String, userText: String): Unit = printLock.withLock:
+      def print(agentText: String, userText: String): Unit =
+        printLock.withLock(frontend.onAgentPrint(agentText, userText))
         sandbox.session.foreach(_.recordAgentPrint(agentText))
-        frontend.onAgentPrint(agentText, userText)
       override def commandRunning(commandLine: String): Unit = frontend.onCommandRunning(commandLine)
       override def commandOutput(text: String): Unit = frontend.onCommandOutput(text)
       override def whileCommandRuns[T](body: => T): T = withClockPaused(body)
