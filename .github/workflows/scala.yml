@@ -286,6 +286,13 @@ jobs:
       with:
         java-version: '21'
         distribution: 'temurin'
+    # Ubuntu 22.04 uses clang 14 unless told otherwise; Scala Native needs 15.
+    - name: Set up clang 15
+      if: runner.os == 'Linux'
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y clang-15
+        echo "LLVM_BIN=/usr/lib/llvm-15/bin" >> "$GITHUB_ENV"
     - name: Build the native terminal program, and the jars to try it with
       run: ./mill distTui + dist
     - name: Show what it needs from the system
