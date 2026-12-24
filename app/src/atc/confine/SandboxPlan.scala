@@ -68,7 +68,7 @@ object SandboxPlan:
     sealedBlock: Boolean = false,
     isolateCopy: Option[Path] = None,
   ): SandboxPlan =
-    val isSealed = sealedBlock
+    val isSealed = sealedBlock || policy.sealedScope(scope)
     val copy = isolateCopy
     val granted =
       policy.rules.flatMap: rule =>

@@ -106,8 +106,7 @@ private[host] trait HostMemory:
   def searchClassifiedMemory(query: Classified[String], prefix: String)(using
     mem: Memory
   ): Classified[List[MemoryRecord]] =
-    // Read-only `mem` allows chaining inside `flatMap`; failed `query` stays failed without touching disk.
-    query.flatMap(q => searchClassifiedMemory(q, prefix))
+    ClassifiedImpl(ClassifiedImpl.unwrap(query).flatMap(q => ClassifiedImpl.unwrap(searchClassifiedMemory(q, prefix))))
 
   // ── Writing and deleting (full Memory^ required) ──────────────────
 

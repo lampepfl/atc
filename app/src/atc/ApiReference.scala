@@ -13,7 +13,7 @@ import java.util.Locale
   *   - `// @order <int>` sets file ordering (default 100, ties broken by path)
   *   - `// @section <title>` begins a section (optional `@modes`, `@short`, `@full`)
   *   - `// @api <Name>` or `// @api <Owner.member>` begins a documented entry
-  *   - `// @modes <m1>, <m2>, ...` restricts modes (`readonly`, `local`, `full`)
+  *   - `// @modes <m1>, <m2>, ...` restricts modes (`readonly`, `isolate`, `local`, `full`)
   *   - `// @short ...` concise description for compact view (and full/help if `@full` is omitted)
   *   - `// @full ...` complete description for full view and `help`
   *   - `// @code <line>` custom displayed signature line (repeatable; overrides real source)

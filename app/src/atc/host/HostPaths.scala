@@ -24,7 +24,7 @@ private[host] trait HostPaths:
   /** Resolve `path` relative to `base` (such as a command's `workingDir`) and canonicalize it. */
   private[host] def canonicalFrom(base: Path, path: String): Path = PlatformPath.canonical(absolute(path, base))
 
-  /** The path a `FileEntry` names: canonical, except that a final link stays itself under its
+  /** The path an internal handle names: canonical, except that a final link stays itself under its
     * canonical parent, so that `delete` removes the link and not its target. */
   private[host] def entryPath(path: String): Path =
     val lexical = absolute(path).toAbsolutePath.nn.normalize.nn
@@ -59,7 +59,14 @@ private[host] trait HostPaths:
   private[host] def requireRead(scope: ScopeId, path: Path, operation: String): Perm =
     requireAccess(scope, path, operation, write = false)
 
+  /** A `classified` block changes nothing: a change would outlast it, and whether it
+    * happened could depend on the block's content (even a classified file's existence
+    * is visible outside). */
   private[host] def requireWrite(scope: ScopeId, path: Path, operation: String): Perm =
+    if policy.sealedScope(scope) then
+      throw SecurityException(
+        s"Access denied: a classified block changes no file ('${PlatformPath.portable(path)}'); keep its result with writeClassified after the block."
+      )
     requireAccess(scope, path, operation, write = true)
 
   private def requireAccess(scope: ScopeId, path: Path, operation: String, write: Boolean): Perm =
@@ -72,28 +79,26 @@ private[host] trait HostPaths:
       throw denied(path, operation, permission, s"Use requestFiles($shown, $access, reason) { ... } to ask the user.")
     permission
 
-  private def requireNotClassified(permission: Perm, path: Path, operation: String, alternative: String): Unit =
-    if permission.classified then
+  /** Refuse to reveal classified content, except inside a `classified` block, whose results stay classified. */
+  private def requireNotClassified(scope: ScopeId, permission: Perm, path: Path, operation: String): Unit =
+    if permission.classified && !policy.sealedScope(scope) then
       throw SecurityException(
-        s"Access denied: '${PlatformPath.portable(path)}' is classified; '$operation' would reveal its content. Use $alternative instead."
+        s"Access denied: '${PlatformPath.portable(path)}' is classified; '$operation' would reveal its content. Do it inside a classified { ... } block, whose result stays classified."
       )
 
-  /** Require read access and that the content is not classified. `alternative`
-    * names what to use instead on a classified path. */
-  private[host] def requireReadable(scope: ScopeId, path: Path, operation: String, alternative: String): Perm =
+  /** Require read access and that the content is not classified. */
+  private[host] def requireReadable(scope: ScopeId, path: Path, operation: String): Perm =
     val permission = requireRead(scope, path, operation)
-    requireNotClassified(permission, path, operation, alternative)
+    requireNotClassified(scope, permission, path, operation)
     permission
 
   /** Require write access and that the target is not classified. */
-  private[host] def requireWritable(
-    scope: ScopeId,
-    path: Path,
-    operation: String,
-    alternative: String = "writeClassified(path, classify(content))"
-  ): Perm =
+  private[host] def requireWritable(scope: ScopeId, path: Path, operation: String): Perm =
     val permission = requireWrite(scope, path, operation)
-    requireNotClassified(permission, path, operation, alternative)
+    if permission.classified then
+      throw SecurityException(
+        s"Access denied: '${PlatformPath.portable(path)}' is classified. Transform the content in a classified { ... } block and save it with writeClassified(path, value)."
+      )
     permission
 
   private[host] def ensureParent(path: Path): Unit = Option(path.getParent).foreach(Files.createDirectories(_))

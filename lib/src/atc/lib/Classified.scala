@@ -6,35 +6,19 @@ import caps.*
 // @order 30
 // @section Classified data
 
+// @api Sealed
+// @short Token for opening classified values inside a classified block.
+// @code abstract class Sealed extends caps.ExclusiveCapability
+@assumeSafe
+abstract class Sealed private[atc] () extends caps.ExclusiveCapability
+
 // @api Classified
-// @short Opaque confidential value (`toString` is `Classified(***)`): transform via read-only `map`/`flatMap`/`zip`; send only to `println`, `writeClassified`, `classifiedChat`, `httpPostClassified`, or `secretHeaders`.
-// @full Confidential data: you can compute with it but never see it.
-//
-//   `map` and `flatMap` accept functions that may capture only **read-only**
-//   capabilities. Within them, you can compute freely, use local `var`s and
-//   arrays, and read files. You can never write, run a command, use the network,
-//   `println`, normal-model `chat` or `ask`, because each of those needs a full
-//   capability. Whatever you compute stays classified; `toString` shows
-//   `Classified(***)`. Whatever the function throws, a stack overflow included,
-//   stays inside too: the result is a failed `Classified`, and no `try` around
-//   `map` sees it. Only the signals that stop an interrupted or timed-out run
-//   pass through.
-//
-//   Do not make nontermination, timeouts, timing or resource consumption depend
-//   on a secret; those side channels are not prevented.
-//
-//   The only supported destinations are `println` (the user sees the value while
-//   you still see `Classified(***)`), `writeClassified` (to a classified file),
-//   `classifiedChat` with the classified model, and `httpPostClassified` or
-//   `secretHeaders` to an allowed host. Calls carrying classified input return a
-//   `Classified` response.
-//
-//   {{{
-//   val secret = readClassified(".env")          // Classified[String]
-//   val upper  = secret.map(_.toUpperCase)       // ok, stays classified
-//   val n      = secret.map(s => s.length * 2)   // ok
-//   println(secret)                              // the user sees it; you don't
-//   }}}
+// @short Confidential result. Transform with map or use reveal inside classified { ... }.
+// @full A mapped result stays classified. The callback may capture only read-only views.
+//   Failures stay inside the value, including fatal errors, except for execution stop signals.
+//   Avoid secret-dependent timing, nontermination and resource consumption.
+//   `println` shows the value to the user and `Classified(***)` to the model.
+//   Save it with `writeClassified` or `rememberClassified` where permitted.
 // @code abstract class Classified[+T]
 @assumeSafe
 abstract class Classified[+T] private[atc] ():
@@ -42,16 +26,6 @@ abstract class Classified[+T] private[atc] ():
   // @show
   def map[B](op: T ->{any.rd} B): Classified[B]
   // @end
-
-  // @api Classified.flatMap
-  // @show
-  def flatMap[B](op: T ->{any.rd} Classified[B]): Classified[B]
-  // @end
-
-  // @api Classified.zip
-  // @short Combine two classified values.
-  // @code def zip[B](that: Classified[B]): Classified[(T, B)]
-  def zip[B](that: Classified[B]): Classified[(T, B)] = flatMap(a => that.map(b => (a, b)))
 
 @assumeSafe
 trait ClassifiedApi:
@@ -61,12 +35,29 @@ trait ClassifiedApi:
   def classify[T](value: T): Classified[T]
   // @end
 
+  // @api classified
+  // @short Read classified files and open classified values inside a read-only block. Its result stays classified.
+  // @full Inside the block use `read`, `ls`, `walk`, `grep`, `grepRecursive`, `search` and
+  //   `execReadOnly` on classified paths. Commands require OS confinement and cannot access the
+  //   network. The block may capture only read-only views. It cannot print, write, ask for
+  //   permissions or use normal chat. Failures stay classified as with `Classified.map`.
+  //   {{{
+  //   val secret = classified { read(".env") }
+  //   val summary = classified { classifiedChat("Summarize " + secret.reveal) }
+  //   println(summary)
+  //   }}}
+  // @show
+  def classified[T](using FileSystem, Exec^)(op: (Sealed^, FileSystem, Exec^) ?->{any.rd} T): Classified[T]
+  // @end
+
+  // @api reveal
+  // @short Open a classified value only inside a classified block.
+  // @show
+  extension [T](c: Classified[T]) def reveal(using Sealed^): T
+  // @end
+
   // @api classifiedChat
-  // @short Ask the configured isolated classified model (pure; usable inside `Classified.map`; fails if unconfigured).
-  // @full Ask the configured classified model. The `String` overload is capability-free and
-  //   may be called inside `Classified.map`; the `Classified` overload keeps the answer
-  //   `Classified`. Fails if no classified model is configured.
+  // @short Ask the trusted classified model inside classified or map. Fails if unconfigured.
   // @show
   def classifiedChat(message: String): String
-  def classifiedChat(message: Classified[String]): Classified[String]
   // @end

@@ -40,14 +40,15 @@ object Prompts:
          |separate `given user: UserIO^` authorizes output, questions, TODOs, tab titles, and `chat`. Ask the user
          |to switch to full mode (`/mode full`) if the task requires network access.""".stripMargin
     case Mode.ReadOnly =>
-      """|Sandbox mode: READ-ONLY (file and memory reads only). In scope: `given io: IOCap` (read-only machine-effect
-         |root), `given fs: FileSystem^{io.rd}` (read-only), and `given mem: Memory^{io.rd}` (read-only). The separate
+      """|Sandbox mode: READ-ONLY (file and memory reads, confined read-only commands). In scope: `given io: IOCap` (read-only machine-effect
+         |root), `given fs: FileSystem^{io.rd}` (read-only), `given mem: Memory^{io.rd}` and `ex: Exec^`.
+         |Run commands only with `execReadOnly`, when OS confinement is available. The separate
          |`given user: UserIO^` authorizes output, questions, TODOs, tab titles, and `chat`. Writes, `remember`,
          |`forget`, `exec`, network calls, and writes inside `requestFiles`/`requestMemory` do not compile ("... cannot
          |subsume a read-only capture set" / "Cannot call update method"); `requestFiles(path, Access.Read, reason)` and
          |`requestMemory(namespace, Access.Read, reason)` can still request wider read access. Do not attempt to work
          |around this restriction: explain what you would change and let the user switch to local or full mode
-         |(`/mode local`, `/mode full`) if edits or commands are needed.""".stripMargin
+         |(`/mode local`, `/mode full`) if edits are needed.""".stripMargin
 
   /** Build the system prompt from environment metadata, active mode, and configured permissions.
     * Session grants never alter this prompt (they appear in tool results), keeping the prefix
@@ -161,8 +162,10 @@ object Prompts:
         "ignored files remain readable by explicit path"
     )
     val commandRules =
-      if environment.commandsConfined then "Commands are OS-confined."
-      else "Commands run unconfined with the user's OS privileges and network."
+      if environment.commandsConfined then
+        "Commands are OS-confined. Use execReadOnly for read-only work. Offline read-only commands need no " +
+          "command grant. Network access requires withNetwork in full mode and an allowed destination."
+      else "Commands run unconfined with the user's OS privileges and network. execReadOnly is unavailable."
     val environmentLines = List(
       "## Environment",
       s"- working directory: ${quoted(environment.workingDirectory)}",
@@ -207,8 +210,7 @@ object Prompts:
          |   escapes (`write(\"app.py\", texts(\"app.py\"))`, `replaceExact(path, texts(\"old\"), texts(\"new\"))`).
          |4. Verify changes using the project's build and test commands via `exec` (or `spawn` for interactive servers
          |   and REPLs) when permitted. Print `exitCode` and both `stdout` and `stderr` (build tools often write to
-         |   stderr, and `ProcessResult.toString` displays lengths only). Commands run with the user's OS privileges
-         |   and network; `commands` patterns govern command execution while `hosts` governs only `http*` calls.
+         |   stderr, and `ProcessResult.toString` displays lengths only). Respect the mode and confinement rules above.
          |   Pass child environment overrides via `ExecOptions(env = ...)`, not `NAME=value command`, and pass the
          |   same map to `requestExec(commands, reason, env = ...)`.
          |5. Report output explicitly with `println`. Because the REPL also echoes top-level `val`s and the trailing
@@ -256,22 +258,19 @@ object Prompts:
           |  helper that writes files requires `(using fs: FileSystem^)`, one that writes memory requires
           |  `(using mem: Memory^)`, `val ro: FileSystem^{fs.rd} = fs` / `val rom: Memory^{mem.rd} = mem` create
           |  read-only views, and a helper that runs commands requires `(using ex: Exec^, fs: FileSystem^)`.
-          |- Prefer path-based helpers (`read`, `write`, `ls`, `walk`, `exists`, ...) over `access(...)` handles. Top-level
-          |  `val`s holding capturing values (`FileEntry`, `Process`) or lambdas capturing any capability require
-          |  explicit types (`val e: FileEntry^{fs} = access("x")`, `val p: Process^{ex} = spawn("...")`); prefer
-          |  `def`s or inline expressions when simpler.
+          |- Top-level values that capture capabilities require explicit types, e.g. `val p: Process^{ex} = spawn("...")`.
+          |  Prefer `def`s or inline expressions when simpler.
           |- Prefer `readRange(path, from, to)` and `search(dir, regex, glob, SearchOptions(...))` on large files or
           |  trees. Inspect `limited` and narrow or raise limits rather than assuming a capped search is exhaustive.
           |- Do not catch fatal throwables: `catch case _: Throwable` (or `Error`, `StackOverflowError`, ...), bare
           |  `catch case _ =>`, extractor arms (`catch case NonFatal(e) =>`), and references to `InterruptedException`
           |  or `ThreadDeath` are rejected. Catch a specific non-fatal type such as `Exception` or a `RuntimeException`
           |  subtype; fatal errors terminate evaluation by design.
-          |- Classified data (`readClassified`, `recallClassified`, `Classified[T]`): values remain opaque to you; `map`,
-          |  `flatMap`, and `zip` accept callbacks capturing read-only capabilities only (such as file or memory reads,
-          |  or `classifiedChat(String)`, which is deliberately capability-free because the classified model is assumed
-          |  isolated and effect-free). Authorized sinks (`println`, `writeClassified`, `rememberClassified`,
-          |  `classifiedChat`, `httpPostClassified`, `secretHeaders`) and side-channel rules are documented on
-          |  `Classified` below.""".stripMargin
+          |- Use `classified { read(".env") }` for confidential files. Inside that block, use `reveal` to open
+          |  classified values such as `recallClassified(key)`. Results and failures stay classified. Both the block
+          |  and `map` may capture only read-only capabilities. Show results to the user with `println`, store them
+          |  with `writeClassified` or `rememberClassified`, or use `classifiedChat` inside the block. Never send
+          |  classified data through HTTP, normal chat or a networked command.""".stripMargin
 
     val apiReference =
       s"## API reference\nAll members below are in scope alongside the current mode's givens. $referenceNote\n" +

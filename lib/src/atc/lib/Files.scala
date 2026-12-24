@@ -49,12 +49,6 @@ trait FilesApi:
   def requestFiles[T, C^](path: String, access: Access, reason: String)(using UserIO^, FileSystem^{C})
                          (op: (FileSystem^{any.rd, C}) ?=> T): T
 
-  // @api access
-  // @short Handle for `path` (relative paths resolve against the working directory); read-only when `fs` is.
-  // @show
-  def access(path: String)(using fs: FileSystem): FileEntry^{fs}
-  // @end
-
   // @api read
   // @short Read a whole file.
   // @show
@@ -130,7 +124,7 @@ trait FilesApi:
   // @end
 
   // @api walk
-  // @short All descendants of `dir`, parents before children (classified subtrees skipped).
+  // @short All descendants of `dir`, parents before children (classified subtrees skipped outside `classified { ... }`).
   // @show
   def walk(dir: String)(using FileSystem): List[String]
   // @end
@@ -156,19 +150,20 @@ trait FilesApi:
   // @end
 
   // @api grepRecursive
-  // @short Search unclassified files under `dir` matching `glob` for a regex (`quote(text)` for literal text).
+  // @short Search files under `dir` matching `glob` for a regex (`quote(text)` for literal text; classified files skipped outside `classified { ... }`).
   // @full Search the files under `dir` selected by `glob` (see `find`) for a regex
-  //   (`quote(text)` for literal text); classified files are skipped. Without a
-  //   `glob`, searches every file.
+  //   (`quote(text)` for literal text); classified files are skipped outside a `classified`
+  //   block. Without a `glob`, searches every file.
   // @code def grepRecursive(dir: String, pattern: String, glob: String = "**")(using FileSystem): List[GrepMatch]
   def grepRecursive(dir: String, pattern: String)(using FileSystem): List[GrepMatch]
   def grepRecursive(dir: String, pattern: String, glob: String)(using FileSystem): List[GrepMatch]
 
   // @api search
-  // @short Search unclassified files with explicit limits (`limited` reports any cap reached).
-  // @full Search readable, unclassified files, with explicit work and output limits.
-  //   Matching examines retained line prefixes only; `limited` reports any cap reached.
-  //   Glob syntax is the same as `find`. Narrow the directory or raise limits when needed.
+  // @short Search readable files with explicit limits (`limited` reports any cap reached; classified files skipped outside `classified { ... }`).
+  // @full Search readable files (skipping classified files outside a `classified` block), with
+  //   explicit work and output limits. Matching examines retained line prefixes only; `limited`
+  //   reports any cap reached. Glob syntax is the same as `find`. Narrow the directory or raise
+  //   limits when needed.
   // @show
   def search(dir: String, pattern: String, glob: String, options: SearchOptions)(using FileSystem): SearchResult
   // @end
@@ -177,12 +172,6 @@ trait FilesApi:
   // @short Regex matching `text` literally (`\Q…\E`), for `grep`, `search`, or `sed`.
   // @show
   def quote(text: String): String
-  // @end
-
-  // @api readClassified
-  // @short Read a file as `Classified` (required for classified paths).
-  // @show
-  def readClassified(path: String)(using FileSystem): Classified[String]
   // @end
 
   // @section File writing and editing

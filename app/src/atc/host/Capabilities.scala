@@ -20,13 +20,15 @@ import scala.util.Using
 sealed trait Scoped:
   def scope: ScopeId
 
-final class FileSystemImpl(val scope: ScopeId, val host: Host) extends FileSystem, Scoped:
-  def access(path: String): FileEntry = FileEntryImpl(this, host.entryPath(path))
+final class FileSystemImpl(val scope: ScopeId, val host: Host) extends FileSystem, Scoped
 
 /** `env` holds the variables a `withEnv` block sets for the commands run with this capability. */
-final class ExecImpl(val scope: ScopeId, val env: Map[String, String] = Map.empty) extends Exec, Scoped
+final class ExecImpl(val scope: ScopeId, val env: Map[String, String] = Map.empty, val network: Option[ScopeId] = None)
+    extends Exec, Scoped
 
 final class NetworkImpl(val scope: ScopeId) extends Network, Scoped
+
+final class SealedImpl(val scope: ScopeId) extends Sealed, Scoped
 
 final class MemoryImpl(val scope: ScopeId, val host: Host) extends Memory, Scoped:
   def entry(key: String): MemoryEntry = MemoryEntryImpl(this, MemoryKey.normalizeKey(key))
@@ -69,7 +71,7 @@ final class MemoryEntryImpl(mem: MemoryImpl, normalizedKey: String) extends Memo
   * under its canonical parent. Each operation resolves it again and checks and acts on the
   * result, so a link planted there afterwards is judged by its own target, not the one checked
   * when the handle was made. Only `delete` acts on a link itself. */
-final class FileEntryImpl(fs: FileSystemImpl, at: Path) extends FileEntry:
+private[atc] final class FileEntryImpl(fs: FileSystemImpl, at: Path):
   private def host: Host = fs.host
   private def scope: ScopeId = fs.scope
   private[host] val rawPath: Path = at
@@ -93,20 +95,10 @@ final class FileEntryImpl(fs: FileSystemImpl, at: Path) extends FileEntry:
     (p, permission)
 
   /** The current target, checked to be readable and not classified. */
-  private def readable(operation: String, alternative: String): Path =
+  private def readable(operation: String): Path =
     val p = canonicalPath
-    host.requireReadable(scope, p, operation, alternative)
+    host.requireReadable(scope, p, operation)
     p
-
-  /** Run `op` (a read of classified content) as a `Classified` result: the
-    * permission check and any failure, fatal errors included, stay inside the
-    * classified value. */
-  private def asClassified[T](operation: String)(op: Path => T): Classified[T] =
-    val result = ClassifiedImpl.attempt:
-      val p = canonicalPath
-      host.requireRead(scope, p, operation)
-      op(p)
-    ClassifiedImpl(result)
 
   def path: String = PlatformPath.portable(at)
 
@@ -124,11 +116,11 @@ final class FileEntryImpl(fs: FileSystemImpl, at: Path) extends FileEntry:
 
   def isClassified: Boolean = host.requireRead(scope, canonicalPath, "isClassified").classified
 
-  def size: Long = Files.size(readable("size", "readClassified()"))
+  def size: Long = Files.size(readable("size"))
 
   def read(): String = String(readBytes(), UTF_8)
 
-  def readBytes(): Array[Byte] = Files.readAllBytes(readable("read", "readClassified()")).nn
+  def readBytes(): Array[Byte] = Files.readAllBytes(readable("read")).nn
 
   def readLines(): List[String] = read().linesIterator.toList
 
@@ -159,7 +151,7 @@ final class FileEntryImpl(fs: FileSystemImpl, at: Path) extends FileEntry:
     maxReadChars: Long = Long.MaxValue
   )(op: (String, Long, Int) => Boolean): Boolean =
     if maxChars < 0 then throw IllegalArgumentException(s"maxChars must be non-negative (got $maxChars)")
-    val p = readable(operation, "readClassified()")
+    val p = readable(operation)
     Using.resource(InputStreamReader(Files.newInputStream(p).nn, UTF_8)): reader =>
       val input = new Array[Char](8192)
       val prefix = StringBuilder(math.min(maxChars, input.length))
@@ -209,11 +201,11 @@ final class FileEntryImpl(fs: FileSystemImpl, at: Path) extends FileEntry:
 
   /** Open this file for streaming reads; checked like `read`. The caller must
     * close the returned stream. */
-  private[host] def openRead(): InputStream = Files.newInputStream(readable("read", "readClassified()")).nn
+  private[host] def openRead(): InputStream = Files.newInputStream(readable("read")).nn
 
   /** Verify write access (and non-classified status) before read-modify-write edits. */
   private[host] def requireWritable(operation: String): Unit =
-    host.requireWritable(scope, canonicalPath, operation, "readClassified() and writeClassified()")
+    host.requireWritable(scope, canonicalPath, operation)
     ()
 
   /** Stream `in` into this file; checked like `writeBytes`. When source and
@@ -272,26 +264,18 @@ final class FileEntryImpl(fs: FileSystemImpl, at: Path) extends FileEntry:
     else host.withFileChange(p, "directory created")(Files.createDirectories(p))
     ()
 
-  def children: List[FileEntry] =
-    host.visibleChildren(scope, readable("children", "childrenClassified")).map(FileEntryImpl(fs, _))
+  def children: List[FileEntryImpl] =
+    host.visibleChildren(scope, readable("children")).map(FileEntryImpl(fs, _))
 
-  def walk(): List[FileEntry] =
-    host.walkPaths(scope, readable("walk", "walkClassified"), intoClassified = false).map(FileEntryImpl(fs, _))
+  def walk(): List[FileEntryImpl] =
+    host.walkPaths(scope, readable("walk"), intoClassified = host.policy.sealedScope(scope)).map(FileEntryImpl(fs, _))
 
   /** The non-directory descendants `walk` lists, lazily; classified ones only when `classified`. */
   private[host] def files(classified: Boolean, operation: String = "walk"): Iterator[FileEntryImpl] =
-    host.iteratePaths(scope, readable(operation, "walkClassified"), intoClassified = false)
-      .filter(entry => !entry.isDirectory && (classified || !entry.permission.classified))
+    val isSealed = host.policy.sealedScope(scope)
+    host.iteratePaths(scope, readable(operation), intoClassified = isSealed)
+      .filter(entry => !entry.isDirectory && (classified || isSealed || !entry.permission.classified))
       .map(entry => FileEntryImpl(fs, entry.path))
-
-  def readClassified(): Classified[String] =
-    asClassified("readClassified")(Files.readString(_, UTF_8).nn)
-
-  def childrenClassified: Classified[List[String]] =
-    asClassified("childrenClassified")(host.visibleChildren(scope, _).map(PlatformPath.portable))
-
-  def walkClassified(): Classified[List[String]] =
-    asClassified("walkClassified")(host.walkPaths(scope, _, intoClassified = true).map(PlatformPath.portable))
 
   def writeClassified(content: Classified[String])(using caller: FileSystem): Unit =
     host.policy.requireScopeOpen(host.scopeOf(caller))

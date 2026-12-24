@@ -57,12 +57,7 @@ class CapabilitySuite extends munit.FunSuite, ReplAssertions:
     assertOk(run("""val ro: IOCap^{io.rd} = io; val rofs: FileSystem^{fs.rd} = fs; 1"""))
 
   test("reading works through either view"):
-    assertOk(run("""val rofs: FileSystem^{fs.rd} = fs; read("a.txt").length + rofs.access("a.txt").read().length"""))
-
-  test("a read-only FileEntry cannot be mutated"):
-    // Every `update def` of FileEntry is unreachable through a read-only file system.
-    for op <- List("""write("x")""", """append("x")""", "delete()", "mkdir()") do
-      assertFails(run(s"""val rofs: FileSystem^{fs.rd} = fs; rofs.access("a.txt").$op"""), "read-only")
+    assertOk(run("""val rofs: FileSystem^{fs.rd} = fs; read("a.txt").length + read("a.txt")(using rofs).length"""))
 
   test("a read-only FileSystem cannot be used for the writing path helpers"):
     for call <- List(
@@ -84,17 +79,11 @@ class CapabilitySuite extends munit.FunSuite, ReplAssertions:
     assertFails(run("""def h(using fs: FileSystem) = write("a.txt", "x"); h(using fs)"""))
     assertOk(run("""def h2(using fs: FileSystem^) = write("a.txt", "x"); h2(using fs)"""))
 
-  test("access(...) mirrors the view of the file system it is given"):
-    assertOk(run("""access("a.txt").read().length"""))
-    assertOk(run("""val rofs: FileSystem^{fs.rd} = fs; access("a.txt")(using rofs).read().length"""))
-    assertFails(run("""val rofs: FileSystem^{fs.rd} = fs; access("a.txt")(using rofs).write("x")"""), "read-only")
-
   test("every exec, execOutput and spawn overload requires a full file system as well as a full Exec"):
     val echo = env.scalaString(echoCommand)
     val calls = List(
       "ExecCommand" -> s"exec($echo)",
       "ExecArgs" -> s"exec($echo, Nil)",
-      "ExecWorkingDir" -> s"exec($echo, Nil, \".\")",
       "ExecOptions" -> s"exec($echo, Nil, ExecOptions())",
       "ExecOutputCommand" -> s"execOutput($echo)",
       "ExecOutputArgs" -> s"execOutput($echo, Nil)",
@@ -162,7 +151,7 @@ class CapabilitySuite extends munit.FunSuite, ReplAssertions:
     ))
 
   test("a read-only view of fs can read and never write, even inside Classified.map"):
-    assertOk(run("""val rofs: FileSystem^{fs.rd} = fs; rofs.access("a.txt").read().length"""))
+    assertOk(run("""val rofs: FileSystem^{fs.rd} = fs; read("a.txt")(using rofs).length"""))
     assertFails(run("""val rofs: FileSystem^{fs.rd} = fs; write("a.txt", "x")(using rofs)"""), "read-only")
     assertOk(run("""val rofs: FileSystem^{fs.rd} = fs; classify("a.txt").map(p => read(p)(using rofs)).toString"""))
     // A read through the full `fs` is charged as `fs.rd`, which the pure callback admits.
@@ -221,9 +210,9 @@ class CapabilitySuite extends munit.FunSuite, ReplAssertions:
     // ...and the grant is gone once the block ends (it was "allow once").
     assertFails(run(s"read($fileCode)"))
 
-  test("a FileEntry from a requestFiles block cannot escape it"):
-    assertFails(run("""val leaked = requestFiles("/tmp") { access("/tmp") }"""), "leak")
-    assertFails(run("""val e: FileEntry^{fs} = requestFiles("/tmp") { fs2 ?=> fs2.access("/tmp/x") }"""), "leak")
+  test("the file system of a requestFiles block cannot escape it"):
+    assertFails(run("""val leaked = requestFiles("/tmp") { summon[FileSystem] }"""), "leak")
+    assertFails(run("""val e: FileSystem^{fs} = requestFiles("/tmp") { fs2 ?=> fs2 }"""))
 
   test("a closure over the block's file system cannot escape it"):
     // `read` needs only read-only access, so this surfaces as the REPL's
@@ -231,6 +220,16 @@ class CapabilitySuite extends munit.FunSuite, ReplAssertions:
     // way the capability does not cross the block boundary.
     assertFails(run("""val fn: () -> String = requestFiles("/tmp") { () => read("/tmp/x") }"""))
     assertFails(run("""val fn2 = requestFiles("/tmp") { fs2 ?=> () => read("/tmp/x")(using fs2) }"""))
+
+  test("the network-enabled Exec of a withNetwork block cannot escape it"):
+    assertFails(run("""val leaked = withNetwork { summon[Exec^] }"""), "leak")
+    assertFails(run(s"""val later = withNetwork { () => exec(${ujson.write(echoCommand)}) }"""), "leak")
+
+  test("withNetwork cannot run inside a pure Classified.map"):
+    assertFails(
+      run(s"""classify("s").map(s => withNetwork { exec(${ujson.write(echoCommand)}, List(s)).stdout })"""),
+      "not included in the allowed capture set",
+    )
 
   test("requestFiles hands the block a file system as capable as the caller's"):
     // Full mode: the caller's `fs` is full, so the block's is too and may write.
@@ -294,10 +293,6 @@ class CapabilitySuite extends munit.FunSuite, ReplAssertions:
       "mark todo" -> """classify("s").map(s => { markTodo(s, TodoStatus.Done); s })""",
       "normal model" -> """classify("s").map(s => chat(s))""",
       "write a file" -> """classify("s").map(s => { write("leak.txt", s); s })""",
-      "write through a handle" -> """classify("s").map(s => { access("leak.txt").write(s); s })""",
-      "write through a handle of fs" -> """classify("s").map(s => { fs.access("leak.txt").write(s); s })""",
-      "write through a local handle" -> """classify("s").map(s => { val e = fs.access("leak.txt"); e.append(s); s })""",
-      "delete through a child handle" -> """classify("s").map(s => { access(".").children.foreach(_.delete()); s })""",
       "regex sed" -> """classify("s").map(s => { sed("a.txt", "content", s); s })""",
       "move a file" -> """classify("s").map(s => { move("a.txt", s); s })""",
       "copy a file" -> """classify("s").map(s => { copy("a.txt", s); s })""",
@@ -340,13 +335,13 @@ class CapabilitySuite extends munit.FunSuite, ReplAssertions:
       """classify("s").map(s => { println(s)(using u); s })""",
       """classify("s").map(s => ask(s)(using u))""",
       """classify("s").map(s => { write("leak.txt", s)(using w); s })""",
-      """classify("s").map(s => { w.access("leak.txt").write(s)(using w); s })""",
+      """classify("s").map(s => { append("leak.txt", s)(using w); s })""",
       """classify("s").map(viaU)""",
     )
     for code <- attacks do
       val result = run(code)
       assert(!result.success, s"leaked into Classified.map: $code\n${result.render}")
-    assertFails(run("""val g: () ->{w.rd} Unit = () => w.access("x.txt").write("y")(using w)"""))
+    assertFails(run("""val g: () ->{w.rd} Unit = () => write("x.txt", "y")(using w)"""))
     assertFails(run("""val g: () ->{u.rd} Unit = () => println("y")(using u)"""))
 
   test("a monitor may capture io and what derives from it, and what its create made, nothing else"):
@@ -399,23 +394,48 @@ class CapabilitySuite extends munit.FunSuite, ReplAssertions:
         s"""requestFiles(".") { addMonitor("scoped files", $later) { () => send => send(read("a.txt")) } }""",
         s"""def counting(): Int = { var n = 0; addMonitor("var", $later) { () => send => n += 1 } }""",
         s"""addMonitor("send kept", $later) { () => var kept: (String => Unit) | Null = null; send => kept = send }""",
-        s"""addMonitor("secret sent", $later) { () => val s = readClassified("a.txt"); send => { s.map(send); () } }""",
+        s"""addMonitor("secret sent", $later) { () => val s = classified { read("a.txt") }; send => { s.map(send); () } }""",
         s"""classify("s").map(s => addMonitor("in map", $later) { () => send => send(s) })""",
         s"""addMonitor("send in map", $later) { () => send => classify("s").map(s => send(s)); () }""",
-        s"""addMonitor("send in flatMap", $later) { () => send => classify("s").flatMap(s => { send(s); classify(1) }); () }""",
+        s"""addMonitor("send in classified", $later) { () => send => classified { send("s"); 1 }; () }""",
       )
       for code <- rejected do
         val result = run(code)
         assert(!result.success, s"accepted: $code\n${result.render}")
     finally env.host.stopMonitors()
 
+  test("a classified block admits its own capabilities and rejects every outward channel"):
+    assertOk(run("""classified { read("a.txt").length }"""))
+    assertOk(run("""classified { classify("s").reveal.length + read("a.txt").length }"""))
+    assertOk(run("""classified { var n = 0; n += 1; classified { n }; n }"""))
+    val rejected = List(
+      "print to the user" -> """classified { println("x"); 1 }""",
+      "ask the user" -> """classified { ask("q") }""",
+      "normal model" -> """classified { chat("q") }""",
+      "http" -> """classified { httpGet("http://example.com") }""",
+      "ask for permissions" -> """classified { requestFiles("/tmp") { read("/tmp/x") } }""",
+      "write through the outer fs" -> """classified { write("a.txt", "x")(using fs); 1 }""",
+      "the outer Exec" -> """classified { val e = ex; 1 }""",
+      "an outer var" -> """def f(): Int = { var leak = ""; classified { leak = "s"; 1 }; 0 }""",
+      "an outer array" -> """def g(): Int = { val a: Array[String]^ = Array(""); classified { a(0) = "s"; 1 }; 0 }""",
+      "the token escapes" -> """val t = classified { summon[Sealed^] }""",
+      "the block's file system escapes" -> """val f2 = classified { summon[FileSystem] }""",
+      "a write through its own file system" -> """classified { write("a.txt", "x"); 1 }""",
+      "exec, which may write" -> """classified { exec("echo") }""",
+      "a closure over it escapes" -> """val f3 = classified { () => read("a.txt") }""",
+      "reveal outside a block" -> """classify("s").reveal""",
+      "reveal inside map" -> """classify("s").map(s => classify(s).reveal)""",
+    )
+    for (what, code) <- rejected do
+      val r = run(code)
+      assert(!r.success, s"$what compiled in a classified block:\n${r.output}")
+
   test("capability values cannot be smuggled into Classified.map as its argument"):
     // `classify` does not erase a value's capture provenance. Even though each
     // capability arrives as the lambda parameter rather than a free variable,
     // using it for an effect would make `map` impure and must be rejected.
     val attacks = List(
-      "FileSystem" -> """classify(fs).map(hidden => hidden.access("leak.txt").write("x"))""",
-      "FileEntry" -> """classify(access("a.txt")).map(hidden => hidden.write("x"))""",
+      "FileSystem" -> """classify(fs).map(hidden => write("leak.txt", "x")(using hidden))""",
       "Network" -> """classify(net).map(hidden => httpGet("http://example.com")(using hidden))""",
       "UserIO" -> """classify(user).map(hidden => println("leak")(using hidden))""",
       "Memory" -> """classify(mem).map(hidden => remember("project/leak", "x")(using hidden))""",
@@ -459,9 +479,9 @@ class CapabilitySuite extends munit.FunSuite, ReplAssertions:
     assertOk(run("""def trusted(s: String) = classifiedChat(s)"""))
     assertOk(run("""classify("def-secret").map(trusted).toString"""))
     assert(env.classifiedChats.contains("def-secret"), env.classifiedChats.toString)
-    // The Classified overload is exactly the convenient label-preserving wrapper.
+    // In a classified block the answer keeps the label.
     assertOk(
-      run("""val answer: Classified[String] = classifiedChat(classify("wrapped-secret")); answer.toString""")
+      run("""val answer: Classified[String] = classified { classifiedChat("wrapped-secret") }; answer.toString""")
     )
     assert(env.classifiedChats.contains("wrapped-secret"), env.classifiedChats.toString)
 
@@ -477,8 +497,8 @@ class CapabilitySuite extends munit.FunSuite, ReplAssertions:
     assertOk(
       run("""val rom: Memory^{mem.rd} = mem; classify("project/cap-note").map(k => recall(k)(using rom)).toString""")
     )
-    assertOk(run("""classify("project/cap-note").flatMap(k => recallClassified(k)).toString"""))
-    assertOk(run("""classify("hello").flatMap(q => searchClassifiedMemory(q)).toString"""))
+    assertOk(run("""classified { recallClassified(classify("project/cap-note").reveal).reveal }.toString"""))
+    assertOk(run("""searchClassifiedMemory(classify("hello")).toString"""))
 
     for op <- List(
         """remember("project/cap-note", "x")(using rom)""",

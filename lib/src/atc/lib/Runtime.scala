@@ -15,6 +15,9 @@ trait Derivations:
   def network(using io: IOCap^): Network^{io}
   /** The configured file system as read-only, whatever `io` is (read-only mode's `fs`). */
   def readOnlyFileSystem(using io: IOCap): FileSystem^{io.rd}
+  /** Commands restricted to read-only file access by the host and OS. Full `Exec^`
+    * (not `{io.rd}`) so it cannot flow into `Classified.map` or bypass a `classified` block. */
+  def readOnlyProcesses(using io: IOCap): Exec^
   /** The configured persistent memory store, full (read + write); needs a full `io`. */
   def memory(using io: IOCap^): Memory^{io}
   /** The configured persistent memory store as read-only, whatever `io` is (read-only mode's `mem`). */
@@ -44,6 +47,7 @@ object Runtime:
   def processes(using io: IOCap^): Exec^{io} = host.processes
   def network(using io: IOCap^): Network^{io} = host.network
   def readOnlyFileSystem(using io: IOCap): FileSystem^{io.rd} = host.readOnlyFileSystem
+  def readOnlyProcesses(using io: IOCap): Exec^ = host.readOnlyProcesses
   def memory(using io: IOCap^): Memory^{io} = host.memory
   def readOnlyMemory(using io: IOCap): Memory^{io.rd} = host.readOnlyMemory
 

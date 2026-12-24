@@ -337,7 +337,7 @@ class IdeServerSuite extends munit.FunSuite:
         ujson.Obj(
           "type" -> "prompt",
           "text" ->
-            """run: val answer = 40; write("hello.txt", "hi\n"); println(readClassified("secrets/token.txt").map(_.startsWith("sk-live"))); answer""",
+            """run: val answer = 40; write("hello.txt", "hi\n"); println(classified { read("secrets/token.txt") }.map(_.startsWith("sk-live"))); answer""",
         )
       )
       val turn1 = harness.collectUntil(_("type").str == "turn_end")

@@ -1,7 +1,7 @@
 package atc.host
 
 import atc.{ProcessFixture, ScalaSource, TestEnv, TestImages, Threads}
-import atc.lib.{Todo, TodoStatus}
+import atc.lib.{ExecOptions, Todo, TodoStatus}
 import atc.perms.*
 import atc.platform.{PathGlob, Platform, PlatformPath}
 
@@ -28,6 +28,9 @@ class HostSuite extends munit.FunSuite:
     hosts = List("example.com"),
     prefix = "atc-host",
   )
+  private def entryOf(e: TestEnv, path: String): FileEntryImpl =
+    FileEntryImpl(e.fs.asInstanceOf[FileSystemImpl], e.host.entryPath(path))
+  private def access(path: String): FileEntryImpl = entryOf(env, path)
   private val root = env.root
   env.file("src/A.scala", "object A")
   env.file("secrets/key.txt", "s3cret")
@@ -184,7 +187,7 @@ class HostSuite extends munit.FunSuite:
     assert(Files.exists(root.resolve("moved/mv2.txt")))
     intercept[IllegalArgumentException](move("moved", "elsewhere"))
     val e = intercept[SecurityException](move("secrets/key.txt", "leaked.txt")) // the read refuses classified
-    assert(e.getMessage.nn.contains("readClassified"), e.getMessage)
+    assert(e.getMessage.nn.contains("classified { ... } block"), e.getMessage)
     assert(Files.exists(root.resolve("secrets/key.txt")) && !Files.exists(root.resolve("leaked.txt")))
     intercept[SecurityException](copy("README.md", "secrets/copy.txt")) // the write refuses a classified target
 
@@ -547,10 +550,10 @@ class HostSuite extends munit.FunSuite:
     val e = intercept[SecurityException](read("/etc/hosts"))
     assert(e.getMessage.nn.contains("requestFiles"), e.getMessage)
 
-  test("classified: plain read denied, classified read ok, listing rules"):
+  test("classified: plain read denied, read in a classified block ok, listing rules"):
     val e = intercept[SecurityException](read("secrets/key.txt"))
-    assert(e.getMessage.nn.contains("readClassified"))
-    assertEquals(TestEnv.reveal(readClassified("secrets/key.txt")), "s3cret")
+    assert(e.getMessage.nn.contains("classified {"))
+    assertEquals(TestEnv.reveal(classified { read("secrets/key.txt") }), "s3cret")
     assert(access("secrets/key.txt").isClassified)
     intercept[SecurityException](access("secrets/key.txt").size)
     // the classified dir itself is visible in its parent, but not enterable
@@ -558,13 +561,13 @@ class HostSuite extends munit.FunSuite:
     assert(top.contains("secrets"))
     assert(!top.contains("private"), top.toString) // no access -> invisible
     intercept[SecurityException](ls("secrets"))
-    val inside = TestEnv.reveal(access("secrets").childrenClassified).map(p => Path.of(p).getFileName.toString)
+    val inside = TestEnv.reveal(classified { ls("secrets") }).map(p => Path.of(p).getFileName.toString)
     assertEquals(inside.sorted, List("key.txt", "sub"))
     val walked = walk(".").map(env.rel)
     assert(walked.contains("secrets"))
     assert(!walked.exists(_.startsWith("secrets/")), walked.toString)
     assert(!walked.exists(_.startsWith("private")))
-    val walkedC = TestEnv.reveal(access(".").walkClassified()).map(env.rel)
+    val walkedC = TestEnv.reveal(classified { walk(".") })
     assert(walkedC.contains("secrets/sub/deep.txt"))
 
   test("a denial names the operation the agent called, and reads as a phrase in front of the path"):
@@ -626,7 +629,7 @@ class HostSuite extends munit.FunSuite:
     assert(e.getMessage.nn.contains("requestExec"))
     env.decisions = List(Decision.AllowSession)
     assertEquals(requestExec(Set(pattern), "inspect cwd") { exec(pwd).exitCode }, 0)
-    assertEquals(exec(pwd, Nil, root.toString).exitCode, 0) // session grant persists
+    assertEquals(exec(pwd, Nil, ExecOptions(workingDir = root.toString)).exitCode, 0) // session grant persists
 
   test("commands do not inherit the variables that hold provider keys"):
     val plain = TestEnv(commands = List(ProcessFixture.pattern("env")))
@@ -727,15 +730,15 @@ class HostSuite extends munit.FunSuite:
     )
     val link = PlatformPath.portable(linked.root.resolve("pub/link.txt"))
     intercept[SecurityException](linked.host.read("pub/link.txt"))
-    val listed = linked.host.access("pub").children
+    val listed = entryOf(linked, "pub").children
     assertEquals(listed.map(_.path), List(link), "a link is listed under its own path")
     assert(listed.head.isClassified)
     intercept[SecurityException](listed.head.read())
-    intercept[SecurityException](linked.host.access("pub").walk().head.read())
+    intercept[SecurityException](entryOf(linked, "pub").walk().head.read())
     // `ls` shows the same path (relative to the root, as listings are), and
-    // `readClassified` stays the way in.
+    // a classified block stays the way in.
     assertEquals(linked.host.ls("pub"), List("pub/link.txt"))
-    linked.host.readClassified(listed.head.path)
+    assertEquals(TestEnv.reveal(linked.host.classified { linked.host.read(listed.head.path) }), "THE-SECRET")
 
   test("symlink escaping cwd is judged by its target"):
     val outside = TestEnv.outsideDir()
@@ -827,7 +830,7 @@ class HostSuite extends munit.FunSuite:
   test("a handle kept across a symlink swap is judged by the link's current target"):
     val name = "swapped.txt"
     env.file(name, "plain")
-    val entry = env.fs.access(name)
+    val entry = entryOf(env, name)
     assertEquals(entry.read(), "plain")
     Files.delete(root.resolve(name))
     assume(
@@ -1060,9 +1063,9 @@ class HostSuite extends munit.FunSuite:
       prefix = "atc-host-closed-caller",
     )
     scopedEnv.file("open.txt", "initial")
-    val entry = scopedEnv.fs.access("open.txt")
-    val dirEntry = scopedEnv.fs.access("closed-dir")
-    val secretEntry = scopedEnv.fs.access("secrets/out.txt")
+    val entry = entryOf(scopedEnv, "open.txt")
+    val dirEntry = entryOf(scopedEnv, "closed-dir")
+    val secretEntry = entryOf(scopedEnv, "secrets/out.txt")
 
     var escapedFs: atc.lib.FileSystem | Null = null
     scopedEnv.host.requestFiles(".", atc.lib.Access.Read, "capture scope")(using scopedEnv.user, scopedEnv.fs):

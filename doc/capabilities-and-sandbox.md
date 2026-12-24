@@ -21,8 +21,8 @@ A write in read-only mode fails before the policy receives an operation.
 
 `T^{c}` describes a value that may retain capability `c`; `T^{c, d}` permits both.
 Subcapturing expresses coverage: `{c}` is covered by `{c, d}`. Coverage can also follow a
-reference's declared captures, so a handle typed `FileEntry^{fs}` is accounted for by
-`fs`. For ordinary capturing types, a smaller permitted capture set gives a more specific
+reference's declared captures, so a handle typed `MemoryEntry^{mem}` is accounted for by
+`mem`. For ordinary capturing types, a smaller permitted capture set gives a more specific
 type. Capture sets describe possible dependencies, not a list of operations already run.
 
 Function types make the distinction explicit:
@@ -108,8 +108,8 @@ this distinction internally with a reader qualifier. See
 
 ```scala
 val ro: FileSystem^{fs.rd} = fs
-ro.access("notes.txt").read()           // permitted when the file policy allows it
-ro.access("notes.txt").write("changed") // compile error: read-only receiver
+read("notes.txt")(using ro)             // subject to the file policy
+write("notes.txt", "changed")(using ro) // compile error
 ```
 
 `Exec` and `Network` extend only `ExclusiveCapability`. They do not support `.rd`; a bare
@@ -153,7 +153,7 @@ never by scanning for Scala keywords:
 - `// @order <int>` orders files when assembling the reference (default `100`, ties broken by path).
 - `// @section <title>` starts a section and sets default `@modes` for entries in it; empty sections are omitted automatically.
 - `// @api <Name>` or `// @api <Owner.member>` defines a top-level symbol or attaches a member to its enclosing `@api <Owner>`. Unannotated code (`Cap`, `@assumeSafe`, companion objects, method bodies, imports, `Runtime`, `JsonCodec`) is never shown.
-- `// @modes <m1>, <m2>, ...` restricts sections, types, tools, or individual members (such as `FileEntry`'s `update def` methods) to `readonly`, `local`, or `full`. Both the system prompt and `/interface` filter by the active mode.
+- `// @modes <m1>, <m2>, ...` restricts sections, types, tools, or individual members (such as `MemoryEntry`'s `update def` methods) to `readonly`, `local`, or `full`. Both the system prompt and `/interface` filter by the active mode.
 - `// @short ...` and `// @full ...` supply concise and complete documentation. The setting `apiReference` chooses `compact` (the default, showing `@short` and marking entries that also define `@full` with `…`) or `full` (showing `@full`, falling back to `@short`).
 - `// @code <line>` or `// @show` ... `// @end` controls displayed code. Overloaded capability-taking methods use `@code` to present a single signature with default parameter values while keeping separate overloads in real Scala code for capture-checking soundness.
 
@@ -163,14 +163,14 @@ mode is required alongside the documentation; for an unknown name it suggests si
 
 | Mode | Machine capabilities supplied by the preamble |
 |---|---|
-| `readonly` | `io: IOCap`, `fs: FileSystem^{io.rd}`, `mem: Memory^{io.rd}` |
+| `readonly` | `io: IOCap`, `fs: FileSystem^{io.rd}`, `mem: Memory^{io.rd}`, `ex: Exec^` |
 | `local` | `io: IOCap^`, `fs: FileSystem^{io}`, `mem: Memory^{io}`, `ex: Exec^{io}` |
 | `full` | the local capabilities plus `net: Network^{io}` |
 
 Every mode also supplies `user: UserIO^`, which is independent of the machine root, so
 output, questions, TODO updates and normal `chat` calls remain available in read-only mode.
-Command operations require both `Exec^` and `FileSystem^`, including when redirection
-writes a file.
+`exec` and `spawn` require both `Exec^` and `FileSystem^`. `execReadOnly` accepts a
+read-only file system, requires OS confinement and rejects output redirection.
 
 Capability constructors are private to ATC. `Runtime` and `Derivations` provide the
 sandbox's internal bootstrap API and are marked `@rejectSafe`. Agent code cannot derive
@@ -188,16 +188,17 @@ use charged as read-only even when passed to a full `T^` parameter, which would 
 `println(s)(using user)` and `write(p, s)(using fs)` inside a pure `Classified.map`; `Cap`
 therefore declares a private `update` member (`chargedInFull`) so full uses are charged
 properly. Second, calling an `update` method on a handle returned by a non-update method
-(`fs.access(p).write(s)`, `mem.entry(k).write(s)`) is charged only as the read that produced
-the handle; `FileEntry`'s and `MemoryEntry`'s `update` methods therefore also require a full
-`FileSystem^` or `Memory^`, and both implementations validate the caller's scope as well as
-the handle's own scope. Remove both workarounds once the compiler charges these uses directly.
+(`mem.entry(k).write(s)`) is charged only as the read that produced the handle. The
+`update` methods on `MemoryEntry` also require a full `Memory^`. The host validates
+both the caller's scope and the entry's originating scope.
 
 ### Classified data
 
-`ClassifiedImpl` stores a `Try` so every computation failure remains confidential. HTTP
-requests carrying classified headers or bodies return `Classified` responses, preventing a
-peer from reflecting secrets into plain output. Validate public parameters and permissions
+Inside `classified { ... }`, a scoped `Sealed` token permits `reveal` and the host
+permits confidential reads. `execReadOnly` can read classified paths only under
+OS confinement with networking disabled. The host closes the scope on return.
+`ClassifiedImpl` holds a `Try` so failures remain confidential. HTTP methods accept
+plain strings only. Validate public parameters and permissions
 before inspecting classified values, and keep subsequent failures inside the classified
 result or user-only output. Public filesystem state must not depend on the secret either:
 `writeClassified` creates its target file before inspecting content, ensuring `exists`
@@ -230,7 +231,7 @@ classify("private").map(printer) // requires UserIO^, which map cannot capture
 Exception containment is integral to this boundary. A callback can throw an exception
 carrying a secret, or trigger a fatal error or control throwable conditionally on one (such
 as `StackOverflowError`, a non-local `return`, or a direct `NonLocalReturnControl`). `map`
-and `flatMap` trap every throwable inside the classified value except the stop signals
+and `classified` trap every throwable inside the classified value except the stop signals
 `ThreadDeath` and `InterruptedException`, which propagate so interrupts and timeouts still
 terminate evaluation. Nothing else thrown by a classified callback escapes, preventing
 agent `catch` or `finally` blocks from observing secret-dependent failures. Authorized
@@ -311,8 +312,8 @@ so REPL instrumentation cannot redefine shared API classes.
 
 The host enforces runtime permissions on every operation. Scope validity is checked even
 when a locked rule determines access. Command and host deny rules remain active inside
-temporary scopes and after session grants. External commands execute with the user's OS
-privileges; ATC's file and HTTP policies do not constrain their internal behavior.
+temporary scopes and after session grants. The OS sandbox confines commands when available.
+Unconfined commands inherit the user's OS privileges.
 
 ## The sandbox
 
@@ -413,7 +414,7 @@ scoped(s,p) = maximum matching file grant in s and its ancestors, default None
 access(s,p) = config(p)                         when p is locked
               max(config(p), scoped(s,p))       otherwise
 effective(s,p) = min(access(s,p), Read)          in read-only mode
-                 access(s,p)                    in other modes
+                 access(s,p)                     otherwise
 ```
 
 The identical algebra governs memory keys (`project/...` and `global/...`) against `MemoryRule`
@@ -486,8 +487,7 @@ path matches the opened path. When the OS rejects a lookup due to symlink depth,
 `PlatformPath.canonical` resolves components step by step under a real parent; symlink
 loops or chains exceeding 40 additional links throw `FileSystemException`. Unresolvable
 symlinks are omitted from listings and cannot be deleted or moved through the file API.
-Each `FileEntry` operation re-resolves its path and re-checks policy on that target, so a
-symlink planted after `access` is evaluated against its current target. A path whose final
+The host re-resolves paths and rechecks permissions on each operation. A path whose final
 component is a symlink (and symlinks in listings) keeps the link's path while being
 authorized against its target; `delete` and the source side of `move` remove the link
 itself after verifying write access at both the link location and its target (so deleting
@@ -526,8 +526,8 @@ granted once, granted for the session, saved to the project config, or denied.
 
 `requestFiles` and `requestMemory` work in every mode: the capability lent to the block is
 exactly as capable as the one the caller already holds, so read-only callbacks remain
-read-only, and command execution, which needs `FileSystem^`, still compiles only in local
-and full mode. `requestExec` widens only `Exec^`; a command that also needs a file permission
+read-only. Writing commands require `FileSystem^` in local and full modes.
+`requestExec` widens only `Exec^`, so a command that also needs a file permission
 that is not configured needs a nested `requestFiles` block. The result of a request tells the
 agent what the user decided, so "once" needs another request next time while "for the session"
 and "always in this project" do not. In the popup, **Tell the agent what to change** sends
