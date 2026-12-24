@@ -40,10 +40,12 @@ class ModeSuite extends munit.FunSuite, ReplAssertions:
     def close(): Unit = opened.foreach(_.close())
 
   private val readOnly = ModeEnv(Mode.ReadOnly)
+  private val isolated = ModeEnv(Mode.Isolate)
   private val local = ModeEnv(Mode.Local)
   private val full = ModeEnv(Mode.Full)
   private def of(m: Mode): ModeEnv = m match
     case Mode.ReadOnly => readOnly
+    case Mode.Isolate => isolated
     case Mode.Local => local
     case Mode.Full => full
   private val allModes = List(Mode.ReadOnly, Mode.Local, Mode.Full)
@@ -103,6 +105,12 @@ class ModeSuite extends munit.FunSuite, ReplAssertions:
     assert(!readOnlyChunks.exists(_.contains("val net:")))
 
   // ── Reading and reporting work everywhere ───────────────────────
+
+  test("isolate permits writes in the copy but keeps memory read-only and omits network"):
+    isolated.env.policy.copyRoot = Some(isolated.env.root)
+    assertOk(isolated.run("""write("test.txt", "in copy"); read("test.txt")"""))
+    assertFails(isolated.run("""remember("project/note", "secret")"""))
+    assertFails(isolated.run("""httpGet("https://example.com")"""))
 
   test("reading files works in every mode"):
     onlyIn(allModes.toSet, """read("a.txt")""")

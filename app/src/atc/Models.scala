@@ -72,7 +72,8 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
   def client(reference: String): ChatModel = client(catalog.find(reference))
 
   /** `-m`, else the config's `model`, else the model last chosen with `/model` (while
-    * it still resolves), else the first model, with the config's `effort`. A `-m`
+    * it still resolves), else the first model, with the config's `effort` (a moved
+    * session keeps the model and effort it had). A `-m`
     * that names no model stops the start; the config's `model` is passed over with
     * a warning, and so is an `effort` the model does not take. */
   def initial(warn: String => Unit): ChatModel = initialWithSource(warn)._1

@@ -153,7 +153,7 @@ never by scanning for Scala keywords:
 - `// @order <int>` orders files when assembling the reference (default `100`, ties broken by path).
 - `// @section <title>` starts a section and sets default `@modes` for entries in it; empty sections are omitted automatically.
 - `// @api <Name>` or `// @api <Owner.member>` defines a top-level symbol or attaches a member to its enclosing `@api <Owner>`. Unannotated code (`Cap`, `@assumeSafe`, companion objects, method bodies, imports, `Runtime`, `JsonCodec`) is never shown.
-- `// @modes <m1>, <m2>, ...` restricts sections, types, tools, or individual members (such as `MemoryEntry`'s `update def` methods) to `readonly`, `local`, or `full`. Both the system prompt and `/interface` filter by the active mode.
+- `// @modes <m1>, <m2>, ...` restricts sections, types, tools, or individual members (such as `MemoryEntry`'s `update def` methods) to `readonly`, `isolate`, `local`, or `full`. Both the system prompt and `/interface` filter by the active mode.
 - `// @short ...` and `// @full ...` supply concise and complete documentation. The setting `apiReference` chooses `compact` (the default, showing `@short` and marking entries that also define `@full` with `…`) or `full` (showing `@full`, falling back to `@short`).
 - `// @code <line>` or `// @show` ... `// @end` controls displayed code. Overloaded capability-taking methods use `@code` to present a single signature with default parameter values while keeping separate overloads in real Scala code for capture-checking soundness.
 
@@ -164,6 +164,7 @@ mode is required alongside the documentation; for an unknown name it suggests si
 | Mode | Machine capabilities supplied by the preamble |
 |---|---|
 | `readonly` | `io: IOCap`, `fs: FileSystem^{io.rd}`, `mem: Memory^{io.rd}`, `ex: Exec^` |
+| `isolate` | the local capabilities with `mem: Memory^{io.rd}` and a separate project copy |
 | `local` | `io: IOCap^`, `fs: FileSystem^{io}`, `mem: Memory^{io}`, `ex: Exec^{io}` |
 | `full` | the local capabilities plus `net: Network^{io}` |
 
@@ -312,7 +313,7 @@ so REPL instrumentation cannot redefine shared API classes.
 
 The host enforces runtime permissions on every operation. Scope validity is checked even
 when a locked rule determines access. Command and host deny rules remain active inside
-temporary scopes and after session grants. The OS sandbox confines the evaluator and commands when available.
+temporary scopes and after session grants. The [OS sandbox](isolation.md) confines the evaluator and commands when available.
 Unconfined commands inherit the user's OS privileges.
 
 ## The sandbox
@@ -414,6 +415,8 @@ scoped(s,p) = maximum matching file grant in s and its ancestors, default None
 access(s,p) = config(p)                         when p is locked
               max(config(p), scoped(s,p))       otherwise
 effective(s,p) = min(access(s,p), Read)          in read-only mode
+                 min(access(s,p), Read)          outside an isolated copy in isolate mode
+                 Write                           on readable, unlocked, unclassified paths inside the copy
                  access(s,p)                     otherwise
 ```
 
@@ -526,7 +529,7 @@ granted once, granted for the session, saved to the project config, or denied.
 
 `requestFiles` and `requestMemory` work in every mode: the capability lent to the block is
 exactly as capable as the one the caller already holds, so read-only callbacks remain
-read-only. Writing commands require `FileSystem^` in local and full modes.
+read-only. Writing commands require `FileSystem^` in isolate, local and full modes.
 `requestExec` widens only `Exec^`, so a command that also needs a file permission
 that is not configured needs a nested `requestFiles` block. The result of a request tells the
 agent what the user decided, so "once" needs another request next time while "for the session"

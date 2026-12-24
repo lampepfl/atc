@@ -52,10 +52,10 @@ and any input file. Output redirection requires a writable, unclassified file. O
 confined `execReadOnly` inside `classified` may use classified input. `WindowsExecutable`
 resolves bare commands from absolute PATH entries and validates batch arguments before launch.
 
-With OS confinement, each pipeline stage uses the same permission snapshot.
-Offline read-only commands can run without a command grant. Deny rules and
-environment override checks still apply. In full mode, `withNetwork` supplies
-a network scope for the command proxy.
+With [OS confinement](isolation.md#l2-command-confinement), each pipeline stage uses the
+same permission snapshot. Offline read-only commands and commands in an isolated copy
+can run without a command grant. Deny rules and environment override checks still apply.
+In full mode, `withNetwork` supplies a network scope for the command proxy.
 
 Agent commands and CLI-backed providers share the same child environment filtering.
 `ProcessEnvironment.configureChild` removes configured `key` and `headers` variable references,

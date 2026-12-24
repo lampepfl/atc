@@ -26,7 +26,7 @@ wherever they match.
 | Deny commands, deny hosts, deny env | Accumulate across layers |
 | Mode and numeric limits | Granting layers set values; project layers may only tighten them |
 | `osSandbox` | Project layers may tighten confinement from `off` to `auto` to `required` |
-| Safe mode, gitignore visibility | Project layers may enable, but cannot disable, an enabled restriction |
+| Safe mode, gitignore visibility, `checkpoints`, `auto` | Project layers may enable, but cannot disable, an enabled restriction |
 
 A project layer's `commands`, `hosts`, `env` and `classifiedModel`, automatic resumption
 (`"startup": "resume"`), a `webSearch: true` at its top level or on a model entry, and its
@@ -336,7 +336,7 @@ warning. `/model` starts the new model at its configured effort and removes `eff
 
 **Web search.** A model's `webSearch` turns on the provider's own search tool; the
 top-level `webSearch` does so for every model that does not set its own. It applies in full
-mode only (`Models.useMode`), since read-only and local mode keep the agent off the network.
+mode only (`Models.useMode`), since read-only, isolate and local modes keep the agent off the network.
 It is best effort: when a provider rejects the tool, the model continues without it for the
 session.
 

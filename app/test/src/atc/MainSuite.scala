@@ -246,3 +246,14 @@ class MainSuite extends munit.FunSuite:
     val cwd = TestEnv.tempDir("atc-main-ide-auto")
     val ideAuto = intercept[IllegalArgumentException](Cli.validate(Cli.Args(cwd = cwd, ide = true, auto = true)))
     assert(ideAuto.getMessage.nn.contains("--ide cannot be used with --auto"), ideAuto.getMessage)
+    // sessionAuto tracks explicit /auto toggles across isolate mode restarts.
+    assertEquals(Cli.Args().sessionAuto, None)
+    assertEquals(Cli.Args(sessionAuto = Some(false)).sessionAuto, Some(false))
+
+  test("isolate mode parses, stays out of the Shift-Tab cycle, and runs on local mode's capabilities"):
+    assertEquals(Mode.parse("isolate"), Mode.Isolate)
+    assertEquals(parse("--mode", "isolate").mode, Some(Mode.Isolate))
+    assertEquals(Mode.Full.next, Mode.ReadOnly)
+    assertEquals(Mode.Isolate.next, Mode.ReadOnly)
+    assert(Mode.Isolate.allowsWrite && !Mode.Isolate.allowsNetwork)
+    assert(Mode.Isolate.allowsExec)

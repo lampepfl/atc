@@ -101,6 +101,11 @@
       "default": true,
       "description": "Compile agent Scala code with `import language.experimental.safe`. Cannot be disabled by a project config."
     },
+    "checkpoints": {
+      "type": "boolean",
+      "default": true,
+      "description": "Record project changes made during terminal turns for /undo. Requires Git."
+    },
     "osSandbox": {
       "type": "string",
       "enum": ["auto", "required", "off"],
@@ -112,15 +117,10 @@
       "default": false,
       "description": "Reject permission requests without prompting."
     },
-    "checkpoints": {
-      "type": "boolean",
-      "default": true,
-      "description": "Record project changes made during terminal turns for /undo. Requires Git."
-    },
     "mode": {
       "type": ["string", "null"],
-      "enum": ["readonly", "read-only", "local", "full", null],
-      "description": "Initial sandbox mode: `readonly` (read files only), `local` (files + commands), or `full` (+ network)."
+      "enum": ["readonly", "read-only", "isolate", "local", "full", null],
+      "description": "Initial sandbox mode: `readonly` (read files and run confined read-only commands), `isolate` (work in a terminal copy), `local` (files + commands), or `full` (+ network)."
     },
     "executionTimeoutMs": {
       "type": ["integer", "null"],

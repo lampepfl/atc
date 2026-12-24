@@ -39,6 +39,12 @@ object Prompts:
          |derivations internal, so `httpGet` and `requestNetwork` do not compile even though `io` is full. The
          |separate `given user: UserIO^` authorizes output, questions, TODOs, tab titles, and `chat`. Ask the user
          |to switch to full mode (`/mode full`) if the task requires network access.""".stripMargin
+    case Mode.Isolate =>
+      """|Sandbox mode: ISOLATE. Work in a copy of the project. The user reviews and applies your file changes with
+         |`/apply` or drops them with `/discard`. Tell them when changes are ready. Git history stays in the copy.
+         |You have `io: IOCap^`, `fs: FileSystem^{io}`, `ex: Exec^{io}`, read-only memory and `user: UserIO^`.
+         |You may write only in the copy. Locked and classified paths remain restricted. Confined commands
+         |need no command grant, but deny rules still apply. No network.""".stripMargin
     case Mode.ReadOnly =>
       """|Sandbox mode: READ-ONLY (file and memory reads, confined read-only commands). In scope: `given io: IOCap` (read-only machine-effect
          |root), `given fs: FileSystem^{io.rd}` (read-only), `given mem: Memory^{io.rd}` and `ex: Exec^`.

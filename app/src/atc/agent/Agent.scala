@@ -78,7 +78,15 @@ final class Agent(
     val (notes, todos) = taskState()
     // Resume adds these notices again. They must not consume the saved session's pending-note budget.
     val pending = conversation.notes.filterNot(AgentMessages.resumeNotices.contains)
-    SessionSnapshot(history, pending, conversation.userRequests, notes, todos, model.ref)
+    SessionSnapshot(
+      history,
+      pending,
+      conversation.userRequests,
+      notes,
+      todos,
+      model.ref,
+      mode = Some(policy.mode.label)
+    )
 
   def restore(saved: SessionSnapshot): Unit =
     clear()
@@ -166,11 +174,13 @@ final class Agent(
 
   def noteFilesReverted(outcome: String): Unit = conversation.queueNote(AgentMessages.filesReverted(outcome))
 
-  def notePermissionGranted(what: String): Unit =
-    conversation.queueNote(AgentMessages.permissionGranted(what))
+  def notePermissionGranted(what: String): Unit = conversation.queueNote(AgentMessages.permissionGranted(what))
 
-  def noteAutoSwitched(on: Boolean): Unit =
-    conversation.queueNote(AgentMessages.autoSwitched(on))
+  def noteAutoSwitched(on: Boolean): Unit = conversation.queueNote(AgentMessages.autoSwitched(on))
+
+  def noteIsolationApplied(outcome: String): Unit = conversation.queueNote(AgentMessages.isolationApplied(outcome))
+
+  def noteIsolationDiscarded(outcome: String): Unit = conversation.queueNote(AgentMessages.isolationDiscarded(outcome))
 
   def noteProcessesKilled(what: String): Unit = conversation.queueNote(AgentMessages.processesKilled(what))
 

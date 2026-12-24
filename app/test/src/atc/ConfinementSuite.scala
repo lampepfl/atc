@@ -69,14 +69,13 @@ class ConfinementSuite extends munit.FunSuite:
     assert(masks.contains((Level.ReadOnly, env.root.resolve(".git/modules/sub/config").nn)), masks.toString)
     assert(masks.contains((Level.ReadOnly, env.root.resolve(".git/modules/sub/hooks").nn)), masks.toString)
 
-  test("only a command that may write keeps a cache, and only outside an isolate copy does it write tool locks"):
+  test("only a command that may write keeps a cache, and only outside isolate mode does it write tool locks"):
     val env = TestEnv()
     assert(plan(env).cache.isDefined && plan(env).locks.nonEmpty)
     assertEquals(plan(env, mayWrite = false).cache, None)
     assertEquals(plan(env, mayWrite = false).locks, Nil)
-    val copyPlan =
-      SandboxPlan(env.policy, ScopeId.Base, env.root, home, false, true, Some(cache), isolateCopy = Some(env.root))
-    assertEquals(copyPlan.locks, Nil)
+    env.policy.copyRoot = Some(env.root)
+    assertEquals(plan(env).locks, Nil)
     val tmp = TestEnv.tempDir("atc-profile")
     assert(Seatbelt.profile(plan(env), tmp, None).contains("ipc-posix-shm"))
     assert(!Seatbelt.profile(plan(env, mayWrite = false), tmp, None).contains("ipc-posix-shm"))
@@ -379,10 +378,35 @@ class ConfinementSuite extends munit.FunSuite:
     assertEquals(result.stdout, "ok")
     assertNotEquals(result.exitCode, 0)
 
-  test("a command that may not write keeps its caches in its temporary directory"):
+  test("in isolate mode a confined command runs any program, writes the copy and its .git, and nothing outside"):
+    assume(sandbox.confined, s"no command sandbox here: ${sandbox.describe}")
+    val outside = TestEnv.outsideDir()
+    val env = TestEnv(
+      mkRules = root => secretsAndGit(root) :+ FileRule(PathPattern(outside.toString, root), Some(Access.Write), None),
+      commands = Nil,
+      commandSandbox = sandbox,
+    )
+    env.policy.mode = Mode.Isolate
+    env.policy.copyRoot = Some(env.root)
+    env.dir(".git/hooks")
+    sh(
+      env,
+      s"echo made > made.txt; echo o > ${outside}/new.txt; echo head > .git/HEAD2; echo x > .git/hooks/pre-commit"
+    )
+    assertEquals(env.contents("made.txt"), "made\n")
+    assertEquals(env.contents(".git/HEAD2"), "head\n", "the copy's .git is writable")
+    assert(!env.existsOnDisk(".git/hooks/pre-commit"), "its hooks are not")
+    assert(!Files.exists(outside.resolve("new.txt")), "nothing outside the copy is written")
+    assert(env.requests.isEmpty, "nobody was asked")
+
+  test("a command that may not write keeps its caches in its temporary directory, and in isolate mode beside the copy"):
     val readOnly = confined(Mode.ReadOnly)
     val lines = shReadOnly(readOnly, "echo \"$UV_CACHE_DIR\"; echo \"$TMPDIR\"").stdout.linesIterator.toList
     assert(lines.head.startsWith(lines(1)), lines.toString)
+    val isolated = confined(Mode.Isolate)
+    isolated.policy.copyRoot = Some(isolated.root)
+    val uv = sh(isolated, "echo \"$UV_CACHE_DIR\"").stdout.trim
+    assert(uv.startsWith(s"${isolated.root}.cache/"), uv)
 
   test("a command's background children end with it"):
     val env = confined()
@@ -392,6 +416,13 @@ class ConfinementSuite extends munit.FunSuite:
     Thread.sleep(2000)
     assert(!env.existsOnDisk("late.txt"))
     assertEquals(sh(env, "exit 3").exitCode, 3)
+
+  test("isolate mode refuses unconfined commands even with an allowed pattern"):
+    val env = TestEnv(commands = List("*"))
+    env.policy.mode = Mode.Isolate
+    env.policy.copyRoot = Some(env.root)
+    val refused = intercept[SecurityException](sh(env, "true"))
+    assert(refused.getMessage.nn.contains("requires a confined project copy"), refused.getMessage)
 
   test("a confined command writes in the project and nowhere else"):
     val env = confined()

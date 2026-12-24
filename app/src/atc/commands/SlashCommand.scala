@@ -47,6 +47,13 @@ enum SlashCommand(
         "revert changes from the last recorded turn",
         SlashCommand.Section.SessionContext
       )
+  case Apply extends SlashCommand(
+        "/apply",
+        "review and apply changes from the isolated copy",
+        SlashCommand.Section.SandboxPerms
+      )
+  case Discard
+      extends SlashCommand("/discard", "reset the isolated copy to the project", SlashCommand.Section.SandboxPerms)
   case Perms
       extends SlashCommand(
         "/perms [grant|revoke [number|all]]",
@@ -189,7 +196,7 @@ object SlashCommand:
   val reservedNames: Set[String] =
     values.toList.flatMap(c => c.name :: c.aliases.toList).map(_.toLowerCase(Locale.ROOT)).toSet
 
-  val ideCommands: List[SlashCommand] = values.toList.filterNot(Set(Auto, Undo))
+  val ideCommands: List[SlashCommand] = values.toList.filterNot(Set(Auto, Undo, Apply, Discard))
 
   /** Commands grouped by section for `/help`, showing aliases and any discovered skills. */
   def helpSections(

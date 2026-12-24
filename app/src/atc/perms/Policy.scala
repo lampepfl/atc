@@ -72,6 +72,24 @@ final case class FileRule(
       .filter(_ => access.exists(_ != Access.None))
       .map(root => s"from the project config, granting only inside ${PlatformPath.portable(root)}")
 
+object FileRule:
+  /** `rules` for a session in isolate mode's `copy` of `project`: every rule that names a
+    * path in the project, covers all of it, or is anchored above it with a glob matching
+    * inside it is projected structurally onto `copy` so classified, locked, and no-access
+    * rules keep their effect in the copy and during `/apply`. */
+  def forCopy(rules: List[FileRule], project: Path, copy: Path): List[FileRule] =
+    rules.flatMap: rule =>
+      val projected = rule.pattern.rebase(project, copy).map: pattern =>
+        // Resolving a rule through a symlink in the copy must never grant a new external path.
+        val limit = rule.grantsWithin match
+          case Some(root) if PlatformPath.within(root, project) =>
+            val rel = PlatformPath.relativeTo(project, root).getOrElse(".")
+            if rel == "." then copy else copy.resolve(PlatformPath.native(rel)).nn.normalize.nn
+          case Some(root) => root
+          case None => copy
+        rule.copy(pattern = pattern, grantsWithin = Some(limit))
+      rule :: projected
+
 /** A grant the user made for the session, as `/perms` lists it and `/perms revoke` removes it. */
 enum SessionGrant:
   case File(path: Path, access: Access)
@@ -101,7 +119,7 @@ private[perms] final class Scope(
   val id: ScopeId,
   val parent: Option[Scope],
   initial: ScopeGrants = ScopeGrants(),
-  val sealedBlock: Boolean = false,
+  val sealedBlock: Boolean = false
 ):
   private val state = StateRef(initial)
   def grants: ScopeGrants = state.get
@@ -151,6 +169,10 @@ final class Policy(
   /** The `auto` switch: every permission request is rejected without asking the user.
     * The rejected requests are kept, so the user can grant them after the turn. */
   @volatile var auto: Boolean = false
+  /** In isolate mode, the project's copy: nothing outside it may be written, and inside it every
+    * path the rules let the agent read may be written too, since changes reach the project
+    * only when the user applies them. Locked, hidden and classified paths keep their rules. */
+  @volatile var copyRoot: Option[Path] = None
 
   /** A child retains references to its ancestors. If an outer block ends first, its
     * grants and all capabilities borrowed through it must expire together. */
@@ -321,7 +343,14 @@ final class Policy(
   def fileGrants(scopeId: ScopeId): List[(Path, Access)] = scope(scopeId).chain.flatMap(_.grants.files)
 
   /** Effective permission in `scopeId`. `p` must be canonical. */
-  def effective(scopeId: ScopeId, p: Path): Perm = fileDomain.effective(scopeId, p)
+  def effective(scopeId: ScopeId, p: Path): Perm =
+    val granted = fileDomain.effective(scopeId, p)
+    copyRoot match
+      case Some(copy) if !PlatformPath.within(p, copy) => granted.copy(access = granted.access.min(Access.Read))
+      case Some(_) if mode.allowsWrite && !granted.locked && !granted.classified && granted.canRead =>
+        granted.copy(access = Access.Write)
+      case None if mode == Mode.Isolate => granted.copy(access = granted.access.min(Access.Read))
+      case _ => granted
 
   /** A classified block asks for nothing: the answer would carry what it read out. The types
     * keep `request*` out of a block; this holds even without them. */
@@ -336,6 +365,12 @@ final class Policy(
     if access == Access.Write && !mode.allowsWrite then
       throw SecurityException(
         s"Access denied: the sandbox is in ${mode.label} mode; writing '$shown' cannot be granted"
+      )
+    if access == Access.Write &&
+      (copyRoot.exists(copy => !PlatformPath.within(p, copy)) || (mode == Mode.Isolate && copyRoot.isEmpty))
+    then
+      throw SecurityException(
+        s"Access denied: isolate mode writes only the project's copy, so writing '$shown' cannot be granted"
       )
     val current = effective(parentId, p)
     // A grant on `p` would also raise every stricter unlocked rule below it, so
@@ -368,7 +403,9 @@ final class Policy(
   def configMemoryPerm(key: String): Perm = memoryDomain.configPerm(key)
 
   /** Effective memory permission in `scopeId` for canonical `key` (or namespace). */
-  def effectiveMemory(scopeId: ScopeId, key: String): Perm = memoryDomain.effective(scopeId, key)
+  def effectiveMemory(scopeId: ScopeId, key: String): Perm =
+    val granted = memoryDomain.effective(scopeId, key)
+    if mode == Mode.Isolate then granted.copy(access = granted.access.min(Access.Read)) else granted
 
   /** Whether `scopeId` holds read access to any memory namespace (root or sub-namespace). */
   def hasAnyMemoryRead(scopeId: ScopeId): Boolean =
@@ -388,7 +425,7 @@ final class Policy(
   def requestMemory(parentId: ScopeId, rawNamespace: String, access: Access, reason: String): ScopeId =
     val namespace = MemoryKey.normalizeNamespace(rawNamespace)
     val parent = unsealed(parentId)
-    if access == Access.Write && !mode.allowsWrite then
+    if access == Access.Write && (!mode.allowsWrite || mode == Mode.Isolate) then
       throw SecurityException(
         s"Access denied: the sandbox is in ${mode.label} mode; writing memory '$namespace' cannot be granted"
       )
@@ -626,9 +663,10 @@ final class Policy(
 
   /** Whether a previously rejected request is still allowed to be granted in the active mode. */
   private def grantableInMode(request: PermissionRequest): Boolean = request match
-    case r: FileRequest if r.access == Access.Write => mode.allowsWrite
+    case r: FileRequest if r.access == Access.Write =>
+      mode.allowsWrite && copyRoot.forall(copy => PlatformPath.within(r.path, copy))
     case _: FileRequest => true
-    case r: MemoryRequest if r.access == Access.Write => mode.allowsWrite
+    case r: MemoryRequest if r.access == Access.Write => mode.allowsWrite && mode != Mode.Isolate
     case _: MemoryRequest => true
     case _: ExecRequest => mode.allowsExec
     case _: NetRequest => mode.allowsNetwork

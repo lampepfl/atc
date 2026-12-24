@@ -235,18 +235,20 @@ class WindowsMxcSuite extends munit.FunSuite:
     assume(nativeSandbox.confined, nativeSandbox.describe)
     val env = TestEnv(commandSandbox = nativeSandbox, commands = List("*"), mkRules = TestEnv.withSecrets)
     env.policy.mode = mode
+    if mode == Mode.Isolate then env.policy.copyRoot = Some(env.root)
     env
 
-  private def ps(env: TestEnv, script: String): lib.ProcessResult =
+  private def ps(env: TestEnv, script: String, readOnly: Boolean = false): lib.ProcessResult =
     import env.given
     val exe = Path.of(ProcessEnvironment.get("SystemRoot").get, "System32/WindowsPowerShell/v1.0/powershell.exe").nn
     val args = List("-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; " + script)
-    env.host.exec(ProcessFixture.line(exe.toString), args)
+    if readOnly then env.host.execReadOnly(ProcessFixture.line(exe.toString), args)
+    else env.host.exec(ProcessFixture.line(exe.toString), args)
 
   private def literal(path: Path): String = "'" + path.toString.replace("'", "''") + "'"
 
-  test("native Windows confinement writes the project but denies outside files, classified reads, and loopback"):
-    val env = nativeEnv(Mode.Local)
+  test("native Windows isolation writes the copy but denies outside files and classified reads"):
+    val env = nativeEnv(Mode.Isolate)
     val outside = Files.writeString(temp().resolve("outside.txt"), "original").nn
     env.file(".env", "classified")
     env.file(".vscode/settings.json", "protected")
@@ -264,18 +266,23 @@ class WindowsMxcSuite extends munit.FunSuite:
       assertEquals(denied.exitCode, 0, denied.stderr)
     assertEquals(Files.readString(outside), "original")
     assertEquals(env.contents(".vscode/settings.json"), "protected")
-    val server = ServerSocket()
-    try
-      server.bind(InetSocketAddress(InetAddress.getLoopbackAddress.nn, 0))
-      val connect = ps(
-        env,
-        s"try { $$c = New-Object Net.Sockets.TcpClient; $$c.Connect('localhost', ${server.getLocalPort}); exit 99 } catch { exit 0 }",
-      )
-      assertEquals(connect.exitCode, 0, connect.stderr)
-    finally server.close()
+
+  test("native Windows classified commands can read secrets only in their sealed scope"):
+    val env = nativeEnv(Mode.Full)
+    env.file(".env", "classified-value")
+    import env.given
+    val exe = Path.of(ProcessEnvironment.get("SystemRoot").get, "System32/WindowsPowerShell/v1.0/powershell.exe").nn
+    val result = env.host.classified(using summon[lib.FileSystem], summon[lib.Exec])(
+      (_: lib.Sealed, fs: lib.FileSystem, ex: lib.Exec) ?=>
+        env.host.execReadOnly(
+          ProcessFixture.line(exe.toString),
+          List("-NoProfile", "-NonInteractive", "-Command", "[IO.File]::ReadAllText('.env')")
+        ).stdout
+    )
+    assertEquals(TestEnv.reveal(result).trim, "classified-value")
 
   test("native Windows process cancellation ends its descendant tree"):
-    val env = nativeEnv(Mode.Local)
+    val env = nativeEnv(Mode.Isolate)
     import env.given
     val exe = Path.of(ProcessEnvironment.get("SystemRoot").get, "System32/WindowsPowerShell/v1.0/powershell.exe").nn
     val script = s"""$$ErrorActionPreference = 'Stop'
@@ -303,3 +310,24 @@ class WindowsMxcSuite extends munit.FunSuite:
       while alive && System.nanoTime() < deadline do Thread.sleep(25)
       assert(!alive, "the sandbox descendant survived cancellation")
     finally env.host.killProcesses()
+
+  test("native Windows read-only commands cannot write the project or reach host loopback"):
+    val env = nativeEnv(Mode.ReadOnly)
+    env.file("read.txt", "readable")
+    val read = ps(env, "[IO.File]::ReadAllText('read.txt')", readOnly = true)
+    assertEquals(read.exitCode, 0, read.stderr)
+    assertEquals(read.stdout.trim, "readable")
+    val write =
+      ps(env, "try { [IO.File]::WriteAllText('blocked.txt', 'x'); exit 99 } catch { exit 0 }", readOnly = true)
+    assertEquals(write.exitCode, 0, write.stderr)
+    assert(!env.existsOnDisk("blocked.txt"))
+    val server = ServerSocket()
+    try
+      server.bind(InetSocketAddress(InetAddress.getLoopbackAddress.nn, 0))
+      val connect = ps(
+        env,
+        s"try { $$c = New-Object Net.Sockets.TcpClient; $$c.Connect('localhost', ${server.getLocalPort}); exit 99 } catch { exit 0 }",
+        readOnly = true
+      )
+      assertEquals(connect.exitCode, 0, connect.stderr)
+    finally server.close()

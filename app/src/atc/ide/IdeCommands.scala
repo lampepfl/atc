@@ -80,7 +80,7 @@ private[ide] final class IdeCommands(
                   transport.emit(IdeProtocol.info(s"effort: $cur (${choices.mkString(" | ")})"))
               else modelActions.switchEffort(arg, "")
             case Cmd.Mode => modelActions.switchMode(arg)
-            case Cmd.Auto | Cmd.Undo =>
+            case Cmd.Auto | Cmd.Apply | Cmd.Discard | Cmd.Undo =>
               transport.emit(IdeProtocol.error(s"${cmd.name} is available in the terminal."))
             case Cmd.Perms => runPermsCommand(arg)
             case Cmd.Config => runConfigCommand(arg)

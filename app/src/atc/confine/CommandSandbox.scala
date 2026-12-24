@@ -187,7 +187,8 @@ object CommandSandbox:
     writable: Boolean,
     cwd: Path,
   ): SandboxPlan =
-    val cache = cacheDir(None, writable)
+    val isolateCopy = policy.copyRoot
+    val cache = cacheDir(isolateCopy, writable)
     SandboxPlan(
       policy,
       scope,
@@ -197,6 +198,7 @@ object CommandSandbox:
       writable,
       cache,
       sealedBlock = policy.sealedScope(scope),
+      isolateCopy = isolateCopy,
     )
 
   /** Settings that keep common tools inside their temporary directory and `cache`, and send

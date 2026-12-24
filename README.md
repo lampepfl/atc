@@ -112,7 +112,7 @@ Type a request at the prompt. ATC writes and runs Scala in its sandbox, pausing 
 operation exceeds your policy.
 
 - `/help` lists commands; `Ctrl-C` interrupts a turn; `Ctrl-D` quits.
-- Useful flags: `-m <alias>` selects a model, `--mode readonly|local|full` picks a sandbox mode,
+- Useful flags: `-m <alias>` selects a model, `--mode readonly|isolate|local|full` picks a sandbox mode,
   `-i <image>` attaches images, and `-p "<request>"` runs one non-interactive turn (add
   `--output json` for JSONL events):
 
@@ -150,25 +150,22 @@ Instead of ad-hoc shell strings, the agent calls typed methods on `atc.lib.Inter
 persistent REPL session where `val`s carry across turns:
 
 ```scala
-> which methods in the library can mutate a file?
+> which API methods can change a file?
 
 ● run_scala
-  │ grepRecursive("lib/src", "^\\s+update def", "*.scala")
-  │   .foreach(m => println(s"${m.lineNumber}  ${m.line.trim}"))
+  │ grep("lib/src/atc/lib/Files.scala", "def (write|append|delete)\\\\(")
+  │   .foreach(m => println(m.line.trim))
   ├ output
-  │ 127  update def write(content: String)(using FileSystem^): Unit
-  │ 133  update def writeBytes(content: Array[Byte])(using FileSystem^): Unit
-  │ 139  update def append(content: String)(using FileSystem^): Unit
-  │ 146  update def delete()(using FileSystem^): Unit
-  │ 153  update def mkdir()(using FileSystem^): Unit
-  │ 181  update def writeClassified(content: Classified[String])(using FileSystem^): Unit
+  │ def write(path: String, content: String)(using FileSystem^): Unit
+  │ def append(path: String, content: String)(using FileSystem^): Unit
+  │ def delete(path: String)(using FileSystem^): Unit
   └ ok 121 ms
 ```
 
 ### 2. Compile-time enforcement in read-only mode
 
-In **read-only mode**, the sandbox supplies only a read-only `FileSystem` view. Mutating `update`
-methods require a full `FileSystem^`, so writes fail to compile before running:
+In **read-only mode**, the sandbox supplies a read-only view of the file system.
+Mutating methods require a full `FileSystem^`, so writes fail to compile before running:
 
 ```scala
 read-only > add a "review the tests" item to TODO.md
@@ -250,8 +247,9 @@ Runtime.rootUser ──► user: UserIO^                  println · print · as
 ```
 
 Because derivations are sandbox-internal, holding `io` does not let agent code mint capabilities
-omitted by the active mode. Command execution requires both full capabilities, `Exec^` and
-`FileSystem^`. `UserIO` is decoupled from `IOCap` because communicating with the user is a
+omitted by the active mode. `exec` and `spawn` require a full `FileSystem^` alongside `Exec^`.
+`execReadOnly` works with a read-only file system under OS confinement.
+`UserIO` is decoupled from `IOCap` because communicating with the user is a
 conversation effect rather than a machine effect, so reporting and questions stay available even in
 read-only mode.
 
@@ -259,33 +257,32 @@ read-only mode.
 |---|---|---|
 | `IOCap` | Capture root for machine capabilities (no direct operations) | Preamble `io` |
 | `FileSystem` | File reads (`read`, `ls`, `walk`, `grep`); mutating calls (`write`, `append`, `delete`, `mkdir`) require a full view | Preamble `fs`, derived from `io` (`val ro: FileSystem^{fs.rd} = fs` yields a read-only view) |
-| `FileEntry` | Handle to one file or directory, inheriting the view of its originating `FileSystem` | `access(path)` |
 | `Memory` | Memory reads (`recall`, `listMemories`, `searchMemory`); writes/deletes require a full view | Preamble `mem`, derived from `io` (`val rom: Memory^{mem.rd} = mem` yields a read-only view) |
 | `MemoryEntry` | Handle to one memory key, inheriting the view of its originating `Memory` | `memoryEntry(key)` |
-| `Exec` | Process execution, paired with a full `FileSystem^` | Preamble `ex` (local and full modes) |
+| `Exec` | Run commands with a file system capability | Preamble `ex` |
 | `Network` | Outbound HTTP requests | Preamble `net` (full mode) |
 | `UserIO` | Terminal output, user questions, TODO updates, and normal-model `chat` | Preamble `user` (always full) |
 
 ### Read-only and full views
 
-Stateful capabilities (`FileSystem`, `FileEntry`, `Memory`, `MemoryEntry`, `IOCap`, `UserIO`) each
+Stateful capabilities (`FileSystem`, `Memory`, `MemoryEntry`, `IOCap`, `UserIO`) each
 have two views under Scala 3's
 [mutable-capability model](https://nightly.scala-lang.org/docs/reference/experimental/capture-checking/mutability.html):
 the **bare** type (`FileSystem`, `IOCap`) is the **read-only** view, while `^` or `^{io}` is the
-**full** view. `Exec` and `Network` have no read-only view (bare `Exec` is already full). Mutating
-operations are declared `update def` and compile only through a full capture set:
+**full** view. `Exec` and `Network` have no read-only view (bare `Exec` is already full). File writes require a full view.
 
 ```scala
-val e: FileEntry^{fs} = fs.access("notes.md")   // as capable as `fs` itself
-e.read()                                        // allowed through either view
-e.write("hello")                                // compiles only with a full view
+val ro: FileSystem^{fs.rd} = fs
+read("notes.md")(using ro)
+write("notes.md", "hello")(using ro) // rejected at compile time
 ```
 
 With a read-only `fs`, the compiler rejects the write directly:
 
 ```
-Cannot call update method write of e
-since its capture set {e} is read-only.
+Found:    (ro : FileSystem^{fs.rd})
+Required: FileSystem^{any}
+… it cannot subsume a read-only capture set of the stateful type
 ```
 
 The requirement propagates to agent-defined helpers, so any `def` that mutates files must declare a
@@ -304,22 +301,19 @@ block.
 
 ### Classified data
 
-Capabilities restrict *effects*; confidentiality is a separate, orthogonal boundary.
-`readClassified(path)` returns `Classified[String]`, whose `map` and `flatMap` callbacks may capture
-only **read-only** capabilities (`T ->{any.rd} B`). Because every untrusted outward channel demands
-a *full* capability (`UserIO^`, `FileSystem^`, `Memory^`, `Exec^`, `Network^`), none of them
-compiles inside `map`, and `toString` always returns `Classified(***)`.
+Read confidential files in a `classified { ... }` block. Its result and any computation
+failure stay wrapped in `Classified`. Use `map` to transform a value or `reveal` to open it
+inside another classified block. Both callbacks may capture only read-only views.
 
-Authorized sinks are `println` (displayed to the user as `[classified]` while the model sees
-`Classified(***)`), `writeClassified`, `rememberClassified`, `classifiedChat` (using an isolated
-`classifiedModel`), and `httpPostClassified` / `secretHeaders` to allowlisted hosts (whose
-responses remain `Classified` so remote servers cannot reflect secrets into plain output).
+`println` shows the value to the user while the model sees `Classified(***)`. Save a result
+with `writeClassified` or `rememberClassified`, or call a trusted `classifiedModel` with
+`classifiedChat` inside the block. Classified values cannot be sent through the HTTP API.
 
 ```scala
 > secrets/api.env holds our vendor key. Is it a live key? They start with "sk-live".
 
 ● run_scala
-  │ val key = readClassified("secrets/api.env")
+  │ val key = classified { read("secrets/api.env") }
   │ val live = key.map(_.trim.stripPrefix("API_KEY=").startsWith("sk-live"))
   ├ result
   │ val key: Classified[String]^{} = Classified(***)
@@ -353,7 +347,7 @@ Attempting to leak the secret out of `map` fails at compile time:
 
 Types restrict *what compiles*, while every host method enforces your per-project runtime policy
 for target paths, memories, commands, and hosts and rejects capabilities belonging to a closed
-`request*` scope. During compilation, an in-process Scala 3 compiler plugin enforces a default-deny
+`request*` scope. During compilation, a Scala 3 compiler plugin enforces a default-deny
 stdlib allowlist via resolved compiler symbols in both safe and non-safe modes, and the sandbox
 class loader exposes only the JDK, `scala.*`, and `atc.lib.*`.
 
@@ -361,15 +355,20 @@ class loader exposes only the JDK, `scala.*`, and `atc.lib.*`.
 
 | Mode | Capabilities granted |
 |---|---|
-| **read-only** | Read files and persistent memories, print output, ask questions |
-| **local** | Also write files and memories, and run permitted commands |
-| **full** *(default)* | Also make HTTP requests to permitted hosts and use provider web search |
+| **read-only** | Read files and memories, ask questions and run confined read-only commands |
+| **isolate** | Work offline in a project copy, with read-only memory. Review changes in the terminal with `/apply` or drop them with `/discard` |
+| **local** | Write files and memories and run permitted commands |
+| **full** *(default)* | Also make HTTP requests to permitted hosts, use `withNetwork` for commands and use provider web search |
 
-Switch modes with `/mode`, **Shift-Tab** on an empty prompt, `--mode`, or `"mode"` in config.
-Deep capability and sandbox internals are documented in
-[doc/capabilities-and-sandbox.md](doc/capabilities-and-sandbox.md).
+Select a mode with `/mode`, `--mode`, or the `mode` setting. **Shift-Tab** cycles through
+read-only, local and full. Enter and leave isolate mode explicitly with `/mode`.
 
----
+In the terminal, `/undo [paths]` reverts recorded file changes from the latest turn with
+pending changes. Checkpoints require Git and default to on. Set `"checkpoints": false`
+in your global config to opt out. Isolation also requires Git and OS confinement.
+
+Turn on `/auto` (or `--auto`, or `"auto": true`) to reject permission requests without
+prompting. Review the requests after the turn and grant selected ones with `/perms grant`.
 
 ## Configuration
 
@@ -425,9 +424,12 @@ reference, `env`/`denyEnv` rules, and merge semantics.
 - **Practical limits:**
   - *You are trusted; the model is not.* ATC defends against mistaken or prompt-injected models, not
     permissive user grants.
-  - *Permitted external commands run with your OS privileges* outside capture checking. Pre-approve
-    narrow subcommands (`git status`, `./mill app.test`), keep `.git` read-only, and never allow
-    shells (`bash`, `sh`), interpreters (`python`, `node`), or broad wildcards (`git *`).
+  - ATC uses bubblewrap on Linux, Seatbelt on macOS, and [MXC on supported Windows 11 systems](doc/isolation.md#windows-11-setup)
+    to confine the evaluator and commands. Confined commands run offline by default.
+    Linux needs `socat` for the network proxy; Windows commands currently stay offline.
+    With the default `"osSandbox": "auto"`, missing OS support leaves permitted commands
+    running with your privileges and Scala running in the host JVM. Set `"osSandbox": "required"`
+    to refuse that fallback. See [isolation limits](doc/isolation.md#residual-risks).
   - *Allowed hosts and non-classified model providers receive data sent to them.* Leave
     `classifiedModel` unset unless pointing at an isolated, network-free deployment.
   - *Confidentiality is termination-insensitive* (timing, memory, and nontermination side channels

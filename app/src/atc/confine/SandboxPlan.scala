@@ -69,7 +69,7 @@ object SandboxPlan:
     isolateCopy: Option[Path] = None,
   ): SandboxPlan =
     val isSealed = sealedBlock || policy.sealedScope(scope)
-    val copy = isolateCopy
+    val copy = isolateCopy.orElse(policy.copyRoot)
     val granted =
       policy.rules.flatMap: rule =>
         rule.pattern.form match
