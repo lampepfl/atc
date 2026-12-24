@@ -49,7 +49,8 @@ class MonitorSuite extends munit.FunSuite, ReplAssertions:
     eventually("two messages")(messages().size == 2)
     assertEquals(messages().map((_, name, text) => (name, text)), List.fill(2)(("reader", "content")))
     eventually("the end of its runs")(events().exists(_._2 == "finished after 2 runs"))
-    assertEquals(env.host.monitorSummary, "no monitor is running")
+    // The final notification precedes registry cleanup on the monitor thread.
+    eventually("the finished monitor to leave the registry")(env.host.monitorSummary == "no monitor is running")
 
   test("a monitor keeps the state its create made across runs"):
     assertOk(run(
@@ -108,7 +109,7 @@ class MonitorSuite extends munit.FunSuite, ReplAssertions:
     val texts = messages().map(_._3)
     assertEquals(texts.head, "[run 1 failed] java.lang.IllegalStateException: boom")
     assertEquals(texts(1), "[stopped after 3 failed runs in a row] java.lang.IllegalStateException: boom")
-    assertEquals(env.host.monitorSummary, "no monitor is running")
+    eventually("the failed monitor to leave the registry")(env.host.monitorSummary == "no monitor is running")
 
   test("a stop flag that an interrupt left raised between evaluations does not stop a monitor"):
     assertOk(run(
