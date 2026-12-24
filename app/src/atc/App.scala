@@ -1,8 +1,9 @@
 package atc
 
-import atc.agent.{Agent, AgentUI, InputPredictor, TurnOutcome}
+import atc.checkpoint.{Checkpoints, Isolation}
+import atc.agent.{SessionSnapshot, ToolCallHooks, Agent, AgentUI, InputPredictor, TurnOutcome}
 import atc.commands.{Commands, SlashCommand}
-import atc.config.{Config, Configuration, ProjectRules}
+import atc.config.{Config, Configuration, ProjectRules, ProjectTrust}
 import atc.host.{FileChange, Host}
 import atc.lib.Todo
 import atc.llm.{CancelledException, ChatGPTAuth, ChatModel, ImageInput, Images, TokenUsage}
@@ -12,7 +13,7 @@ import atc.platform.PlatformPath
 import atc.skills.{Skill, Skills, SkillWritePreview}
 import atc.ui.{Notifier, Tui}
 
-import java.nio.file.Path
+import java.nio.file.{Files, Path}
 import java.util.Locale
 import scala.collection.mutable
 import scala.util.control.NonFatal
@@ -23,6 +24,14 @@ import scala.util.control.NonFatal
   * slash commands. */
 final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None):
   val cwd: Path = args.cwd
+  /** In isolate mode, the project this session works on a copy of. */
+  val isolatedFrom: Option[Path] = args.isolatedFrom
+  /** In isolate mode, the project and this session's copy of it. */
+  val isolatedRoots: Option[(Path, Path)] = args.isolatedRoots
+  /** The mode the command line named, which a resumed session's mode does not override. */
+  val cliMode: Option[Mode] = args.mode
+  /** Where the session is saved and resumed: the project, in isolate mode too. */
+  val sessionRoot: Path = isolatedFrom.getOrElse(cwd)
   val approveAll: Boolean = args.approveAll
   private val agentUi: AgentUI = json.getOrElse(tui)
 
@@ -37,6 +46,7 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
   private def startupWarn(msg: String): Unit =
     if json.isDefined then startupWarnings += msg else tui.warn(msg)
   private val (initialModel, initialModelNamed) = models.initialWithSource(startupWarn)
+  args.sessionEffort.foreach(e => initialModel.effort = e)
   private val initialClassified: Option[ChatModel] = models.classified(message =>
     startupWarn(s"$message. Classified data is not sent to any model until /classifiedmodel chooses one.")
   )
@@ -66,11 +76,17 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
   private inline def emitProcessEvent(inline text: String): Unit = onTerminal(tui.processEvent(text))
 
   private def askPermission(request: PermissionRequest): Decision =
+    // In isolate mode a grant is saved to the project's own config, which the copy takes on
+    // entry, for the project's path that the copy's path stands for.
+    val saved = (request, isolatedRoots) match
+      case (file: FileRequest, Some((project, copy))) if file.path.startsWith(copy) =>
+        file.copy(path = project.resolve(copy.relativize(file.path)).nn)
+      case _ => request
     SessionCore.askAndPersist(
       request,
-      req => ProjectRules.plan(cwd, req).map(plan => ProjectRules.displayTarget(cwd, plan.config)),
+      _ => ProjectRules.plan(sessionRoot, saved).map(plan => ProjectRules.displayTarget(sessionRoot, plan.config)),
       (req, target) => tui.askPermission(req, target),
-      req => ProjectRules.save(cwd, req),
+      _ => ProjectRules.save(sessionRoot, saved),
       tui.info,
       tui.error,
     )
@@ -127,6 +143,78 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
   private val conventions: List[(String, String)] = runtime.conventions
   val agent: Agent = runtime.agent
   private val osSandbox = host.commandSandbox
+  /** The copy and its stores, in an isolated session. */
+  lazy val isolation: Option[Isolation] = isolatedRoots.map((project, _) => isolationOf(project))
+
+  private def isolationOf(project: Path): Isolation =
+    // This session's view of the project root: the project, or the copy's in isolate mode.
+    val root = isolatedRoots.fold(project)(_._2)
+    // Applying a copy must still respect locked write restrictions.
+    def excluded(path: String): Boolean =
+      val permission = policy.configPerm(root.resolve(PlatformPath.native(path)).nn)
+      permission.classified || (permission.locked && !permission.canWrite)
+    Isolation(project, Config.globalDir, Isolation.dataDir(PlatformPath.canonical(PlatformPath.userHome)), excluded)
+
+  /** Make this project's copy current and return the arguments that run the session there. */
+  def isolatedArgs(): Cli.Args =
+    if !osSandbox.confined then
+      throw IllegalStateException(
+        s"isolate mode needs the OS sandbox to keep commands off the project, and commands here are ${osSandbox.describe}"
+      )
+    val here = PlatformPath.canonical(cwd)
+    val project = App.projectOf(here)
+    val home = PlatformPath.canonical(PlatformPath.userHome)
+    if home.startsWith(project) then
+      throw IllegalStateException(
+        s"isolate mode copies a project, and ${PlatformPath.display(project)} holds your home directory; " +
+          "start ATC in a project directory, or give this one a config with `atc --init`"
+      )
+    val isolation = isolationOf(project)
+    tui.info(s"Preparing the copy of ${PlatformPath.display(project)}...")
+    val kept = isolation.enter()
+    if kept > 0 then
+      tui.info(
+        s"The copy keeps ${
+            if kept == 1 then "1 change" else s"$kept changes"
+          } from before; the project's own changes since then reach it after /apply or /discard."
+      )
+    // The copy's config is the project's: trusted when the project's is.
+    val ownConfig = Files.isRegularFile(Config.projectPath(project))
+    if ownConfig && ProjectTrust.pending(project, Config.globalDir).isEmpty &&
+      ProjectTrust.pending(isolation.copy, Config.globalDir).isDefined
+    then ProjectTrust.trust(isolation.copy, Config.globalDir)
+    // A directory the copy lacks (new or ignored since the copy was made) is made there.
+    val start = isolation.copy.resolve(project.relativize(here)).nn
+    if !PlatformPath.within(PlatformPath.canonical(start), isolation.copy) then
+      throw IllegalStateException("The working directory would leave the isolated copy")
+    Files.createDirectories(start)
+    moved(args.copy(
+      cwd = start,
+      isolatedFrom = Some(here),
+      isolatedRoots = Some((project, isolation.copy)),
+      sessionMode = Some(Mode.Isolate)
+    ))
+
+  /** The arguments that run the session in `project` again, in `mode`. */
+  def argsLeaving(project: Path, mode: Mode): Cli.Args =
+    moved(args.copy(cwd = project, isolatedFrom = None, isolatedRoots = None, sessionMode = Some(mode)))
+
+  /** A moved session keeps its model, its effort and the `auto` switch. */
+  private def moved(next: Cli.Args): Cli.Args =
+    next.copy(
+      auto = policy.auto,
+      sessionAuto = Some(policy.auto),
+      model = Some(agent.model.ref),
+      sessionEffort = Some(agent.model.effort),
+    )
+
+  /** Records the files the agent changes in each turn, for `/undo` (config
+    * `checkpoints`). A `-p` run has nobody to undo anything. */
+  val checkpoints: Option[Checkpoints] =
+    if config.checkpoints && args.prompt.isEmpty then
+      Some(Checkpoints(PlatformPath.canonical(cwd), Config.globalDir, host, policy))
+    else None
+
   /** Guesses the next request after each turn (config `predictInput`), shown as
     * ghost text at the prompt. Interactive runs on a real terminal only. */
   val predictor: InputPredictor = runtime.predictor
@@ -156,7 +244,11 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
     val directory = Option(cwd.getFileName).fold(PlatformPath.display(cwd))(_.toString)
     val effort = agent.model.effort.fold("")(e => s" ($e)")
     val warning = models.unavailable(agent.model).fold("")(_ => " [unavailable]")
-    tui.setContext(policy.mode.label, models.label(agent.model) + effort + warning, directory)
+    tui.setContext(
+      policy.mode.label + (if policy.auto then " auto" else ""),
+      models.label(agent.model) + effort + warning,
+      directory
+    )
     val ctx = agent.contextUsage
     tui.setContextUsage(ctx.tokens, ctx.window)
 
@@ -186,7 +278,7 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
       agentUi.info,
     )
 
-  def run(): Int =
+  def run(carried: Option[SessionSnapshot] = None): Int =
     updateStatus()
     tui.completions = commands.complete
     tui.commandList = commands.commandTable
@@ -194,6 +286,9 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
     tui.onPastedPaths = text => commands.imageCommands.handlePastedPaths(text)
     tui.remainingImageSlots = () => commands.imageCommands.remainingImageSlots()
     try
+      if policy.mode == Mode.Isolate then
+        if isolatedFrom.isEmpty then throw App.Restart(isolatedArgs(), None)
+        if !osSandbox.confined then throw IllegalStateException("Isolate mode requires OS confinement")
       args.prompt match
         case Some(p) =>
           osSandbox.notice.foreach(startupWarn)
@@ -215,8 +310,11 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
           warnIfCwdUnreadable()
           banner()
           models.catalog.refresh()
-          if tui.menusAvailable then commands.sessionCommands.offerResume()
-          if args.images.nonEmpty then commands.imageCommands.stageCliImages(args.images)
+          carried match
+            case Some(saved) => if saved.nonEmpty then commands.sessionCommands.resumeFrom(saved)
+            case None => if tui.menusAvailable then commands.sessionCommands.offerResume()
+          checkpoints.foreach(_.warm())
+          if carried.isEmpty && args.images.nonEmpty then commands.imageCommands.stageCliImages(args.images)
           sandbox.warm() // after the resume offer: restoring would only discard it
           try interactive()
           finally if tui.menusAvailable then commands.sessionCommands.saveOnExit()
@@ -232,7 +330,7 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
   private def banner(): Unit =
     import Tui.{BannerRow, BannerTone}
     val modeTone = policy.mode match
-      case Mode.ReadOnly => BannerTone.Safe
+      case Mode.ReadOnly | Mode.Isolate => BannerTone.Safe
       case Mode.Local => BannerTone.Accent
       case Mode.Full => BannerTone.Caution
     val discoveredSkills = loadSkills()
@@ -250,14 +348,16 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
         BannerRow("model", models.describe(agent.model), BannerTone.Accent),
         BannerRow("mode", policy.mode.label, modeTone, s": ${policy.mode.description}"),
         BannerRow("directory", PlatformPath.display(cwd)),
-      ) ++ osSandbox.notice.map(msg => BannerRow("OS sandbox", msg, BannerTone.Warning))
+      ) ++ isolatedFrom.map(p => BannerRow("copy of", PlatformPath.display(p) + " (/apply, /discard)"))
+        ++ osSandbox.notice.map(msg => BannerRow("OS sandbox", msg, BannerTone.Warning))
+        ++ Option.when(policy.auto)(BannerRow("permissions", "requests rejected without asking (/auto)"))
         ++ Option.when(conventions.nonEmpty)(
           BannerRow("conventions", conventions.map(_._1).mkString(", "))
         ) ++ Option.when(skillsSummary.nonEmpty)(
           BannerRow("skills", skillsSummary)
         ) ++
         agent.classifiedModel.map(model => BannerRow("classified model", models.describe(model), BannerTone.Caution))
-        ++ Option.when(args.approveAll)(
+        ++ Option.when(args.approveAll && !policy.auto)(
           BannerRow("permissions", "every request approved without asking (--approve-all)", BannerTone.Warning)
         ),
       List(
@@ -301,10 +401,19 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
               context.window,
               outcome,
             )))
+    val rejectedBefore = policy.rejectionCount
+    checkpoints.foreach(_.beginTurn())
     val outcome =
       try
         val result =
-          try agent.turn(sandbox.ensure(), input, () => tui.isInterrupted, images)
+          try
+            agent.turn(
+              sandbox.ensure(),
+              input,
+              () => tui.isInterrupted,
+              images,
+              checkpoints.getOrElse(ToolCallHooks.None)
+            )
           catch
             case _: CancelledException | _: InterruptedException =>
               Thread.interrupted()
@@ -318,8 +427,41 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
         result
       finally
         if !turnEnded then tui.endTurn(None)
+    showChanges()
+    onTerminal:
+      showUnapplied()
+      showRejected(rejectedBefore)
     if outcome == TurnOutcome.Finished && !hasPendingInput then predictor.start()
     outcome
+
+  /** After a turn: what the agent changed, which `/undo` can revert. */
+  private def showChanges(): Unit =
+    for c <- checkpoints do
+      val changes = c.endTurn()
+      c.takeFailure().foreach(reason => tui.warn(s"Checkpoints are off for this session: $reason"))
+      if changes.nonEmpty then
+        val shown = changes.take(App.ChangesShown).map(Checkpoints.describe).mkString(", ")
+        val more = if changes.size > App.ChangesShown then s" and ${changes.size - App.ChangesShown} more" else ""
+        val files = if changes.size == 1 then "1 file" else s"${changes.size} files"
+        tui.info(s"Changed $files: $shown$more. Use /undo to revert.")
+
+  /** After a turn in isolate mode: how far the copy is from the project. */
+  private def showUnapplied(): Unit =
+    for i <- isolation do
+      try
+        val count = i.unapplied.size
+        if count > 0 then
+          val files = if count == 1 then "1 file" else s"$count files"
+          tui.info(
+            s"The copy differs from the project in $files: /apply writes the changes there, /discard drops them."
+          )
+      catch case NonFatal(e) => tui.warn(s"Could not compare the copy with the project: ${Debug.message(e)}")
+
+  /** After a turn: the requests `auto` rejected in it, which `/perms grant` allows. */
+  private def showRejected(since: Int): Unit =
+    val rejected = policy.rejectedSince(since)
+    if rejected.nonEmpty then
+      tui.info(s"Auto rejected ${rejected.map(_._2).mkString("; ")}. /perms grant allows them for the session.")
 
   private def interactive(): Unit =
     tui.wakeWanted = () => hasPendingInput
@@ -380,11 +522,28 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
   /** The input prompt names the mode unless it is the full one, plus any staged image count. */
   def prompt: String =
     val count = commands.imageCommands.stagedCount
-    val tag = if count == 0 then "" else s"[${atc.ui.Format.plural(count, "image")}] "
+    val tag = (if policy.auto then "auto " else "") +
+      (if count == 0 then "" else s"[${atc.ui.Format.plural(count, "image")}] ")
     policy.mode match
       case Mode.Full => s"$tag> "
       case m => s"${m.label} $tag> "
 
 object App:
+  /** The directory isolate mode copies for a session in `dir`: the project root its config
+    * belongs to, or `dir` itself when it has none (the global config is not a project's). */
+  def projectOf(dir: Path): Path =
+    val here = PlatformPath.canonical(dir)
+    Config.projectRoot(here).map(PlatformPath.canonical)
+      .filterNot(root => root.resolve(".atc").nn == PlatformPath.canonical(Config.globalDir)).getOrElse(here)
+
+  /** Thrown to run the session again with `args` (another directory, entering or leaving
+    * isolate mode), carrying the conversation. A control throwable, so no handler of
+    * ordinary failures swallows it on the way out. */
+  final case class Restart(args: Cli.Args, resume: Option[SessionSnapshot])
+      extends scala.util.control.ControlThrowable
+
+  /** Changed files named after a turn; the rest are counted. */
+  private val ChangesShown = 6
+
   /** Bare lines that quit like `/quit`: what shells and editors use. */
   private val QuitWords: Set[String] = Set(":q", "exit", "quit")

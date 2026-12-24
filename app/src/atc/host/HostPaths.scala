@@ -42,7 +42,16 @@ private[host] trait HostPaths:
       throw IllegalArgumentException(
         s"UNC path ${ScalaSource.stringLiteral(path)} is not supported outside the working directory's share"
       )
-    if raw.isAbsolute then raw else base / raw
+    val resolved = if raw.isAbsolute then raw else base / raw
+    rebase match
+      case Some((project, copy)) =>
+        val normalized = resolved.toAbsolutePath.nn.normalize.nn
+        PlatformPath.relativeTo(project, normalized)
+          .orElse(PlatformPath.relativeTo(project, PlatformPath.canonical(normalized))) match
+          case Some(".") => copy
+          case Some(rel) => copy.resolve(PlatformPath.native(rel)).nn
+          case None => normalized
+      case None => resolved
 
   /** `operation` carries its own preposition, so that it reads as a phrase in
     * front of the path (`read '/x'`, `running a command in '/x'`). */
@@ -106,7 +115,9 @@ private[host] trait HostPaths:
   /** Run `body` and report what it changed at `path` through [[HostOutput.fileChanged]]. */
   private[host] def withFileChange[A](path: Path, operation: String)(body: => A): A =
     val before = FileChange.snapshot(path)
-    val result = body
+    val result =
+      try body
+      finally noteWrite(path)
     try
       FileChange.between(fromCwd(path), operation, before, FileChange.snapshot(path))
         .foreach(output.fileChanged)
@@ -120,6 +131,7 @@ private[host] trait HostPaths:
       if append then
         Files.writeString(path, content, StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.APPEND)
       else Files.writeString(path, content, StandardCharsets.UTF_8)
+    ()
 
   private[host] def writeFileBytes(scope: ScopeId, path: Path, content: Array[Byte]): Unit =
     requireWritable(scope, path, "writeBytes")

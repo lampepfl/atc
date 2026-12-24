@@ -37,10 +37,27 @@ enum SlashCommand(
       )
   case Mode
       extends SlashCommand("/mode [name]", "change mode and restart the REPL", SlashCommand.Section.SandboxPerms)
+  case Auto extends SlashCommand(
+        "/auto [on|off]",
+        "reject permission requests without prompting",
+        SlashCommand.Section.SandboxPerms
+      )
+  case Undo extends SlashCommand(
+        "/undo [paths]",
+        "revert changes from the last recorded turn",
+        SlashCommand.Section.SessionContext
+      )
+  case Apply extends SlashCommand(
+        "/apply",
+        "review and apply changes from the isolated copy",
+        SlashCommand.Section.SandboxPerms
+      )
+  case Discard
+      extends SlashCommand("/discard", "reset the isolated copy to the project", SlashCommand.Section.SandboxPerms)
   case Perms
       extends SlashCommand(
-        "/perms [revoke [number|all]]",
-        "show permissions or revoke session grants",
+        "/perms [grant|revoke [number|all]]",
+        "show permissions, grant rejected requests or revoke session grants",
         SlashCommand.Section.SandboxPerms,
         "/permissions",
       )
@@ -179,10 +196,15 @@ object SlashCommand:
   val reservedNames: Set[String] =
     values.toList.flatMap(c => c.name :: c.aliases.toList).map(_.toLowerCase(Locale.ROOT)).toSet
 
+  val ideCommands: List[SlashCommand] = values.toList.filterNot(Set(Auto, Undo, Apply, Discard))
+
   /** Commands grouped by section for `/help`, showing aliases and any discovered skills. */
-  def helpSections(skills: List[Skill] = Nil): List[(String, List[(String, String)])] =
+  def helpSections(
+    skills: List[Skill] = Nil,
+    commands: List[SlashCommand] = values.toList
+  ): List[(String, List[(String, String)])] =
     val builtIn = Section.values.toList.map: sec =>
-      sec.title -> values.toList.filter(_.section == sec).map(c => c.helpUsage -> c.help)
+      sec.title -> commands.filter(_.section == sec).map(c => c.helpUsage -> c.help)
     val skillSection = Option.when(skills.nonEmpty)(
       "Skills" -> skills.map(s => s.usage -> s.helpDescription)
     )

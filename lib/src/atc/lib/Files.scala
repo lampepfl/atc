@@ -175,7 +175,7 @@ trait FilesApi:
   // @end
 
   // @section File writing and editing
-  // @modes local, full
+  // @modes isolate, local, full
 
   // @api write
   // @short Write (create or overwrite) a UTF-8 file, creating parent directories.

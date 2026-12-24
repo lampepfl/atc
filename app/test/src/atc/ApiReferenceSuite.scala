@@ -158,7 +158,7 @@ class ApiReferenceSuite extends munit.FunSuite:
 
   test("help notes the required mode when querying an out-of-mode tool, and suggests similar names"):
     val execInRo = ApiReference.help(Mode.ReadOnly, "exec")
-    assert(execInRo.startsWith("// Unavailable in read-only mode (requires local or full mode)."), execInRo)
+    assert(execInRo.startsWith("// Unavailable in read-only mode (requires isolate or local or full mode)."), execInRo)
     assert(execInRo.contains("def exec("), execInRo)
 
     val httpInLocal = ApiReference.help(Mode.Local, "httpGet")

@@ -254,6 +254,8 @@ private[host] trait HostProcesses:
   ): Prepared =
     if options.timeoutMs <= 0 && caller != "spawn" then
       throw IllegalArgumentException(s"$caller: timeoutMs must be positive (got ${options.timeoutMs})")
+    if policy.mode == atc.perms.Mode.Isolate && (!commandSandbox.confined || policy.copyRoot.isEmpty) then
+      throw SecurityException("Access denied: isolate mode requires a confined project copy")
     val pipeline = withArgs(command, args)
     // A command in a classified block may read classified files, so it runs sealed: it writes
     // only its temporary directory and reaches nothing, whatever `fs` could write.
@@ -295,7 +297,9 @@ private[host] trait HostProcesses:
     val network = if sealedBlock then None else networkOf(ex)
     network.foreach(policy.requireScopeOpen)
     policy.requireScopeOpen(scopeOf(ex))
-    val contained = commandSandbox.confined && (!writable || sealedBlock)
+    val contained =
+      commandSandbox.confined &&
+        (!writable || sealedBlock || (policy.mode == atc.perms.Mode.Isolate && policy.copyRoot.isDefined))
     authorizeCommands(
       pipeline,
       scopeOf(ex),
@@ -315,6 +319,7 @@ private[host] trait HostProcesses:
     // The user sees the variables once, in front; they apply to every stage.
     val line = (assignments :+ pipeline.line).mkString(" ")
     val launch = commandSandbox.prepare(pbs, policy, scopeOf(fs), network, writable && !sealedBlock, dir, line)
+    if writable && !sealedBlock then noteCommand()
     Prepared(pbs, pipeline.stages.map(_.line), line, pipeline.line, launch, sealedBlock)
 
   def exec(command: String, args: Seq[String], options: ExecOptions)(using ex: Exec, fs: FileSystem): ProcessResult =
@@ -420,6 +425,7 @@ private[host] trait HostProcesses:
         keepHead = false,
         starter = prepared.launch.start,
         onExit = code =>
+          noteCommand()
           prepared.launch.cleanup()
           try announced.await()
           catch case _: InterruptedException => Thread.currentThread().interrupt()

@@ -153,6 +153,7 @@ object ReplSession:
     *  - full: `io: IOCap^` (the root itself) and `fs`/`ex`/`net` derived from it;
     *  - local: `io: IOCap^` (the root itself) and `fs`/`ex` derived from it,
     *    with no network capability;
+    *  - isolate: writable `fs`, `ex`, and read-only `mem` inside a project copy;
     *  - read-only: `io: IOCap`, read-only `fs` and `mem`, and `ex: Exec^` for `execReadOnly`.
     *
     * The root records the capture hierarchy; it is not itself a factory. The
@@ -193,12 +194,13 @@ object ReplSession:
           "@assumeSafe implicit val ex: Exec^{io} = atc.lib.Runtime.processes",
           "@assumeSafe implicit val net: Network^{io} = atc.lib.Runtime.network",
         )
-      case Mode.Local =>
+      case Mode.Local | Mode.Isolate =>
         List(
           "@assumeSafe implicit val io: IOCap^ = atc.lib.Runtime.rootIO",
           "@assumeSafe implicit val user: UserIO^ = atc.lib.Runtime.rootUser",
           "@assumeSafe implicit val fs: FileSystem^{io} = atc.lib.Runtime.fileSystem",
-          "@assumeSafe implicit val mem: Memory^{io} = atc.lib.Runtime.memory",
+          if mode == Mode.Isolate then "@assumeSafe implicit val mem: Memory^{io.rd} = atc.lib.Runtime.readOnlyMemory"
+          else "@assumeSafe implicit val mem: Memory^{io} = atc.lib.Runtime.memory",
           "@assumeSafe implicit val ex: Exec^{io} = atc.lib.Runtime.processes",
         )
       case Mode.ReadOnly =>
@@ -288,8 +290,7 @@ final class ReplSession(
   host: atc.lib.Interface & atc.lib.Derivations,
   preambleOverride: Option[String] = None,
   wrapWorker: (() => Unit) => (() => Unit) = identity,
-) extends MonitorRepl,
-      SandboxSession,
+) extends MonitorRepl, SandboxSession,
       AutoCloseable:
   import ReplSession.*
 

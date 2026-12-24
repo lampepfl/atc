@@ -1,5 +1,7 @@
 package atc
 
+import atc.agent.SessionSnapshot
+
 import atc.config.{Config, ProjectTrust}
 import atc.ide.{IdeProtocol, IdeServer}
 import atc.platform.PlatformPath./
@@ -26,7 +28,8 @@ object Main:
        |  -i, --image <file>    attach an image file (repeatable; use with -p or interactive start)
        |      --output <fmt>    output format for -p: text (default) | json (JSONL events on stdout)
        |      --ide             run interactive JSONL protocol over stdin/stdout (for IDE plugins)
-       |      --mode <mode>     sandbox mode: readonly | local | full (default: the config's "mode", else full)
+       |      --mode <mode>     sandbox mode: isolate | readonly | local | full (default: the config's "mode", else full)
+       |      --auto            reject permission requests without asking
        |      --approve-all     auto-approve permission requests (trusted setups only)
        |      --init            write a starter ./.atc/config.json (project layer) and exit
        |      --init-global     write a starter ~/.atc/config.json (global layer) and exit
@@ -103,7 +106,17 @@ object Main:
     val tui =
       if args.outputJson then Tui.plainOn(System.err.nn, historyPath)
       else Tui(historyPath, nonInteractive = args.prompt.nonEmpty)
-    try App(args, tui, json).run()
+    try
+      // Entering or leaving isolate mode moves the session to another directory: a new App
+      // there, with the conversation carried over.
+      var next: Option[(Cli.Args, Option[SessionSnapshot])] = Some((args, None))
+      var code = 0
+      while next.isDefined do
+        val (current, resume) = next.get
+        next = None
+        try code = App(current, tui, json).run(resume)
+        catch case App.Restart(moved, carried) => next = Some((moved, carried))
+      code
     catch
       case SessionCore.Exit(code) => code
       case e: Throwable =>

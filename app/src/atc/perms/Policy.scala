@@ -72,6 +72,24 @@ final case class FileRule(
       .filter(_ => access.exists(_ != Access.None))
       .map(root => s"from the project config, granting only inside ${PlatformPath.portable(root)}")
 
+object FileRule:
+  /** `rules` for a session in isolate mode's `copy` of `project`: every rule that names a
+    * path in the project, covers all of it, or is anchored above it with a glob matching
+    * inside it is projected structurally onto `copy` so classified, locked, and no-access
+    * rules keep their effect in the copy and during `/apply`. */
+  def forCopy(rules: List[FileRule], project: Path, copy: Path): List[FileRule] =
+    rules.flatMap: rule =>
+      val projected = rule.pattern.rebase(project, copy).map: pattern =>
+        // Resolving a rule through a symlink in the copy must never grant a new external path.
+        val limit = rule.grantsWithin match
+          case Some(root) if PlatformPath.within(root, project) =>
+            val rel = PlatformPath.relativeTo(project, root).getOrElse(".")
+            if rel == "." then copy else copy.resolve(PlatformPath.native(rel)).nn.normalize.nn
+          case Some(root) => root
+          case None => copy
+        rule.copy(pattern = pattern, grantsWithin = Some(limit))
+      rule :: projected
+
 /** A grant the user made for the session, as `/perms` lists it and `/perms revoke` removes it. */
 enum SessionGrant:
   case File(path: Path, access: Access)
@@ -101,7 +119,7 @@ private[perms] final class Scope(
   val id: ScopeId,
   val parent: Option[Scope],
   initial: ScopeGrants = ScopeGrants(),
-  val sealedBlock: Boolean = false,
+  val sealedBlock: Boolean = false
 ):
   private val state = StateRef(initial)
   def grants: ScopeGrants = state.get
@@ -148,6 +166,13 @@ final class Policy(
     * (the preamble hands out only the mode's capabilities); the checks below
     * make the host refuse it too, so nothing depends on the REPL alone. */
   @volatile var mode: Mode = Mode.Full
+  /** The `auto` switch: every permission request is rejected without asking the user.
+    * The rejected requests are kept, so the user can grant them after the turn. */
+  @volatile var auto: Boolean = false
+  /** In isolate mode, the project's copy: nothing outside it may be written, and inside it every
+    * path the rules let the agent read may be written too, since changes reach the project
+    * only when the user applies them. Locked, hidden and classified paths keep their rules. */
+  @volatile var copyRoot: Option[Path] = None
 
   /** A child retains references to its ancestors. If an outer block ends first, its
     * grants and all capabilities borrowed through it must expire together. */
@@ -318,7 +343,14 @@ final class Policy(
   def fileGrants(scopeId: ScopeId): List[(Path, Access)] = scope(scopeId).chain.flatMap(_.grants.files)
 
   /** Effective permission in `scopeId`. `p` must be canonical. */
-  def effective(scopeId: ScopeId, p: Path): Perm = fileDomain.effective(scopeId, p)
+  def effective(scopeId: ScopeId, p: Path): Perm =
+    val granted = fileDomain.effective(scopeId, p)
+    copyRoot match
+      case Some(copy) if !PlatformPath.within(p, copy) => granted.copy(access = granted.access.min(Access.Read))
+      case Some(_) if mode.allowsWrite && !granted.locked && !granted.classified && granted.canRead =>
+        granted.copy(access = Access.Write)
+      case None if mode == Mode.Isolate => granted.copy(access = granted.access.min(Access.Read))
+      case _ => granted
 
   /** A classified block asks for nothing: the answer would carry what it read out. The types
     * keep `request*` out of a block; this holds even without them. */
@@ -334,6 +366,12 @@ final class Policy(
       throw SecurityException(
         s"Access denied: the sandbox is in ${mode.label} mode; writing '$shown' cannot be granted"
       )
+    if access == Access.Write &&
+      (copyRoot.exists(copy => !PlatformPath.within(p, copy)) || (mode == Mode.Isolate && copyRoot.isEmpty))
+    then
+      throw SecurityException(
+        s"Access denied: isolate mode writes only the project's copy, so writing '$shown' cannot be granted"
+      )
     val current = effective(parentId, p)
     // A grant on `p` would also raise every stricter unlocked rule below it, so
     // a request that needs no approval opens its scope without one.
@@ -346,9 +384,7 @@ final class Policy(
         else
           val isDir = Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)
           fileDomain.widenedSubpaths(parentId, access)(_.pattern.descendantUnder(p, isDir))
-      decide(FileRequest(p, access, current, reason, alsoChanges, ceiling(p)), s"${access.label} on '$shown'"):
-        base.updateGrants: g =>
-          if g.files.contains(p -> access) then g else g.copy(files = (p -> access) :: g.files)
+      decide(FileRequest(p, access, current, reason, alsoChanges, ceiling(p)), s"${access.label} on '$shown'")
       openScope(parent, fileGrants = List(p -> access))
 
   // ── memory ────────────────────────────────────────────────────────
@@ -367,7 +403,9 @@ final class Policy(
   def configMemoryPerm(key: String): Perm = memoryDomain.configPerm(key)
 
   /** Effective memory permission in `scopeId` for canonical `key` (or namespace). */
-  def effectiveMemory(scopeId: ScopeId, key: String): Perm = memoryDomain.effective(scopeId, key)
+  def effectiveMemory(scopeId: ScopeId, key: String): Perm =
+    val granted = memoryDomain.effective(scopeId, key)
+    if mode == Mode.Isolate then granted.copy(access = granted.access.min(Access.Read)) else granted
 
   /** Whether `scopeId` holds read access to any memory namespace (root or sub-namespace). */
   def hasAnyMemoryRead(scopeId: ScopeId): Boolean =
@@ -387,7 +425,7 @@ final class Policy(
   def requestMemory(parentId: ScopeId, rawNamespace: String, access: Access, reason: String): ScopeId =
     val namespace = MemoryKey.normalizeNamespace(rawNamespace)
     val parent = unsealed(parentId)
-    if access == Access.Write && !mode.allowsWrite then
+    if access == Access.Write && (!mode.allowsWrite || mode == Mode.Isolate) then
       throw SecurityException(
         s"Access denied: the sandbox is in ${mode.label} mode; writing memory '$namespace' cannot be granted"
       )
@@ -402,9 +440,7 @@ final class Policy(
       decide(
         MemoryRequest(namespace, access, current, reason, alsoChanges, memoryCeiling(namespace)),
         s"memory ${access.label} on '$namespace'",
-      ):
-        base.updateGrants: g =>
-          if g.memory.contains(namespace -> access) then g else g.copy(memory = (namespace -> access) :: g.memory)
+      )
       openScope(parent, memoryGrants = List(namespace -> access))
 
   // ── commands ──────────────────────────────────────────────────────
@@ -476,8 +512,7 @@ final class Policy(
           val missingSet = missing.toSet
           stages.filter: stage =>
             missingSet.contains(stage) || shownEnv.exists(assignment => missingSet.contains(s"$assignment $stage"))
-      decide(ExecRequest(missing, reason, shownEnv, shownStages), s"commands ${missing.mkString(", ")}"):
-        base.updateGrants(g => g.copy(commands = (g.commands ++ missing).distinct))
+      decide(ExecRequest(missing, reason, shownEnv, shownStages), s"commands ${missing.mkString(", ")}")
     openScope(parent, commands = missing)
 
   /** Refuse a `requestExec` whose leading `NAME=` pattern collides with `denyEnv`. */
@@ -543,8 +578,7 @@ final class Policy(
     // an exact `::1` grant covers the equivalent expanded IPv6 spelling.
     val missing = hosts.filterNot(host => hostPermitted(parent, host, GlobMatcher.normalizeHost(host)))
     if missing.nonEmpty then
-      decide(NetRequest(missing, reason), s"hosts ${missing.mkString(", ")}"):
-        base.updateGrants(g => g.copy(hosts = (g.hosts ++ missing).distinct))
+      decide(NetRequest(missing, reason), s"hosts ${missing.mkString(", ")}")
     openScope(parent, hosts = missing)
 
   /** Requested patterns trimmed, without blanks or duplicates, and sorted, so that the
@@ -579,10 +613,17 @@ final class Policy(
 
   // ── scopes ────────────────────────────────────────────────────────
 
-  /** Put `request` to the user. Denial throws (`what` names what was refused);
-    * "allow for the session" also runs `remember`, which records the grant on
-    * the base scope. Returns normally when the caller may open its scope. */
-  private def decide(request: PermissionRequest, what: String)(remember: => Unit): Unit =
+  /** Put `request` to the user, or with `auto` reject it without asking. Denial
+    * throws (`what` names what was refused); "allow for the session" also
+    * records the grant on the base scope. Returns normally when the caller may
+    * open its scope. */
+  private def decide(request: PermissionRequest, what: String): Unit =
+    if auto then
+      recordRejection(request, what)
+      throw SecurityException(
+        s"Access denied: auto is on, so permission requests are rejected without asking the user: $what. " +
+          "Do not retry it; work within the current permissions and say what you need."
+      )
     val decision = prompter.ask(request)
     recordDecision(decision, what)
     decision match
@@ -590,7 +631,56 @@ final class Policy(
       case Decision.Revise(_) =>
         throw SecurityException(s"Permission request not approved: $what. The user supplied instructions to revise it.")
       case Decision.AllowOnce => ()
-      case Decision.AllowSession | Decision.AllowAlways => remember
+      case Decision.AllowSession | Decision.AllowAlways => remember(request)
+
+  /** Record `request`'s grant on the base scope, for the rest of the session. */
+  private def remember(request: PermissionRequest): Unit = base.updateGrants: g =>
+    request match
+      case r: FileRequest => g.copy(files = ((r.path -> r.access) :: g.files).distinct)
+      case r: MemoryRequest => g.copy(memory = ((r.namespace -> r.access) :: g.memory).distinct)
+      case r: ExecRequest => g.copy(commands = (g.commands ++ r.commands).distinct)
+      case r: NetRequest => g.copy(hosts = (g.hosts ++ r.hosts).distinct)
+
+  private final case class RejectionLog(
+    nextSeq: Int = 0,
+    entries: Vector[(Int, PermissionRequest, String)] = Vector.empty
+  )
+  private val rejections = StateRef(RejectionLog())
+  private val MaxRejections = 256
+
+  private def recordRejection(request: PermissionRequest, what: String): Unit =
+    rejections.update: log =>
+      val seq = log.nextSeq
+      val filtered = log.entries.filterNot(_._3 == what)
+      val next = (filtered :+ (seq, request, what)).takeRight(MaxRejections)
+      RejectionLog(seq + 1, next)
+
+  def rejectionCount: Int = rejections.get.nextSeq
+  def rejectedSince(count: Int): List[(PermissionRequest, String)] =
+    rejections.get.entries.collect { case (seq, req, what) if seq >= count => (req, what) }.toList
+  def rejected: List[(PermissionRequest, String)] =
+    rejections.get.entries.map((_, req, what) => (req, what)).toList
+
+  /** Whether a previously rejected request is still allowed to be granted in the active mode. */
+  private def grantableInMode(request: PermissionRequest): Boolean = request match
+    case r: FileRequest if r.access == Access.Write =>
+      mode.allowsWrite && copyRoot.forall(copy => PlatformPath.within(r.path, copy))
+    case _: FileRequest => true
+    case r: MemoryRequest if r.access == Access.Write => mode.allowsWrite && mode != Mode.Isolate
+    case _: MemoryRequest => true
+    case _: ExecRequest => mode.allowsExec
+    case _: NetRequest => mode.allowsNetwork
+
+  /** Grant only a pending request from this session that remains valid in the active mode.
+    * Returns `true` when granted, `false` when not pending or no longer permitted by mode. */
+  def grant(request: PermissionRequest): Boolean =
+    if !grantableInMode(request) then false
+    else
+      val removed = rejections.modify: log =>
+        val granted = log.entries.collect { case (_, r, what) if r == request => what }.toSet
+        (log.copy(entries = log.entries.filterNot((_, _, what) => granted.contains(what))), granted.nonEmpty)
+      if removed then remember(request)
+      removed
 
   /** Record a user approval/denial/revision decision made by a host-mediated prompt
     * (such as skill creation) so the model receives the same fenced decision summary
@@ -651,6 +741,7 @@ final class Policy(
   def resetSession(): Unit =
     scopes.filterInPlace((id, _) => id == ScopeId.Base)
     base.clearGrants()
+    rejections.set(RejectionLog())
     decisionLog.set(Vector.empty)
     matchingRulesCache.clear()
 
@@ -720,6 +811,7 @@ final class Policy(
       if !withSession || unique.isEmpty then "" else s"  + session: ${unique.mkString(", ")}"
     val lines = List.newBuilder[String]
     lines += s"Mode: ${mode.label} (${mode.description})"
+    if withSession && auto then lines += "Auto: permission requests are rejected without asking"
     lines += "File rules (strictest matching rule wins; unmatched paths are inaccessible):"
     lines ++= explicit.map(r => s"  ${r.describe}")
     if classifiedOnly.nonEmpty then

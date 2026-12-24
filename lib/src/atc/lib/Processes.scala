@@ -33,7 +33,7 @@ case class ExecOptions(workingDir: String = ".", timeoutMs: Long = 600_000L, std
 object ExecOptions
 
 // @api Process
-// @modes local, full
+// @modes isolate, local, full
 // @short Interactive background process started with `spawn` (killed when a permission scope it uses or the session ends).
 // @full A process started with `spawn` that you can interact with while it runs (a
 //   REPL, a dev server, a watcher). It captures the `ex` used to start it, so it
@@ -139,7 +139,7 @@ trait ProcessesApi:
   def execReadOnly(command: String, args: Seq[String], options: ExecOptions)(using Exec^, FileSystem): ProcessResult
 
   // @api requestExec
-  // @modes local, full
+  // @modes isolate, local, full
   // @short Ask permission for command patterns (`*` wildcard, e.g. `"git status"`, `"npm *"`); pass matching `env` overrides if used.
   // @full Ask the user for permission to run commands matching `commands` (patterns
   //   over the full command line, `*` a wildcard: `"git status"`, `"npm *"`).
@@ -185,7 +185,7 @@ trait ProcessesApi:
   // @end
 
   // @api exec
-  // @modes local, full
+  // @modes isolate, local, full
   // @short Run a command without a shell (supports `|`, `<`, `>`, `>>`, `2>&1`, no `&&`/`;`/`||`/`$VAR`/globs; leading `NAME=value` is refused — use `ExecOptions(env = Map(...))`; non-zero exit does not throw).
   // @full Run a command without a general shell. A one-line `command` honors quotes
   //   and supports pipelines with `|`, input `<`, output `>` / `>>`, and `2>&1`.
@@ -213,7 +213,7 @@ trait ProcessesApi:
   def exec(command: String, args: Seq[String], options: ExecOptions)(using Exec^, FileSystem^): ProcessResult
 
   // @api execOutput
-  // @modes local, full
+  // @modes isolate, local, full
   // @short Run a command and return stdout; throws `RuntimeException` with exit code and stderr on non-zero exit.
   // @code def execOutput(command: String, args: Seq[String] = Nil, options: ExecOptions = ExecOptions())(using Exec^, FileSystem^): String
   def execOutput(command: String)(using Exec^, FileSystem^): String
@@ -222,7 +222,7 @@ trait ProcessesApi:
   def execOutput(command: String, args: Seq[String], options: ExecOptions)(using Exec^, FileSystem^): String
 
   // @api spawn
-  // @modes local, full
+  // @modes isolate, local, full
   // @short Start an interactive `Process` using `exec`'s grammar and checks.
   // @full Start a `Process` using `exec`'s grammar and checks. Stdin stays open;
   //   `options.stdin` is sent first and `timeoutMs` is ignored. At most eight may
@@ -232,7 +232,7 @@ trait ProcessesApi:
   def spawn(command: String, options: ExecOptions)(using ex: Exec^, fs: FileSystem^): Process^{ex}
 
   // @api runningProcesses
-  // @modes local, full
+  // @modes isolate, local, full
   // @short Live processes you started that are visible in the current scope.
   // @show
   def runningProcesses(using ex: Exec^): List[Process^{ex}]

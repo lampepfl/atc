@@ -1249,7 +1249,10 @@ class ConfigSuite extends munit.FunSuite:
       values.foreach(Access.parse)
 
     val modeValues = enumStrings(schema("properties").obj("mode").obj)
-    assert(Set("readonly", "local", "full").subsetOf(modeValues), s"mode enum missing core values: $modeValues")
+    assert(
+      Set("readonly", "isolate", "local", "full").subsetOf(modeValues),
+      s"mode enum missing core values: $modeValues"
+    )
     modeValues.foreach(Mode.parse)
 
     assertEquals(

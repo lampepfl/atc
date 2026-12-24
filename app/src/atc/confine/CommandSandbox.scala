@@ -94,7 +94,7 @@ object CommandSandbox:
   def detect(setting: String, mirror: Option[(Path, Path)]): CommandSandbox =
     lazy val backend: Either[String, CommandSandbox] =
       if Platform.isMac then Either.cond(Seatbelt.available, Seatbelt.sandbox(), "sandbox-exec cannot run here")
-      else if Platform.isWindows then Left("Windows OS confinement is not enabled yet")
+      else if Platform.isWindows then WindowsMxc.detect().map(WindowsMxc.sandbox)
       else
         Either.cond(
           Bubblewrap.available,
@@ -187,7 +187,8 @@ object CommandSandbox:
     writable: Boolean,
     cwd: Path,
   ): SandboxPlan =
-    val cache = cacheDir(None, writable)
+    val isolateCopy = policy.copyRoot
+    val cache = cacheDir(isolateCopy, writable)
     SandboxPlan(
       policy,
       scope,
@@ -197,6 +198,7 @@ object CommandSandbox:
       writable,
       cache,
       sealedBlock = policy.sealedScope(scope),
+      isolateCopy = isolateCopy,
     )
 
   /** Settings that keep common tools inside their temporary directory and `cache`, and send

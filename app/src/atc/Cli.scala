@@ -29,6 +29,17 @@ private[atc] object Cli:
     output: OutputFormat = OutputFormat.Text,
     ide: Boolean = false,
     approveAll: Boolean = false,
+    auto: Boolean = false,
+    /** In isolate mode, the directory the session moved from (set when ATC moves it there). */
+    isolatedFrom: Option[Path] = None,
+    /** In isolate mode, the project and the root of its copy, which holds `cwd`. */
+    isolatedRoots: Option[(Path, Path)] = None,
+    /** The mode a moved session runs in; `mode` stays what the command line said. */
+    sessionMode: Option[Mode] = None,
+    /** The `auto` switch a moved session keeps, so `/auto off` overrides a `config.auto = true`. */
+    sessionAuto: Option[Boolean] = None,
+    /** The effort a moved session's model keeps, when it moved (`None` inside: the default). */
+    sessionEffort: Option[Option[String]] = None,
     init: Boolean = false,
     initGlobal: Boolean = false,
     help: Boolean = false,
@@ -68,6 +79,7 @@ private[atc] object Cli:
     case "--output" :: value :: rest => parseRaw(rest, current.copy(output = OutputFormat.parse(value)))
     case "--ide" :: rest => parseRaw(rest, current.copy(ide = true))
     case "--approve-all" :: rest => parseRaw(rest, current.copy(approveAll = true))
+    case "--auto" :: rest => parseRaw(rest, current.copy(auto = true))
     case "--init" :: rest => parseRaw(rest, current.copy(init = true))
     case "--init-global" :: rest => parseRaw(rest, current.copy(initGlobal = true))
     case ("-h" | "--help") :: rest => parseRaw(rest, current.copy(help = true))
@@ -86,6 +98,8 @@ private[atc] object Cli:
     * `--version` remain available from a deleted working directory. */
   def validate(args: Args): Args =
     if !args.help && !args.version then
+      if args.auto && args.approveAll then
+        throw IllegalArgumentException("--auto and --approve-all conflict; pick one")
       if !args.initGlobal then
         if !Files.exists(args.cwd) then
           throw IllegalArgumentException(s"Working directory does not exist: ${args.cwd}")
@@ -98,6 +112,8 @@ private[atc] object Cli:
         throw IllegalArgumentException("--ide cannot be used with --output json (try --help)")
       if args.ide && (args.init || args.initGlobal) then
         throw IllegalArgumentException("--ide cannot be used with --init or --init-global (try --help)")
+      if args.ide && args.auto then
+        throw IllegalArgumentException("--ide cannot be used with --auto (try --help)")
       if args.outputJson && args.prompt.isEmpty then
         throw IllegalArgumentException("--output json requires -p / --prompt (try --help)")
       if args.images.nonEmpty then

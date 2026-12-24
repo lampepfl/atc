@@ -240,7 +240,9 @@ object Configuration:
     "denyEnv",
     "mode",
     "safeMode",
+    "auto",
     "osSandbox",
+    "checkpoints",
     "respectGitignore",
     "executionTimeoutMs",
     "maxToolCalls",
@@ -260,8 +262,8 @@ object Configuration:
     *    its own files. Deny rules restrict all grants.
     *  - **policy settings** come from the *granting* layers (global, `-c`)
     *    merged the same way, and are then narrowed by the project layer:
-    *    limits, the sandbox mode and `osSandbox` by the stricter value, `safeMode` /
-    *    `respectGitignore` only towards "on".
+    *    limits, the sandbox mode and `osSandbox` by the stricter value,
+    *    `auto`, `safeMode`, `respectGitignore` and `checkpoints` only towards "on".
     *  - **file rules** from every layer are kept with their anchor: a project
     *    layer's rules grant only inside its own folder, and clamp everywhere
     *    (see [[LayeredRule]] and `Policy.configPerm`).
@@ -344,8 +346,10 @@ object Configuration:
       if layer.defines(key) then stricter else keep
     base.copy(
       mode = onlyIfSet("mode")(stricterMode(base.mode, n.mode))(base.mode),
+      auto = base.auto || (layer.defines("auto") && n.auto),
       safeMode = base.safeMode || (layer.defines("safeMode") && n.safeMode),
       respectGitignore = base.respectGitignore || (layer.defines("respectGitignore") && n.respectGitignore),
+      checkpoints = base.checkpoints || (layer.defines("checkpoints") && n.checkpoints),
       osSandbox =
         onlyIfSet("osSandbox")(stricterSandbox(base.osSandbox, n.osSandbox))(base.osSandbox),
       // A missing timeout means "no limit", so it is the *least* strict value.
@@ -365,8 +369,10 @@ object Configuration:
       denyEnv = (base.denyEnv ++ n.denyEnv).distinct,
     )
 
-  /** The stricter of two sandbox modes (`readonly` < `local` < `full`); an unset
-    * mode means the most permissive one. Both are already validated per layer. */
+  /** The stricter of two sandbox modes, `readonly` < `isolate` < `local` < `full`: isolate
+    * writes a copy and runs any confined command there, which read-only mode does not, and
+    * leaves the project untouched, which local mode does not. An unset mode means the most
+    * permissive one. Both are already validated per layer. */
   private def stricterMode(a: Option[String], b: Option[String]): Option[String] =
     def parsed(o: Option[String]) = o.map(Mode.parse).getOrElse(Mode.Full)
     Some(parsed(a).min(parsed(b)).label)
