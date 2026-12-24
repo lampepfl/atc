@@ -242,6 +242,7 @@ private[host] trait HostProcesses:
       val file = path.toFile
       pbs.last.redirectOutput(if pipeline.append then Redirect.appendTo(file) else Redirect.to(file))
     // The user sees the variables once, in front; they apply to every stage.
+    noteCommand()
     Prepared(pbs, pipeline.stages.map(_.line), (assignments :+ pipeline.line).mkString(" "), pipeline.line)
 
   def exec(command: String, args: Seq[String], options: ExecOptions)(using ex: Exec, fs: FileSystem): ProcessResult =
@@ -301,6 +302,7 @@ private[host] trait HostProcesses:
         live = None,
         keepHead = false,
         onExit = code =>
+          noteCommand()
           try announced.await()
           catch case _: InterruptedException => Thread.currentThread().interrupt()
           port.processExited(id, code)
@@ -313,6 +315,9 @@ private[host] trait HostProcesses:
     finally announced.countDown()
     reportBackground()
     started
+
+  /** Whether a process the agent spawned is still running. */
+  private[atc] def hasRunningProcesses: Boolean = processCount > 0
 
   /** Return the live processes visible from the caller's scope. */
   def runningProcesses(using ex: Exec): List[Process] =

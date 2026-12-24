@@ -2,6 +2,7 @@ package atc.commands
 
 import atc.{App, Debug, Models, SandboxRepl, SessionCore, TextFiles}
 import atc.agent.{Agent, AgentMessages, InputPredictor, ScalaToolRunner, SessionSnapshot, SessionStore}
+import atc.checkpoint.RevertReport
 import atc.config.{Config, ConfigEdits, ProjectTrust}
 import atc.host.Host
 import atc.llm.CancelledException
@@ -32,6 +33,7 @@ final class SessionCommands(app: App):
       host,
       policy,
       afterReset = () =>
+        app.checkpoints.foreach(_.clear())
         tui.resetTodos()
         tui.clearOutputHistory()
         app.resetMonitorsHeld()
@@ -78,6 +80,42 @@ final class SessionCommands(app: App):
       tui.endTurn()
       app.updateStatus()
       if finished && !app.hasPendingInput then predictor.start()
+
+  /** `/undo`: revert the file changes of the last recorded turn, or only the given
+    * paths of it. The agent hears what was reverted, since its view of those files
+    * is now out of date. */
+  def undo(arg: String): Unit =
+    app.checkpoints match
+      case None => tui.info("Checkpoints are off: the \"checkpoints\" setting is false.")
+      case Some(checkpoints) =>
+        predictor.invalidate()
+        checkpoints.undo(SessionCommands.splitPaths(arg)) match
+          case Left(message) => tui.info(message)
+          case Right(done) =>
+            report(
+              done,
+              List(
+                "Restored" -> "Restored",
+                "Deleted" -> "Deleted",
+                "Reverted, keeping your later edits in" -> "Reverted, keeping the user's later edits in"
+              ),
+              "The files already match their earlier state.",
+              agent.noteFilesReverted
+            )
+
+  /** Show what an undo did, and tell the agent. `labels` name the restored,
+    * deleted and merged paths, as the user reads them and as the agent does. */
+  private def report(done: RevertReport, labels: List[(String, String)], nothing: String, note: String => Unit)
+    : Unit =
+    val groups = labels.zip(List(done.restored, done.deleted, done.merged)).filter(_._2.nonEmpty)
+    groups.foreach((label, paths) => tui.success(s"${label._1}: ${paths.mkString(", ")}"))
+    done.conflicts.foreach((path, reason) => tui.warn(s"Left unchanged: $path ($reason)"))
+    if groups.isEmpty && done.conflicts.isEmpty then tui.info(nothing)
+    else
+      note(
+        (groups.map((label, paths) => s"${label._2}: ${paths.mkString(", ")}.") ++
+          done.conflicts.map((path, reason) => s"Left unchanged: $path ($reason).")).mkString(" ")
+      )
 
   /** `/mode`: cycle (no argument) or set the sandbox mode. A new REPL starts
     * with only that mode's capabilities; its definitions are gone, the
@@ -379,3 +417,28 @@ object SessionCommands:
     val trimmed = displayPath.stripSuffix("/").stripSuffix("\\")
     val slash = math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'))
     if slash >= 0 && slash + 1 < trimmed.length then trimmed.substring(slash + 1) else trimmed
+
+  /** Split path arguments for `/undo`, honoring single and double quotes so filenames with
+    * spaces can be named individually. */
+  private[atc] def splitPaths(arg: String): List[String] =
+    val out = List.newBuilder[String]
+    val cur = StringBuilder()
+    var quote: Char = 0
+    var inToken = false
+    for ch <- arg do
+      if quote != 0 then
+        if ch == quote then quote = 0
+        else cur.append(ch)
+      else if ch == '"' || ch == '\'' then
+        quote = ch
+        inToken = true
+      else if ch.isWhitespace then
+        if inToken then
+          out += cur.toString
+          cur.clear()
+          inToken = false
+      else
+        cur.append(ch)
+        inToken = true
+    if inToken then out += cur.toString
+    out.result().filter(_.nonEmpty)
