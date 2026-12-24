@@ -10,9 +10,9 @@ import java.net.http.{HttpClient, HttpRequest, HttpResponse as JHttpResponse}
 import java.nio.charset.StandardCharsets
 import java.time.Duration
 import java.util.Locale
-import scala.util.{Success, Try, Using}
+import scala.util.Using
 
-/** HTTP operations with host permissions and classified request/response handling. */
+/** HTTP operations with host permissions. */
 private[host] trait HostNetwork:
   self: Host =>
 
@@ -48,7 +48,6 @@ private[host] trait HostNetwork:
     method: String,
     url: String,
     headers: Map[String, String],
-    secretHeaderNames: Iterable[String],
   ): PreparedRequest =
     val uri = URI(url)
     val scheme = Option(uri.getScheme).map(_.toLowerCase(Locale.ROOT)).getOrElse("")
@@ -58,49 +57,14 @@ private[host] trait HostNetwork:
 
     val normalizedMethod = method.toUpperCase(Locale.ROOT)
 
-    val names = headers.keysIterator.toList ++ secretHeaderNames.toList
     val duplicates =
-      names.groupBy(_.toLowerCase(Locale.ROOT)).collect { case (_, variants) if variants.sizeIs > 1 => variants }.toList
+      headers.keysIterator.toList.groupBy(_.toLowerCase(Locale.ROOT))
+        .collect { case (_, variants) if variants.sizeIs > 1 => variants }.toList
     if duplicates.nonEmpty then
       throw IllegalArgumentException(
         s"HTTP header names are case-insensitive and may be supplied only once: ${duplicates.flatten.distinct.sorted.mkString(", ")}"
       )
     PreparedRequest(uri, normalizedMethod)
-
-  /** Validate everything that is independent of classified header values before
-    * inspecting any of them. Header names are plain strings even in
-    * `secretHeaders`, so duplicate/restricted-name errors are safe to report. */
-  private def prepareClassifiedRequest(
-    net: Network,
-    method: String,
-    url: String,
-    headers: Map[String, String],
-    secretHeaderNames: Iterable[String],
-    contentType: Option[String],
-  ): PreparedRequest =
-    val prepared = validateRequestMetadata(net, method, url, headers, secretHeaderNames)
-    val names = headers.keysIterator.toList ++ secretHeaderNames.toList
-    // Ask the JDK to validate the method, the plain header values, content type, and every
-    // header name now, outside the classified failure boundary. A placeholder stands in for
-    // each secret value, which is not touched here.
-    val validator = HttpRequest.newBuilder(prepared.uri).nn
-    headers.foreach((name, value) => validator.header(name, value))
-    secretHeaderNames.foreach(name => validator.header(name, "placeholder"))
-    contentType.filter(_ => !names.exists(_.equalsIgnoreCase("Content-Type")))
-      .foreach(validator.header("Content-Type", _))
-    validator.method(prepared.method, HttpRequest.BodyPublishers.noBody())
-    prepared
-
-  /** Sequence classified header computations without making their success or
-    * failure observable. The resulting `Try` is consumed only inside another
-    * classified value. */
-  private def resolveSecretHeaders(headers: Map[String, Classified[String]]): Try[Map[String, String]] =
-    headers.foldLeft[Try[Map[String, String]]](Success(Map.empty)):
-      case (result, (name, classified)) =>
-        for
-          resolved <- result
-          value <- ClassifiedImpl.unwrap(classified)
-        yield resolved.updated(name, value)
 
   private def requestBody(
     builder: HttpRequest.Builder,
@@ -129,12 +93,10 @@ private[host] trait HostNetwork:
     body: Option[String],
     contentType: String,
     headers: Map[String, String],
-    secretHeaders: Map[String, String],
   ): HttpResponse =
     val builder = HttpRequest.newBuilder(prepared.uri).nn.timeout(Duration.ofSeconds(60)).nn
     headers.foreach((name, value) => builder.header(name, value))
-    secretHeaders.foreach((name, value) => builder.header(name, value))
-    val publisher = requestBody(builder, body, contentType, headers.keys ++ secretHeaders.keys)
+    val publisher = requestBody(builder, body, contentType, headers.keys)
     builder.method(prepared.method, publisher)
     val response = HostNetwork.sharedHttpClient.send(builder.build(), JHttpResponse.BodyHandlers.ofInputStream()).nn
     HttpResponse(response.statusCode, responseBody(response, url))
@@ -147,39 +109,14 @@ private[host] trait HostNetwork:
     contentType: String,
     headers: Map[String, String],
   ): HttpResponse =
-    val prepared = validateRequestMetadata(net, method, url, headers, Nil)
-    send(prepared, url, body, contentType, headers, Map.empty)
-
-  /** Any request containing classified input produces a classified response.
-    * JDK validation, construction, transport, status, and body failures after
-    * unwrapping are retained inside it; none of their messages can reach the
-    * agent as a plain exception. */
-  private def requestClassified(
-    net: Network,
-    method: String,
-    url: String,
-    body: Try[Option[String]],
-    contentType: String,
-    headers: Map[String, String],
-    secretHeaders: Map[String, Classified[String]],
-    hasBody: Boolean,
-  ): Classified[HttpResponse] =
-    val prepared =
-      prepareClassifiedRequest(net, method, url, headers, secretHeaders.keys, Option.when(hasBody)(contentType))
-    val result =
-      for
-        resolvedBody <- body
-        resolvedHeaders <- resolveSecretHeaders(secretHeaders)
-        response <- ClassifiedImpl.attempt(send(prepared, url, resolvedBody, contentType, headers, resolvedHeaders))
-      yield response
-    ClassifiedImpl(result)
+    val prepared = validateRequestMetadata(net, method, url, headers)
+    send(prepared, url, body, contentType, headers)
 
   private val noHeaders = Map.empty[String, String]
-  private val noSecrets = Map.empty[String, Classified[String]]
   private val JsonContentType = "application/json"
 
   /** `httpGet` and `httpPost` throw on HTTP errors so an error page cannot pass
-    * for data. `httpRequest` and classified POSTs return the raw result. */
+    * for data. `httpRequest` returns the raw result. */
   private def checked(method: String, url: String, response: HttpResponse): String =
     if response.status >= 400 then
       val excerpt = TextFiles.takeChars(response.body, Host.HttpErrorBodyChars)
@@ -188,21 +125,10 @@ private[host] trait HostNetwork:
       )
     response.body
 
-  private def checkedClassified(method: String, url: String, response: Classified[HttpResponse]): Classified[String] =
-    response.map(value => checked(method, url, value))
-
   def httpGet(url: String)(using net: Network): String =
     checked("GET", url, request(net, "GET", url, None, JsonContentType, noHeaders))
   def httpGet(url: String, headers: Map[String, String])(using net: Network): String =
     checked("GET", url, request(net, "GET", url, None, JsonContentType, headers))
-  def httpGet(url: String, headers: Map[String, String], secretHeaders: Map[String, Classified[String]])(using
-    net: Network
-  ): Classified[String] =
-    checkedClassified(
-      "GET",
-      url,
-      requestClassified(net, "GET", url, Success(None), JsonContentType, headers, secretHeaders, hasBody = false)
-    )
 
   def httpPost(url: String, body: String)(using Network): String =
     httpPost(url, body, JsonContentType, noHeaders)
@@ -214,18 +140,6 @@ private[host] trait HostNetwork:
     net: Network
   ): String =
     checked("POST", url, request(net, "POST", url, Some(body), contentType, headers))
-  def httpPost(
-    url: String,
-    body: String,
-    contentType: String,
-    headers: Map[String, String],
-    secretHeaders: Map[String, Classified[String]]
-  )(using net: Network): Classified[String] =
-    checkedClassified(
-      "POST",
-      url,
-      requestClassified(net, "POST", url, Success(Some(body)), contentType, headers, secretHeaders, hasBody = true)
-    )
 
   def httpRequest(method: String, url: String)(using Network): HttpResponse =
     httpRequest(method, url, "", noHeaders)
@@ -237,59 +151,6 @@ private[host] trait HostNetwork:
     net: Network
   ): HttpResponse =
     request(net, method, url, Option(body).filter(_.nonEmpty), JsonContentType, headers)
-  def httpRequest(
-    method: String,
-    url: String,
-    body: String,
-    headers: Map[String, String],
-    secretHeaders: Map[String, Classified[String]]
-  )(using net: Network): Classified[HttpResponse] =
-    val nonEmptyBody = Option(body).filter(_.nonEmpty)
-    requestClassified(
-      net,
-      method,
-      url,
-      Success(nonEmptyBody),
-      JsonContentType,
-      headers,
-      secretHeaders,
-      hasBody = nonEmptyBody.isDefined,
-    )
-
-  def httpPostClassified(url: String, body: Classified[String])(using Network): Classified[String] =
-    httpPostClassified(url, body, JsonContentType, noHeaders, noSecrets)
-  def httpPostClassified(url: String, body: Classified[String], contentType: String)(using
-    Network
-  ): Classified[String] =
-    httpPostClassified(url, body, contentType, noHeaders, noSecrets)
-  def httpPostClassified(url: String, body: Classified[String], headers: Map[String, String])(using
-    Network
-  ): Classified[String] =
-    httpPostClassified(url, body, JsonContentType, headers, noSecrets)
-  def httpPostClassified(
-    url: String,
-    body: Classified[String],
-    contentType: String,
-    headers: Map[String, String],
-  )(using Network): Classified[String] =
-    httpPostClassified(url, body, contentType, headers, noSecrets)
-  def httpPostClassified(
-    url: String,
-    body: Classified[String],
-    contentType: String,
-    headers: Map[String, String],
-    secretHeaders: Map[String, Classified[String]]
-  )(using net: Network): Classified[String] =
-    requestClassified(
-      net,
-      "POST",
-      url,
-      ClassifiedImpl.unwrap(body).map(Some(_)),
-      contentType,
-      headers,
-      secretHeaders,
-      hasBody = true,
-    ).map(_.body)
 
 private[host] object HostNetwork:
   private[host] lazy val sharedHttpClient: HttpClient = HttpClient.newBuilder().nn

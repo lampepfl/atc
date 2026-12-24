@@ -153,7 +153,7 @@ object ReplSession:
     *  - full: `io: IOCap^` (the root itself) and `fs`/`ex`/`net` derived from it;
     *  - local: `io: IOCap^` (the root itself) and `fs`/`ex` derived from it,
     *    with no network capability;
-    *  - read-only: `io: IOCap` and the read-only `fs` derived from it.
+    *  - read-only: `io: IOCap`, read-only `fs` and `mem`, and `ex: Exec^` for `execReadOnly`.
     *
     * The root records the capture hierarchy; it is not itself a factory. The
     * `Runtime` derivations create the capabilities, and agent code cannot call them, so
@@ -206,6 +206,7 @@ object ReplSession:
           "@assumeSafe implicit val io: IOCap = atc.lib.Runtime.rootIO",
           "@assumeSafe implicit val user: UserIO^ = atc.lib.Runtime.rootUser",
           "@assumeSafe implicit val fs: FileSystem^{io.rd} = atc.lib.Runtime.readOnlyFileSystem",
+          "@assumeSafe implicit val ex: Exec^ = atc.lib.Runtime.readOnlyProcesses",
           "@assumeSafe implicit val mem: Memory^{io.rd} = atc.lib.Runtime.readOnlyMemory",
         )
     base :: capabilities

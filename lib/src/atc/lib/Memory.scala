@@ -116,7 +116,7 @@ trait MemoryApi:
   // @api recallClassified
   // @short Read any readable memory (plain or classified) as `Classified[Option[MemoryRecord]]`.
   // @full Read any readable memory (plain or classified) as `Classified[Option[MemoryRecord]]`.
-  //   Usable inside `Classified.map`/`flatMap` because reading requires only a read-only
+  //   Usable inside `Classified.map` and `classified` because reading requires only a read-only
   //   `Memory`. Permission or validation failures stay inside the returned `Classified`.
   // @show
   def recallClassified(key: String)(using Memory): Classified[Option[MemoryRecord]]

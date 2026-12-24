@@ -13,8 +13,6 @@ import scala.util.{Failure, Success, Try}
   * signals propagate, so that an interrupt or a timeout still ends the evaluation. */
 final class ClassifiedImpl[+T](val value: Try[T]) extends Classified[T]:
   def map[B](op: T => B): Classified[B] = ClassifiedImpl(value.flatMap(v => ClassifiedImpl.attempt(op(v))))
-  def flatMap[B](op: T => Classified[B]): Classified[B] =
-    ClassifiedImpl(value.flatMap(v => ClassifiedImpl.attempt(op(v)).flatMap(ClassifiedImpl.unwrap)))
   override def toString: String = "Classified(***)"
 
 object ClassifiedImpl:
@@ -33,7 +31,7 @@ object ClassifiedImpl:
 
   /** Propagate the caller's classified-execution state onto a worker thread (such as
     * a `Host.parallel` worker) so output written there remains suppressed from the model. */
-  private[host] def withRunning[A](isRunning: Boolean)(op: => A): A =
+  private[atc] def withRunning[A](isRunning: Boolean)(op: => A): A =
     if !isRunning then op
     else
       val next = depth.get + 1

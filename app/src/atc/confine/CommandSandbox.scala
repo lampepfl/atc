@@ -196,6 +196,7 @@ object CommandSandbox:
       network.isDefined,
       writable,
       cache,
+      sealedBlock = policy.sealedScope(scope),
     )
 
   /** Settings that keep common tools inside their temporary directory and `cache`, and send

@@ -25,6 +25,7 @@ wherever they match.
 | File rules, memory rules | Retain each rule and its layer base |
 | Deny commands, deny hosts, deny env | Accumulate across layers |
 | Mode and numeric limits | Granting layers set values; project layers may only tighten them |
+| `osSandbox` | Project layers may tighten confinement from `off` to `auto` to `required` |
 | Safe mode, gitignore visibility | Project layers may enable, but cannot disable, an enabled restriction |
 
 A project layer's `commands`, `hosts`, `env` and `classifiedModel`, automatic resumption
@@ -368,9 +369,9 @@ locked if any matching rule says so.
 and `global/...`; see [Persistent memory](host-memory-and-skills.md#persistent-memory)).
 
 **Classified** content is only observable as `Classified[String]`, and so is a classified
-directory's listing (`childrenClassified`/`walkClassified`; `walk`/`grepRecursive`/`find` do
-not descend into it). A path named inside it can still be probed: `exists`, `isDirectory` and
-`isClassified` answer for it. A plain `write` to a classified path is refused, and so is
+directory's listing (inside a `classified { ... }` block; `walk`/`grepRecursive`/`find` do
+not descend into it outside one). A path named inside it can still be probed: `exists` and
+`isDirectory` answer for it. A plain `write` to a classified path is refused, and so is
 `writeClassified` to a non-classified path. **Locked** means no prompt can widen the rule.
 `"respectGitignore": true` (the default) additionally hides what git ignores from listings;
 that is visibility, not permission, so an ignored file is still readable by name.

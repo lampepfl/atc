@@ -95,7 +95,12 @@ private[perms] final case class ScopeGrants(
 
 /** A permission scope opened by a `request*` call. Its grants add to those
   * of its ancestors; the base scope holds the session grants. */
-private[perms] final class Scope(val id: ScopeId, val parent: Option[Scope], initial: ScopeGrants = ScopeGrants()):
+private[perms] final class Scope(
+  val id: ScopeId,
+  val parent: Option[Scope],
+  initial: ScopeGrants = ScopeGrants(),
+  val sealedBlock: Boolean = false,
+):
   private val state = StateRef(initial)
   def grants: ScopeGrants = state.get
   def updateGrants(f: ScopeGrants => ScopeGrants): Unit = state.update(f)
@@ -313,8 +318,15 @@ final class Policy(
   /** Effective permission in `scopeId`. `p` must be canonical. */
   def effective(scopeId: ScopeId, p: Path): Perm = fileDomain.effective(scopeId, p)
 
+  /** A classified block asks for nothing: the answer would carry what it read out. The types
+    * keep `request*` out of a block; this holds even without them. */
+  private def unsealed(parentId: ScopeId): Scope =
+    if sealedScope(parentId) then
+      throw SecurityException("Access denied: a classified block cannot ask for permissions")
+    scope(parentId)
+
   def requestFile(parentId: ScopeId, p: Path, access: Access, reason: String): ScopeId =
-    val parent = scope(parentId)
+    val parent = unsealed(parentId)
     val shown = PlatformPath.portable(p)
     if access == Access.Write && !mode.allowsWrite then
       throw SecurityException(
@@ -372,7 +384,7 @@ final class Policy(
 
   def requestMemory(parentId: ScopeId, rawNamespace: String, access: Access, reason: String): ScopeId =
     val namespace = MemoryKey.normalizeNamespace(rawNamespace)
-    val parent = scope(parentId)
+    val parent = unsealed(parentId)
     if access == Access.Write && !mode.allowsWrite then
       throw SecurityException(
         s"Access denied: the sandbox is in ${mode.label} mode; writing memory '$namespace' cannot be granted"
@@ -438,7 +450,7 @@ final class Policy(
     stages: List[String] = Nil
   ): ScopeId =
     val commands = normalized(requested)
-    val parent = scope(parentId)
+    val parent = unsealed(parentId)
     if !mode.allowsExec then
       throw SecurityException(s"Access denied: the sandbox is in ${mode.label} mode; commands cannot be run")
     refuseDeniedEnv(commands)
@@ -520,7 +532,7 @@ final class Policy(
 
   def requestNet(parentId: ScopeId, requested: List[String], reason: String): ScopeId =
     val hosts = normalized(requested)
-    val parent = scope(parentId)
+    val parent = unsealed(parentId)
     if !mode.allowsNetwork then
       throw SecurityException(s"Access denied: the sandbox is in ${mode.label} mode; the network is not reachable")
     refuseDenied("host", hosts, denyHosts, GlobMatcher.matchesHost)
@@ -609,6 +621,27 @@ final class Policy(
     s.id
 
   def closeScope(id: ScopeId): Unit = if id != ScopeId.Base then scopes.remove(id)
+
+  /** Open the scope of a `classified` block below `parentId` (and carrying command/env
+    * grants from `execParentId` when that differs). Everything done in it stays classified:
+    * its file system reads classified content and writes nothing, its commands run sealed
+    * (no network, writes only to their temporary directory), and it asks for nothing. */
+  def openSealedScope(parentId: ScopeId, execParentId: ScopeId = ScopeId.Base): ScopeId =
+    val fileParent = scope(parentId)
+    val inheritedCommands =
+      if execParentId == ScopeId.Base || execParentId == parentId then Nil
+      else scope(execParentId).chain.flatMap(_.grants.commands).distinct
+    val s = Scope(
+      ScopeId(nextId.getAndIncrement()),
+      Some(fileParent),
+      ScopeGrants(commands = inheritedCommands),
+      sealedBlock = true,
+    )
+    scopes.put(s.id, s)
+    s.id
+
+  /** Whether `id` is a `classified` block's scope or lies inside one. */
+  def sealedScope(id: ScopeId): Boolean = scope(id).chain.exists(_.sealedBlock)
 
   /** Forget everything decided during the session: the "allow for the session"
     * grants and every scope still open (a `request*` block whose capability

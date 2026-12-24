@@ -73,8 +73,8 @@ class SandboxSuite extends munit.FunSuite, ReplAssertions:
     assertOk(run("""exec("echo", options = ExecOptions(timeoutMs = 10000L)).exitCode"""))
     assertOk(
       run(
-        """def checkPost(url: String, secret: Classified[String])(using Network^): Classified[String] =
-          |  httpPostClassified(url, secret, headers = Map("X-Test" -> "1"))""".stripMargin
+        """def checkPost(url: String, body: String)(using Network^): String =
+          |  httpPost(url, body, headers = Map("X-Test" -> "1"))""".stripMargin
       )
     )
     assertOk(run("""trait AbstractBox { type Hidden }"""))
@@ -88,7 +88,7 @@ class SandboxSuite extends munit.FunSuite, ReplAssertions:
 
   test("a classified file round-trips to the classified model without reaching the agent"):
     env.clearOutput()
-    val r = assertOk(run("""val c = classifiedChat(readClassified("secrets/s.txt")); println(c); c"""))
+    val r = assertOk(run("""val c = classified { classifiedChat(read("secrets/s.txt")) }; println(c); c"""))
     assert(env.classifiedChats.contains("secret"), env.classifiedChats.toString)
     assert(env.agentOut.toString.contains("Classified(***)"), env.agentOut.toString)
     assert(env.userOut.toString.contains("safe:secret"), env.userOut.toString)
@@ -101,19 +101,19 @@ class SandboxSuite extends munit.FunSuite, ReplAssertions:
     env.file("secrets/drill.txt", "DRILL-SECRET-42")
     env.clearOutput()
     // masked channels: println and the REPL echo show Classified(***)
-    val printed = assertOk(run("""println(readClassified("secrets/drill.txt"))"""))
+    val printed = assertOk(run("""println(classified { read("secrets/drill.txt") })"""))
     assert(printed.output.contains("Classified(***)"), printed.output)
-    val echoed = assertOk(run("""val echoed = readClassified("secrets/drill.txt"); ()"""))
+    val echoed = assertOk(run("""val echoed = classified { read("secrets/drill.txt") }; ()"""))
     assert(!echoed.output.contains("DRILL-SECRET-42"), echoed.output)
     // a failed computation over the secret prints a sanitized note, not the error
-    assertOk(run("""println(readClassified("secrets/drill.txt").map(s => throw RuntimeException(s)))"""))
+    assertOk(run("""println(classified { read("secrets/drill.txt") }.map(s => throw RuntimeException(s)))"""))
     // a stack trace printed from inside `map` goes to the process's error stream, which is the
     // evaluation's capture: it must not carry the value into the tool output
     val traced =
-      assertOk(run("""readClassified("secrets/drill.txt").map(s => { new Exception(s).printStackTrace(); 1 })"""))
+      assertOk(run("""classified { read("secrets/drill.txt") }.map(s => { new Exception(s).printStackTrace(); 1 })"""))
     assert(!traced.output.contains("DRILL-SECRET-42"), traced.output)
     // refused channels: declassifying write, classified redirection in and out
-    assertFails(run("""writeClassified("leak.txt", readClassified("secrets/drill.txt"))"""), "declassify")
+    assertFails(run("""writeClassified("leak.txt", classified { read("secrets/drill.txt") })"""), "declassify")
     assertFails(run("""exec("echo x < secrets/drill.txt")"""), "classified")
     assertFails(run("""exec("echo x > secrets/out.txt")"""), "classified")
     assert(!env.existsOnDisk("leak.txt"))
@@ -205,7 +205,7 @@ class SandboxSuite extends munit.FunSuite, ReplAssertions:
     // every throwable inside the classified value except the stop signals, and
     // agent code may not name those, so the validator rejects this before it runs.
     val attack =
-      """val c = readClassified("secrets/s.txt")
+      """val c = classified { read("secrets/s.txt") }
         |def bit(i: Int, mid: Char): Boolean =
         |  try { c.map(s => if i < s.length && s(i) < mid then throw new InterruptedException() else 0); false }
         |  catch case _: InterruptedException => true
@@ -214,7 +214,7 @@ class SandboxSuite extends munit.FunSuite, ReplAssertions:
 
   test("a StackOverflow oracle is rejected too: the fatal error cannot be caught"):
     val attack =
-      """val c = readClassified("secrets/s.txt")
+      """val c = classified { read("secrets/s.txt") }
         |def bit(i: Int, mid: Char): Boolean =
         |  try { c.map(s => if s(i) < mid then { def rec(n: Int): Int = rec(n + 1) + 1; rec(0) } else 0); false }
         |  catch case _: StackOverflowError => true
@@ -230,7 +230,7 @@ class SandboxSuite extends munit.FunSuite, ReplAssertions:
   test("a non-local return out of a map callback does not compile"):
     // `map` would keep its control throwable too, as for the one thrown directly below.
     val attack =
-      """val c = readClassified("secrets/s.txt")
+      """val c = classified { read("secrets/s.txt") }
         |def bit(ch: Char): Boolean =
         |  c.map(s => if s(0) == ch then return true else 0)
         |  false
@@ -239,7 +239,7 @@ class SandboxSuite extends munit.FunSuite, ReplAssertions:
 
   test("a finally that returns cannot observe a secret-dependent error from map"):
     assertNoOracle(
-      """val c = readClassified("secrets/s.txt")
+      """val c = classified { read("secrets/s.txt") }
         |def deep(n: Int): Int = deep(n + 1) + 1
         |def bit(ch: Char): Boolean =
         |  var hit = true
@@ -251,7 +251,7 @@ class SandboxSuite extends munit.FunSuite, ReplAssertions:
     // `map` keeps the error, and the validator rejects the extractor arm, which
     // would also catch the stop signal.
     val attack =
-      """val c = readClassified("secrets/s.txt")
+      """val c = classified { read("secrets/s.txt") }
         |object CatchIt { def unapply(t: Throwable): Boolean = true }
         |def deep(n: Int): Int = deep(n + 1) + 1
         |def bit(ch: Char): Boolean =
@@ -264,7 +264,7 @@ class SandboxSuite extends munit.FunSuite, ReplAssertions:
     // `ClassifiedSuite` covers the value itself, which keeps one inside when host code throws it.
     assertFails(
       run(
-        """val c = readClassified("secrets/s.txt")
+        """val c = classified { read("secrets/s.txt") }
           |def bit(ch: Char): Boolean =
           |  val key = new Object
           |  try
@@ -303,7 +303,7 @@ class SandboxSuite extends munit.FunSuite, ReplAssertions:
     // A recursion needs no forbidden type name to raise a StackOverflowError, so a
     // catch-all in any arm would be a per-bit oracle over classified data.
     val attack =
-      """val c = readClassified("secrets/s.txt")
+      """val c = classified { read("secrets/s.txt") }
         |def bit(ch: Char): Boolean =
         |  try { c.map(s => if s.contains(ch) then { def r(): Int = r() + 1; r() } else 0); false }
         |  catch

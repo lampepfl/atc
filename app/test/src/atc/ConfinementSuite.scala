@@ -2,9 +2,14 @@ package atc
 
 import atc.confine.{Bubblewrap, CommandSandbox, SandboxPlan, Seatbelt}
 import atc.confine.SandboxPlan.{Level, Restriction, Target}
+import atc.lib.{Exec, FileSystem}
 import atc.perms.*
 import atc.platform.{Platform, PlatformPath}
 
+import com.sun.net.httpserver.HttpServer
+
+import java.net.{InetAddress, InetSocketAddress}
+import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
 import scala.jdk.CollectionConverters.*
 
@@ -240,11 +245,46 @@ class ConfinementSuite extends munit.FunSuite:
     import env.given
     env.host.exec("sh", List("-c", script))
 
+  /** `sh -c script` through `execReadOnly`. */
+  private def shReadOnly(env: TestEnv, script: String): lib.ProcessResult =
+    import env.given
+    env.host.execReadOnly("sh", List("-c", script))
+
+  /** `sh -c script` inside `withNetwork`. */
+  private def shNetwork(env: TestEnv, script: String): lib.ProcessResult =
+    import env.given
+    env.host.withNetwork(env.host.exec("sh", List("-c", script)))
+
   test("a read-only plan keeps the policy's writable roots readable only"):
     val env = TestEnv()
     val p = plan(env, mayWrite = false)
     assertEquals(p.writable, Nil)
     assert(p.readable.contains(env.root))
+
+  test("a read-only command reads the project, writes only its temporary directory, and works in read-only mode"):
+    val env = confined(Mode.ReadOnly)
+    env.file("open.txt", "open")
+    assertEquals(shReadOnly(env, "cat open.txt").stdout, "open")
+    assertEquals(shReadOnly(env, "echo t > \"$TMPDIR/t\" && cat \"$TMPDIR/t\"").stdout, "t\n")
+    assertNotEquals(shReadOnly(env, "echo x > made.txt").exitCode, 0)
+    assert(!env.existsOnDisk("made.txt"))
+    import env.given
+    intercept[IllegalArgumentException](env.host.execReadOnly("sh -c true > out.txt"))
+
+  test("a read-only command runs any program without asking, and the deny list still refuses"):
+    assume(sandbox.confined, s"no command sandbox here: ${sandbox.describe}")
+    val env = TestEnv(mkRules = secretsAndGit, commands = Nil, denyCommands = List("rm *"), commandSandbox = sandbox)
+    env.policy.mode = Mode.Full
+    env.file("open.txt", "open")
+    import env.given
+    assertEquals(env.host.execReadOnly("cat open.txt").stdout, "open")
+    val denied = intercept[SecurityException](env.host.execReadOnly("rm -rf open.txt"))
+    assert(denied.getMessage.nn.contains("denyCommands"), denied.getMessage)
+    val writing = intercept[SecurityException](env.host.exec("cat open.txt"))
+    assert(writing.getMessage.nn.contains("no permitted pattern"), writing.getMessage)
+    val networked = intercept[SecurityException](env.host.withNetwork(env.host.execReadOnly("cat open.txt")))
+    assert(networked.getMessage.nn.contains("no permitted pattern"), networked.getMessage)
+    assert(env.requests.isEmpty, "nobody was asked")
 
   test("a read-only command gets no git user configuration and no personal PATH directories"):
     val env = TestEnv()
@@ -262,8 +302,42 @@ class ConfinementSuite extends munit.FunSuite:
     val strict = SandboxPlan.toolchain(fakeHome, readOnly = true, path)
     assert(strict.contains(fakeHome.resolve(".elan").nn) && !strict.contains(personal), strict.toString)
     assert(SandboxPlan.toolchain(fakeHome, readOnly = false, path).contains(personal))
+    val confinedEnv = confined(Mode.ReadOnly)
+    assertEquals(shReadOnly(confinedEnv, "echo \"$GIT_CONFIG_GLOBAL\"").stdout.trim, "/dev/null")
 
-  test("a mirror mount starts at the project's path and sees the copy there"):
+  test("a command in a classified block reads classified files, writes nothing and asks for nothing"):
+    assume(sandbox.confined, s"no command sandbox here: ${sandbox.describe}")
+    val env = TestEnv(mkRules = secretsAndGit, commands = Nil, commandSandbox = sandbox)
+    env.policy.mode = Mode.Full
+    env.file("secrets/key", "the-secret")
+    import env.given
+    def block[T](op: (Exec, FileSystem) ?=> T) =
+      env.host.classified(using summon[FileSystem], summon[Exec])((_: lib.Sealed, f: FileSystem, e: Exec) ?=>
+        op(using e, f)
+      )
+    assertEquals(TestEnv.reveal(block(env.host.exec("cat secrets/key").stdout)), "the-secret")
+    block(env.host.exec("sh -c 'echo x > made.txt'"))
+    assert(!env.existsOnDisk("made.txt"), "a sealed command writes only its temporary directory")
+    assert(host.ClassifiedImpl.unwrap(block(env.host.spawn("cat"))).isFailure, "no process may outlive the block")
+    assert(host.ClassifiedImpl.unwrap(block(env.host.exec("cat secrets/key > out.txt"))).isFailure)
+    assert(env.requests.isEmpty, "nobody was asked")
+
+  test("on macOS a command in a classified block does not run beside a spawned process"):
+    assume(Platform.isMac && sandbox.confined, s"Seatbelt: ${sandbox.describe}")
+    val env = TestEnv(mkRules = secretsAndGit, commands = List("cat"), commandSandbox = sandbox)
+    env.policy.mode = Mode.Full
+    env.file("secrets/key", "the-secret")
+    import env.given
+    def block[T](op: (Exec, FileSystem) ?=> T) =
+      env.host.classified(using summon[FileSystem], summon[Exec])((_: lib.Sealed, f: FileSystem, e: Exec) ?=>
+        op(using e, f)
+      )
+    val watcher = env.host.spawn("cat")
+    try assert(host.ClassifiedImpl.unwrap(block(env.host.execReadOnly("cat secrets/key"))).isFailure)
+    finally watcher.kill()
+    assertEquals(TestEnv.reveal(block(env.host.execReadOnly("cat secrets/key").stdout)), "the-secret")
+
+  test("in isolate mode a Linux command starts at the project's path and sees the copy there"):
     assume(!Platform.isMac && sandbox.confined, s"bubblewrap: ${sandbox.describe}")
     val project = TestEnv.tempDir("atc-mirror-project").toRealPath().nn
     Files.writeString(project.resolve("f.txt"), "project")
@@ -284,6 +358,31 @@ class ConfinementSuite extends munit.FunSuite:
     val masked = sh(env, s"cat ${project}/secrets/key; echo x > ${project}/.git/hooks/pre-commit")
     assert(!masked.stdout.contains("the-secret"), masked.toString)
     assert(!env.existsOnDisk(".git/hooks/pre-commit"), "the copy's restrictions hold at the project's path")
+
+  test("a subdirectory grant does not mount the rest of the isolated copy"):
+    assume(!Platform.isMac && sandbox.confined, "requires bubblewrap")
+    val project = TestEnv.tempDir("atc-mirror-project").toRealPath().nn
+    val copy = TestEnv.tempDir("atc-mirror-copy").toRealPath().nn
+    val env = TestEnv(
+      mkRules = root => List(FileRule(PathPattern("./public", root), Some(Access.Read), None)),
+      commandSandbox = CommandSandbox.detect("auto", Some((copy, project))),
+      at = Some(copy),
+    )
+    env.file("public/visible", "ok")
+    env.file("private", "private")
+    import env.given
+    val result = env.host.execReadOnly(
+      "sh",
+      List("-c", s"cat visible; cat $project/private"),
+      lib.ExecOptions(workingDir = "public")
+    )
+    assertEquals(result.stdout, "ok")
+    assertNotEquals(result.exitCode, 0)
+
+  test("a command that may not write keeps its caches in its temporary directory"):
+    val readOnly = confined(Mode.ReadOnly)
+    val lines = shReadOnly(readOnly, "echo \"$UV_CACHE_DIR\"; echo \"$TMPDIR\"").stdout.linesIterator.toList
+    assert(lines.head.startsWith(lines(1)), lines.toString)
 
   test("a command's background children end with it"):
     val env = confined()
@@ -364,3 +463,39 @@ class ConfinementSuite extends munit.FunSuite:
         .redirectErrorStream(true).start().nn
       val output = String(process.getInputStream.nn.readAllBytes().nn)
       assertEquals(process.waitFor(), 0, output)
+
+  test("bubblewrap refuses networked commands without the proxy bridge"):
+    assume(sandbox.confined && sandbox.notice.exists(_.contains("socat")), "requires bubblewrap without socat")
+    val env = TestEnv(commands = List("sh"), commandSandbox = sandbox)
+    env.policy.mode = Mode.Full
+    val denied = intercept[SecurityException](shNetwork(env, "true"))
+    assert(denied.getMessage.nn.contains("socat"))
+
+  test("a confined command with network permission gets out only through the proxy"):
+    assume(
+      sandbox.confined && !sandbox.notice.exists(_.contains("socat")),
+      s"no filtered network here: ${sandbox.describe}"
+    )
+    assume(Files.isExecutable(Path.of("/usr/bin/curl")), "no curl")
+    val server = HttpServer.create(InetSocketAddress(InetAddress.getLoopbackAddress, 0), 0).nn
+    server.createContext(
+      "/",
+      exchange =>
+        val body = "hello".getBytes(UTF_8)
+        exchange.sendResponseHeaders(200, body.length.toLong)
+        exchange.getResponseBody.nn.write(body)
+        exchange.close()
+    )
+    server.start()
+    try
+      val env = TestEnv(commands = List("sh"), hosts = List("127.0.0.1"), commandSandbox = sandbox)
+      env.policy.mode = Mode.Full
+      val url = s"http://127.0.0.1:${server.getAddress.nn.getPort}/"
+      assertEquals(shNetwork(env, s"/usr/bin/curl -s -m 10 --noproxy '' $url").stdout, "hello")
+      assertNotEquals(shNetwork(env, s"/usr/bin/curl -s -m 5 --noproxy '*' $url").exitCode, 0, "a direct connection")
+      assertNotEquals(
+        sh(env, s"/usr/bin/curl -s -m 5 $url").exitCode,
+        0,
+        "a plain Exec has no network, even in full mode"
+      )
+    finally server.stop(0)

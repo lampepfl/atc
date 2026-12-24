@@ -152,6 +152,8 @@ final class Host(
 
   def processes(using IOCap): Exec = ExecImpl(ScopeId.Base)
 
+  def readOnlyProcesses(using IOCap): Exec = ExecImpl(ScopeId.Base)
+
   def network(using IOCap): Network = NetworkImpl(ScopeId.Base)
 
   /** Run the tasks on up to [[Host.MaxParallel]] concurrent virtual threads scoped to this
