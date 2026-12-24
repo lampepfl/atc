@@ -101,6 +101,12 @@
       "default": true,
       "description": "Compile agent Scala code with `import language.experimental.safe`. Cannot be disabled by a project config."
     },
+    "osSandbox": {
+      "type": "string",
+      "enum": ["auto", "required", "off"],
+      "default": "auto",
+      "description": "Use OS confinement when available, require it, or disable it."
+    },
     "mode": {
       "type": ["string", "null"],
       "enum": ["readonly", "read-only", "local", "full", null],

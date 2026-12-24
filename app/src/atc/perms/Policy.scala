@@ -307,6 +307,9 @@ final class Policy(
   /** Permission from the configuration only. `p` must be canonical. */
   def configPerm(p: Path): Perm = fileDomain.configPerm(p)
 
+  /** The file grants in force in `scopeId`: its own, its ancestors' and the session's. */
+  def fileGrants(scopeId: ScopeId): List[(Path, Access)] = scope(scopeId).chain.flatMap(_.grants.files)
+
   /** Effective permission in `scopeId`. `p` must be canonical. */
   def effective(scopeId: ScopeId, p: Path): Perm = fileDomain.effective(scopeId, p)
 

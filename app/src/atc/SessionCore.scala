@@ -15,6 +15,7 @@ import atc.config.{
   ProjectConventions,
   ProviderEdits,
 }
+import atc.confine.CommandSandbox
 import atc.host.{FileChange, Host, HostLlm, HostOutput, HostUi}
 import atc.lib.Todo
 import atc.llm.ChatModel
@@ -232,13 +233,14 @@ private[atc] object SessionCore:
       globalDir,
       SlashCommand.reservedNames,
       Some(memoryStore),
+      commandSandbox = CommandSandbox.detect(config.osSandbox),
     )
 
     val conventions: List[(String, String)] = ProjectConventions.load(cwd, policy)
 
     val agent: Agent = Agent(
       config,
-      AgentEnvironment.current(cwd, userPresent = userPresent),
+      AgentEnvironment.current(cwd, userPresent = userPresent, commandsConfined = host.commandSandbox.confined),
       policy,
       agentUi,
       initialModel,
