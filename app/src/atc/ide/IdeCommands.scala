@@ -80,6 +80,8 @@ private[ide] final class IdeCommands(
                   transport.emit(IdeProtocol.info(s"effort: $cur (${choices.mkString(" | ")})"))
               else modelActions.switchEffort(arg, "")
             case Cmd.Mode => modelActions.switchMode(arg)
+            case Cmd.Undo =>
+              transport.emit(IdeProtocol.error(s"${cmd.name} is available in the terminal."))
             case Cmd.Perms => runPermsCommand(arg)
             case Cmd.Config => runConfigCommand(arg)
             case Cmd.Skills => runSkillsCommand(arg, generation)
@@ -197,7 +199,10 @@ private[ide] final class IdeCommands(
 
   private def showHelp(): Unit =
     val sb = StringBuilder()
-    SlashCommand.helpSections(Skills.active(ops.cachedAllSkills)).filter(_._2.nonEmpty).foreach: (heading, rows) =>
+    SlashCommand.helpSections(
+      Skills.active(ops.cachedAllSkills),
+      SlashCommand.ideCommands
+    ).filter(_._2.nonEmpty).foreach: (heading, rows) =>
       sb.append(s"### $heading\n")
       rows.foreach((cmd, desc) => sb.append(s"- `$cmd` — $desc\n"))
       sb.append("\n")

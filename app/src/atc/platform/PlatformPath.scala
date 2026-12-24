@@ -1,9 +1,12 @@
 package atc.platform
 
 import java.io.IOException
-import java.nio.file.attribute.BasicFileAttributes
-import java.nio.file.{FileSystemException, Files, LinkOption, Path, Paths}
+import java.nio.file.attribute.{BasicFileAttributes, DosFileAttributeView, PosixFilePermission}
+import java.nio.file.{AccessDeniedException, FileSystemException, Files, LinkOption, Path, Paths}
 import java.util.Locale
+import scala.jdk.CollectionConverters.*
+import scala.util.Using
+import scala.util.control.NonFatal
 
 /** Host-path parsing, display and validation. Agent-facing paths always use
   * forward slashes; input is converted to native separators only where the
@@ -243,3 +246,43 @@ private[atc] object PlatformPath:
 
   /** Links [[canonical]] follows itself, besides those the OS resolves. */
   private val MaxLinkDepth = 40
+
+  /** Recursively delete `root` without ever following symbolic links or Windows
+    * directory junctions/reparse points. Clears Windows DOS read-only attributes on
+    * regular files and restores owner access on unreadable/read-only POSIX directories
+    * inside the tree so confined scratch directories (`chmod 000`/`500`) and git
+    * objects cannot leak on cleanup. */
+  def deleteTree(root: Path): Unit =
+    if !Files.exists(root, LinkOption.NOFOLLOW_LINKS) then return
+    def unlockDir(dir: Path): Unit =
+      if !Platform.isWindows then
+        try
+          val perms = Files.getPosixFilePermissions(dir, LinkOption.NOFOLLOW_LINKS).nn
+          perms.add(PosixFilePermission.OWNER_READ)
+          perms.add(PosixFilePermission.OWNER_WRITE)
+          perms.add(PosixFilePermission.OWNER_EXECUTE)
+          Files.setPosixFilePermissions(dir, perms)
+        catch case NonFatal(_) => ()
+    def deleteEntry(path: Path, isRegular: Boolean): Unit =
+      try Files.deleteIfExists(path)
+      catch
+        case e: AccessDeniedException if Platform.isWindows && isRegular =>
+          val view = Files.getFileAttributeView(path, classOf[DosFileAttributeView], LinkOption.NOFOLLOW_LINKS)
+          if view == null || !view.readAttributes().nn.isReadOnly then throw e
+          view.setReadOnly(false)
+          Files.deleteIfExists(path)
+      ()
+    def walk(path: Path): Unit =
+      val attrs =
+        try Files.readAttributes(path, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS).nn
+        catch case _: java.nio.file.NoSuchFileException => return
+      if attrs.isSymbolicLink || attrs.isOther then deleteEntry(path, isRegular = false)
+      else if attrs.isDirectory then
+        unlockDir(path)
+        val children =
+          try Using.resource(Files.list(path).nn)(_.iterator.nn.asScala.toList)
+          catch case _: java.nio.file.NoSuchFileException => Nil
+        children.foreach(walk)
+        deleteEntry(path, isRegular = false)
+      else deleteEntry(path, isRegular = attrs.isRegularFile)
+    walk(root)

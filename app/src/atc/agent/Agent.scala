@@ -164,6 +164,8 @@ final class Agent(
   def notePermissionRevoked(grant: String): Unit =
     conversation.queueNote(AgentMessages.permissionRevoked(grant))
 
+  def noteFilesReverted(outcome: String): Unit = conversation.queueNote(AgentMessages.filesReverted(outcome))
+
   def noteProcessesKilled(what: String): Unit = conversation.queueNote(AgentMessages.processesKilled(what))
 
   def noteMonitorsStopped(what: String): Unit = conversation.queueNote(AgentMessages.monitorsStopped(what))
@@ -312,8 +314,9 @@ final class Agent(
     input: String,
     cancelled: () => Boolean,
     images: List[ImageInput] = Nil,
+    hooks: ToolCallHooks = ToolCallHooks.None,
   ): TurnOutcome =
-    runTurn(ScalaToolRunner(session, policy, ui, config.maxToolOutputChars, cancelled), input, cancelled, images)
+    runTurn(ScalaToolRunner(session, policy, ui, config.maxToolOutputChars, cancelled, hooks), input, cancelled, images)
 
   /** Core entry point, with concrete tool execution supplied by the host adapter. */
   private[atc] def runTurn(

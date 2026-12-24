@@ -301,7 +301,7 @@ private[ide] trait IdeStateJson:
       ))
 
   def commandsJson(skills: List[Skill]): ujson.Arr =
-    val builtIn = SlashCommand.values.toList.map: c =>
+    val builtIn = SlashCommand.ideCommands.map: c =>
       ujson.Obj(
         "name" -> c.name,
         "usage" -> c.usage,
