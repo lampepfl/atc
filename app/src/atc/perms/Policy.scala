@@ -494,6 +494,21 @@ final class Policy(
       val normHost = GlobMatcher.normalizeHost(host)
       hostDenied(host, normHost).isEmpty && hostPermitted(scope(scopeId), host, normHost)
 
+  /** Like [[hostAllowed]], but ignores a catch-all `"*"` pattern so wildcard host grants
+    * cannot silently open loopback, private, or cloud-metadata addresses through the proxy. */
+  def hostAllowedExplicitly(scopeId: ScopeId, host: String): Boolean =
+    if !mode.allowsNetwork then false
+    else
+      val normHost = GlobMatcher.normalizeHost(host)
+      hostDenied(host, normHost).isEmpty && (
+        compiledBaseHosts.exists((raw, normPat) =>
+          raw.trim != "*" && GlobMatcher.matchesNormalizedHost(host, normHost, normPat)
+        ) ||
+          scope(scopeId).chain.exists(_.grants.hosts.exists(p =>
+            p.trim != "*" && GlobMatcher.matchesNormalizedHost(host, normHost, GlobMatcher.normalizeHost(p))
+          ))
+      )
+
   private def hostPermitted(s: Scope, rawHost: String, normHost: String): Boolean =
     compiledBaseHosts.exists((_, normPat) => GlobMatcher.matchesNormalizedHost(rawHost, normHost, normPat)) ||
       s.chain.exists(_.grants.hosts.exists(p =>
