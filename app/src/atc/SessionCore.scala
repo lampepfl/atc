@@ -170,6 +170,11 @@ private[atc] object SessionCore:
         configuration.memoryRules,
       )
       p.mode = args.mode.orElse(config.mode.map(Mode.parse)).getOrElse(Mode.Full)
+      if args.ide && args.auto then
+        throw IllegalArgumentException("Use the terminal for --auto and /perms grant.")
+      p.auto = if args.ide then false else args.auto || config.auto
+      if args.approveAll && p.auto then
+        throw IllegalArgumentException("--approve-all conflicts with auto mode in configuration; pick one")
       models.useMode(p.mode)
       p
 

@@ -1,6 +1,7 @@
 package atc
 
-import atc.agent.{Agent, AgentUI, InputPredictor, TurnOutcome}
+import atc.agent.{Agent, AgentUI, InputPredictor, ToolCallHooks, TurnOutcome}
+import atc.checkpoint.Checkpoints
 import atc.commands.{Commands, SlashCommand}
 import atc.config.{Config, Configuration, ProjectRules}
 import atc.host.{FileChange, Host}
@@ -127,6 +128,13 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
   private val conventions: List[(String, String)] = runtime.conventions
   val agent: Agent = runtime.agent
   private val osSandbox = host.commandSandbox
+
+  /** Records the files the agent changes in each turn, for `/undo` (config
+    * `checkpoints`). A `-p` run has nobody to undo anything. */
+  val checkpoints: Option[Checkpoints] =
+    if config.checkpoints && args.prompt.isEmpty then
+      Some(Checkpoints(PlatformPath.canonical(cwd), Config.globalDir, host, policy))
+    else None
   /** Guesses the next request after each turn (config `predictInput`), shown as
     * ghost text at the prompt. Interactive runs on a real terminal only. */
   val predictor: InputPredictor = runtime.predictor
@@ -156,7 +164,11 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
     val directory = Option(cwd.getFileName).fold(PlatformPath.display(cwd))(_.toString)
     val effort = agent.model.effort.fold("")(e => s" ($e)")
     val warning = models.unavailable(agent.model).fold("")(_ => " [unavailable]")
-    tui.setContext(policy.mode.label, models.label(agent.model) + effort + warning, directory)
+    tui.setContext(
+      policy.mode.label + (if policy.auto then " auto" else ""),
+      models.label(agent.model) + effort + warning,
+      directory
+    )
     val ctx = agent.contextUsage
     tui.setContextUsage(ctx.tokens, ctx.window)
 
@@ -216,6 +228,7 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
           banner()
           models.catalog.refresh()
           if tui.menusAvailable then commands.sessionCommands.offerResume()
+          checkpoints.foreach(_.warm())
           if args.images.nonEmpty then commands.imageCommands.stageCliImages(args.images)
           sandbox.warm() // after the resume offer: restoring would only discard it
           try interactive()
@@ -250,14 +263,15 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
         BannerRow("model", models.describe(agent.model), BannerTone.Accent),
         BannerRow("mode", policy.mode.label, modeTone, s": ${policy.mode.description}"),
         BannerRow("directory", PlatformPath.display(cwd)),
-      ) ++ osSandbox.notice.map(msg => BannerRow("OS sandbox", msg, BannerTone.Warning))
+      ) ++ Option.when(policy.auto)(BannerRow("permissions", "requests rejected without asking (/auto)"))
+        ++ osSandbox.notice.map(msg => BannerRow("OS sandbox", msg, BannerTone.Warning))
         ++ Option.when(conventions.nonEmpty)(
           BannerRow("conventions", conventions.map(_._1).mkString(", "))
         ) ++ Option.when(skillsSummary.nonEmpty)(
           BannerRow("skills", skillsSummary)
         ) ++
         agent.classifiedModel.map(model => BannerRow("classified model", models.describe(model), BannerTone.Caution))
-        ++ Option.when(args.approveAll)(
+        ++ Option.when(args.approveAll && !policy.auto)(
           BannerRow("permissions", "every request approved without asking (--approve-all)", BannerTone.Warning)
         ),
       List(
@@ -301,10 +315,19 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
               context.window,
               outcome,
             )))
+    val rejectedBefore = policy.rejectionCount
+    checkpoints.foreach(_.beginTurn())
     val outcome =
       try
         val result =
-          try agent.turn(sandbox.ensure(), input, () => tui.isInterrupted, images)
+          try
+            agent.turn(
+              sandbox.ensure(),
+              input,
+              () => tui.isInterrupted,
+              images,
+              checkpoints.getOrElse(ToolCallHooks.None)
+            )
           catch
             case _: CancelledException | _: InterruptedException =>
               Thread.interrupted()
@@ -318,8 +341,28 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
         result
       finally
         if !turnEnded then tui.endTurn(None)
+    onTerminal:
+      showRejected(rejectedBefore)
+      showChanges()
     if outcome == TurnOutcome.Finished && !hasPendingInput then predictor.start()
     outcome
+
+  /** After a turn: the requests `auto` rejected in it, which `/perms grant` allows. */
+  private def showRejected(since: Int): Unit =
+    val rejected = policy.rejectedSince(since)
+    if rejected.nonEmpty then
+      tui.info(s"Auto rejected ${rejected.map(_._2).mkString("; ")}. /perms grant allows them for the session.")
+
+  /** After a turn: what the agent changed, which `/undo` can revert. */
+  private def showChanges(): Unit =
+    for c <- checkpoints do
+      val changes = c.endTurn()
+      c.takeFailure().foreach(reason => tui.warn(s"Checkpoints are off for this session: $reason"))
+      if changes.nonEmpty then
+        val shown = changes.take(App.ChangesShown).map(Checkpoints.describe).mkString(", ")
+        val more = if changes.size > App.ChangesShown then s" and ${changes.size - App.ChangesShown} more" else ""
+        val files = if changes.size == 1 then "1 file" else s"${changes.size} files"
+        tui.info(s"Changed $files: $shown$more. Use /undo to revert.")
 
   private def interactive(): Unit =
     tui.wakeWanted = () => hasPendingInput
@@ -380,11 +423,15 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
   /** The input prompt names the mode unless it is the full one, plus any staged image count. */
   def prompt: String =
     val count = commands.imageCommands.stagedCount
-    val tag = if count == 0 then "" else s"[${atc.ui.Format.plural(count, "image")}] "
+    val tag = (if policy.auto then "auto " else "") +
+      (if count == 0 then "" else s"[${atc.ui.Format.plural(count, "image")}] ")
     policy.mode match
       case Mode.Full => s"$tag> "
       case m => s"${m.label} $tag> "
 
 object App:
+  /** Changed files named after a turn; the rest are counted. */
+  private val ChangesShown = 6
+
   /** Bare lines that quit like `/quit`: what shells and editors use. */
   private val QuitWords: Set[String] = Set(":q", "exit", "quit")

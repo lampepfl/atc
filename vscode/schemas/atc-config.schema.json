@@ -107,6 +107,16 @@
       "default": "auto",
       "description": "Use OS confinement when available, require it, or disable it."
     },
+    "auto": {
+      "type": "boolean",
+      "default": false,
+      "description": "Reject permission requests without prompting."
+    },
+    "checkpoints": {
+      "type": "boolean",
+      "default": true,
+      "description": "Record project changes made during terminal turns for /undo. Requires Git."
+    },
     "mode": {
       "type": ["string", "null"],
       "enum": ["readonly", "read-only", "local", "full", null],

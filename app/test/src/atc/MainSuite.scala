@@ -238,3 +238,11 @@ class MainSuite extends munit.FunSuite:
       ))
     )
     assert(tooMany.getMessage.nn.contains("Too many images"), tooMany.getMessage)
+
+  test("--auto sets the switch, contradicts --approve-all, and is rejected with --ide"):
+    assert(parse("--auto").auto && !parse().auto)
+    val e = intercept[IllegalArgumentException](Cli.validate(parse("--auto", "--approve-all")))
+    assert(e.getMessage.nn.contains("pick one"), e.getMessage)
+    val cwd = TestEnv.tempDir("atc-main-ide-auto")
+    val ideAuto = intercept[IllegalArgumentException](Cli.validate(Cli.Args(cwd = cwd, ide = true, auto = true)))
+    assert(ideAuto.getMessage.nn.contains("--ide cannot be used with --auto"), ideAuto.getMessage)

@@ -755,3 +755,39 @@ class PolicySuite extends munit.FunSuite:
       ),
     )
     assert(pProjectSub.hasAnyMemoryRead(ScopeId.Base))
+
+  test("auto rejects every request without asking, keeps it for a later grant, and leaves deny lists final"):
+    val env = TestEnv(denyCommands = List("rm *"))
+    env.policy.auto = true
+    val outside = TestEnv.outsideDir()
+    val file = intercept[SecurityException](env.policy.requestFile(ScopeId.Base, outside, Access.Read, "look"))
+    assert(file.getMessage.nn.contains("auto is on"), file.getMessage)
+    val before = env.policy.rejectionCount
+    intercept[SecurityException](env.policy.requestExec(ScopeId.Base, List("npm test"), "test"))
+    intercept[SecurityException](env.policy.requestExec(ScopeId.Base, List("npm test"), "again"))
+    val denied = intercept[SecurityException](env.policy.requestExec(ScopeId.Base, List("rm -rf x"), "clean"))
+    assert(denied.getMessage.nn.contains("configuration"), denied.getMessage)
+    assert(env.requests.isEmpty, "nobody was asked")
+    assertEquals(env.policy.rejectedSince(before).map(_._2), List("commands npm test"), "once, as the turn lists it")
+    assertEquals(
+      env.policy.rejected.map(_._2),
+      List(s"read on '${PlatformPath.portable(outside)}'", "commands npm test")
+    )
+    val countBeforeGrant = env.policy.rejectionCount
+    assertEquals(env.policy.grant(env.policy.rejected(1)._1), true)
+    assertEquals(env.policy.rejectionCount, countBeforeGrant, "grant must not shrink monotonic rejectionCount")
+    assert(env.policy.commandAllowed(ScopeId.Base, "npm test"), "granted for the session")
+    assertEquals(env.policy.rejected.size, 1, "a granted request is no longer offered")
+    // Granting a write request in read-only mode is refused.
+    intercept[SecurityException](env.policy.requestFile(ScopeId.Base, outside, Access.Write, "write"))
+    val writeReq = env.policy.rejected.last._1
+    env.policy.mode = Mode.ReadOnly
+    assertEquals(env.policy.grant(writeReq), false)
+    assert(!env.policy.effective(ScopeId.Base, outside).canWrite)
+    env.policy.mode = Mode.Full
+    env.policy.auto = false
+    env.decisions = List(Decision.AllowOnce)
+    env.policy.requestFile(ScopeId.Base, outside, Access.Read, "look")
+    assertEquals(env.requests.size, 1, "asked again once auto is off")
+    env.policy.resetSession()
+    assert(env.policy.rejected.isEmpty)

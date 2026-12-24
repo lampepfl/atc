@@ -315,6 +315,7 @@ private[host] trait HostProcesses:
     // The user sees the variables once, in front; they apply to every stage.
     val line = (assignments :+ pipeline.line).mkString(" ")
     val launch = commandSandbox.prepare(pbs, policy, scopeOf(fs), network, writable && !sealedBlock, dir, line)
+    noteCommand()
     Prepared(pbs, pipeline.stages.map(_.line), line, pipeline.line, launch, sealedBlock)
 
   def exec(command: String, args: Seq[String], options: ExecOptions)(using ex: Exec, fs: FileSystem): ProcessResult =
@@ -421,6 +422,7 @@ private[host] trait HostProcesses:
         starter = prepared.launch.start,
         onExit = code =>
           prepared.launch.cleanup()
+          noteCommand()
           try announced.await()
           catch case _: InterruptedException => Thread.currentThread().interrupt()
           port.processExited(id, code)

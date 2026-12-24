@@ -263,6 +263,9 @@ final case class Config(
     * else unconfined with a notice), `required` (refuse commands where it cannot) or `off`.
     * A project layer may make it stricter only. */
   osSandbox: String = "auto",
+  /** Record the files the agent changes in each turn so that `/undo` can revert them
+    * (interactive sessions; needs `git`). A project layer may turn it on but not off. */
+  checkpoints: Boolean = true,
   /** Compile agent code with `import language.experimental.safe`. On unless a
     * *granting* layer turns it off explicitly: it is a latch, so a narrowing
     * layer can switch it on and never back off. */
@@ -270,6 +273,9 @@ final case class Config(
   /** Initial sandbox mode: `readonly` (read files only), `local` (read/write
     * files, run commands) or `full` (also network). `/mode` switches at run time. */
   mode: Option[String] = None,
+  /** Reject every permission request without asking; `/auto` switches it at run time.
+    * A project layer may turn it on but not off. */
+  auto: Boolean = false,
   /** Wall-clock limit for one snippet, excluding time spent waiting for the user
     * or for a command (`exec` has its own `ExecOptions.timeoutMs`). `null` sets no limit. */
   executionTimeoutMs: Option[Long] = Some(300000L),

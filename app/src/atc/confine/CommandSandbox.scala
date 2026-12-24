@@ -94,7 +94,7 @@ object CommandSandbox:
   def detect(setting: String, mirror: Option[(Path, Path)]): CommandSandbox =
     lazy val backend: Either[String, CommandSandbox] =
       if Platform.isMac then Either.cond(Seatbelt.available, Seatbelt.sandbox(), "sandbox-exec cannot run here")
-      else if Platform.isWindows then Left("Windows OS confinement is not enabled yet")
+      else if Platform.isWindows then WindowsMxc.detect().map(WindowsMxc.sandbox)
       else
         Either.cond(
           Bubblewrap.available,
