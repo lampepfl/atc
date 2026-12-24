@@ -224,9 +224,9 @@ class TuiSuite extends munit.FunSuite:
         if sb.length > cap then
           val nl = sb.indexOf("\n", sb.length - cap)
           sb.delete(0, if nl >= 0 then nl + 1 else sb.length - cap)
-      def tail(n: Int): List[String] = sb.toString.split("\n", -1).toList match
-        case init :+ "" => init.takeRight(n)
-        case ls => ls.takeRight(n)
+      def lines: List[String] = sb.toString.split("\n", -1).toList match
+        case init :+ "" => init
+        case ls => ls
     // Both keep the whole lines of about the last `cap` characters, so the last ten short lines agree.
     val random = scala.util.Random(7)
     val batched = TailBuffer(1000)
@@ -236,7 +236,9 @@ class TuiSuite extends munit.FunSuite:
       batched.append(chunk)
       reference.append(chunk)
       assert(batched.text.length <= 1500)
-      for n <- 1 to 10 do assertEquals(batched.tail(n), reference.tail(n))
+      // Split once a step: an unoptimized native build is too slow to do it for each `n`.
+      val expected = reference.lines.takeRight(10)
+      for n <- 1 to 10 do assertEquals(batched.tail(n), expected.takeRight(n))
 
   test("TailBuffer: a single over-cap line ending in newline is retained without splitting surrogate pairs"):
     val b = TailBuffer(10)
