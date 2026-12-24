@@ -1193,3 +1193,10 @@ class LayerSuite extends munit.FunSuite:
     intercept[IllegalArgumentException](World(project =
       """{ "memory": [{ "pattern": "project", "access": "admin" }] }"""
     ))
+
+  test("auto is off unless a layer turns it on, and a project layer cannot turn it off"):
+    def auto(global: String, project: String = "") = World(global = global, project = project).settings.auto
+    assert(!auto(""), "off when no layer mentions it")
+    assert(auto("""{ "auto": true }"""), "on when the global config says so")
+    assert(auto("""{ "auto": true }""", """{ "auto": false }"""), "a project may not switch it off")
+    assert(auto(GrantCwd, """{ "auto": true }"""), "a project may switch it on")

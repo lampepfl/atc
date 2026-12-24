@@ -166,6 +166,8 @@ object Prompts:
       s"- OS: ${quoted(environment.operatingSystem)}",
       s"- REPL: $replDescription",
       s"- user: $userLine",
+      if policy.auto then "- Auto is on. Permission requests are rejected without asking. Report missing permissions."
+      else "- Auto is off.",
       s"- classified model (trusted isolated model used by `classifiedChat`): $classifiedLine",
     ) ++ gitignoreLine
     val environmentSection = environmentLines.mkString("\n")

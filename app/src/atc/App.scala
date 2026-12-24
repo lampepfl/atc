@@ -155,7 +155,11 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
     val directory = Option(cwd.getFileName).fold(PlatformPath.display(cwd))(_.toString)
     val effort = agent.model.effort.fold("")(e => s" ($e)")
     val warning = models.unavailable(agent.model).fold("")(_ => " [unavailable]")
-    tui.setContext(policy.mode.label, models.label(agent.model) + effort + warning, directory)
+    tui.setContext(
+      policy.mode.label + (if policy.auto then " auto" else ""),
+      models.label(agent.model) + effort + warning,
+      directory
+    )
     val ctx = agent.contextUsage
     tui.setContextUsage(ctx.tokens, ctx.window)
 
@@ -248,12 +252,14 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
         BannerRow("model", models.describe(agent.model), BannerTone.Accent),
         BannerRow("mode", policy.mode.label, modeTone, s": ${policy.mode.description}"),
         BannerRow("directory", PlatformPath.display(cwd)),
-      ) ++ Option.when(conventions.nonEmpty)(
-        BannerRow("conventions", conventions.map(_._1).mkString(", "))
-      ) ++ Option.when(skillsSummary.nonEmpty)(
-        BannerRow("skills", skillsSummary)
-      ) ++ agent.classifiedModel.map(model => BannerRow("classified model", models.describe(model), BannerTone.Caution))
-        ++ Option.when(args.approveAll)(
+      ) ++ Option.when(policy.auto)(BannerRow("permissions", "requests rejected without asking (/auto)"))
+        ++ Option.when(conventions.nonEmpty)(
+          BannerRow("conventions", conventions.map(_._1).mkString(", "))
+        ) ++ Option.when(skillsSummary.nonEmpty)(
+          BannerRow("skills", skillsSummary)
+        ) ++
+        agent.classifiedModel.map(model => BannerRow("classified model", models.describe(model), BannerTone.Caution))
+        ++ Option.when(args.approveAll && !policy.auto)(
           BannerRow("permissions", "every request approved without asking (--approve-all)", BannerTone.Warning)
         ),
       List(
@@ -297,6 +303,7 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
               context.window,
               outcome,
             )))
+    val rejectedBefore = policy.rejectionCount
     val outcome =
       try
         val result =
@@ -314,8 +321,15 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
         result
       finally
         if !turnEnded then tui.endTurn(None)
+    onTerminal(showRejected(rejectedBefore))
     if outcome == TurnOutcome.Finished && !hasPendingInput then predictor.start()
     outcome
+
+  /** After a turn: the requests `auto` rejected in it, which `/perms grant` allows. */
+  private def showRejected(since: Int): Unit =
+    val rejected = policy.rejectedSince(since)
+    if rejected.nonEmpty then
+      tui.info(s"Auto rejected ${rejected.map(_._2).mkString("; ")}. /perms grant allows them for the session.")
 
   private def interactive(): Unit =
     tui.wakeWanted = () => hasPendingInput
@@ -376,7 +390,8 @@ final class App(args: Cli.Args, val tui: Tui, json: Option[JsonReporter] = None)
   /** The input prompt names the mode unless it is the full one, plus any staged image count. */
   def prompt: String =
     val count = commands.imageCommands.stagedCount
-    val tag = if count == 0 then "" else s"[${atc.ui.Format.plural(count, "image")}] "
+    val tag = (if policy.auto then "auto " else "") +
+      (if count == 0 then "" else s"[${atc.ui.Format.plural(count, "image")}] ")
     policy.mode match
       case Mode.Full => s"$tag> "
       case m => s"${m.label} $tag> "

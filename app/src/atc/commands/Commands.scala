@@ -35,6 +35,7 @@ final class Commands(app: App):
     classifiedLabels = () => modelCommands.classifiedLabels,
     scopes = () => configCommands.availableScopeNames,
     skillNames = () => skills.map(_.slashName),
+    rejectedTargets = () => "all" :: (1 to policy.rejected.size).map(_.toString).toList,
     grantTargets = () => "all" :: (1 to policy.sessionGrants.size).map(_.toString).toList,
     processIds = () => "all" :: host.runningProcessIds,
     monitorIds = () => "all" :: host.runningMonitorIds,
@@ -89,6 +90,7 @@ final class Commands(app: App):
     case Cmd.Effort => modelCommands.switchEffort(arg)
     case Cmd.Providers => providersMenu.run(arg)
     case Cmd.Mode => sessionCommands.switchMode(arg)
+    case Cmd.Auto => sessionCommands.switchAuto(arg)
     case Cmd.Perms => statusCommands.permissions(arg)
     case Cmd.Config => configCommands.run(arg)
     case Cmd.Skills => skillCommands.run(arg)
@@ -151,6 +153,7 @@ object Commands:
     scopes: () => List[String] = () => ConfigCommands.ScopeNames,
     skillNames: () => List[String] = () => Nil,
     grantTargets: () => List[String] = () => Nil,
+    rejectedTargets: () => List[String] = () => Nil,
     processIds: () => List[String] = () => Nil,
     monitorIds: () => List[String] = () => Nil,
     outputIds: () => List[String] = () => Nil,
@@ -181,7 +184,9 @@ object Commands:
           case (Cmd.Effort, _ :: Nil) => source.efforts()
           case (Cmd.ClassifiedModel, _ :: Nil) => "none" +: source.classifiedLabels()
           case (Cmd.Mode, _ :: Nil) => Mode.values.toList.map(_.label)
-          case (Cmd.Perms, _ :: Nil) => List("revoke")
+          case (Cmd.Auto, _ :: Nil) => List("on", "off")
+          case (Cmd.Perms, _ :: Nil) => List("grant", "revoke")
+          case (Cmd.Perms, sub :: _ :: Nil) if sub.equalsIgnoreCase("grant") => source.rejectedTargets()
           case (Cmd.Perms, sub :: _ :: Nil) if sub.toLowerCase(Locale.ROOT) == "revoke" => source.grantTargets()
           case (Cmd.Skills, _ :: Nil) => SkillCommands.Subcommands
           case (Cmd.Skills, sub :: _ :: Nil) if SkillTargetSubs(sub.toLowerCase(Locale.ROOT)) =>

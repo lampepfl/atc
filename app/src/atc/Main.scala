@@ -27,6 +27,7 @@ object Main:
        |      --output <fmt>    output format for -p: text (default) | json (JSONL events on stdout)
        |      --ide             run interactive JSONL protocol over stdin/stdout (for IDE plugins)
        |      --mode <mode>     sandbox mode: readonly | local | full (default: the config's "mode", else full)
+       |      --auto            reject permission requests without asking
        |      --approve-all     auto-approve permission requests (trusted setups only)
        |      --init            write a starter ./.atc/config.json (project layer) and exit
        |      --init-global     write a starter ~/.atc/config.json (global layer) and exit

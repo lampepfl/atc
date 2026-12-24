@@ -240,6 +240,7 @@ object Configuration:
     "denyEnv",
     "mode",
     "safeMode",
+    "auto",
     "respectGitignore",
     "executionTimeoutMs",
     "maxToolCalls",
@@ -259,7 +260,7 @@ object Configuration:
     *    its own files. Deny rules restrict all grants.
     *  - **policy settings** come from the *granting* layers (global, `-c`)
     *    merged the same way, and are then narrowed by the project layer:
-    *    limits and the sandbox mode by the stricter value, `safeMode` /
+    *    limits and the sandbox mode by the stricter value, `auto` / `safeMode` /
     *    `respectGitignore` only towards "on".
     *  - **file rules** from every layer are kept with their anchor: a project
     *    layer's rules grant only inside its own folder, and clamp everywhere
@@ -343,6 +344,7 @@ object Configuration:
       if layer.defines(key) then stricter else keep
     base.copy(
       mode = onlyIfSet("mode")(stricterMode(base.mode, n.mode))(base.mode),
+      auto = base.auto || (layer.defines("auto") && n.auto),
       safeMode = base.safeMode || (layer.defines("safeMode") && n.safeMode),
       respectGitignore = base.respectGitignore || (layer.defines("respectGitignore") && n.respectGitignore),
       // A missing timeout means "no limit", so it is the *least* strict value.

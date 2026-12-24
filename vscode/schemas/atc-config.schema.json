@@ -101,6 +101,11 @@
       "default": true,
       "description": "Compile agent Scala code with `import language.experimental.safe`. Cannot be disabled by a project config."
     },
+    "auto": {
+      "type": "boolean",
+      "default": false,
+      "description": "Reject permission requests without prompting."
+    },
     "mode": {
       "type": ["string", "null"],
       "enum": ["readonly", "read-only", "local", "full", null],

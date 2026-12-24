@@ -57,7 +57,7 @@ class SlashCommandSuite extends munit.FunSuite:
     assertEquals(complete("/providers", ""), List("refresh"))
     assertEquals(complete("/providers", "REFRESH", ""), List("open", "fixed"))
     assertEquals(complete("/effort", ""), List("low", "high"))
-    assertEquals(complete("/permissions", ""), List("revoke"))
+    assertEquals(complete("/permissions", ""), List("grant", "revoke"))
     assertEquals(complete("/config", "notifications", ""), List("auto", "system", "terminal", "bell", "off"))
     assertEquals(complete("/config", "startup", ""), List("resume", "fresh", "ask"))
     assertEquals(complete("/config", "startup", "fresh", ""), List("global", "project"))
@@ -86,12 +86,15 @@ class SlashCommandSuite extends munit.FunSuite:
       scopes = () => List("session"),
       skillNames = () => List("/review"),
       grantTargets = () => List("all", "1", "2"),
+      rejectedTargets = () => List("all", "1"),
       processIds = () => List("all", "p1"),
       monitorIds = () => List("all", "m2"),
       outputIds = () => List("last", "3", "2"),
     )
     def complete(words: String*) = Commands.complete(words.toList, source)
     assert(complete("/rev").contains("/review"))
+    assertEquals(complete("/auto", ""), List("on", "off"))
+    assertEquals(complete("/perms", "grant", ""), List("all", "1"))
     assertEquals(complete("/perms", "revoke", ""), List("all", "1", "2"))
     assertEquals(complete("/permissions", "REVOKE", "1"), List("all", "1", "2"))
     assertEquals(complete("/kill", ""), List("all", "p1"))
