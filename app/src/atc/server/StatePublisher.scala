@@ -6,6 +6,7 @@ import atc.commands.{ConfigCommands, ModelCommands}
 import atc.concurrent.Locks.withLock
 import atc.config.{Config, Configuration, ModelCatalog}
 import atc.host.Host
+import atc.llm.ChatModel
 import atc.perms.Policy
 import atc.platform.PlatformPath
 import atc.protocol.{
@@ -134,7 +135,7 @@ private[server] final class StatePublisher(
     stateRevision += 1L
     buildState(stateRevision)
 
-  private def staticStateSnapshot(): CachedStaticState = staticCacheLock.withLock:
+  private def staticStateSnapshot(activeModel: ChatModel): CachedStaticState = staticCacheLock.withLock:
     val cfg = models.configuration
     val catalog = models.catalog
     val granting = models.grantingCatalog
@@ -142,39 +143,68 @@ private[server] final class StatePublisher(
     val projectExists = onboarding.projectConfigExistsAtCwd
     val parentProject = onboarding.parentProjectConfigDisplay
     val email = onboarding.chatGptEmailOpt
-    val key = StaticStateKey(
+    val modelRef = activeModel.ref
+    val modelId = activeModel.modelId
+    val classifiedRef = agent.classifiedModel.map(_.ref)
+
+    def keyFor(catVer: Long, grantVer: Long) = StaticStateKey(
       configuration = cfg,
       catalog = catalog,
       grantingCatalog = granting,
       listVersion = listVersion.get(),
-      modelRef = agent.model.ref,
-      classifiedRef = agent.classifiedModel.map(_.ref),
+      catalogListingVersion = catVer,
+      grantingListingVersion = grantVer,
+      modelRef = modelRef,
+      modelId = modelId,
+      classifiedRef = classifiedRef,
       globalExists = globalExists,
       projectExists = projectExists,
       parentProjectConfig = parentProject,
       chatGptEmail = email,
     )
+
+    val initialCatVer = catalog.listingVersion
+    val initialGrantVer = granting.listingVersion
+    val initialKey = keyFor(initialCatVer, initialGrantVer)
     cachedStatic match
-      case Some((cachedKey, state)) if cachedKey == key => state
+      case Some((cachedKey, state)) if cachedKey == initialKey => state
       case _ =>
         val inUseProviders = SessionCore.modelsInUse(models, agent).map(_._1.provider).toSet
-        val built = CachedStaticState(
-          globalConfigExists = globalExists,
-          projectConfigExists = projectExists,
-          parentProjectConfig = parentProject,
-          providers = onboarding.providerInfos(cfg, models.lists, inUseProviders, email, Some(catalog)),
-          presets = onboarding.presetInfos(cfg.keys, cfg.settings.providers.keySet, email),
-          models = catalog.knownModels.map(ServerProtocol.modelSpecInfo(_, catalog)),
-          classifiedModels = granting.knownModels.map(ServerProtocol.modelSpecInfo(_, granting)),
-        )
-        cachedStatic = Some(key -> built)
-        built
+        // Retry if a background provider listing updates mid-build so `model`, `models`,
+        // `classifiedModels`, and `providers` always reflect the same listing version.
+        var beforeCat = initialCatVer
+        var beforeGrant = initialGrantVer
+        var built: CachedStaticState | Null = null
+        var attempts = 0
+        while built == null do
+          val candidate = CachedStaticState(
+            globalConfigExists = globalExists,
+            projectConfigExists = projectExists,
+            parentProjectConfig = parentProject,
+            providers = onboarding.providerInfos(cfg, models.lists, inUseProviders, email, Some(catalog)),
+            presets = onboarding.presetInfos(cfg.keys, cfg.settings.providers.keySet, email),
+            models = catalog.knownModels.map(ServerProtocol.modelSpecInfo(_, catalog)),
+            classifiedModels = granting.knownModels.map(ServerProtocol.modelSpecInfo(_, granting)),
+            activeDisplayName = Try(catalog.find(modelRef)).toOption.flatMap(_.displayName),
+            activeUnavailable = catalog.modelUnavailable(modelRef.takeWhile(_ != '/'), modelId),
+          )
+          val afterCat = catalog.listingVersion
+          val afterGrant = granting.listingVersion
+          if (afterCat == beforeCat && afterGrant == beforeGrant) || attempts >= 3 then
+            built = candidate
+            if afterCat == beforeCat && afterGrant == beforeGrant then
+              cachedStatic = Some(keyFor(afterCat, afterGrant) -> candidate)
+          else
+            beforeCat = afterCat
+            beforeGrant = afterGrant
+            attempts += 1
+        built.nn
 
   private def buildState(revision: Long): ServerEvent.State =
     val skills = allSkills()
     val activeModel = agent.model
     val settings = models.configuration.settings
-    val static = staticStateSnapshot()
+    val static = staticStateSnapshot(activeModel)
     ServerEvent.State(
       revision = revision,
       mode = policy.mode.label,
@@ -183,9 +213,9 @@ private[server] final class StatePublisher(
         activeModel,
         models.label(activeModel),
         models.describe(activeModel),
-        Try(models.catalog.find(activeModel.ref)).toOption.flatMap(_.displayName),
+        static.activeDisplayName,
         ModelCommands.effortChoices(activeModel),
-        models.unavailable(activeModel),
+        static.activeUnavailable,
       ),
       classifiedModel =
         agent.classifiedModel.map(m => ClassifiedModelInfo(m.ref, models.label(m), models.describe(m))),
@@ -240,7 +270,10 @@ private[server] object StatePublisher:
     catalog: ModelCatalog,
     grantingCatalog: ModelCatalog,
     listVersion: Long,
+    catalogListingVersion: Long,
+    grantingListingVersion: Long,
     modelRef: String,
+    modelId: String,
     classifiedRef: Option[String],
     globalExists: Boolean,
     projectExists: Boolean,
@@ -256,4 +289,6 @@ private[server] object StatePublisher:
     presets: List[ProviderPresetInfo],
     models: List[ModelSpecInfo],
     classifiedModels: List[ModelSpecInfo],
+    activeDisplayName: Option[String],
+    activeUnavailable: Option[String],
   )

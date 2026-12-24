@@ -310,12 +310,15 @@ private[server] final class ServerCommands(
 
   private def runSkillsCommand(arg: String, generation: Long): Unit =
     SlashCommand.words(arg) match
-      case Nil => menuOrPanel("skills")(_.skills())
+      case Nil =>
+        if menus.isEmpty then ops.refreshSkills()
+        menuOrPanel("skills")(_.skills())
       case sub :: Nil if sub.equalsIgnoreCase("list") =>
         val all = ops.refreshSkills()
         transport.emit(ServerProtocol.outputBlock("Skills", SkillCommands.formatList(all, cwd)))
       case sub :: Nil
           if sub.equalsIgnoreCase("enable") || sub.equalsIgnoreCase("disable") || sub.equalsIgnoreCase("delete") =>
+        if menus.isEmpty then ops.refreshSkills()
         menuOrPanel("skills"): shown =>
           shown.pickSkill(sub).foreach: skill =>
             if sub.equalsIgnoreCase("delete") then confirmAndDelete(skill, generation)

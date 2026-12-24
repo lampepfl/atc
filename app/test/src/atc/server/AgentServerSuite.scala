@@ -1352,3 +1352,23 @@ class AgentServerSuite extends munit.FunSuite, ServerFixture:
       assertEquals(readEnd("success").bool, true)
       assert(readEnd("output").str.contains("Some(\"auto-skill\")"), readEnd("output").str)
     finally harness.close()
+
+  test("/skills refreshes newly added skills on disk before opening the editor panel"):
+    val (project, globalDir) = setupEchoProject()
+    val harness = ServerHarness(Cli.Args(cwd = project, server = true), globalDir)
+    try
+      harness.collectUntil(_("type").str == "ready")
+      val skillDir = project.resolve(".atc/skills/smoke").nn
+      Files.createDirectories(skillDir)
+      Files.writeString(
+        skillDir.resolve("SKILL.md").nn,
+        "---\nname: smoke\ndescription: Smoke test skill\n---\n\nRun smoke.\n",
+      )
+      harness.send(ujson.Obj("type" -> "command", "line" -> "/skills"))
+      val events = harness.collectUntil(e => e("type").str == "open_panel" && e("panel").str == "skills")
+      val latestState = events.findLast(_("type").str == "state")
+      assert(
+        latestState.exists(_("skills").arr.exists(s => s("name").str == "smoke" && s("enabled").bool)),
+        s"expected refreshed smoke skill before open_panel: ${events.map(_("type").str)}",
+      )
+    finally harness.close()
