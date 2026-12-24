@@ -271,7 +271,7 @@ ATC's design is derived from [TACIT](https://github.com/lampepfl/tacit).
 
 ## Defense in depth
 
-Capture checking and ATC's in-process Scala 3 compiler plugin (`SandboxPlugin` +
+Capture checking and ATC's Scala 3 compiler plugin (`SandboxPlugin` +
 `SandboxPolicy`) enforce the static capability and stdlib boundary. Before `ReplDriver`
 interprets a `Parsed` snippet, `SandboxPreCheck` rejects `//> using` directives (via
 `UsingDirectivesParser`), `language.*` imports, and `import $...` directives before
@@ -312,7 +312,7 @@ so REPL instrumentation cannot redefine shared API classes.
 
 The host enforces runtime permissions on every operation. Scope validity is checked even
 when a locked rule determines access. Command and host deny rules remain active inside
-temporary scopes and after session grants. The OS sandbox confines commands when available.
+temporary scopes and after session grants. The OS sandbox confines the evaluator and commands when available.
 Unconfined commands inherit the user's OS privileges.
 
 ## The sandbox

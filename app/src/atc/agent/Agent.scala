@@ -6,7 +6,7 @@ import atc.config.Config
 import atc.lib.{MemoryKind, MemoryMeta, TaskNotes, Todo}
 import atc.llm.*
 import atc.perms.{Decision, Policy}
-import atc.sandbox.{ExecutionResult, ReplSession}
+import atc.sandbox.{ExecutionResult, SandboxSession}
 import atc.skills.Skill
 
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -308,7 +308,7 @@ final class Agent(
 
   /** Run one user turn; returns when the model gives its final answer or the user interrupts. */
   def turn(
-    session: => ReplSession,
+    session: => SandboxSession,
     input: String,
     cancelled: () => Boolean,
     images: List[ImageInput] = Nil,

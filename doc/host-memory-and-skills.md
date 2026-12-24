@@ -113,7 +113,8 @@ returns the status and body. The HTTP API accepts only unclassified inputs.
 
 `addMonitor(name, schedule)(using user: UserIO^, io: IOCap)(create: () ->{io} Monitor^{fresh})`
 invokes `create` synchronously inside the snippet and schedules the resulting `Monitor` in
-the background, calling `run(send)` on each tick. The capture bound `{io}` admits `io` and
+the background, calling `run(send)` on each tick. With a separate evaluator JVM, the
+host schedules each tick and the evaluator retains the callback and its state. The capture bound `{io}` admits `io` and
 the preamble capabilities derived from it (`fs`, `mem`, `ex`, `net`), while excluding `user`
 (so monitors cannot print, ask questions, or open `request*` scopes), temporary request
 capabilities, and mutable state from outer scopes. The `fresh` cap admits mutable state

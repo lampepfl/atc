@@ -283,8 +283,13 @@ object ReplSession:
     "The code nests too deeply for the compiler to parse (stack overflow); split the expression into smaller definitions."
 
 /** One persistent REPL with its own sandbox class loader and host. */
-final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Option[String] = None)
-    extends MonitorRepl,
+final class ReplSession(
+  config: SandboxConfig,
+  host: atc.lib.Interface & atc.lib.Derivations,
+  preambleOverride: Option[String] = None,
+  wrapWorker: (() => Unit) => (() => Unit) = identity,
+) extends MonitorRepl,
+      SandboxSession,
       AutoCloseable:
   import ReplSession.*
 
@@ -403,9 +408,11 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
 
   /** [[run]] with the `texts` the agent's call sent, which its code reads through `texts`. */
   def run(code: String, texts: Map[String, String], cancelled: () => Boolean): ExecutionResult =
-    host.withTexts(texts)(run(code, cancelled))
+    host match
+      case local: Host => local.withTexts(texts)(run(code, cancelled))
+      case _ => run(code, cancelled) // The evaluator session keeps texts and images in the host JVM.
 
-  private def hasStuckWorker: Boolean = stuckWorker match
+  private[atc] def hasStuckWorker: Boolean = stuckWorker match
     case w: Thread if w.isAlive => true
     case _ =>
       stuckWorker = null
@@ -470,13 +477,17 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
         // line, long after `init`. Re-select the owning host inside the global
         // evaluation lock so another session cannot supply its capabilities.
         Sandbox.installHost(host)
-        host.repl = this // a monitor this code adds runs code of this REPL
         driver.resetEvaluationThrew()
-        host.beginImageCollection()
+        val local = host match
+          case h: Host => Some(h)
+          case _ => None
+        local.foreach: h =>
+          h.repl = this
+          h.beginImageCollection()
         try
           newState = driver.runParseResult(res)(using state)
           threw = driver.evaluationThrew
-        finally images = host.finishImageCollection()
+        finally images = local.toList.flatMap(_.finishImageCollection())
     // What escapes the driver may be the agent's own exception, thrown by a `toString` the
     // REPL called to show a value. Its message is agent code and is read here, on the
     // evaluation thread and within its limits, not by the caller.
@@ -526,7 +537,8 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
       val previousIndex = state.objectIndex
       val resultRef = AtomicReference[Evaluated]()
       val started = CountDownLatch(1)
-      val worker = Threads.daemon("atc-repl-eval")(() => resultRef.set(evaluate(res, started)))
+      val run = wrapWorker(() => resultRef.set(evaluate(res, started)))
+      val worker = Threads.daemon("atc-repl-eval")(() => run())
       // Keep fatal errors (including `ThreadDeath`) off the terminal's stderr, which JLine owns.
       worker.setUncaughtExceptionHandler((_, error) =>
         if !Threads.isThreadDeath(error) then atc.Debug.trace(error)
@@ -542,6 +554,12 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
             callerInterrupted = true
             interrupt()
             default
+      def joinUninterruptibly(timeoutMs: Long): Unit =
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        var leftMs = timeoutMs
+        while worker.isAlive && leftMs > 0 do
+          uninterruptibly(())(worker.join(leftMs))
+          leftMs = (deadline - System.nanoTime() + 999_999L) / 1_000_000L
       try
         // The timeout is execution time: it starts once the worker owns the output
         // stream (a stuck previous evaluation may hold it for up to OutputLockWaitMs,
@@ -559,12 +577,12 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
           remaining = limitMs - (System.nanoTime() - start - clock.paused).max(0L) / 1_000_000L
         // A stop from the user has interrupted the worker already. It gets the grace a timeout
         // gives, then the call returns even when the worker is in host code that ignores it.
-        if stopRequested then uninterruptibly(())(worker.join(2000))
+        if stopRequested then joinUninterruptibly(2000)
         if worker.isAlive then
           val timedOut = !stopRequested
           if timedOut then
             interrupt()
-            uninterruptibly(())(worker.join(2000))
+            joinUninterruptibly(2000)
           val evaluated = resultRef.get()
           if evaluated != null then state = evaluated.state
           skipInvalidWrapper(previousIndex)

@@ -156,6 +156,9 @@ final class Host(
 
   def network(using IOCap): Network = NetworkImpl(ScopeId.Base)
 
+  def parallel[A, C <: caps.CapSet](tasks: Seq[() => A]): List[A] = Host.parallel(tasks)
+
+object Host:
   /** Run the tasks on up to [[Host.MaxParallel]] concurrent virtual threads scoped to this
     * call. A nested call, made from one of those workers, runs its tasks one after another on
     * that thread. A fatal throwable from any task wins over ordinary failures, so that the
@@ -163,7 +166,7 @@ final class Host(
     * interrupts the workers, and the call returns once they have ended or after
     * [[Host.ParallelStopGraceMs]]: while it waits the evaluation's stop flag stays raised, so
     * their loops end before a later evaluation clears it. */
-  def parallel[A, C <: caps.CapSet](tasks: Seq[() => A]): List[A] =
+  private[atc] def parallel[A](tasks: Seq[() => A]): List[A] =
     if tasks.isEmpty then Nil
     else if Host.inParallel.get() then
       // `Try` lets fatal throwables through at once; the first other failure is rethrown in order.
@@ -204,7 +207,6 @@ final class Host(
         try pool.awaitTermination(Host.ParallelStopGraceMs, TimeUnit.MILLISECONDS)
         catch case _: InterruptedException => Thread.currentThread.interrupt()
 
-object Host:
   /** How many tasks `parallel` runs at once. */
   val MaxParallel: Int = 8
   /** How long an interrupted `parallel` waits for its tasks to end (kept under ReplSession's stop grace). */
