@@ -54,6 +54,25 @@ final class TestTerminal(
     if buf.size == 0 && last < 0 then None
     else Some(String(buf.toByteArray, UTF_8))
 
+  override def readLine(stop: () => Boolean): Option[String] =
+    val buf = ByteArrayOutputStream()
+    var last = 0
+    var reading = true
+    while reading && !stop() do
+      val b = nextByte(100L)
+      if b == Terminal.Expired then ()
+      else if b < 0 || b == '\r' || b == '\n' then
+        last = b
+        reading = false
+      else buf.write(b)
+    if reading then None
+    else
+      if last == '\r' then
+        val after = nextByte(50L)
+        if after >= 0 && after != '\n' then pushedReadLineByte = after
+      if buf.size == 0 && last < 0 then None
+      else Some(String(buf.toByteArray, UTF_8))
+
   val unicode: Boolean = true
   def write(text: String): Unit = screen.write(text)
   def flush(): Unit = screen.flush()

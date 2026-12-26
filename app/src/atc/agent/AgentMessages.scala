@@ -68,6 +68,18 @@ object AgentMessages:
   def permissionRevoked(grant: String): String =
     s"[permissions] The user revoked the session grant for $grant. Do not assume it remains available."
 
+  def permissionGranted(what: String): String =
+    s"[permissions] The user allowed $what for the rest of this session, after it was auto-rejected. No request is needed for it now."
+
+  def autoRejectSwitched(seconds: Option[Int]): String = seconds match
+    case Some(0) =>
+      "[permissions] The user turned auto-reject on (immediate): every permission request is now rejected without asking them. " +
+        "Work within the current permissions and say what you need."
+    case Some(n) =>
+      s"[permissions] The user set auto-reject to ${n}s: unanswered permission requests are now rejected automatically after ${n}s."
+    case None =>
+      "[permissions] The user turned auto-reject off: permission requests wait for their answer again."
+
   def processesKilled(what: String): String =
     s"[processes] The user $what with /kill. Those Process handles no longer work."
 

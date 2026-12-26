@@ -31,6 +31,10 @@ private[host] trait HostSkills:
       throw SecurityException("Access denied: background monitors cannot create or update skills.")
     if ClassifiedImpl.running then
       throw SecurityException("Access denied: classified computations cannot create or update skills.")
+    if policy.autoReject.contains(0) then
+      throw SecurityException(
+        "Access denied: auto-reject is on, so skill changes are rejected without asking the user."
+      )
     if !policy.mode.allowsWrite then
       throw SecurityException(
         s"Access denied: the sandbox is in ${policy.mode.label} mode; project skills cannot be created or updated."
@@ -90,6 +94,10 @@ private[host] trait HostSkills:
         s"$past project skill '/${preview.name}' at ${preview.displayDir}SKILL.md$extras. $visibility"
       case Decision.Deny =>
         throw SecurityException(s"Access denied by the user: $what")
+      case Decision.TimedOut =>
+        throw SecurityException(
+          s"Access denied: nobody answered the skill approval request for $what in time, so it was auto-rejected"
+        )
       case Decision.Revise(_) =>
         throw SecurityException(s"Skill proposal not approved: $what. The user supplied instructions to revise it.")
       case Decision.AllowSession | Decision.AllowAlways =>

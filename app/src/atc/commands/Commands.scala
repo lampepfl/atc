@@ -19,6 +19,7 @@ object Commands:
     scopes: () => List[String] = () => ConfigCommands.ScopeNames,
     skillNames: () => List[String] = () => Nil,
     grantTargets: () => List[String] = () => Nil,
+    rejectedTargets: () => List[String] = () => Nil,
     processIds: () => List[String] = () => Nil,
     monitorIds: () => List[String] = () => Nil,
     skillTargets: String => List[String] = _ => Nil,
@@ -48,7 +49,9 @@ object Commands:
           case (Cmd.Effort, _ :: Nil) => source.efforts()
           case (Cmd.ClassifiedModel, _ :: Nil) => "none" +: source.classifiedLabels()
           case (Cmd.Mode, _ :: Nil) => Mode.values.toList.map(_.label)
-          case (Cmd.Perms, _ :: Nil) => List("revoke")
+          case (Cmd.AutoReject, _ :: Nil) => List("off", "0", "30", "60")
+          case (Cmd.Perms, _ :: Nil) => List("grant", "revoke")
+          case (Cmd.Perms, sub :: _ :: Nil) if sub.equalsIgnoreCase("grant") => source.rejectedTargets()
           case (Cmd.Perms, sub :: _ :: Nil) if sub.equalsIgnoreCase("revoke") => source.grantTargets()
           case (Cmd.Skills, _ :: Nil) => SkillCommands.Subcommands
           case (Cmd.Skills, sub :: _ :: Nil) if SkillTargetSubs(sub.toLowerCase(Locale.ROOT)) =>

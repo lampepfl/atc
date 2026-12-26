@@ -184,7 +184,12 @@ private[atc] object ServerProtocol extends StateEncoding:
 
   /** Encode a permission prompt using [[PermissionRequest.visible]] on every model-supplied
     * string so control characters, line breaks or bidi overrides cannot spoof UI fields. */
-  def permissionRequest(id: String, request: PermissionRequest, saveTarget: Option[String]): ServerEvent =
+  def permissionRequest(
+    id: String,
+    request: PermissionRequest,
+    saveTarget: Option[String],
+    timeoutSeconds: Option[Int] = None,
+  ): ServerEvent =
     val kind = request match
       case _: FileRequest => "file"
       case _: MemoryRequest => "memory"
@@ -197,6 +202,7 @@ private[atc] object ServerProtocol extends StateEncoding:
       reason = visible(TextFiles.collapseWhitespace(request.reason)),
       details = request.details,
       saveTarget = saveTarget.map(visible),
+      timeoutSeconds = timeoutSeconds,
     )
     def listed(items: List[String]): Option[List[String]] = Option.when(items.nonEmpty)(items.map(visible))
     request match
@@ -230,7 +236,7 @@ private[atc] object ServerProtocol extends StateEncoding:
     askRequest(id, SessionCommands.ResumeQuestion, SessionCommands.ResumeOptions, multiple = false)
       .copy(startupRememberLabel = Some(visible(rememberLabel)), detail = Some(visible(detail)))
 
-  def skillRequest(id: String, preview: SkillWritePreview): ServerEvent =
+  def skillRequest(id: String, preview: SkillWritePreview, timeoutSeconds: Option[Int] = None): ServerEvent =
     val files = preview.files.map: f =>
       val action = f.action match
         case SkillFileAction.Create => "create"
@@ -254,6 +260,7 @@ private[atc] object ServerProtocol extends StateEncoding:
       reason = visible(preview.reason),
       notes = preview.notes.map(visible),
       files = files,
+      timeoutSeconds = timeoutSeconds,
     )
 
   private def trustRequest(id: String, summary: ProjectTrust.PromptSummary): ServerEvent =
@@ -309,6 +316,7 @@ private[atc] object ServerProtocol extends StateEncoding:
       case "allow_once" => Decision.AllowOnce
       case "allow_session" => Decision.AllowSession
       case "allow_always" => if allowAlwaysPermitted then Decision.AllowAlways else Decision.AllowSession
+      case "timed_out" => Decision.TimedOut
       case "revise" =>
         val text = obj.value.get("instructions").flatMap(_.strOpt).map(_.trim).getOrElse("")
         if text.isEmpty then Decision.Deny else Decision.Revise(text)
@@ -319,6 +327,7 @@ private[atc] object ServerProtocol extends StateEncoding:
     val raw = obj.value.get("decision").flatMap(_.strOpt).getOrElse("deny").trim.toLowerCase(Locale.ROOT)
     raw match
       case "allow_once" => Decision.AllowOnce
+      case "timed_out" => Decision.TimedOut
       case "revise" =>
         val text = obj.value.get("instructions").flatMap(_.strOpt).map(_.trim).getOrElse("")
         if text.isEmpty then Decision.Deny else Decision.Revise(text)

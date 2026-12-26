@@ -12,6 +12,7 @@ import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import scala.annotation.tailrec
+import scala.concurrent.duration.*
 import scala.util.control.NonFatal
 
 import Ansi.{Blue, Bold, Cyan, Dim, Green, Red, Yellow}
@@ -415,9 +416,10 @@ final class Tui(
     policy: PolicyInfo,
     grants: List[GrantInfo],
     approveAll: Boolean,
+    autoRejectSeconds: Option[Int] = None,
   ): Unit =
     printLines(
-      StatusViews.renderPermissions(screen, mode, modeDescription, policy, grants, approveAll),
+      StatusViews.renderPermissions(screen, mode, modeDescription, policy, grants, approveAll, autoRejectSeconds),
       apart = true,
     )
 
@@ -620,7 +622,8 @@ final class Tui(
     val summary = s"${req.title} (${req.details.mkString(", ")})"
     popupBlock("permission", summary):
       alerts.alert(s"Permission needed: $summary")
-      statusLine.withOperation("waiting for permission")(dialogs.permission(req))
+      val countdown = req.timeoutSeconds.filter(_ > 0).map(s => Countdown(s.seconds))
+      statusLine.withOperation("waiting for permission")(dialogs.permission(req, countdown))
 
   /** Ask the user to approve creating or updating a project skill, with full content/diff preview. */
   def confirmSkill(preview: SkillRequest): Decision =
@@ -628,7 +631,8 @@ final class Tui(
     val summary = s"$verb project skill /${preview.name} (${preview.displayDir})"
     popupBlock("permission", summary):
       alerts.alert(s"Skill approval needed: $summary")
-      statusLine.withOperation("waiting for skill approval")(dialogs.confirmSkill(preview))
+      val countdown = preview.timeoutSeconds.filter(_ > 0).map(s => Countdown(s.seconds))
+      statusLine.withOperation("waiting for skill approval")(dialogs.confirmSkill(preview, countdown))
 
   /** A yes/no question from the app itself (see [[Dialogs.confirm]]). */
   def confirm(question: String): Boolean = popupBlock("question", question)(dialogs.confirm(question))
@@ -768,8 +772,8 @@ object Tui:
     rest: String = "",
   )
 
-  /** Semantic color for a mode's name. */
-  private[ui] def modeColor(mode: String): Option[Int] = mode match
+  /** Semantic color for a mode's name (ignoring any trailing status tags like `auto-reject`). */
+  private[ui] def modeColor(mode: String): Option[Int] = mode.takeWhile(_ != ' ') match
     case ReadOnlyMode => Some(Green)
     case "local" => Some(Cyan)
     case FullMode => Some(Yellow)

@@ -26,6 +26,7 @@ import atc.skills.{Skill, SkillWritePreview}
 
 import java.nio.file.{Files, Path}
 import java.util.concurrent.locks.ReentrantLock
+import scala.concurrent.duration.FiniteDuration
 import scala.util.Try
 import scala.util.control.NonFatal
 
@@ -45,6 +46,14 @@ private[atc] object SessionCore:
     args: Cli.Args,
     interactive: PermissionRequest => Decision,
   ): PermissionPrompter =
+    permissionPrompter(args, (req, _) => interactive(req))
+
+  /** As [[permissionPrompter]], forwarding the policy's active auto-reject timeout to
+    * interactive prompts. */
+  def permissionPrompter(
+    args: Cli.Args,
+    interactive: (PermissionRequest, Option[FiniteDuration]) => Decision,
+  ): PermissionPrompter =
     if args.approveAll then _ => Decision.AllowSession
     else if args.prompt.isDefined then
       request =>
@@ -53,7 +62,11 @@ private[atc] object SessionCore:
         throw SecurityException(
           s"non-interactive run cannot ask for permission ($asked); configure a standing grant or use --approve-all in a trusted setup"
         )
-    else request => interactive(request)
+    else
+      new PermissionPrompter:
+        def ask(request: PermissionRequest): Decision = interactive(request, None)
+        override def ask(request: PermissionRequest, timeout: Option[FiniteDuration]): Decision =
+          interactive(request, timeout)
 
   /** Load `-i` images for a scripted (`-p`) run; classified files require `--approve-all`. */
   def scriptedImages(args: Cli.Args, policy: Policy): List[ImageInput] =
@@ -119,8 +132,8 @@ private[atc] object SessionCore:
     * `sandbox.withClockPaused` by [[Runtime]]. */
   trait Frontend:
     // Blocking prompts & execution control
-    def askPermission(request: PermissionRequest): Decision
-    def confirmSkill(preview: SkillWritePreview): Decision
+    def askPermission(request: PermissionRequest, timeout: Option[FiniteDuration] = None): Decision
+    def confirmSkill(preview: SkillWritePreview, timeout: Option[FiniteDuration] = None): Decision
     def askUser(question: String, options: List[String], multiple: Boolean): Option[String]
     def isInterrupted: Boolean
     def skills(): List[Skill]
@@ -179,7 +192,7 @@ private[atc] object SessionCore:
         configuration.fileRules(cwd),
         config.commands,
         config.hosts,
-        permissionPrompter(args, req => withClockPaused(frontend.askPermission(req))),
+        permissionPrompter(args, (req, timeout) => withClockPaused(frontend.askPermission(req, timeout))),
         config.denyCommands,
         config.denyHosts,
         configuration.environmentRules,
@@ -187,6 +200,12 @@ private[atc] object SessionCore:
         configuration.memoryRules,
       )
       p.mode = args.mode.orElse(config.mode.map(Mode.parse)).getOrElse(Mode.Full)
+      val isPanels = args.server && args.client == Cli.Client.Panels
+      if isPanels && args.autoReject.isDefined then
+        throw IllegalArgumentException("Use the terminal for --auto-reject and /perms grant.")
+      p.autoReject = if isPanels then None else args.autoReject.orElse(config.autoReject)
+      if args.approveAll && p.autoReject.isDefined then
+        throw IllegalArgumentException("--approve-all conflicts with autoReject in configuration; pick one")
       models.useMode(p.mode)
       p
 
@@ -225,7 +244,7 @@ private[atc] object SessionCore:
         reply.text
 
     private val confirmSkillProposal: SkillWritePreview => Decision =
-      skillConfirmer(args, preview => withClockPaused(frontend.confirmSkill(preview)))
+      skillConfirmer(args, preview => withClockPaused(frontend.confirmSkill(preview, policy.autoRejectTimeout)))
 
     private val hostUi: HostUi = new HostUi:
       // A `-p` run has nobody to ask, and its stdin may be a pipe whose data is not an answer.

@@ -70,6 +70,13 @@ class ToolOutputSuite extends munit.FunSuite:
     assert(out.contains("do not repeat it unchanged"), out)
     assert(out.contains("or infer a permanent ban on every item"), out)
 
+  test("a timed-out request tells the model nobody answered and not to keep prompting"):
+    val out =
+      ToolOutput.renderForModel(ExecutionResult(true, "ok"), 10000, List(Decision.TimedOut -> "commands npm test"))
+    assert(out.contains("nobody answered the request for commands npm test in time"), out)
+    assert(out.contains("auto-rejected"), out)
+    assert(out.contains("Do not repeat this request"), out)
+
   test("a successful run gets no hint even when its output quotes a diagnostic"):
     val quoted = "README: ... it cannot subsume a read-only capture set of the stateful type ..."
     assertEquals(ToolOutput.renderForModel(ExecutionResult(true, quoted), 10000), quoted)

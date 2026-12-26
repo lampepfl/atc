@@ -111,6 +111,17 @@ class ListMenuSuite extends munit.FunSuite:
     menu(Home, 10)
     assertEquals(menu.window(10), (0, 10))
 
+  test("the keys end with the time left while a countdown runs, and not once it stopped"):
+    val clock = java.util.concurrent.atomic.AtomicLong(0L)
+    val countdown = Countdown(scala.concurrent.duration.Duration(90, "s"), () => clock.get)
+    val menu = MenuState(Vector("Allow", "Deny"), multi = false, 0, Set.empty)
+    val keys = ListMenu.hint(menu, "deny", "·")
+    assertEquals(ListMenu.hint(menu, "deny", "·", Some(countdown)), s"$keys · auto-reject in 1 min 30 s")
+    clock.set(80_500_000_000L)
+    assertEquals(ListMenu.hint(menu, "deny", "·", Some(countdown)), s"$keys · auto-reject in 10 s")
+    countdown.stop()
+    assertEquals(ListMenu.hint(menu, "deny", "·", Some(countdown)), keys)
+
   test("ticked items are listed first, so a long list opens on what is chosen"):
     val menu = MenuState(models, multi = true, 0, Set(4, 1))
     assertEquals(menu.matches.take(3).map(models), Vector("gemini-2.5-pro", "gemini-3.8-flash", "gemini-2.5-flash"))

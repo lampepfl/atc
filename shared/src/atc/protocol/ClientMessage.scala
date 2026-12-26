@@ -42,7 +42,7 @@ object ClientMessage:
     literal: Boolean = false,
   ) extends ClientMessage
 
-  /** `decision`: `allow_once`, `allow_session`, `allow_always`, `deny`, or `revise`. */
+  /** `decision`: `allow_once`, `allow_session`, `allow_always`, `deny`, `revise`, or `timed_out`. */
   @key("permission_response") final case class PermissionResponse(
     id: String,
     decision: String,

@@ -268,6 +268,8 @@ export interface StateEvent {
   parentProjectConfig?: string;
   /** Whether ATC is allowed to update the terminal tab title (defaults to true when omitted). */
   terminalTitle?: boolean;
+  /** Auto-reject timeout in seconds (0 = immediate, > 0 = countdown, null/omitted = off). */
+  autoRejectSeconds?: number | null;
   hasAutoSave: boolean;
   busy: boolean;
   title: string;
@@ -366,6 +368,7 @@ export interface PermissionRequestEvent {
   stages?: string[];
   environment?: string[];
   hosts?: string[];
+  timeoutSeconds?: number | null;
 }
 
 export interface AskRequestEvent {
@@ -403,6 +406,7 @@ export interface SkillRequestEvent {
   reason: string;
   notes: string[];
   files: SkillFilePreview[];
+  timeoutSeconds?: number | null;
 }
 
 export interface ContinueRequestEvent {
@@ -592,14 +596,14 @@ export type ClientMessage =
   | {
       type: 'permission_response';
       id: string;
-      decision: 'allow_once' | 'allow_session' | 'allow_always' | 'deny' | 'revise';
+      decision: 'allow_once' | 'allow_session' | 'allow_always' | 'deny' | 'revise' | 'timed_out';
       instructions?: string;
     }
   | { type: 'ask_response'; id: string; answer: string | null; remember?: boolean }
   | {
       type: 'skill_response';
       id: string;
-      decision: 'allow_once' | 'deny' | 'revise';
+      decision: 'allow_once' | 'deny' | 'revise' | 'timed_out';
       instructions?: string;
     }
   | { type: 'continue_response'; id: string; allow: boolean }

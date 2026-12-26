@@ -240,6 +240,7 @@ object Configuration:
     "denyEnv",
     "mode",
     "safeMode",
+    "autoReject",
     "respectGitignore",
     "executionTimeoutMs",
     "maxToolCalls",
@@ -259,8 +260,8 @@ object Configuration:
     *    its own files. Deny rules restrict all grants.
     *  - **policy settings** come from the *granting* layers (global, `-c`)
     *    merged the same way, and are then narrowed by the project layer:
-    *    limits and the sandbox mode by the stricter value, `safeMode` /
-    *    `respectGitignore` only towards "on".
+    *    limits, `autoReject` and the sandbox mode by the stricter value,
+    *    `safeMode` / `respectGitignore` only towards "on".
     *  - **file rules** from every layer are kept with their anchor: a project
     *    layer's rules grant only inside its own folder, and clamp everywhere
     *    (see [[LayeredRule]] and `Policy.configPerm`).
@@ -273,9 +274,9 @@ object Configuration:
     * their order.
     */
   def combine(layers: List[ConfigLayer], keys: KeyBindings = KeyBindings.empty): Configuration =
-    // Validate each layer before merging so an invalid mode is attributed to the
-    // file that contains it rather than to whichever layer narrows it later.
-    layers.foreach(ConfigValidation.validateLayerMode)
+    // Validate each layer before merging so an invalid mode or autoReject is attributed to
+    // the file that contains it rather than to whichever layer narrows it later.
+    layers.foreach(ConfigValidation.validateLayer)
     val (granting, narrowing) = layers.partition(_.origin.grants)
     def merged(ls: List[ConfigLayer]) = ls.map(_.json).foldLeft(ujson.Obj())(mergeJson)
     val everything = merged(layers)
@@ -343,6 +344,14 @@ object Configuration:
       if layer.defines(key) then stricter else keep
     base.copy(
       mode = onlyIfSet("mode")(stricterMode(base.mode, n.mode))(base.mode),
+      // `None` waits indefinitely (least strict); `Some(0)` rejects immediately (strictest).
+      autoReject =
+        if !layer.defines("autoReject") then base.autoReject
+        else
+          (base.autoReject, n.autoReject) match
+            case (Some(a), Some(b)) => Some(a.min(b))
+            case (a, None) => a
+            case (None, b) => b,
       safeMode = base.safeMode || (layer.defines("safeMode") && n.safeMode),
       respectGitignore = base.respectGitignore || (layer.defines("respectGitignore") && n.respectGitignore),
       // A missing timeout means "no limit", so it is the *least* strict value.

@@ -1,5 +1,6 @@
 package atc
 
+import atc.config.ConfigValidation
 import atc.llm.Images
 import atc.perms.Mode
 import atc.platform.PlatformPath
@@ -43,6 +44,7 @@ private[atc] object Cli:
     server: Boolean = false,
     client: Client = Client.Panels,
     approveAll: Boolean = false,
+    autoReject: Option[Int] = None,
     init: Boolean = false,
     initGlobal: Boolean = false,
     help: Boolean = false,
@@ -73,6 +75,11 @@ private[atc] object Cli:
     case "--client" :: value :: rest => parseRaw(rest, current.copy(client = Client.parse(value)))
     case ("--server" | "--ide") :: rest => parseRaw(rest, current.copy(server = true))
     case "--approve-all" :: rest => parseRaw(rest, current.copy(approveAll = true))
+    case "--auto-reject" :: value :: rest if !value.startsWith("-") || (value.length > 1 && value.charAt(1).isDigit) =>
+      parseRaw(rest, current.copy(autoReject = Some(parseAutoReject(value))))
+    case "--auto-reject" :: rest => parseRaw(rest, current.copy(autoReject = Some(0)))
+    case arg :: rest if arg.startsWith("--auto-reject=") =>
+      parseRaw(rest, current.copy(autoReject = Some(parseAutoReject(arg.substring("--auto-reject=".length)))))
     case "--init" :: rest => parseRaw(rest, current.copy(init = true))
     case "--init-global" :: rest => parseRaw(rest, current.copy(initGlobal = true))
     case ("-h" | "--help") :: rest => parseRaw(rest, current.copy(help = true))
@@ -84,6 +91,17 @@ private[atc] object Cli:
         case Some((flag, value)) => parseRaw(flag :: value :: rest, current)
         case None => throw IllegalArgumentException(s"Unknown argument: $arg (try --help)")
 
+  private def parseAutoReject(value: String): Int =
+    val range = ConfigValidation.AutoRejectSeconds
+    value.trim.toIntOption match
+      case Some(n) if range.contains(n) => n
+      case Some(n) =>
+        throw IllegalArgumentException(s"--auto-reject must be from ${range.start} to ${range.end} seconds (was $n)")
+      case None =>
+        throw IllegalArgumentException(
+          s"--auto-reject expects an integer number of seconds (${range.start} to ${range.end}), not '$value'"
+        )
+
   private def resolve(base: Path, value: Path): Path =
     (if value.isAbsolute then value else base.resolve(value).nn).normalize.nn
 
@@ -91,6 +109,14 @@ private[atc] object Cli:
     * `--version` remain available from a deleted working directory. */
   def validate(args: Args): Args =
     if !args.help && !args.version then
+      args.autoReject.foreach: seconds =>
+        val range = ConfigValidation.AutoRejectSeconds
+        if !range.contains(seconds) then
+          throw IllegalArgumentException(
+            s"--auto-reject must be from ${range.start} to ${range.end} seconds (was $seconds)"
+          )
+      if args.autoReject.isDefined && args.approveAll then
+        throw IllegalArgumentException("--auto-reject and --approve-all conflict; pick one")
       if !args.initGlobal then
         if !Files.exists(args.cwd) then
           throw IllegalArgumentException(s"Working directory does not exist: ${args.cwd}")
@@ -103,6 +129,8 @@ private[atc] object Cli:
         throw IllegalArgumentException("--server cannot be used with --output json (try --help)")
       if args.server && (args.init || args.initGlobal) then
         throw IllegalArgumentException("--server cannot be used with --init or --init-global (try --help)")
+      if args.server && args.client == Client.Panels && args.autoReject.isDefined then
+        throw IllegalArgumentException("--ide / --server (panels) cannot be used with --auto-reject (try --help)")
       if args.outputJson && args.prompt.isEmpty then
         throw IllegalArgumentException("--output json requires -p / --prompt (try --help)")
       if args.images.nonEmpty then

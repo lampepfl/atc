@@ -291,6 +291,17 @@ class ConfigSuite extends munit.FunSuite:
     assertEquals(settings.maxToolCalls, 1000)
     assertEquals(settings.providers("p").models("m").maxTokens, Some(4096))
 
+  test("autoReject accepts null or 0..86400 seconds and rejects invalid types or values"):
+    assertEquals(load(configFile("""{ "autoReject": null }""")).settings.autoReject, None)
+    assertEquals(load(configFile("""{ "autoReject": 0 }""")).settings.autoReject, Some(0))
+    assertEquals(load(configFile("""{ "autoReject": 60 }""")).settings.autoReject, Some(60))
+    assertEquals(load(configFile("""{ "autoReject": 86400 }""")).settings.autoReject, Some(86400))
+    for bad <- List("""{ "autoReject": -1 }""", """{ "autoReject": 86401 }""") do
+      val e = intercept[IllegalArgumentException](load(configFile(bad)))
+      assert(e.getMessage.nn.contains("autoReject must be from 0 to 86400"), e.getMessage)
+    for bad <- List("""{ "autoReject": true }""", """{ "autoReject": "30" }""", """{ "autoReject": 1.5 }""") do
+      intercept[IllegalArgumentException](load(configFile(bad)))
+
   test("a key that is not a setting is rejected with its file, not skipped"):
     def rejected(json: String): String =
       val cfg = configFile(json)

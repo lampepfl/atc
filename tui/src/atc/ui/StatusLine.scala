@@ -120,6 +120,12 @@ private[ui] final class StatusLine(
   def withHint[A](keys: String)(body: => A): A =
     showing(_.hint, (s, v) => s.copy(hint = v), keys)(body)
 
+  /** Show `keys` in place of what the [[withHint]] in progress shows, as when a countdown
+    * in them ticks; that `withHint` still restores what was there before it. */
+  def changeHint(keys: String): Unit = screen.withLock:
+    state.update(_.copy(hint = keys))
+    refresh()
+
   /** Run `body` with the footer field that `set` changes showing `value`, then what it held before. */
   private def showing[A](
     get: StatusLine.ViewState => String,

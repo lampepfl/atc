@@ -1,10 +1,13 @@
 package atc.ui
 
 import atc.Debug
+import atc.concurrent.Locks.withLock
 
 import java.io.{BufferedReader, InputStream, InputStreamReader, IOException, OutputStream}
 import java.nio.charset.StandardCharsets.UTF_8
+import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
 
 /** Abstraction over the underlying terminal: decoded key input and text/escape output.
   * An interactive terminal stays in raw mode while open, reporting bracketed pastes and
@@ -34,6 +37,10 @@ abstract class Terminal:
 
   /** Read one line from a [[plain]] terminal, or `None` at EOF. */
   def readLine(): Option[String] = None
+
+  /** Read one line from a [[plain]] terminal, returning `None` at EOF or once `stop()` holds. */
+  def readLine(stop: () => Boolean): Option[String] =
+    if stop() then None else readLine()
 
   /** Invoked on the reader thread when the terminal size changes. */
   @volatile var onResize: () => Unit = () => ()
@@ -113,16 +120,53 @@ final class PlainTerminal(in: InputStream, out: OutputStream, val unicode: Boole
     extends Terminal:
   private lazy val reader = BufferedReader(InputStreamReader(in, UTF_8))
   private val output = Utf8Output(out)
+  private val linesLock = ReentrantLock()
+  private var lineQueue: Option[LinkedBlockingQueue[Option[String]]] = None
+
+  private def ensureLineQueue(): LinkedBlockingQueue[Option[String]] = linesLock.withLock:
+    lineQueue.getOrElse:
+      val q = LinkedBlockingQueue[Option[String]]()
+      lineQueue = Some(q)
+      val _ = Background.start("atc-plain-input"):
+        try
+          var more = true
+          while more do
+            val next = Option(reader.readLine())
+            q.put(next)
+            if next.isEmpty then more = false
+        catch case _: IOException => q.put(None)
+      q
+
   def plain: Boolean = true
   def size: (Int, Int) = (0, 0)
   def write(text: String): Unit = output.write(text)
   def flush(): Unit = output.flush()
   override def readLine(): Option[String] =
-    val line = Option(reader.readLine())
+    val line = linesLock.withLock(lineQueue) match
+      case Some(q) => q.take().nn
+      case None => Option(reader.readLine())
     if echo then
       write(line.getOrElse("") + "\n")
       flush()
     line
+  override def readLine(stop: () => Boolean): Option[String] =
+    val q = ensureLineQueue()
+    var result: Option[Option[String]] = None
+    while result.isEmpty && !stop() do
+      val next = q.poll(100L, TimeUnit.MILLISECONDS)
+      if next != null then result = Some(next)
+    result match
+      case Some(Some(line)) =>
+        if echo then
+          write(line + "\n")
+          flush()
+        Some(line)
+      case Some(None) =>
+        if echo then
+          write("\n")
+          flush()
+        None
+      case None => None
   protected def poll(timeoutMillis: Long): Int = Terminal.Eof
   def close(): Unit = output.flush()
 

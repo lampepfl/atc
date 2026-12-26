@@ -84,6 +84,10 @@ private[ui] final class PromptReader(
   /** Read a typed answer, kept out of the prompt history; `None` when it is empty or cancelled. */
   def readAnswer(prompt: String): Option[String] = answerOf(read(prompt, "", Kind.Answer))
 
+  /** Read a typed answer, stopping early if `stop()` becomes true (e.g. a countdown expired). */
+  def readAnswer(prompt: String, stop: () => Boolean): Option[String] =
+    answerOf(read(prompt, "", Kind.Answer, Some(stop)))
+
   /** Read a secret: echoed as `*` and kept out of the history. */
   def readSecret(prompt: String): Option[String] = answerOf(read(prompt, "", Kind.Secret))
 
@@ -94,7 +98,7 @@ private[ui] final class PromptReader(
 
   def isReading: Boolean = reading
 
-  private def read(prompt: String, typed: String, kind: Kind): Outcome =
+  private def read(prompt: String, typed: String, kind: Kind, stop: Option[() => Boolean] = None): Outcome =
     screen.withLock:
       this.kind = kind
       promptText = prompt
@@ -105,7 +109,7 @@ private[ui] final class PromptReader(
       search = None
       completing = None
       historyAt = history.entries.size
-    val outcome = if plain then readPlain() else readKeys()
+    val outcome = if plain then readPlain(stop) else readKeys(stop)
     outcome match
       case Outcome.Line(line) =>
         val text = pasted.expand(line)
@@ -115,12 +119,13 @@ private[ui] final class PromptReader(
       case other => other
 
   /** Piped input: a line at a time, continued as at a terminal. */
-  private def readPlain(): Outcome =
+  private def readPlain(stop: Option[() => Boolean]): Outcome =
+    val stopped = stop.map(fn => () => dismissed() || fn())
     @tailrec def more(typed: String, prompt: String): Outcome =
       screen.withLock:
         terminal.write(prompt)
         terminal.flush()
-      terminal.readLine() match
+      stopped.fold(terminal.readLine())(terminal.readLine(_)) match
         case None => if typed.isEmpty then Outcome.Eof else Outcome.Line(typed)
         case Some(line) =>
           val text = typed + line
@@ -131,7 +136,7 @@ private[ui] final class PromptReader(
     screen.withLock(screen.markNewline())
     result
 
-  private def readKeys(): Outcome =
+  private def readKeys(stop: Option[() => Boolean]): Outcome =
     screen.withLock:
       reading = true
       resetDrawn()
@@ -140,7 +145,7 @@ private[ui] final class PromptReader(
     try
       while outcome.isEmpty do
         if wakeRequested && kind.isRequest then outcome = Some(Outcome.Woken(buffer.toString))
-        else if dismissed() && !kind.isRequest then outcome = Some(Outcome.Interrupted)
+        else if (dismissed() || stop.exists(_())) && !kind.isRequest then outcome = Some(Outcome.Interrupted)
         else
           terminal.read(PollMillis) match
             case Terminal.Expired => ()

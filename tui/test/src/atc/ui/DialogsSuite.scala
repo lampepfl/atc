@@ -5,6 +5,9 @@ import atc.protocol.ServerEvent.{PermissionRequest, SkillRequest}
 
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets.UTF_8
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicLong
+import scala.concurrent.duration.*
 
 /** Pop-ups as the user meets them: what they show and what a key does. */
 class DialogsSuite extends munit.FunSuite:
@@ -24,6 +27,24 @@ class DialogsSuite extends munit.FunSuite:
     val status = StatusLine(screen, () => true, () => true, () => 0)
     val prompt = PromptReader(screen, None, alerts)
     try body(Dialogs(screen, alerts, status, prompt, enterDelayNanos), out)
+    finally
+      status.close()
+      alerts.close()
+      terminal.close()
+
+  /** Run `body` with [[Dialogs]] on an open [[TestTerminal]] where tests send input asynchronously. */
+  private def withOpenDialogs[A](
+    width: Int = 80,
+    plain: Boolean = false,
+    enterDelayNanos: Long = 0L,
+  )(body: (Dialogs, TestTerminal, ByteArrayOutputStream) => A): A =
+    val out = ByteArrayOutputStream()
+    val terminal = TestTerminal.open(width, output = out, plain = plain)
+    val screen = Screen(terminal, Glyphs.unicode)
+    val alerts = Alerts(plain = false, _ => ())
+    val status = StatusLine(screen, () => true, () => true, () => 0)
+    val prompt = PromptReader(screen, None, alerts)
+    try body(Dialogs(screen, alerts, status, prompt, enterDelayNanos), terminal, out)
     finally
       status.close()
       alerts.close()
@@ -226,3 +247,106 @@ class DialogsSuite extends munit.FunSuite:
     withDialogs("\r"): (d, out) =>
       assertEquals(d.confirmSkill(tallPreview), Decision.Deny)
       assert(written(out).contains("the top lines scrolled out of view"), written(out))
+
+  test("a permission request nobody answers counts down, then is auto-rejected as timed out"):
+    val clock = AtomicLong(0L)
+    val done = CountDownLatch(1)
+    withOpenDialogs(): (d, _, out) =>
+      val driver = Background.start("atc-test-away"):
+        var steps = 0
+        while steps < 3 && done.getCount > 0 do
+          Thread.sleep(250)
+          clock.addAndGet(1.minute.toNanos)
+          steps += 1
+      try
+        val countdown = Countdown(150.seconds, () => clock.get)
+        assertEquals(d.permission(exec(List("npm test"), "run the tests"), Some(countdown)), Decision.TimedOut)
+        val text = written(out)
+        val first = "Esc deny · auto-reject in 2 min 30 s"
+        assert(text.contains(first), text)
+        val ticks = text.slice(text.indexOf(first) + first.length, text.indexOf("→ auto-rejected"))
+        assert(ticks.contains("30 s"), text)
+        assert(text.contains("→ auto-rejected: no answer within 2 min 30 s"), text)
+        assert(text.contains(Ansi.ShowCursor), "the menu restored the cursor")
+      finally
+        done.countDown()
+        driver.join(2000)
+
+  test("any input except the terminal losing focus stops the countdown, and the request then waits"):
+    def decide(input: String, stops: Boolean): Decision =
+      val clock = AtomicLong(0L)
+      val countdown = Countdown(10.seconds, () => clock.get)
+      val done = CountDownLatch(1)
+      withOpenDialogs(enterDelayNanos = 10_000_000_000L): (d, terminal, _) =>
+        val driver = Background.start("atc-test-stop"):
+          Thread.sleep(150)
+          if input.nonEmpty then terminal.send(input)
+          Thread.sleep(150)
+          clock.set(1.minute.toNanos)
+          if stops then
+            Thread.sleep(300)
+            terminal.send("\u001b")
+        try d.permission(exec(List("npm test"), "run the tests"), Some(countdown))
+        finally
+          done.countDown()
+          driver.join(2000)
+    assertEquals(decide("\u001b[B", stops = true), Decision.Deny, "Down")
+    assertEquals(decide("y", stops = true), Decision.Deny, "text")
+    assertEquals(decide("\r", stops = true), Decision.Deny, "an early Enter")
+    assertEquals(decide("\u001b[200~npm test\u001b[201~", stops = true), Decision.Deny, "a paste")
+    assertEquals(decide("\u001b[I", stops = true), Decision.Deny, "the terminal gaining focus")
+    assertEquals(decide("", stops = false), Decision.TimedOut, "no input")
+    assertEquals(decide("\u001b[O", stops = false), Decision.TimedOut, "the terminal losing focus")
+
+  test("a plain terminal names the auto-reject limit, and an unanswered reply times out cleanly"):
+    val clock = AtomicLong(0L)
+    val done = CountDownLatch(1)
+    withOpenDialogs(plain = true): (d, _, out) =>
+      val driver = Background.start("atc-test-plain-away"):
+        Thread.sleep(200)
+        clock.addAndGet(1.minute.toNanos)
+      try
+        val countdown = Countdown(45.seconds, () => clock.get)
+        assertEquals(d.permission(exec(List("npm test"), "run the tests"), Some(countdown)), Decision.TimedOut)
+        val text = written(out)
+        assert(text.contains("type instructions (auto-reject in 45 s): "), text)
+        assert(text.contains("→ auto-rejected: no answer within 45 s"), text)
+      finally
+        done.countDown()
+        driver.join(2000)
+    withDialogs("s\r", plain = true): (answered, _) =>
+      val countdown = Countdown(45.seconds)
+      assertEquals(answered.permission(exec(List("npm test"), "run the tests"), Some(countdown)), Decision.AllowSession)
+
+  test("a countdown shows whole seconds left, rounded up, and once stopped never runs out"):
+    val clock = AtomicLong(0L)
+    val countdown = Countdown(5.seconds, () => clock.get)
+    assertEquals((countdown.secondsLeft, countdown.expired), (5L, false))
+    clock.set(4_000_000_001L)
+    assertEquals((countdown.secondsLeft, countdown.expired), (1L, false))
+    clock.set(5_000_000_000L)
+    assertEquals((countdown.secondsLeft, countdown.expired), (0L, true))
+    countdown.stop()
+    assert(!countdown.expired && !countdown.running)
+
+  test("a skill approval dialog also honors an auto-reject countdown"):
+    val clock = AtomicLong(0L)
+    val preview = SkillRequest(
+      id = "s1",
+      name = "lint",
+      isUpdate = false,
+      displayDir = ".atc/skills/lint/",
+      disableModelInvocation = false,
+      reason = "Add lint skill",
+      files = List(SkillFile("SKILL.md", "create", 1, 0, List(SkillLine("added", "Run lint")))),
+      notes = Nil,
+    )
+    withOpenDialogs(): (d, _, out) =>
+      val driver = Background.start("atc-test-skill-away"):
+        Thread.sleep(200)
+        clock.addAndGet(2.minutes.toNanos)
+      try
+        val countdown = Countdown(60.seconds, () => clock.get)
+        assertEquals(d.confirmSkill(preview, Some(countdown)), Decision.TimedOut)
+        assert(written(out).contains("→ auto-rejected: no answer within 1 min 0 s"), written(out))
+      finally driver.join(2000)

@@ -4,6 +4,7 @@ import atc.TextFiles
 import atc.platform.PlatformPath
 
 import java.nio.file.Path
+import scala.concurrent.duration.FiniteDuration
 
 /** What the user answers to a permission prompt. */
 enum Decision:
@@ -12,6 +13,9 @@ enum Decision:
   case AllowAlways
   /** Do not grant the request; return the user's instructions to the agent. */
   case Revise(instructions: String)
+  /** Denied because nobody answered within the auto-reject timeout: the user did not
+    * decide, and is probably away. */
+  case TimedOut
 
 /** One pop-up put to the user. Subclasses supply the `label -> value` rows;
   * [[rows]] sanitizes them after the reason, and [[details]] aligns them for the UI. */
@@ -141,3 +145,5 @@ final case class MemoryRequest(
 /** Shows the permission pop-up to the user. */
 trait PermissionPrompter:
   def ask(request: PermissionRequest): Decision
+  /** Ask with an optional auto-reject timeout; defaults to ignoring the timeout. */
+  def ask(request: PermissionRequest, timeout: Option[FiniteDuration]): Decision = ask(request)

@@ -245,6 +245,9 @@ private[server] trait StateEncoding:
         resourceCount = s.resourceFiles.size,
       )
 
-  def commandInfos(skills: List[Skill]): List[CommandInfo] =
-    SlashCommand.values.toList.map(c => CommandInfo(c.usage, c.help, c.name, c.aliases.toList, isSkill = false)) ++
+  def commandInfos(
+    skills: List[Skill],
+    commands: List[SlashCommand] = SlashCommand.values.toList,
+  ): List[CommandInfo] =
+    commands.map(c => CommandInfo(c.usage, c.help, c.name, c.aliases.toList, isSkill = false)) ++
       skills.map(s => CommandInfo(s.usage, s.helpDescription, s.slashName, Nil, isSkill = true))

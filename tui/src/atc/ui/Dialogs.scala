@@ -59,7 +59,8 @@ private[ui] final class Dialogs(
   /** Shared interactive/plain approval loop for permission requests and skill-write previews:
     * prints the body inside one frame, warns and defaults to Deny when the body exceeds the
     * terminal height, handles Revise with a return-to-menu loop on empty instructions, and
-    * echoes confirmation for plain or cancelled decisions. */
+    * echoes confirmation for plain or cancelled decisions. With a `countdown`, nobody
+    * answering in time rejects the request as [[Decision.TimedOut]]. */
   private[ui] def runApproval(
     choices: List[String],
     reviseNote: String,
@@ -67,6 +68,7 @@ private[ui] final class Dialogs(
     parsePlain: Option[String] => Decision,
     mapChoice: String => Decision,
     echoLabel: Decision => String,
+    countdown: Option[Countdown] = None,
   )(writeBody: => Int): Decision =
     val scrolled = screen.frame:
       val totalRows = writeBody
@@ -83,23 +85,35 @@ private[ui] final class Dialogs(
     /** The decision, `None` when the menu is cancelled. After empty instructions the menu
       * opens again on that row, never on Allow once. */
     @tailrec def choose(initial: Int): Option[Decision] =
-      menu(choices, escape = "deny", initial) match
+      val outcome = menus.open("", choices, multi = false, initial, Set.empty, "deny", Under, countdown = countdown)
+      val label = outcome match
+        case MenuState.Outcome.Chosen(items) => items.headOption.flatMap(choices.lift)
+        case _ => None
+      label match
         case Some(Menus.ReviseLabel) =>
           note(reviseNote)
           freeText(Under + styled("instructions> ", Cyan)) match
             case Some(text) => Some(Decision.Revise(text))
             case None => choose(choices.indexOf(Menus.ReviseLabel))
-        case Some(label) => Some(mapChoice(label))
-        case None => None
+        case Some(choice) => Some(mapChoice(choice))
+        case None => Option.when(outcome == MenuState.Outcome.TimedOut)(Decision.TimedOut)
 
     val chosen =
       if !plain then choose(if scrolled then choices.indexOf(Menus.DenyLabel) else 0)
-      else Some(parsePlain(freeText(plainPrompt)))
+      else
+        val limit = countdown.fold("")(c => s" (auto-reject in ${Format.seconds(c.secondsLeft)})")
+        val reply = freeText(styled(s"$plainPrompt$limit: ", Yellow), countdown)
+        if reply.isEmpty && countdown.exists(_.expired) then Some(Decision.TimedOut)
+        else Some(parsePlain(reply))
     val decision = chosen.getOrElse(Decision.Deny)
     // The menu echoes the choice and the instructions stay where they were typed; confirm
     // only what the user did not see.
     decision match
       case Decision.Revise(_) => screen.frame(write(Under + styled(s"${g.arrow} sent to the agent", Cyan) + "\n"))
+      case Decision.TimedOut =>
+        val leadingNewline = if plain then "\n" else ""
+        val limit = countdown.fold("")(c => s" within ${Format.seconds(c.limit.toSeconds)}")
+        screen.frame(write(leadingNewline + Under + styled(s"${g.arrow} auto-rejected: no answer$limit", Red) + "\n"))
       case _ if plain || chosen.isEmpty => screen.frame(write(Under + echoLabel(decision) + "\n"))
       case _ => ()
     decision
@@ -108,8 +122,9 @@ private[ui] final class Dialogs(
     * (when the request names the project config to save to), deny, or
     * instructions for the agent. A cancelled menu denies, so Esc is shown as deny; empty or
     * cancelled instructions return to the menu. A plain terminal reads a typed reply
-    * ([[Menus.permissionReply]]). */
-  def permission(req: PermissionRequest): Decision =
+    * ([[Menus.permissionReply]]). With a `countdown`, nobody answering in time rejects the
+    * request as [[Decision.TimedOut]]. */
+  def permission(req: PermissionRequest, countdown: Option[Countdown] = None): Decision =
     val visibleTarget = req.saveTarget.map(Ansi.sanitizeInline)
     val always = visibleTarget.map(Menus.allowAlways)
     val choices = List(Menus.AllowOnce, Menus.AllowSession) ++ always ++ List(Menus.DenyLabel, Menus.ReviseLabel)
@@ -117,7 +132,7 @@ private[ui] final class Dialogs(
     runApproval(
       choices = choices,
       reviseNote = "Describe what to change. The current request will not be approved.",
-      plainPrompt = styled(s"Allow? [y]es once / [s]ession$alwaysHint / [n]o / type instructions: ", Yellow),
+      plainPrompt = s"Allow? [y]es once / [s]ession$alwaysHint / [n]o / type instructions",
       parsePlain = Menus.permissionReply(_, canSave = visibleTarget.isDefined),
       mapChoice = {
         case Menus.AllowOnce => Decision.AllowOnce
@@ -131,6 +146,7 @@ private[ui] final class Dialogs(
         case Decision.AllowAlways => styled(s"${g.arrow} allowed, and saved to the project config", Green)
         case _ => styled(s"${g.arrow} denied", Red)
       },
+      countdown = countdown,
     ):
       // The request embeds model-chosen paths and command lines: sanitize.
       write(Indent + styled(s"${g.warn} Permission request: ${Ansi.sanitize(req.title)}", Yellow, Bold) + "\n")
@@ -141,7 +157,7 @@ private[ui] final class Dialogs(
   /** Approval prompt for creating or updating a project skill, displaying its metadata and
     * full content or colored unified diff preview. Never offers session-wide approval; when
     * the preview exceeds the terminal height, warns and opens with cursor on Deny. */
-  def confirmSkill(preview: SkillRequest): Decision =
+  def confirmSkill(preview: SkillRequest, countdown: Option[Countdown] = None): Decision =
     val choices = List(Menus.ApproveSkill, Menus.DenyLabel, Menus.ReviseLabel)
     val heading =
       if preview.isUpdate then s"Update project skill: /${preview.name}"
@@ -149,7 +165,7 @@ private[ui] final class Dialogs(
     runApproval(
       choices = choices,
       reviseNote = "Describe what to change. Nothing will be written yet.",
-      plainPrompt = styled("Approve? [y]es / [n]o / type instructions: ", Yellow),
+      plainPrompt = "Approve? [y]es / [n]o / type instructions",
       parsePlain = Menus.skillReply,
       mapChoice = {
         case Menus.ApproveSkill => Decision.AllowOnce
@@ -159,6 +175,7 @@ private[ui] final class Dialogs(
         case Decision.AllowOnce => styled(s"${g.arrow} approved", Green)
         case _ => styled(s"${g.arrow} denied", Red)
       },
+      countdown = countdown,
     ):
       write(Indent + styled(s"${g.warn} ${Ansi.sanitizeInline(heading)}", Yellow, Bold) + "\n")
       val changedFiles = preview.files.filterNot(_.action == "unchanged")
@@ -298,7 +315,9 @@ private[ui] final class Dialogs(
         else styled(prefix, Dim) + styled(value, Yellow)
     TextLayout.wrap(styledDetail, width - 5, Under.length)
 
-  private def freeText(promptText: String): Option[String] = answerField(prompt.readAnswer(promptText))
+  /** Typed text; with a `countdown`, stops once its time runs out. */
+  private def freeText(promptText: String, countdown: Option[Countdown] = None): Option[String] =
+    answerField(countdown.fold(prompt.readAnswer(promptText))(c => prompt.readAnswer(promptText, () => c.expired)))
 
   /** Read typed text with the field's keys in the footer. */
   private def answerField(read: => Option[String]): Option[String] =

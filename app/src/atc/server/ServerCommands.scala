@@ -9,6 +9,7 @@ import atc.commands.{
   MemoryCommands,
   MenuUi,
   ModelCommands,
+  SessionCommands,
   SkillCommands,
   SlashCommand,
   StatusCommands,
@@ -16,9 +17,10 @@ import atc.commands.{
 import atc.config.{Config, ModelConfig}
 import atc.host.Host
 import atc.memory.{MemoryStore, StoredMemory}
-import atc.perms.{Policy, SessionGrant}
+import atc.perms.{PermissionRequest, Policy, SessionGrant}
 import atc.platform.PlatformPath
 import atc.skills.{Skill, SkillManager, Skills}
+import atc.ui.Format
 
 import java.nio.file.Path
 import java.util.Locale
@@ -44,6 +46,7 @@ private[server] final class ServerCommands(
   modelActions: ModelActions,
   onboarding: Onboarding,
   autoSaveFile: Path,
+  approveAll: Boolean,
   terminal: Option[MenuUi],
   ops: ServerCommands.SessionOps,
 ):
@@ -69,6 +72,9 @@ private[server] final class ServerCommands(
         def revoke(grant: SessionGrant): Unit =
           revokeOne(grant)
           state.emitState()
+        def grant(request: PermissionRequest, what: String): Unit =
+          grantOne(request, what)
+          state.emitState()
         def setSkillEnabled(skill: Skill, enabled: Boolean): Unit =
           ServerCommands.this.setSkillEnabled(skill, enabled)
         def deleteSkill(skill: Skill): Unit = ServerCommands.this.deleteSkill(skill),
@@ -88,6 +94,7 @@ private[server] final class ServerCommands(
     scopes = () => ConfigCommands.availableScopes(models.configuration, cwd, globalPath).map(_.name),
     skillNames = () => Skills.active(ops.refreshSkills()).map(_.slashName),
     grantTargets = () => "all" :: (1 to policy.sessionGrants.size).map(_.toString).toList,
+    rejectedTargets = () => "all" :: (1 to policy.rejected.size).map(_.toString).toList,
     processIds = () => "all" :: host.runningProcessIds,
     monitorIds = () => "all" :: host.runningMonitorIds,
     skillTargets = sub => SkillCommands.targetsFor(sub, ops.refreshSkills()),
@@ -154,6 +161,7 @@ private[server] final class ServerCommands(
                   transport.emit(ServerEvent.Info(s"effort: $cur (${choices.mkString(" | ")})"))
               else modelActions.switchEffort(arg, "")
             case Cmd.Mode => modelActions.switchMode(arg)
+            case Cmd.AutoReject => switchAutoReject(arg)
             case Cmd.Perms => runPermsCommand(arg)
             case Cmd.Config => runConfigCommand(arg)
             case Cmd.Skills => runSkillsCommand(arg, generation)
@@ -279,11 +287,45 @@ private[server] final class ServerCommands(
   private def showHelp(): Unit =
     val sb = StringBuilder()
     val skills = Skills.active(ops.cachedAllSkills).map(s => s.usage -> s.helpDescription)
-    SlashCommand.helpSections(skills).filter(_._2.nonEmpty).foreach: (heading, rows) =>
+    val commands = if terminal.isDefined then SlashCommand.values.toList else SlashCommand.panelCommands
+    SlashCommand.helpSections(skills, commands).filter(_._2.nonEmpty).foreach: (heading, rows) =>
       sb.append(s"### $heading\n")
       rows.foreach((cmd, desc) => sb.append(s"- `$cmd` — $desc\n"))
       sb.append("\n")
     transport.emit(ServerProtocol.outputBlock("ATC Commands", sb.toString.trim, "markdown"))
+
+  private def switchAutoReject(arg: String): Unit =
+    if terminal.isEmpty then
+      transport.emit(ServerEvent.Error(s"${SlashCommand.AutoReject.name} is available in the terminal."))
+    else
+      SessionCommands.parseAutoRejectArg(arg, policy.autoReject) match
+        case Left(err) => transport.emit(ServerEvent.Error(err))
+        case Right(Some(_)) if approveAll =>
+          transport.emit(ServerEvent.Error("Cannot enable /auto-reject while --approve-all is active."))
+        case Right(next) =>
+          if next != policy.autoReject then
+            predictor.invalidate()
+            policy.autoReject = next
+            agent.noteAutoRejectSwitched(next)
+            state.emitState()
+          transport.emit(ServerEvent.Success(next match
+            case Some(0) => "auto-reject on: permission requests are rejected without asking"
+            case Some(n) => s"auto-reject on: unanswered permission requests are rejected after ${Format.seconds(n)}"
+            case None => "auto-reject off: permission requests wait for your answer"))
+
+  private def grantOne(request: PermissionRequest, what: String): Unit =
+    if policy.grant(request) then
+      predictor.invalidate()
+      agent.notePermissionGranted(what)
+      transport.emit(ServerEvent.Success(s"Allowed $what for the rest of the session."))
+    else transport.emit(ServerEvent.Warn(s"Cannot grant $what in ${policy.mode.label} mode."))
+
+  private def listRejected(): Unit =
+    val rejected = policy.rejected
+    if rejected.isEmpty then transport.emit(ServerEvent.Info("No auto-rejected requests."))
+    else
+      val lines = rejected.zipWithIndex.map((entry, index) => s"  ${index + 1}. ${entry._2}")
+      transport.emit(ServerEvent.Info(("Auto-rejected requests (/perms grant <number|all>):" :: lines).mkString("\n")))
 
   private def showModels(): Unit =
     val catalog = models.catalog
@@ -296,10 +338,28 @@ private[server] final class ServerCommands(
     transport.emit(ServerProtocol.outputBlock("Configured Models", lines.map("  " + _).mkString("\n")))
 
   private def runPermsCommand(arg: String): Unit =
+    val rejected = policy.rejected
     SlashCommand.words(arg) match
       case Nil =>
+        if rejected.nonEmpty then listRejected()
         state.emitState()
         transport.emit(ServerEvent.OpenPanel("permissions"))
+      case sub :: target :: Nil if sub.equalsIgnoreCase("grant") && target.equalsIgnoreCase("all") =>
+        if rejected.isEmpty then listRejected()
+        else
+          rejected.foreach((request, what) => grantOne(request, what))
+          state.emitState()
+      case sub :: number :: Nil if sub.equalsIgnoreCase("grant") =>
+        number.toIntOption.flatMap(n => rejected.lift(n - 1)) match
+          case Some((request, what)) =>
+            grantOne(request, what)
+            state.emitState()
+          case None =>
+            transport.emit(ServerEvent.Error("Unknown request number. Run /perms to list rejected requests."))
+      case sub :: Nil if sub.equalsIgnoreCase("grant") =>
+        menus match
+          case Some(shown) => shown.grantRejected()
+          case None => listRejected()
       case sub :: target :: Nil if sub.equalsIgnoreCase("revoke") && target.equalsIgnoreCase("all") =>
         revokeGrant(None, None, None, None, all = true, asyncState = false)
       case sub :: Nil if sub.equalsIgnoreCase("revoke") && menus.isDefined => menus.foreach(_.revokeGrant())

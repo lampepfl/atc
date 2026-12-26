@@ -29,6 +29,12 @@ class FormatSuite extends munit.FunSuite:
     assertEquals(Format.duration(65.4), "1 min 5 s")
     assertEquals(Format.duration(119.6), "2 min 0 s")
 
+  test("seconds formats whole-second countdowns and limits"):
+    assertEquals(Format.seconds(0), "0 s")
+    assertEquals(Format.seconds(59), "59 s")
+    assertEquals(Format.seconds(60), "1 min 0 s")
+    assertEquals(Format.seconds(125), "2 min 5 s")
+
   test("oneDecimal formats zero, positive, and negative numbers without stray minus signs"):
     assertEquals(Format.oneDecimal(0.0), "0.0")
     assertEquals(Format.oneDecimal(-0.04), "0.0")

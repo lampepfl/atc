@@ -20,20 +20,21 @@ object Main:
     s"""atc $Version: a safety-first coding agent with tracked capabilities
        |
        |Usage: atc [options]
-       |  -c, --config <file>   extra config file (merged over ~/.atc/config.json and the project's .atc/config.json)
-       |  -C, --cwd <dir>       working directory (default: current)
-       |  -m, --model <ref>     model to use: an alias from the config, or provider/alias
-       |  -p, --prompt <text>   run one turn non-interactively and exit
-       |  -i, --image <file>    attach an image file (repeatable; use with -p or interactive start)
-       |      --output <fmt>    output format for -p: text (default) | json (JSONL events on stdout)
-       |      --server          serve a UI or an editor plugin: JSONL protocol on stdin/stdout (alias: --ide)
-       |      --client <kind>   client type for --server: panels (editors; default) | menus | plain
-       |      --mode <mode>     sandbox mode: readonly | local | full (default: the config's "mode", else full)
-       |      --approve-all     auto-approve permission requests (trusted setups only)
-       |      --init            write a starter ./.atc/config.json (project layer) and exit
-       |      --init-global     write a starter ~/.atc/config.json (global layer) and exit
-       |  -h, --help            show this help
-       |  -v, --version         show the version
+       |  -c, --config <file>      extra config file (merged over ~/.atc/config.json and the project's .atc/config.json)
+       |  -C, --cwd <dir>          working directory (default: current)
+       |  -m, --model <ref>        model to use: an alias from the config, or provider/alias
+       |  -p, --prompt <text>      run one turn non-interactively and exit
+       |  -i, --image <file>       attach an image file (repeatable; use with -p or interactive start)
+       |      --output <fmt>       output format for -p: text (default) | json (JSONL events on stdout)
+       |      --server             serve a UI or an editor plugin: JSONL protocol on stdin/stdout (alias: --ide)
+       |      --client <kind>      client type for --server: panels (editors; default) | menus | plain
+       |      --mode <mode>        sandbox mode: readonly | local | full (default: the config's "mode", else full)
+       |      --auto-reject [sec]  auto-reject unanswered permission requests after <sec> seconds (default: 0, immediate)
+       |      --approve-all        auto-approve permission requests (trusted setups only)
+       |      --init               write a starter ./.atc/config.json (project layer) and exit
+       |      --init-global        write a starter ~/.atc/config.json (global layer) and exit
+       |  -h, --help               show this help
+       |  -v, --version            show the version
        |""".stripMargin
 
   def main(argv: Array[String]): Unit =
