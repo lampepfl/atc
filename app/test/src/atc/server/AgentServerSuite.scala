@@ -1361,7 +1361,7 @@ class AgentServerSuite extends munit.FunSuite, ServerFixture:
       val skillDir = project.resolve(".atc/skills/smoke").nn
       Files.createDirectories(skillDir)
       Files.writeString(
-        skillDir.resolve("SKILL.md").nn,
+        skillDir.resolve("SKILL.md"),
         "---\nname: smoke\ndescription: Smoke test skill\n---\n\nRun smoke.\n",
       )
       harness.send(ujson.Obj("type" -> "command", "line" -> "/skills"))
