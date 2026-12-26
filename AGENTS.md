@@ -36,6 +36,7 @@ Requires **JDK 21+** (use `.\mill.bat` on Windows).
 ./mill __.checkFormat          # or ./mill __.reformat
 ./mill dist
 ./mill distTui                # native terminal program; needs clang
+python3 tests/tui_pty_test.py --mode both
 bash tests/atc_test.sh
 npm --prefix vscode run typecheck && npm --prefix vscode run build && npm --prefix vscode test
 ```
@@ -70,5 +71,5 @@ Use the `echo` provider for local testing without API keys (`run: 1 + 1` exercis
 
 ## Tests and documentation
 
-- **Tests:** Extend the suite that owns the behavior using shared fixtures (`TestEnv`, `ScriptedModel`, `ProcessFixture`, `LocalServer`, `TestTerminal`, `FakeServer`, `ServerFixture`). Keep tests parallel-safe and offline (no real API keys or live internet). Run sandbox and capability suites after compiler or `lib/` changes.
+- **Tests:** Extend the suite that owns the behavior using shared fixtures (`TestEnv`, `ScriptedModel`, `ProcessFixture`, `LocalServer`, `TestTerminal`, `VirtualTerminal`, `FakeServer`, `ServerFixture`). Keep tests parallel-safe and offline (no real API keys or live internet). Run sandbox and capability suites after compiler or `lib/` changes.
 - **Keep `README.md` simple:** Keep [README.md](README.md) concise and user-focused—only add information users genuinely need (installation, core usage, essential configuration, high-level safety model). Put detailed design rationale, internal settings, and implementation notes in `doc/` instead.

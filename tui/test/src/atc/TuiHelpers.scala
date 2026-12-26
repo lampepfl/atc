@@ -3,7 +3,7 @@ package atc
 import java.nio.file.{Files, Path}
 import java.util.concurrent.TimeUnit
 
-object TestHelpers:
+object TuiHelpers:
   def eventually(what: String, timeoutMs: Long = 5000L, pollMs: Long = 10L)(condition: => Boolean)(using
     munit.Location
   ): Unit =

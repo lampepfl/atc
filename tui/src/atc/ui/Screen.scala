@@ -38,7 +38,9 @@ private[ui] final class Screen(
   /** Terminal dimensions, measured once per resize (`resized`): the size is a system
     * call, and the live views ask for the width for every line of every token. */
   private def measure(): (Int, Int) =
-    val (columns, rows) = terminal.size
+    val now = terminal.size
+    terminal.recordSize(now)
+    val (columns, rows) = now
     (if columns <= 0 then 80 else columns, if rows <= 0 then 24 else rows)
   private val dimensions = StateRef(measure())
   def width: Int = dimensions.get._1

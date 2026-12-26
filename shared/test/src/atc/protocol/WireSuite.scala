@@ -1,7 +1,5 @@
 package atc.protocol
 
-import atc.ui.Format
-
 /** Verifies the JSON shape derived on both JVM and Scala Native, which `vscode/src/protocol.ts` relies on. */
 class WireSuite extends munit.FunSuite:
   test("each message encodes as a single JSON object tagged by type"):
@@ -50,9 +48,3 @@ class WireSuite extends munit.FunSuite:
     assert(Wire.decodeEvent("""{"type":"delta"}""").isLeft)
     assert(Wire.decodeEvent("not json").isLeft)
     assert(Wire.decodeEvent("[]").isLeft)
-
-  test("Format.oneDecimal handles negative and zero values without a stray minus sign"):
-    assertEquals(Format.oneDecimal(0.0), "0.0")
-    assertEquals(Format.oneDecimal(1.25), "1.3")
-    assertEquals(Format.oneDecimal(-0.5), "-0.5")
-    assertEquals(Format.oneDecimal(-1.5), "-1.5")

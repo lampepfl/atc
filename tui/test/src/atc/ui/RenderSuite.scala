@@ -171,11 +171,6 @@ class RenderSuite extends munit.FunSuite:
     // a one-column table (pipes around the delimiter cell) still renders as a table
     assertEquals(plain(render("| a |\n|---|\n| 1 |\n")), "a\n─\n1\n")
 
-  test("splitCarrying reopens the active colour on every line and closes it at the end"):
-    assertEquals(Highlight.splitCarrying(s"$E[32ma\nb$R c\n"), List(s"$E[32ma$R", s"$E[32mb$R c"))
-    assertEquals(Highlight.splitCarrying("plain"), List("plain"))
-    assertEquals(Highlight.splitCarrying(""), List(""))
-
   test("Highlight.scala colours keywords and carries a multi-line string; broken code survives"):
     val lines = Highlight.scala("val s = \"\"\"a\nb\"\"\"\nval y = 1")
     assertEquals(lines.length, 3)
@@ -205,7 +200,6 @@ class RenderSuite extends munit.FunSuite:
     val m = md()
     assertEquals(m.push("a ***"), s"a ${R}${B}")
     assertEquals(m.push("*b\n"), s"${R}b\n")
-    assertEquals(Continuation.unclosed("val s = \"abc\\\n"), Nil)
 
   test("italic, strikethrough, and links stream cleanly across chunk boundaries"):
     assertEquals(render("Hello *world*!\n"), s"Hello ${R}${I}world${R}!\n")

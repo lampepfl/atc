@@ -400,6 +400,7 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
 
   private def applyState(next: ServerEvent.State): Unit =
     state = Some(next)
+    todos = next.todos
     val model = next.model
     val effort = if model.effort.isEmpty || model.effort == DefaultEffort then "" else s" (${model.effort})"
     val warning = if model.unavailableReason.isDefined then " [unavailable]" else ""

@@ -11,7 +11,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import scala.util.control.NonFatal
 
 /** JLine-backed terminal used when the UI and server run in the same JVM (e.g. Windows). */
-private[atc] final class JvmTerminal private (terminal: org.jline.terminal.Terminal) extends Terminal:
+private[atc] final class JvmTerminal private[ui] (terminal: org.jline.terminal.Terminal) extends Terminal:
   // Write through `terminal.writer()` rather than UTF-8 bytes into `terminal.output()` so
   // Windows consoles with non-UTF-8 legacy code pages use Win32 Unicode output without mojibake.
   private val writer = terminal.writer().nn

@@ -57,11 +57,6 @@ class TuiSuite extends munit.FunSuite:
       assert(Ansi.Sgr.replaceAllIn(rendered, "").contains("def exec("), rendered)
     finally colorTui.close()
 
-  test("DiffSpan.of strips existing wire prefixes so added/removed lines are not double-prefixed"):
-    assertEquals(Tui.DiffSpan.of(atc.protocol.DiffSpan("added", "+ rm *")).text, "+ rm *")
-    assertEquals(Tui.DiffSpan.of(atc.protocol.DiffSpan("removed", "- ls")).text, "- ls")
-    assertEquals(Tui.DiffSpan.of(atc.protocol.DiffSpan("added", "bare")).text, "+ bare")
-
     val plainOut = ByteArrayOutputStream()
     val plainTui = scripted(plainOut, plainOut)
     try
@@ -70,6 +65,11 @@ class TuiSuite extends munit.FunSuite:
       assert(!plainRendered.contains(Ansi.Esc), plainRendered)
       assert(plainRendered.contains("def read(path: String): String[31m"), plainRendered)
     finally plainTui.close()
+
+  test("DiffSpan.of strips existing wire prefixes so added/removed lines are not double-prefixed"):
+    assertEquals(Tui.DiffSpan.of(atc.protocol.DiffSpan("added", "+ rm *")).text, "+ rm *")
+    assertEquals(Tui.DiffSpan.of(atc.protocol.DiffSpan("removed", "- ls")).text, "- ls")
+    assertEquals(Tui.DiffSpan.of(atc.protocol.DiffSpan("added", "bare")).text, "+ bare")
 
   test("resumed prompts and Markdown replies look like completed turns"):
     val out = ByteArrayOutputStream()
@@ -157,25 +157,7 @@ class TuiSuite extends munit.FunSuite:
       assert(text.contains("Ctrl-U / Ctrl-W / Esc"), text)
     finally tui.close()
 
-  test("count: short forms, without a pointless .0"):
-    assertEquals(Format.count(999), "999")
-    assertEquals(Format.count(1234), "1.2k")
-    assertEquals(Format.count(200_000), "200k")
-    assertEquals(Format.count(1_000_000), "1M")
-    assertEquals(Format.count(1_234_567), "1.2M")
-
-  test("grouped: locale-independent thousands separators"):
-    assertEquals(Format.grouped(0), "0")
-    assertEquals(Format.grouped(999), "999")
-    assertEquals(Format.grouped(12_345), "12,345")
-    assertEquals(Format.grouped(1_234_567), "1,234,567")
-
-  test("contextUsage: against the window when known, an estimate otherwise"):
-    assertEquals(Format.contextUsage(45_200, Some(200_000)), "context 45.2k/200k (23%)")
-    assertEquals(Format.contextUsage(199_000, Some(200_000)), "context 199k/200k (100%)")
-    assertEquals(Format.contextUsage(45_200, None), "context ~45.2k")
-
-  // ── sanitization, widths, durations, the tail buffer ─────────────
+  // ── sanitization and the tail buffer ──────────────────────────────
 
   test("sanitize strips terminal control, keeps text, newlines and tabs"):
     val esc = 27.toChar.toString
@@ -191,11 +173,6 @@ class TuiSuite extends munit.FunSuite:
     assertEquals(Ansi.sanitize("safe\u202eevil\u202c.txt"), "safeevil.txt")
     assertEquals(Ansi.sanitize("a\u2066b\u2069c\u200fd"), "abcd")
     assertEquals(Ansi.sanitize(""), "")
-
-  test("duration never prints 60 seconds"):
-    assertEquals(Format.duration(119.6), "2 min 0 s") // the seconds round up into the minute, not to "1 min 60 s"
-    assertEquals(Format.duration(65.4), "1 min 5 s")
-    assertEquals(Format.duration(60.0), "1 min 0 s")
 
   test("TailBuffer: the tail is the last n lines; a trailing newline is not a line"):
     val b = TailBuffer(1000)
@@ -272,6 +249,7 @@ class TuiSuite extends munit.FunSuite:
     assertEquals(unclosed("\"(\\\"\" + x"), Nil) // an escaped quote does not close the string
     assertEquals(unclosed("println(\"abc"), List("\"", ")"))
     assertEquals(unclosed("println(\"abc\nfoo)"), Nil) // an unterminated string ends at its line
+    assertEquals(unclosed("val s = \"abc\\\n"), Nil)
     assertEquals(unclosed("\"\"\"a ( \" b"), List("\"\"\""))
     assertEquals(unclosed("\"\"\"a\"\"\"\" + (1"), List(")")) // `""""` closes it
     assertEquals(unclosed("List('(', '\\'', 'x')"), Nil)
@@ -334,3 +312,150 @@ class TuiSuite extends munit.FunSuite:
     assertEquals(Tui.modeColor("full"), Some(Ansi.Yellow))
     assertEquals(Tui.modeColor("read-only"), Some(Ansi.Green))
     assertEquals(Tui.modeColor("unknown"), None)
+
+  // ── 2D VirtualTerminal layout, resize, suspend/resume, and pop-ups ─
+
+  test("VirtualTerminal: footer stays pinned across turns, clearScreen, and Ctrl-L"):
+    val term = VirtualTerminal.open(width = 72, height = 16)
+    val t = tui(term)
+    try
+      t.setContext("full", "echo", "proj")
+      t.setContextUsage(50_000L, Some(200_000))
+      t.beginTurn()
+      for i <- 1 to 20 do t.assistantDelta(s"Line $i\n")
+      t.assistantEnd()
+      t.endTurn()
+      assertEquals(term.scrollRegion, (1, 15))
+      assert(term.bottomRow.contains("full") && term.bottomRow.contains("25% ctx"), term.renderScreen)
+      assert(term.scrollbackRows.nonEmpty, "overflowing prose scrolled into scrollback")
+
+      // `/new` clears both viewport and scrollback and restores the footer on the bottom row.
+      t.clearScreen()
+      assertEquals(term.scrollbackRows, Nil)
+      assert(term.screenRows.dropRight(1).forall(_.isEmpty), term.renderScreen)
+      assert(term.bottomRow.contains("full"), term.renderScreen)
+
+      // Ctrl-L during a prompt keeps scrollback, clears the viewport, and redraws prompt + footer.
+      t.println("before prompt")
+      val worker = Background.start("test-ctrl-l")(assertEquals(t.readInput("> "), Some(Tui.Input.Sent("fixed"))))
+      atc.TuiHelpers.eventually("prompt drawn")(term.screenRows.exists(_.startsWith(">")))
+      term.send("fix\fed\r")
+      worker.join(5000)
+      assert(!worker.isAlive)
+      assert(term.screenRows.exists(_.contains("> fixed")), term.renderScreen)
+      assert(term.bottomRow.contains("full"), term.renderScreen)
+    finally t.close()
+
+  test("VirtualTerminal: narrowing and shrinking during an active permission menu leaves no stale rows"):
+    val term = VirtualTerminal.open(width = 80, height = 20, reflows = true)
+    val t = tui(term)
+    try
+      t.setContext("full", "echo", "proj")
+      val req = atc.protocol.ServerEvent.PermissionRequest(
+        "p1",
+        "command",
+        "Run commands",
+        "clean",
+        List("reason:    clean", "command 1: rm -rf build"),
+        Some(".atc/config.json"),
+      )
+      @volatile var decision = Option.empty[Decision]
+      val worker = Background.start("test-perm-resize") { decision = Some(t.askPermission(req)) }
+      atc.TuiHelpers.eventually("menu visible")(
+        term.screenRows.exists(_.contains("Always allow in this project"))
+      )
+      // Narrow horizontally and shrink vertically while the menu is open.
+      term.resize(38, 14)
+      atc.TuiHelpers.eventually("narrowed menu redrawn"):
+        term.rows == 14 && term.bottomRow.contains("Arrows move") &&
+        term.screenRows.exists(r => r.contains("3. Always allow") && r.endsWith("…"))
+      // No duplicate/orphaned rows remain on screen below the 5 menu options.
+      assertEquals(term.screenRows.count(_.contains("4. Deny")), 1, term.renderScreen)
+      assertEquals(term.screenRows.count(_.contains("5. Tell the agent")), 1, term.renderScreen)
+      assert(term.screenRows.slice(8, 13).forall(_.isEmpty), term.renderScreen)
+      assertEquals(term.scrollRegion, (1, 13))
+      term.send("4")
+      worker.join(5000)
+      assertEquals(decision, Some(Decision.Deny))
+    finally t.close()
+
+  test("VirtualTerminal: Ctrl-Z suspend releases scroll region and resume restores footer and prompt"):
+    var suspended = false
+    var regionDuringSuspend = (0, 0)
+    var termRef: VirtualTerminal | Null = null
+    val term = VirtualTerminal.open(
+      width = 70,
+      height = 14,
+      suspendable = true,
+      onSuspend = () =>
+        suspended = true
+        regionDuringSuspend = termRef.nn.scrollRegion
+    )
+    termRef = term
+    val t = tui(term)
+    try
+      t.setContext("local", "echo", "proj")
+      @volatile var got = Option.empty[Tui.Input]
+      val worker = Background.start("test-suspend") { got = t.readInput("> ") }
+      atc.TuiHelpers.eventually("prompt ready")(term.screenRows.exists(_.startsWith(">")) &&
+        term.bottomRow.contains("local"))
+      term.send("hello\u001a")
+      atc.TuiHelpers.eventually("suspended")(suspended)
+      // Before handing back to the shell, the footer must release its scroll region.
+      assertEquals(regionDuringSuspend, (1, 14))
+      // After resuming, footer and typed prompt are restored cleanly.
+      atc.TuiHelpers.eventually("resumed with footer")(
+        term.scrollRegion == (1, 13) && term.bottomRow.contains("local") &&
+          term.screenRows.exists(_.contains("> hello"))
+      )
+      term.send(" world\r")
+      worker.join(5000)
+      assertEquals(got, Some(Tui.Input.Sent("hello world")))
+    finally t.close()
+
+  test("VirtualTerminal: Ctrl-O mid-turn toggles expanded view on live thinking and tool output"):
+    val term = VirtualTerminal.open(width = 80, height = 18)
+    val t = tui(term)
+    try
+      t.setContext("full", "echo", "proj")
+      t.beginTurn()
+      t.whileWaiting:
+        t.thinkingDelta((1 to 8).map(i => s"thought $i").mkString("\n"))
+        atc.TuiHelpers.eventually("compact thinking window")(term.screenRows.exists(_.contains("thinking…")))
+        term.send("\u000f") // Ctrl-O -> expanded
+        atc.TuiHelpers.eventually("expanded note")(
+          term.allLines.exists(_.contains("expanded view (Ctrl-O to collapse)")) &&
+            term.allLines.exists(_.contains("thought 1")) &&
+            term.bottomRow.contains("expanded")
+        )
+        t.thinkingDelta("\nthought 9")
+        atc.TuiHelpers.eventually("expanded delta")(term.allLines.exists(_.contains("thought 9")))
+      t.endTurn()
+    finally t.close()
+
+  test("confirmMoreToolCalls, readBlock, and ProcessLog popup holding/capping work cleanly"):
+    val term = VirtualTerminal.open(width = 80, height = 16)
+    val t = tui(term)
+    try
+      // confirmMoreToolCalls returns true on '1' (Yes) and false on Esc.
+      term.send("1")
+      assert(t.confirmMoreToolCalls(20, 20))
+      term.send("\u001b")
+      assert(!t.confirmMoreToolCalls(20, 20))
+
+      // readBlock collects multi-line input until an empty line.
+      term.send("val a = 1\rval b = 2\r\r")
+      assertEquals(t.readBlock("scala> "), Some("val a = 1\nval b = 2"))
+
+      // Process events enqueued while a popup is open wait for the popup to close, capped at 100.
+      @volatile var confirmed = false
+      val worker = Background.start("test-proclog") { confirmed = t.confirm("Proceed?") }
+      atc.TuiHelpers.eventually("confirm popup")(term.screenRows.exists(_.contains("Proceed?")))
+      for i <- 1 to 105 do t.processEvent(s"[p$i done]")
+      assert(!term.allLines.exists(_.contains("[p105 done]")), "held while popup is open")
+      term.send("1")
+      worker.join(5000)
+      assert(confirmed)
+      assert(!term.allLines.exists(_.contains("[p1 done]")), "oldest items dropped past 100-item cap")
+      assert(term.allLines.exists(_.contains("[p6 done]")) && term.allLines.exists(_.contains("[p105 done]")))
+    finally t.close()

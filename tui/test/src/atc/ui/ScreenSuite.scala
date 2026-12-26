@@ -52,40 +52,21 @@ class ScreenSuite extends munit.FunSuite:
       Nil -> List("first"),
       List("same") -> List("same"),
     )
-    val control = "\u001b\\[([0-9]+)([ABK])".r
     for
       (before, after) <- cases
       force <- List(false, true)
     do
-      val rows = Array.fill(12)("")
-      before.zipWithIndex.foreach((line, index) => rows(index) = line)
-      rows(11) = "footer must remain"
-      var row = before.size
-      var column = 0
-      var remaining = Screen.replaceRows(before, after, force)
-      while remaining.nonEmpty do
-        control.findPrefixMatchOf(remaining) match
-          case Some(sequence) =>
-            val count = sequence.group(1).nn.toInt
-            sequence.group(2) match
-              case "A" => row -= count
-              case "B" => row += count
-              case "K" => assertEquals(count, 2); rows(row) = ""
-              case _ => fail("Unexpected cursor operation")
-            remaining = remaining.drop(sequence.end)
-          case None =>
-            remaining.head match
-              case '\r' => column = 0
-              case '\n' => row += 1; column = 0
-              case '\u001b' => fail("A row update must not erase the screen")
-              case char =>
-                rows(row) = rows(row).take(column).padTo(column, ' ') + char + rows(row).drop(column + 1)
-                column += 1
-            remaining = remaining.tail
-      assertEquals(rows.take(after.size).toList, after)
-      assert(rows.slice(after.size, 11).forall(_.isEmpty))
-      assertEquals(rows(11), "footer must remain")
-      assertEquals(row, after.size)
+      val emu = ScreenEmulator(80, 12)
+      // Pin a footer on the last row, then draw `before` at the top.
+      emu.feed("\u001b7\u001b[12;1Hfooter must remain\u001b8")
+      before.foreach(line => emu.feed(line + "\n"))
+      val update = Screen.replaceRows(before, after, force)
+      assert(!update.contains("\u001b[J") && !update.contains("\u001b[2J"), s"must not erase screen: $update")
+      emu.feed(update)
+      assertEquals(emu.screenRows.take(after.size), after)
+      assert(emu.screenRows.slice(after.size, 11).forall(_.isEmpty), emu.renderScreen)
+      assertEquals(emu.bottomRow, "footer must remain")
+      assertEquals(emu.cursor, (after.size, 0))
     assert(!Screen.replaceRows(List("header", "old"), List("header", "new")).contains("header"))
 
   test("displayWidth counts wide (CJK) characters as two columns"):
@@ -99,18 +80,11 @@ class ScreenSuite extends munit.FunSuite:
       ("\u001b[36mabcd\u001b[0m\n\u001b[36mef\u001b[0m", 2),
     )
 
-  test("Format handles rounding boundaries and irregular plurals"):
-    assertEquals(Format.count(999_950L), "1M")
-    assertEquals(Format.duration(9.96), "10 s")
-    assertEquals(Format.duration(59.6), "1 min 0 s")
-    assertEquals(Format.plural(1, "process", "processes"), "1 process")
-    assertEquals(Format.plural(2, "process", "processes"), "2 processes")
-
   test("spinner renders frames and stops writing after stopSpinner"):
     val out = ByteArrayOutputStream()
     val screen = TestTerminal.screen(output = out)
     screen.spin("", "working")
-    atc.TestHelpers.eventually("spinner frame")(out.toString(UTF_8).contains("working"))
+    atc.TuiHelpers.eventually("spinner frame")(out.toString(UTF_8).contains("working"))
     screen.stopSpinner()
     val afterStop = out.size()
     Thread.sleep(200)
@@ -152,29 +126,6 @@ class ScreenSuite extends munit.FunSuite:
       ),
     )
 
-  test("Footer avoids invalid scroll regions at height 1 and closes cleanly after resized()"):
-    val out = ByteArrayOutputStream()
-    val term = TestTerminal.open(80, 10, out)
-    val screen = Screen(term, Glyphs.unicode)
-    val footer = Footer(screen)
-    footer.draw("ok")
-    footer.resized()
-    footer.close()
-    assert(out.toString(UTF_8).contains(s"${Ansi.Esc}[r"), out.toString(UTF_8))
-    out.reset()
-    term.size = (80, 1)
-    screen.resized()
-    footer.draw("tiny")
-    assert(!out.toString(UTF_8).contains("[1;0r"), out.toString(UTF_8))
-
-  test("LineBuffer handles supplementary Unicode words and clamped deleteBefore"):
-    val buf = LineBuffer()
-    buf.set("hello 😀 world")
-    buf.wordLeft()
-    assertEquals(buf.cursor, "hello 😀 ".length)
-    buf.deleteBefore(100)
-    assertEquals(buf.toString, "world")
-
   test("wrappedRows counts reflowed physical rows accurately including SGR, wide chars, and trailing spaces"):
     assertEquals(Screen.wrappedRows("", 35), 1)
     assertEquals(Screen.wrappedRows("a" * 35, 35), 1)
@@ -195,9 +146,8 @@ class ScreenSuite extends munit.FunSuite:
     assert(!Terminal.reflowsOnResize("dumb", inTmux = false))
 
   test("LiveRegion leaves no stale line when a reflowing terminal narrows over a long menu option"):
-    val out = ByteArrayOutputStream()
-    val term = TestTerminal.open(80, 24, out, reflows = true)
-    val screen = Screen(term, Glyphs.ascii)
+    val (term, screen) = VirtualTerminal.screen(80, 12, Glyphs.ascii, reflows = true)
+    val footer = Footer(screen)
     val region = screen.LiveRegion()
     val initial = List(
       "    > 1. Allow once",
@@ -206,70 +156,43 @@ class ScreenSuite extends munit.FunSuite:
       "      4. Deny",
       "      5. Revise with instructions",
     )
-    screen.frame(region.redraw(initial))
-    out.reset()
+    screen.frame:
+      footer.draw("footer")
+      screen.write("Permission request: Run commands\n")
+      screen.write("  command 1: rm -rf build\n")
+      region.redraw(initial)
 
-    // Simulate a reflowing terminal narrowing 80 -> 35: row 3 (41 cols) wraps onto 2 rows,
-    // so rows 2..7 hold the 6 physical lines and the cursor sits at row 8.
-    val grid = Array.fill(12)("")
-    grid(0) = "Permission request: Run commands"
-    grid(1) = "  command 1: rm -rf build"
-    grid(2) = initial(0)
-    grid(3) = initial(1)
-    grid(4) = initial(2).take(35)
-    grid(5) = initial(2).drop(35)
-    grid(6) = initial(3)
-    grid(7) = initial(4)
-    grid(11) = "footer"
-    var row = 8
-    var col = 0
+    // Narrow 80 -> 35 on a real reflowing virtual terminal: option 3 (41 cols) wraps onto 2 rows.
+    term.resize(35, 12)
+    screen.frame:
+      assert(screen.resized())
+      footer.resized()
+      region.redraw(initial, force = true)
+      footer.draw("footer")
 
-    term.size = (35, 24)
-    assert(screen.resized())
-    screen.frame(region.redraw(initial, force = true))
-
-    val control = "\u001b\\[([0-9]+)([ABK])".r
-    var remaining = out.toString(UTF_8)
-    while remaining.nonEmpty do
-      control.findPrefixMatchOf(remaining) match
-        case Some(seq) =>
-          val count = seq.group(1).nn.toInt
-          seq.group(2) match
-            case "A" => row -= count
-            case "B" => row += count
-            case "K" => assertEquals(count, 2); grid(row) = ""
-            case _ => fail("Unexpected cursor op")
-          remaining = remaining.drop(seq.end)
-        case None =>
-          remaining.head match
-            case '\r' => col = 0
-            case '\n' => row += 1; col = 0
-            case '\u001b' => fail("Unexpected escape")
-            case ch =>
-              grid(row) = grid(row).take(col).padTo(col, ' ') + ch + grid(row).drop(col + 1)
-              col += 1
-          remaining = remaining.tail
-
-    assertEquals(grid(0), "Permission request: Run commands")
-    assertEquals(grid(1), "  command 1: rm -rf build")
-    assertEquals(grid(2), initial(0))
-    assertEquals(grid(3), initial(1))
-    assert(grid(4).startsWith("      3. Always allow in") && grid(4).endsWith("..."), grid(4))
-    assertEquals(grid(5), initial(3))
-    assertEquals(grid(6), initial(4))
-    assertEquals(grid(7), "", "wrapped sixth row must be cleared")
-    assertEquals(grid(11), "footer")
-    assertEquals(row, 7)
+    assertEquals(term.row(0), "Permission request: Run commands")
+    assertEquals(term.row(1), "  command 1: rm -rf build")
+    assertEquals(term.row(2), initial(0))
+    assertEquals(term.row(3), initial(1))
+    assert(term.row(4).startsWith("      3. Always allow in") && term.row(4).endsWith("..."), term.renderScreen)
+    assertEquals(term.row(5), initial(3))
+    assertEquals(term.row(6), initial(4))
+    assertEquals(term.row(7), "", s"wrapped sixth row must be cleared:\n${term.renderScreen}")
+    assertEquals(term.bottomRow, "footer")
+    assertEquals(term.cursor, (7, 0))
 
   test("LiveRegion on a non-reflowing terminal moves up only logical rows so lines above stay intact"):
-    val out = ByteArrayOutputStream()
-    val term = TestTerminal.open(80, 24, out, reflows = false)
-    val screen = Screen(term, Glyphs.ascii)
+    val (term, screen) = VirtualTerminal.screen(80, 10, Glyphs.ascii, reflows = false)
     val region = screen.LiveRegion()
     val lines = List("    > 1. Allow once", "      2. Always allow in .atc/config.json")
-    screen.frame(region.redraw(lines))
-    out.reset()
-    term.size = (30, 24)
-    assert(screen.resized())
-    screen.frame(region.redraw(lines, force = true))
-    assert(out.toString(UTF_8).startsWith(s"\r${Ansi.Esc}[2A"), out.toString(UTF_8).replace("\u001b", "ESC"))
+    screen.frame:
+      screen.write("header line above\n")
+      region.redraw(lines)
+    term.resize(30, 10)
+    screen.frame:
+      assert(screen.resized())
+      region.redraw(lines, force = true)
+    assertEquals(term.row(0), "header line above", term.renderScreen)
+    assertEquals(term.row(1), lines(0))
+    assert(term.row(2).startsWith("      2. Always allow") && term.row(2).endsWith("..."), term.renderScreen)
+    assertEquals(term.row(3), "")

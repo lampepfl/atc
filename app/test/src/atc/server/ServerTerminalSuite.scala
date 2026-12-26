@@ -2,16 +2,18 @@ package atc.server
 
 import atc.{Cli, TestEnv, TestImages}
 import atc.agent.{SessionSnapshot, SessionStore}
-import atc.commands.MenuUi
 import atc.lib.{TaskNotes, Todo, TodoStatus}
 import atc.llm.Msg
 import atc.protocol.{ClientMessage, ServerEvent, Wire}
 
+import java.io.{ByteArrayOutputStream, PrintStream}
+import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
+import java.util.concurrent.CompletableFuture
 
 /** End-to-end tests for terminal-client server behavior: menus for bare commands, `request_done`
-  * tracking, image loading and completions, `-p` runs, and first-run setup. */
-class TerminalClientSuite extends munit.FunSuite, ServerFixture:
+  * tracking, `ClientUi` popup helpers, image loading and completions, `-p` runs, and first-run setup. */
+class ServerTerminalSuite extends munit.FunSuite, ServerFixture:
   override val munitTimeout = scala.concurrent.duration.Duration(5, "min")
 
   private def decodeStrict(raw: ujson.Obj): ServerEvent =
@@ -44,8 +46,11 @@ class TerminalClientSuite extends munit.FunSuite, ServerFixture:
 
   test("bare commands open menus whose choices run the same actions as typed arguments"):
     val (project, globalDir) = setupEchoProject()
+    val skillDir = project.resolve(".atc/skills/demo").nn
+    Files.createDirectories(skillDir)
+    Files.writeString(skillDir.resolve("SKILL.md"), "---\nname: demo\ndescription: Demo skill\n---\nBody\n")
     withServer(menus(project), globalDir): h =>
-      // The settings menu comes back after each change; Done leaves it and ends the request.
+      // Settings menu returns after each change; Done leaves it and ends the request.
       h.command("/config", "settings")
       h.pick(_.startsWith("autoCompactThreshold "))
       val values = h.until { case m: ServerEvent.MenuRequest => m }
@@ -57,7 +62,8 @@ class TerminalClientSuite extends munit.FunSuite, ServerFixture:
 
       h.command("/classifiedmodel", "classified")
       h.pick(_.startsWith("echo/echo"))
-      assert(h.finish("classified").exists { case s: ServerEvent.Success => true; case _ => false })
+      assert(h.finish("classified").exists { case _: ServerEvent.Success => true; case _ => false })
+
       h.command("/providers", "providers")
       h.pick(_.startsWith("echo "))
       h.pick(_ == "Turn off")
@@ -67,11 +73,69 @@ class TerminalClientSuite extends munit.FunSuite, ServerFixture:
       h.pick(_ == "Done")
       h.finish("providers")
 
+      // Skills menu toggles a project skill off, then exits via Done.
+      h.command("/skills", "skills")
+      h.pick(_.startsWith("demo "))
+      h.pick(_ == "Disable")
+      assert(
+        h.until { case s: ServerEvent.Success => s }.message.toLowerCase(java.util.Locale.ROOT).contains("disabled")
+      )
+      h.pick(_ == "Done")
+      h.finish("skills")
+
+      // Memories menu shows content and deletes an entry cleanly (exits automatically when empty).
+      h.command("/memory add project/note keep this", "m-add")
+      h.finish("m-add")
+      h.command("/memory", "m-menu")
+      h.pick(_.contains("project/note"))
+      h.pick(_ == "Show content")
+      assert(h.until { case o: ServerEvent.OutputBlock => o }.content.contains("keep this"))
+      h.pick(_.contains("project/note"))
+      h.pick(_ == "Delete")
+      h.pick(_ == "Delete")
+      h.finish("m-menu")
+
       // Left without a choice: nothing changes, and the request still ends.
       h.command("/model", "model")
       val models = h.until { case m: ServerEvent.MenuRequest => m }
       h.tell(ClientMessage.MenuResponse(models.id, None))
       assert(h.finish("model").exists { case i: ServerEvent.Info => i.message.startsWith("model:"); case _ => false })
+
+  test("ClientUi.chooseMany filters out-of-range indices and askSecretOrWait withdraws when done completes"):
+    val cwd = TestEnv.tempDir("atc-clientui").toRealPath().nn
+    val pipe = atc.TestPipe()
+    val out = ByteArrayOutputStream()
+    val transport = ServerTransport(cwd, pipe.in, PrintStream(out, true, UTF_8))
+    transport.start()
+    val ui = ClientUi(transport, menusAvailable = true)
+    try
+      @volatile var chosen = Option.empty[Set[Int]]
+      val t1 = Thread(() => chosen = ui.chooseMany("Pick", List("a", "b"), Set(1)))
+      t1.start()
+      atc.TestHelpers.eventually("menu_request")(out.toString(UTF_8).contains("\"menu_request\""))
+      val req = ujson.read(out.toString(UTF_8).linesIterator.toList.last).obj
+      assertEquals(req("multiple").bool, true)
+      assertEquals(req("checked").arr.map(_.num.toInt).toList, List(1))
+      pipe.writeLine(
+        ujson.write(ujson.Obj("type" -> "menu_response", "id" -> req("id").str, "selected" -> ujson.Arr(0, 99)))
+      )
+      t1.join(5000)
+      assertEquals(chosen, Some(Set(0)))
+
+      // askSecretOrWait withdraws the input prompt if `done` completes first.
+      out.reset()
+      val done = CompletableFuture[Unit]()
+      @volatile var secret = Option("unassigned")
+      val t2 = Thread(() => secret = ui.askSecretOrWait("Paste token", done))
+      t2.start()
+      atc.TestHelpers.eventually("input_request")(out.toString(UTF_8).contains("\"input_request\""))
+      done.complete(())
+      t2.join(5000)
+      assertEquals(secret, None)
+      assert(out.toString(UTF_8).contains("\"prompt_cancelled\""), out.toString(UTF_8))
+    finally
+      pipe.close()
+      transport.close()
 
   test("a request ends after everything that followed from it, and Ctrl-C takes its question back"):
     val (project, globalDir) = setupEchoProject()
@@ -198,28 +262,6 @@ class TerminalClientSuite extends munit.FunSuite, ServerFixture:
       val taskIdx = events.indexWhere { case o: ServerEvent.OutputBlock => o.title == "Task Notes"; case _ => false }
       val todoIdx = events.indexWhere { case t: ServerEvent.Todos => t.items.nonEmpty; case _ => false }
       assert(taskIdx >= 0 && todoIdx > taskIdx, s"expected Task Notes before Todos in $events")
-
-  test("MenuUi.menuLoop clamps cursor on shrinking entries and exits when empty"):
-    val items = scala.collection.mutable.ListBuffer("a", "b", "c")
-    val initials = scala.collection.mutable.ListBuffer.empty[Int]
-    val picks = scala.collection.mutable.Queue(Some(2), Some(1), Some(0))
-    val ui = new MenuUi:
-      def menusAvailable: Boolean = true
-      def chooseIndex(title: String, options: List[String], initial: Int): Option[Int] =
-        initials += initial
-        picks.dequeue()
-      def chooseMany(title: String, options: List[String], checked: Set[Int]): Option[Set[Int]] = None
-      def confirm(question: String): Boolean = false
-      def askText(question: String): Option[String] = None
-      def askSecret(question: String): Option[String] = None
-      def println(text: String): Unit = ()
-      def info(text: String): Unit = ()
-      def success(text: String): Unit = ()
-      def warn(text: String): Unit = ()
-      def error(text: String): Unit = ()
-    ui.menuLoop("Items", exitWhenEmpty = true)(() => items.toList.map(x => x -> (() => { val _ = items -= x })))
-    assertEquals(initials.toList, List(0, 1, 0))
-    assert(items.isEmpty)
 
   test("the server recognizes every protocol message a client can send"):
     val (project, globalDir) = setupEchoProject()

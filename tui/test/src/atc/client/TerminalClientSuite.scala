@@ -1,6 +1,6 @@
 package atc.client
 
-import atc.TestHelpers
+import atc.TuiHelpers
 import atc.protocol.*
 import atc.protocol.ClientMessage as M
 import atc.ui.{Ansi, Background, TestTerminal, Tui, Utf8Output}
@@ -30,7 +30,7 @@ class TerminalClientSuite extends munit.FunSuite:
 
     def screen: String = Ansi.Sgr.replaceAllIn(out.toString(UTF_8), "")
     def shows(text: String)(using munit.Location): Unit =
-      try TestHelpers.eventually(s"'$text'")(screen.contains(text))
+      try TuiHelpers.eventually(s"'$text'")(screen.contains(text))
       catch
         case e: munit.FailException => fail(s"never showed '$text':\n${screen.replace("\u001b", "ESC")}", e)
     /** Forget what was drawn. */
@@ -190,9 +190,13 @@ class TerminalClientSuite extends munit.FunSuite:
       s.join()
 
   test("/output, /todos and /help are answered here; other commands go to the server"):
-    session(): s =>
+    val todos = List(TodoItem("write tests", TodoItem.InProgress), TodoItem("ship", TodoItem.Pending))
+    session(state = FakeServer.state.copy(todos = todos)): s =>
       s.terminal.send("/output\r")
       s.shows("No retained tool output.")
+      s.terminal.send("/todos\r")
+      s.shows("write tests")
+      s.shows("ship")
       val id = s.turn("go")
       s.server.emit(ToolStart(1, "run_scala", "1 + 1", Nil), ToolEnd(1, success = true, 5, "val res0: Int = 2"))
       s.endTurn(id)
@@ -288,7 +292,7 @@ class TerminalClientSuite extends munit.FunSuite:
     val s = Session(ClientOptions(), plain = false)
     try
       s.terminal.send("\u0003")
-      TestHelpers.eventually("the end of the server")(s.server.destroyed)
+      TuiHelpers.eventually("the end of the server")(s.server.destroyed)
       s.join()
       assertEquals(s.code, Some(130))
     finally

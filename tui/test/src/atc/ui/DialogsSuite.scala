@@ -226,21 +226,3 @@ class DialogsSuite extends munit.FunSuite:
     withDialogs("\r"): (d, out) =>
       assertEquals(d.confirmSkill(tallPreview), Decision.Deny)
       assert(written(out).contains("the top lines scrolled out of view"), written(out))
-
-  test("Dialogs.runApproval handles zero-delay approval, empty-revision retry, and cancellation"):
-    def runWith(d: Dialogs): Decision =
-      d.runApproval(
-        choices = List(Menus.AllowOnce, Menus.DenyLabel, Menus.ReviseLabel),
-        reviseNote = "Say what to adjust.",
-        plainPrompt = "Approve? ",
-        parsePlain = Menus.skillReply,
-        mapChoice = { case Menus.AllowOnce => Decision.AllowOnce; case _ => Decision.Deny },
-        echoLabel = { case Decision.AllowOnce => "ok"; case _ => "no" },
-      )(1)
-
-    withDialogs("\r")((d, _) => assertEquals(runWith(d), Decision.AllowOnce))
-    withDialogs("\u001b")((d, _) => assertEquals(runWith(d), Decision.Deny))
-    withDialogs("3\r\rkeep it brief\r")((d, _) => assertEquals(runWith(d), Decision.Revise("keep it brief")))
-    withDialogs("y\r", plain = true): (plainD, plainOut) =>
-      assertEquals(runWith(plainD), Decision.AllowOnce)
-      assert(written(plainOut).contains("ok"), written(plainOut))

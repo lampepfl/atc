@@ -27,17 +27,25 @@ Scala tests use munit under `app/test/src/atc`, organized into subpackages mirro
   end-to-end echo-model turns, completion policy, context fitting/compaction, prompts,
   tool output, input prediction, and session checkpoints.
 - `commands/` & `server/`: slash command parsing/completion/execution, config/memory/skill
-  command logic, and end-to-end in-process server tests for the extension (`AgentServerSuite`)
-  and for terminal clients (`TerminalClientSuite`).
+  command logic, end-to-end in-process server tests for the extension (`AgentServerSuite`)
+  and for terminal-client protocols (`ServerTerminalSuite`), and cross-platform in-process
+  `Launch` + `Tui` + `TerminalClient` + `InProcessServer` + `AgentServer` integration tests
+  (`TuiIntegrationSuite`, driven over `VirtualTerminal`).
 - `platform/`: platform path rules, owner-only files, and native process checks.
 
-`shared/test` and `tui/test` run on the JVM and as native code from the same sources:
+`shared/test` and `tui/test` run on the JVM and as native code from the same sources (with
+platform-specific tests in `tui/test/src-jvm` and `tui/test/src-native`):
 
-- `shared/test`: the wire format (`WireSuite`).
+- `shared/test`: the wire format (`WireSuite`), formatting (`FormatSuite`), and shared CLI/case
+  helpers (`CommandLineSuite`).
 - `tui/test/src/atc/ui`: terminal components, layout/wrapping, Markdown/highlighting,
-  menus/dialogs, the line editor, and alerts/notifications, on a `TestTerminal` (keys queued by
-  the test, output in a buffer).
-- `tui/test/src/atc/client`: `TerminalClient` against a scripted `FakeServer`.
+  menus/dialogs, the line editor (`LineBufferSuite`, `PromptHistorySuite`, `PromptReaderSuite`),
+  live thinking/tool views (`ThinkingViewSuite`, `ToolBlockSuite`), and alerts/notifications,
+  backed by `TestTerminal` and the 2D VT100 `VirtualTerminal`/`ScreenEmulator`.
+- `tui/test/src/atc/client`: `TerminalClient` against a scripted `FakeServer`, `StagedImagesSuite`,
+  and `LaunchSuite`.
+- `tui/test/src-jvm` & `tui/test/src-native`: platform-specific terminal and child-process tests
+  (`JvmTerminalSuite` and `ChildServerSuite`).
 
 Shared test utilities live under `app/test/src/atc`:
 
@@ -61,8 +69,14 @@ always close `ReplSession`, `StatusLine` and `Alerts` resources (`Using.resource
 or `afterAll()`), reuse suite-level REPL sessions where safe, and prefer latches/`eventually`
 and injectable zero delays over blind `Thread.sleep` waits.
 
-Launcher and extension tests:
+Launcher, PTY terminal-emulator, and extension tests:
 
+- `tests/tui_pty_test.py` — general real-PTY terminal-emulator end-to-end suite (Python 3
+  stdlib only, 2D VT100 screen emulator + POSIX PTY/job control) that drives both the Scala
+  Native (`atc-tui-*`) and in-JVM (`atc.jar`) terminal clients through interactive REPL turns,
+  menus, permission prompts with live `TIOCSWINSZ`/`SIGWINCH` resizes, Ctrl-L, Ctrl-C
+  interruption, Ctrl-D exit, `SIGTERM` terminal restoration, native Ctrl-Z `SIGTSTP`/`SIGCONT`
+  suspend/resume, and non-TTY/CLI passthrough modes (`--mode both|native|jvm`).
 - `tests/atc_test.sh` — tests the Unix `atc` wrapper and `start.sh` using temporary files and
   stubbed downloads/Java.
 - `tests/atc_test.ps1` — tests `atc.ps1` and `start.ps1` under Windows PowerShell 5.1 and
@@ -177,8 +191,10 @@ Java, as before, and keeps the Java segment red.
 CI (`.github/workflows/scala.yml`) builds distributions and runs Scala tests (both full
 `app.test` and isolated `atc.sandbox.ReplInterruptionSuite`) plus the VS Code extension
 typecheck, unit tests, and live `atc.jar --ide` integration tests on Linux, macOS and
-Windows. Linux and macOS also build the native terminal program, run a turn with it, and run
-the `shared` and `tui` suites as native code. Linux also checks Scala formatting, verifies that `vscode/package.json` matches
+Windows. Linux and macOS also build the native terminal program, run the `shared` and `tui`
+suites as native code, and run the real-PTY terminal-emulator test suite
+(`tests/tui_pty_test.py --mode both`) against both the native binary and the JVM JAR. Linux
+also checks Scala formatting, verifies that `vscode/package.json` matches
 `Versions.atc`, and packages a `.vsix` artifact (`atc-vscode-vsix`) for non-release builds;
 Unix jobs run the Bash wrapper tests (`tests/atc_test.sh`), and the Windows job runs the
 PowerShell wrapper tests (`tests/atc_test.ps1`) under Windows PowerShell and PowerShell 7.

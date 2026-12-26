@@ -41,7 +41,13 @@ abstract class Terminal:
   @volatile var onBeforeSuspend: () => Unit = () => ()
   /** Invoked after resuming from Ctrl-Z to redraw the terminal UI. */
   @volatile var onResume: () => Unit = () => ()
-  private var lastSize = (0, 0)
+  @volatile private var lastSize = (0, 0)
+
+  /** Seed the baseline size when the caller first measures the terminal so resizes occurring
+    * before the first [[read]] still invoke [[onResize]]. */
+  private[ui] def recordSize(current: (Int, Int)): Unit =
+    if lastSize == (0, 0) && current != (0, 0) then lastSize = current
+
   private def noticeResize(): Unit =
     val now = size
     if now != (0, 0) && now != lastSize then

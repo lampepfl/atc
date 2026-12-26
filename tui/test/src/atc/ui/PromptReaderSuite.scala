@@ -1,15 +1,14 @@
 package atc.ui
 
-import atc.TestHelpers
+import atc.TuiHelpers
 import atc.protocol.ImageInfo
 
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets.UTF_8
-import java.nio.file.Files
 
 import PromptReader.Outcome
 
-/** The main prompt: what the terminal shows, its history file and its command list. */
+/** The main prompt: what the terminal shows, pastes, completion, and its command list. */
 class PromptReaderSuite extends munit.FunSuite:
   /** A prompt on an 80x24 xterm that reads `input`, and what it writes. */
   private def promptOn(input: String): (PromptReader, TestTerminal, ByteArrayOutputStream) =
@@ -135,7 +134,7 @@ class PromptReaderSuite extends munit.FunSuite:
     val prompt = PromptReader(Screen(terminal, Glyphs.unicode), None, Alerts(plain = false, _ => ()))
     var outcome = Option.empty[Outcome]
     val reader = Background.start("test-prompt") { outcome = Some(prompt.read("> ", "")) }
-    TestHelpers.eventually("the read")(prompt.isReading)
+    TuiHelpers.eventually("the read")(prompt.isReading)
     terminal.send("half a thought")
     Thread.sleep(200)
     prompt.wake()
@@ -148,7 +147,7 @@ class PromptReaderSuite extends munit.FunSuite:
     val screen = Screen(terminal, Glyphs.unicode)
     val prompt = PromptReader(screen, None, Alerts(plain = false, _ => ()))
     val reader = Background.start("test-prompt") { val _ = prompt.read("> ", "typed") }
-    TestHelpers.eventually("the prompt")(out.toString(UTF_8).contains("typed"))
+    TuiHelpers.eventually("the prompt")(out.toString(UTF_8).contains("typed"))
     out.reset()
     prompt.above(screen.write("a notice\n"))
     val text = out.toString(UTF_8)
@@ -156,32 +155,6 @@ class PromptReaderSuite extends munit.FunSuite:
     assert(notice >= 0 && text.indexOf("typed", notice) > notice, text.replace("\u001b", "ESC"))
     terminal.end()
     reader.join(5000)
-
-  test("history is an owner-only regular file where POSIX permissions exist"):
-    val dir = TestHelpers.tempDir("atc-history")
-    val history = dir.resolve("nested/history").nn
-    assertEquals(PromptHistory.secure(history), history.toRealPath())
-    assert(Files.isRegularFile(history))
-    val view = Files.getFileAttributeView(history, classOf[java.nio.file.attribute.PosixFileAttributeView])
-    if view != null then
-      val permissive = java.nio.file.attribute.PosixFilePermissions.fromString("rw-r--r--")
-      Files.setPosixFilePermissions(history, permissive)
-      PromptHistory.secure(history)
-      val perms = Files.getPosixFilePermissions(history).nn
-      assertEquals(perms, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))
-
-  test("history refuses a final symbolic link"):
-    val dir = TestHelpers.tempDir("atc-history-link")
-    val target = dir.resolve("target").nn
-    Files.writeString(target, "do not append here")
-    val link = dir.resolve("history-link").nn
-    val linked =
-      try Files.createSymbolicLink(link, target) != null
-      catch case _: Exception => false
-    assume(linked, "symbolic links are unavailable for this account")
-    val e = intercept[IllegalArgumentException](PromptHistory.secure(link))
-    assert(e.getMessage.nn.contains("symbolic link"), e.getMessage)
-    assertEquals(Files.readString(target), "do not append here")
 
   private def commandRows: List[Tui.CommandEntry] =
     List(
@@ -346,8 +319,7 @@ class PromptReaderSuite extends munit.FunSuite:
     assertEquals(line(prompt), "/model gamma")
 
   test("redisplay(anew = true) clears all wrapped physical rows after narrowing a long prompt"):
-    val out = ByteArrayOutputStream()
-    val terminal = TestTerminal.open(80, 24, out)
+    val terminal = VirtualTerminal.open(80, 12, reflows = true)
     val screen = Screen(terminal, Glyphs.ascii)
     val alerts = Alerts(plain = false, _ => ())
     val prompt = PromptReader(screen, None, alerts)
@@ -356,17 +328,19 @@ class PromptReaderSuite extends munit.FunSuite:
         screen.resized()
         prompt.redisplay(anew = true)
     try
+      screen.frame(screen.write("previous line above\n"))
       @volatile var result: PromptReader.Outcome | Null = null
       val worker = Background.start("test-prompt-narrow"):
         result = prompt.read("> ", "please refactor the authentication module")
-      atc.TestHelpers.eventually("initial prompt")(out.toString(UTF_8).contains("authentication module"))
-      out.reset()
-      terminal.size = (30, 24)
-      // At 30 cols, "> please refactor the authentication module" (43 cols) wraps to 2 rows;
-      // erase() must step up 1 physical row and clear both rows before redrawing.
-      atc.TestHelpers.eventually("narrow prompt erase")(
-        out.toString(UTF_8).contains(s"\r\u001b[1A\u001b[2K\n\u001b[2K\u001b[1A\r")
-      )
+      atc.TuiHelpers.eventually("initial prompt")(terminal.screenRows.exists(_.contains("authentication module")))
+      terminal.resize(30, 12)
+      // At 30 cols, "> please refactor the authentication module" wraps to 2 rows;
+      // after redrawing, the line above stays intact and no stale wrapped fragment remains below.
+      atc.TuiHelpers.eventually("narrow prompt redrawn"):
+        terminal.cols == 30 && terminal.row(0) == "previous line above" &&
+        terminal.row(1).startsWith("> please refactor") &&
+        terminal.row(2).contains("module") &&
+        terminal.row(3).isEmpty
       terminal.send("\r")
       worker.join(5000)
       assertEquals(result, PromptReader.Outcome.Line("please refactor the authentication module"))

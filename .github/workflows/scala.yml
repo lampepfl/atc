@@ -72,14 +72,10 @@ jobs:
       if: runner.os != 'Windows'
       shell: bash
       run: ./mill distTui
-    - name: Run one turn with the native terminal program
+    - name: Run terminal-emulator TUI tests (native and JVM)
       if: runner.os != 'Windows'
       shell: bash
-      run: |
-        printf '%s\n' '{"providers":{"echo":{"api":"echo","models":{"echo":{}}}},"model":"echo"}' > "$RUNNER_TEMP/echo.json"
-        out/distTui.dest/atc-tui-* java -Datc.lib.classpath=out/dist.dest/atc-lib.jar -jar out/dist.dest/atc.jar -- \
-          -c "$RUNNER_TEMP/echo.json" -C "$RUNNER_TEMP" -p 'run: 1 + 1' 2>&1 | tee "$RUNNER_TEMP/turn.txt"
-        grep -q 'res0: Int = 2' "$RUNNER_TEMP/turn.txt"
+      run: python3 tests/tui_pty_test.py --mode both
     - name: Run tests
       if: ${{ !cancelled() && runner.os != 'Windows' }}
       shell: bash
@@ -240,12 +236,8 @@ jobs:
         fi
     - name: Build distribution
       run: ./mill dist
-    - name: Run one turn with the built jars
-      run: |
-        printf '%s\n' '{"providers":{"echo":{"api":"echo","models":{"echo":{}}}},"model":"echo"}' > "$RUNNER_TEMP/echo.json"
-        java -Datc.lib.classpath=out/dist.dest/atc-lib.jar -jar out/dist.dest/atc.jar \
-          -c "$RUNNER_TEMP/echo.json" -C "$RUNNER_TEMP" -p 'run: 1 + 1' | tee "$RUNNER_TEMP/turn.txt"
-        grep -q 'res0: Int = 2' "$RUNNER_TEMP/turn.txt"
+    - name: Run terminal-emulator TUI tests (JVM)
+      run: python3 tests/tui_pty_test.py --mode jvm
     - name: Stage release jars
       run: |
         mkdir -p "$RUNNER_TEMP/release-jars"
@@ -306,14 +298,10 @@ jobs:
           ldd "out/distTui.dest/$NAME"
           echo "newest glibc symbol: $(objdump -T "out/distTui.dest/$NAME" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -1)"
         fi
-    - name: Run smoke test turn
+    - name: Run terminal-emulator TUI tests (native)
       env:
         NAME: ${{ matrix.name }}
-      run: |
-        printf '%s\n' '{"providers":{"echo":{"api":"echo","models":{"echo":{}}}},"model":"echo"}' > "$RUNNER_TEMP/echo.json"
-        "out/distTui.dest/$NAME" java -Datc.lib.classpath=out/dist.dest/atc-lib.jar -jar out/dist.dest/atc.jar -- \
-          -c "$RUNNER_TEMP/echo.json" -C "$RUNNER_TEMP" -p 'run: 1 + 1' 2>&1 | tee "$RUNNER_TEMP/turn.txt"
-        grep -q 'res0: Int = 2' "$RUNNER_TEMP/turn.txt"
+      run: python3 tests/tui_pty_test.py --mode native --native-bin "out/distTui.dest/$NAME"
     - uses: actions/upload-artifact@v7
       with:
         name: release-${{ matrix.name }}

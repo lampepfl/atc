@@ -1,6 +1,6 @@
 package atc.ui
 
-import atc.TestHelpers
+import atc.TuiHelpers
 import atc.agent.TurnOutcome
 
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -25,7 +25,7 @@ class AlertsSuite extends munit.FunSuite:
     assert(sent.isEmpty, s"unexpected alert sent: $sent")
 
   private def awaitAlert(sent: ConcurrentLinkedQueue[String], label: String = "alert")(using munit.Location): Unit =
-    TestHelpers.eventually(label, timeoutMs = TurnDelay * 6, pollMs = 10L)(!sent.isEmpty)
+    TuiHelpers.eventually(label, timeoutMs = TurnDelay * 6, pollMs = 10L)(!sent.isEmpty)
 
   test("nothing is sent while the terminal is known to be focused, even after it loses focus"):
     withAlerts: (a, sent) =>
@@ -85,7 +85,7 @@ class AlertsSuite extends munit.FunSuite:
     try
       a.focusChanged(false)
       a.alert("first")
-      TestHelpers.eventually("first emit attempted", timeoutMs = TurnDelay * 6, pollMs = 10L)(attempts.get() >= 1)
+      TuiHelpers.eventually("first emit attempted", timeoutMs = TurnDelay * 6, pollMs = 10L)(attempts.get() >= 1)
       a.alert("second")
       awaitAlert(sent, "second alert after failure")
     finally a.close()

@@ -145,3 +145,25 @@ class CommandsLogicSuite extends munit.FunSuite:
     val outside = TestEnv.tempDir("atc-cfgedits-out").toRealPath().nn.resolve("config.json").nn
     assertEquals(ConfigEdits.display(dir, inside), ".atc/config.json")
     assert(!ConfigEdits.display(dir, outside).startsWith(".."), ConfigEdits.display(dir, outside))
+
+  test("MenuUi.menuLoop clamps cursor on shrinking entries and exits when empty"):
+    val items = scala.collection.mutable.ListBuffer("a", "b", "c")
+    val initials = scala.collection.mutable.ListBuffer.empty[Int]
+    val picks = scala.collection.mutable.Queue(Some(2), Some(1), Some(0))
+    val ui = new MenuUi:
+      def menusAvailable: Boolean = true
+      def chooseIndex(title: String, options: List[String], initial: Int): Option[Int] =
+        initials += initial
+        picks.dequeue()
+      def chooseMany(title: String, options: List[String], checked: Set[Int]): Option[Set[Int]] = None
+      def confirm(question: String): Boolean = false
+      def askText(question: String): Option[String] = None
+      def askSecret(question: String): Option[String] = None
+      def println(text: String): Unit = ()
+      def info(text: String): Unit = ()
+      def success(text: String): Unit = ()
+      def warn(text: String): Unit = ()
+      def error(text: String): Unit = ()
+    ui.menuLoop("Items", exitWhenEmpty = true)(() => items.toList.map(x => x -> (() => { val _ = items -= x })))
+    assertEquals(initials.toList, List(0, 1, 0))
+    assert(items.isEmpty)

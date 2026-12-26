@@ -234,10 +234,10 @@ class ListMenuSuite extends munit.FunSuite:
       @volatile var result = Option.empty[List[Int]]
       val worker = Background.start("test-menu-resize"):
         result = menu.run("", choices, multi = false, 0, Set.empty, "deny", indent = "    ")
-      atc.TestHelpers.eventually("initial menu")(out.toString(UTF_8).contains("Always allow in .atc/config.json"))
+      atc.TuiHelpers.eventually("initial menu")(out.toString(UTF_8).contains("Always allow in .atc/config.json"))
       out.reset()
       terminal.size = (35, 24)
-      atc.TestHelpers.eventually("narrow redraw")(out.toString(UTF_8).contains(s"\r${Ansi.Esc}[6A"))
+      atc.TuiHelpers.eventually("narrow redraw")(out.toString(UTF_8).contains(s"\r${Ansi.Esc}[6A"))
       terminal.send("1")
       worker.join(5000)
       assertEquals(result, Some(List(0)))

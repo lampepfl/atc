@@ -141,6 +141,7 @@ object app extends AtcScalaModule:
   }
   def forkArgs = Task { Seq(libClasspathArg(), "-Dfile.encoding=UTF-8") }
   object test extends AtcTests:
+    def moduleDeps = super.moduleDeps ++ Seq(tui.jvm.test)
     def forkArgs = Task { app.forkArgs() ++ Seq("-Djava.awt.headless=true") }
     // Mill's dynamic test queue can let several Windows workers claim the same
     // suite. Besides duplicating work, that starts several compiler-heavy REPLs.

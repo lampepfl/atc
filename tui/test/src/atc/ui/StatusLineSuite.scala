@@ -207,18 +207,36 @@ class StatusLineSuite extends munit.FunSuite:
     status.close()
     assertEquals(reports(), List("state=clear"))
 
-  test("the footer has a row of its own below the scrolling text, and gives it back"):
-    val out = ByteArrayOutputStream()
-    val screen = TestTerminal.screen(output = out)
+  test("the footer pins the bottom row, handles resize and height 1 safely, and releases on close"):
+    val (term, screen) = VirtualTerminal.screen(80, 24)
     val footer = Footer(screen)
     screen.frame(footer.draw("ready"))
     screen.frame(footer.draw("reasoning"))
-    val drawn = out.toString(UTF_8)
-    assertEquals("\u001b\\[1;23r".r.findAllIn(drawn).size, 1, "the region is set once")
-    assert(drawn.contains("\u001b[24;1H\u001b[2Kready\u001b8"), drawn.replace("\u001b", "ESC"))
-    // Each draw is one synchronized update, closed again.
-    assertEquals("\u001b\\[\\?2026h".r.findAllIn(drawn).size, 2)
-    assert(drawn.endsWith("\u001b[?2026l"), drawn.replace("\u001b", "ESC"))
-    out.reset()
-    screen.frame(footer.close())
-    assert(out.toString(UTF_8).contains("\u001b[r"), out.toString(UTF_8).replace("\u001b", "ESC"))
+    assertEquals(term.scrollRegion, (1, 23))
+    assertEquals(term.bottomRow, "reasoning")
+    assert(term.emulator.syncBalanced && term.emulator.syncCount == 2)
+    assertEquals("\u001b\\[1;23r".r.findAllIn(term.rawOutput).size, 1, "the region is set once")
+
+    // Resizing height re-establishes the scroll region and clears the old footer position.
+    term.resize(80, 10)
+    screen.frame:
+      screen.resized()
+      footer.resized()
+      footer.draw("smaller")
+    assertEquals(term.scrollRegion, (1, 9))
+    assertEquals(term.bottomRow, "smaller")
+
+    // Closing after resized() still lifts the scroll region cleanly.
+    screen.frame:
+      footer.resized()
+      footer.close()
+    assertEquals(term.scrollRegion, (1, 10))
+    assertEquals(term.bottomRow, "")
+
+    // Height 1 avoids invalid scroll regions like `[1;0r`.
+    term.emulator.clearRaw()
+    term.resize(80, 1)
+    screen.frame:
+      screen.resized()
+      footer.draw("tiny")
+    assert(!term.rawOutput.contains("[1;0r"), term.rawOutput)

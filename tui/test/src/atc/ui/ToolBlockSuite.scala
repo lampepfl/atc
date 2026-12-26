@@ -2,52 +2,16 @@ package atc.ui
 
 import atc.protocol.ServerEvent.FileChanged
 
-import java.io.ByteArrayOutputStream
-import java.nio.charset.StandardCharsets
-import java.nio.charset.StandardCharsets.UTF_8
-import scala.collection.mutable
-
 /** A tool block as the terminal shows it: folded to a summary when it ends in the
   * compact view, written out in full in the expanded one. */
 class ToolBlockSuite extends munit.FunSuite:
 
-  /** A block on a 80x24 terminal whose output is kept in the returned stream. */
-  private def block(expanded: => Boolean): (Screen, ToolBlock, ByteArrayOutputStream) =
-    val out = ByteArrayOutputStream()
-    val screen = TestTerminal.screen(output = out)
-    (screen, ToolBlock(screen, () => expanded), out)
+  /** A block on an 80x24 [[VirtualTerminal]] whose 2D screen state and raw output can be inspected. */
+  private def block(expanded: => Boolean, width: Int = 80): (Screen, ToolBlock, VirtualTerminal) =
+    val (term, screen) = VirtualTerminal.screen(width = width)
+    (screen, ToolBlock(screen, () => expanded), term)
 
-  /** The rows the output leaves on screen, replaying the cursor moves and line
-    * clears a live region uses; styles are dropped. */
-  private def rows(out: ByteArrayOutputStream): List[String] =
-    val text = out.toString(StandardCharsets.UTF_8)
-    val screen = mutable.ArrayBuffer("")
-    var row = 0
-    var i = 0
-    // Parameters, optional intermediate bytes, and final byte.
-    val csi = "\u001b\\[([0-9;?]*)[ -/]*([@-~])".r
-    while i < text.length do
-      text.charAt(i) match
-        case '\u001b' =>
-          val m = csi.findPrefixMatchOf(
-            text.substring(i)
-          ).getOrElse(fail(s"unexpected escape: ${text.substring(i).take(8).drop(1)}"))
-          val n = m.group(1).nn.toIntOption.getOrElse(1)
-          m.group(2) match
-            case "A" => row -= n
-            case "B" => row += n
-            case "K" => screen(row) = ""
-            case _ => () // styles, modes
-          i += m.end
-        case '\r' => i += 1
-        case '\n' =>
-          row += 1
-          while screen.size <= row do screen += ""
-          i += 1
-        case c =>
-          screen(row) = screen(row) + c
-          i += 1
-    screen.toList.reverse.dropWhile(_.isEmpty).reverse
+  private def rows(term: VirtualTerminal): List[String] = term.allLines
 
   test("a finished block in the compact view leaves only its summary"):
     val (screen, tool, out) = block(expanded = false)
@@ -181,9 +145,9 @@ class ToolBlockSuite extends munit.FunSuite:
     screen.frame(tool.start("parallel(tasks)", "run_scala", Nil))
     screen.frame(tool.emit("before\n"))
     screen.frame { tool.endOutput(); tool.hold() }
-    val shown = out.size
+    val shown = out.rawOutput.length
     screen.frame(tool.emit("during\n"))
-    assertEquals(out.size, shown, "nothing is written over the pop-up")
+    assertEquals(out.rawOutput.length, shown, "nothing is written over the pop-up")
     screen.frame(tool.release())
     assert(rows(out).last.endsWith("during"), rows(out))
 
@@ -233,7 +197,7 @@ class ToolBlockSuite extends munit.FunSuite:
     assertEquals(second.takeRight(2), List("  │ 300", "  └ failed 2 ms"))
     out.reset()
     assertEquals(screen.frame(tool.writeRetained(entry, 302)), 301)
-    assertEquals(out.size, 0, "nothing is written past the last line")
+    assertEquals(out.rawOutput.length, 0, "nothing is written past the last line")
 
   test("/output lists the retained calls in columns"):
     val (screen, tool, out) = block(expanded = false)
@@ -245,15 +209,22 @@ class ToolBlockSuite extends munit.FunSuite:
     screen.frame(tool.writeIndex())
     assertEquals(rows(out), List("  1  run_scala  ok     12 ms  val x = 1 …", "  2  /run       failed  7 ms  oops"))
 
-  test("a compiler heading wider than the row has its rule cut, not wrapped"):
-    val out = ByteArrayOutputStream()
-    val screen = TestTerminal.screen(width = 40, output = out)
-    val tool = ToolBlock(screen, () => true)
+  test("a compiler heading wider than the row trims its rule, falling back to wrap when its prefix fills the row"):
+    val (screen, tool, out) = block(expanded = true, width = 40)
+    val room = 40 - screen.GutterWidth - 1
     screen.frame(tool.start("val x: Int = \"s\"", "run_scala", Nil))
     val diagnostic = "-- [E007] Type Mismatch Error: " + "-" * 50 + "\n1 |val x: Int = \"s\""
     screen.frame(tool.end(ToolResult(success = false, output = diagnostic), 5))
     val shown = rows(out).dropWhile(!_.contains("E007"))
     assertEquals(shown.take(2), List("  │ -- [E007] Type Mismatch Error: ----", "  │ 1 |val x: Int = \"s\""))
+    // Normal line wraps normally; heading whose prefix leaves fewer than 3 dashes falls back to wrapping.
+    assertEquals(tool.outputRows("plain text"), List("plain text"))
+    val cut = tool.outputRows("-- [E007] Type Mismatch: " + "-" * 40)
+    assertEquals(cut.size, 1)
+    assertEquals(Screen.displayWidth(cut.head), room)
+    assert(cut.head.endsWith("---"), cut.head)
+    val veryLong = "-- [E007] " + "ExtremelyLongDiagnosticMessage " * 2 + "----"
+    assert(tool.outputRows(veryLong).size > 1, tool.outputRows(veryLong))
 
   test("the expanded view and /output show a call's texts under their names, after the code"):
     val (screen, tool, out) = block(expanded = true)
@@ -299,7 +270,7 @@ class ToolBlockSuite extends munit.FunSuite:
     assertEquals(shown(10), "  │ … 3 more diff lines")
     assertEquals(shown(11), "  dir: directory created")
     assertEquals(shown.last, "  └ ok 9 ms · /output 1")
-    val raw = out.toString(UTF_8)
+    val raw = out.rawOutput
     assert(raw.contains(Ansi.styled("+ line 1", Ansi.Green)), raw)
 
   test("expanded view renders full colored inline diff previews for file changes"):
@@ -319,7 +290,7 @@ class ToolBlockSuite extends munit.FunSuite:
         "  └ ok 6 ms · /output 1",
       ),
     )
-    val raw = out.toString(UTF_8)
+    val raw = out.rawOutput
     assert(raw.contains(Ansi.styled("- old", Ansi.Red)), raw)
     assert(raw.contains(Ansi.styled("+ fresh", Ansi.Green)), raw)
 
@@ -355,36 +326,20 @@ class ToolBlockSuite extends munit.FunSuite:
     assert(capped.exists(_.contains("… 8 more lines · /output 2")), capped)
     assertEquals(tool.history.ids, List(2, 1))
 
-  test("outputRows cuts wide compiler headings without wrapping and falls back when heading itself is too wide"):
-    val screen = TestTerminal.screen(width = 40)
-    val tool = ToolBlock(screen, () => true)
-    val room = 40 - screen.GutterWidth - 1
-    // Normal line (no `-- ` prefix) wraps normally.
-    assertEquals(tool.outputRows("plain text"), List("plain text"))
-    // Compiler heading wider than room has its trailing dashes trimmed to exact room width.
-    val cut = tool.outputRows("-- [E007] Type Mismatch: " + "-" * 40)
-    assertEquals(cut.size, 1)
-    assertEquals(Screen.displayWidth(cut.head), room)
-    assert(cut.head.endsWith("---"), cut.head)
-    // Heading whose prefix itself leaves fewer than 3 dashes falls back to wrapping.
-    val veryLong = "-- [E007] " + "ExtremelyLongDiagnosticMessage " * 2 + "----"
-    assert(tool.outputRows(veryLong).size > 1, tool.outputRows(veryLong))
-
   test("compact live-region redraws throttle rapid bursts and flush on flushPending and endOutput"):
-    val out = ByteArrayOutputStream()
-    val screen = TestTerminal.screen(output = out)
+    val (term, screen) = VirtualTerminal.screen()
     // Large throttle interval so rapid emits are guaranteed to coalesce.
     val tool = ToolBlock(screen, () => false, redrawIntervalNanos = 10_000_000_000L)
     screen.frame(tool.start("1 to 5", "run_scala", Nil))
-    val afterStart = out.size
+    val afterStart = term.rawOutput.length
     screen.frame(tool.emit("first\n"))
     screen.frame(tool.emit("second\n"))
-    assertEquals(out.size, afterStart, "rapid emits within interval are throttled")
+    assertEquals(term.rawOutput.length, afterStart, "rapid emits within interval are throttled")
     screen.frame(tool.flushPending())
-    assert(out.size > afterStart, "flushPending draws coalesced output")
-    assert(rows(out).last.endsWith("second"), rows(out))
-    val afterFlush = out.size
+    assert(term.rawOutput.length > afterStart, "flushPending draws coalesced output")
+    assert(rows(term).last.endsWith("second"), rows(term))
+    val afterFlush = term.rawOutput.length
     screen.frame(tool.emit("third\n"))
-    assertEquals(out.size, afterFlush, "subsequent emit within interval is throttled")
+    assertEquals(term.rawOutput.length, afterFlush, "subsequent emit within interval is throttled")
     screen.frame(tool.endOutput())
-    assert(rows(out).last.endsWith("third"), "endOutput flushes pending lines before freezing")
+    assert(rows(term).last.endsWith("third"), "endOutput flushes pending lines before freezing")
