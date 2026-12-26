@@ -185,10 +185,14 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
       case Some(Tui.Input.Sent(text, pasted)) => submit(text, pasted)
     if goesOn && !lock.withLock(over) then converse()
 
-  /** Prompt prefix showing non-full sandbox modes and any staged image count. */
+  /** Prompt prefix showing non-full sandbox modes, active auto-reject, and any staged image count. */
   private def promptText: String =
     val count = images.count
-    val tag = if count == 0 then "" else s"[${Format.plural(count, "image")}] "
+    val autoRejectTag = state.flatMap(_.autoRejectSeconds) match
+      case Some(0) => "auto-reject "
+      case Some(n) => s"auto-reject:${n}s "
+      case None => ""
+    val tag = autoRejectTag + (if count == 0 then "" else s"[${Format.plural(count, "image")}] ")
     val mode = state.map(_.mode).filter(_ != Tui.FullMode).fold("")(_ + " ")
     s"$mode$tag> "
 
@@ -404,7 +408,11 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
     val model = next.model
     val effort = if model.effort.isEmpty || model.effort == DefaultEffort then "" else s" (${model.effort})"
     val warning = if model.unavailableReason.isDefined then " [unavailable]" else ""
-    tui.setContext(next.mode, model.label + effort + warning, directory)
+    val autoRejectTag = next.autoRejectSeconds match
+      case Some(0) => " auto-reject"
+      case Some(n) => s" auto-reject:${n}s"
+      case None => ""
+    tui.setContext(next.mode + autoRejectTag, model.label + effort + warning, directory)
     tui.setContextUsage(next.context.tokens, next.context.window)
     tui.backgroundChanged(next.processes.count, next.monitors.count)
     tui.terminalTitle = next.terminalTitle
@@ -427,7 +435,14 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
       val threshold = now.settings.get("autoCompactThreshold").flatMap(_.toDoubleOption).getOrElse(0.0)
       tui.showCost(now.model.ref, now.usage, now.context, threshold)
     case "permissions" =>
-      tui.showPermissions(now.mode, now.modeDescription, now.policy, now.sessionGrants, now.approveAll)
+      tui.showPermissions(
+        now.mode,
+        now.modeDescription,
+        now.policy,
+        now.sessionGrants,
+        now.approveAll,
+        now.autoRejectSeconds
+      )
     case _ => ()
 
   private def showBanner(event: ServerEvent.Ready): Unit =
@@ -448,10 +463,14 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
         BannerRow("model", now.model.description, BannerTone.Accent),
         BannerRow("mode", now.mode, modeTone, s": ${now.modeDescription}"),
         BannerRow("directory", event.cwd),
-      ) ++ Option.when(now.conventions.nonEmpty)(BannerRow("conventions", now.conventions.mkString(", ")))
+      ) ++ now.autoRejectSeconds.map {
+        case 0 => BannerRow("permissions", "requests auto-rejected without asking (/auto-reject)")
+        case n =>
+          BannerRow("permissions", s"unanswered requests auto-rejected after ${Format.seconds(n)} (/auto-reject)")
+      } ++ Option.when(now.conventions.nonEmpty)(BannerRow("conventions", now.conventions.mkString(", ")))
         ++ Option.when(skills.nonEmpty)(BannerRow("skills", skillsShown))
         ++ now.classifiedModel.map(m => BannerRow("classified model", m.description, BannerTone.Caution))
-        ++ Option.when(now.approveAll)(
+        ++ Option.when(now.approveAll && now.autoRejectSeconds.isEmpty)(
           BannerRow("permissions", "every request approved without asking (--approve-all)", BannerTone.Warning)
         ),
       List(

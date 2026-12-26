@@ -48,6 +48,7 @@ object ConfigValidation:
       s"compactKeepRatio must be between 0 and 1 (was ${config.compactKeepRatio})"
     )
     config.executionTimeoutMs.foreach(requirePositive("executionTimeoutMs", _))
+    validateAutoReject(config.autoReject, "")
     validateChoice("notifications", config.notifications, NotificationChoices)
     validateChoice("startup", config.startup, Config.StartupChoices)
     validateChoice("apiReference", config.apiReference, ApiReferenceChoices)
@@ -77,11 +78,26 @@ object ConfigValidation:
     )
     config
 
-  /** Reject an invalid `mode` and identify the layer that defines it.
-    * [[Configuration.combine]] validates every layer first, so combining modes
-    * can assume valid input. */
-  private[config] def validateLayerMode(layer: ConfigLayer): Unit =
-    validateMode(layer.config.mode, " " + layer.path.map(_.toString).getOrElse(s"(${layer.origin.label} layer)"))
+  /** Reject an invalid `mode` or `autoReject` and identify the layer that defines it.
+    * [[Configuration.combine]] validates every layer first, so combining them can assume
+    * valid input and a value narrowed away by a stricter layer is still reported. */
+  private[config] def validateLayer(layer: ConfigLayer): Unit =
+    val where = " " + layer.path.map(_.toString).getOrElse(s"(${layer.origin.label} layer)")
+    validateMode(layer.config.mode, where)
+    validateAutoReject(layer.config.autoReject, where)
+
+  /** Allowed `autoReject` values in seconds: `0` rejects immediately without prompting,
+    * and `1..86400` rejects unanswered prompts after that many seconds (up to one day). */
+  val AutoRejectSeconds: Range.Inclusive = 0 to 86400
+
+  /** Reject an `autoReject` outside [[AutoRejectSeconds]]; `where` follows "Invalid config". */
+  private def validateAutoReject(seconds: Option[Int], where: String): Unit =
+    seconds.foreach: n =>
+      if !AutoRejectSeconds.contains(n) then
+        throw IllegalArgumentException(
+          s"Invalid config$where: autoReject must be from ${AutoRejectSeconds.start} to ${AutoRejectSeconds.end} " +
+            s"seconds (was $n)"
+        )
 
   /** Reject an unknown `mode`; `where` follows "Invalid config" in the message. */
   private def validateMode(mode: Option[String], where: String): Unit =

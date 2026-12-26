@@ -55,7 +55,7 @@ class SlashCommandSuite extends munit.FunSuite:
     assertEquals(complete("/providers", ""), List("refresh"))
     assertEquals(complete("/providers", "REFRESH", ""), List("open", "fixed"))
     assertEquals(complete("/effort", ""), List("low", "high"))
-    assertEquals(complete("/permissions", ""), List("revoke"))
+    assertEquals(complete("/permissions", ""), List("grant", "revoke"))
     assertEquals(complete("/config", "notifications", ""), List("auto", "system", "terminal", "bell", "off"))
     assertEquals(complete("/config", "startup", ""), List("resume", "fresh", "ask"))
     assertEquals(complete("/config", "startup", "fresh", ""), List("global", "project"))
@@ -84,11 +84,14 @@ class SlashCommandSuite extends munit.FunSuite:
       scopes = () => List("session"),
       skillNames = () => List("/review"),
       grantTargets = () => List("all", "1", "2"),
+      rejectedTargets = () => List("all", "1"),
       processIds = () => List("all", "p1"),
       monitorIds = () => List("all", "m2"),
     )
     def complete(words: String*) = Commands.complete(words.toList, source)
     assert(complete("/rev").contains("/review"))
+    assertEquals(complete("/auto-reject", ""), List("off", "0", "30", "60"))
+    assertEquals(complete("/perms", "grant", ""), List("all", "1"))
     assertEquals(complete("/perms", "revoke", ""), List("all", "1", "2"))
     assertEquals(complete("/permissions", "REVOKE", "1"), List("all", "1", "2"))
     assertEquals(complete("/kill", ""), List("all", "p1"))
@@ -110,6 +113,21 @@ class SlashCommandSuite extends munit.FunSuite:
     assertEquals(complete("/skills", "disable", ""), List("on-skill"))
     assertEquals(complete("/skills", "delete", ""), List("off-skill", "on-skill"))
     assertEquals(complete("/skills", "list", ""), Nil)
+
+  test("/auto-reject parses toggle, on/off, and timeout seconds"):
+    assertEquals(parse("/auto-reject"), Right((AutoReject, "")))
+    assertEquals(parse("/auto-reject 30"), Right((AutoReject, "30")))
+    assert(!SlashCommand.panelCommands.contains(AutoReject))
+    assertEquals(SessionCommands.parseAutoRejectArg("", None), Right(Some(0)))
+    assertEquals(SessionCommands.parseAutoRejectArg("", Some(0)), Right(None))
+    assertEquals(SessionCommands.parseAutoRejectArg("", Some(30)), Right(None))
+    assertEquals(SessionCommands.parseAutoRejectArg("on", None), Right(Some(0)))
+    assertEquals(SessionCommands.parseAutoRejectArg("off", Some(30)), Right(None))
+    assertEquals(SessionCommands.parseAutoRejectArg("0", None), Right(Some(0)))
+    assertEquals(SessionCommands.parseAutoRejectArg("45", None), Right(Some(45)))
+    assert(SessionCommands.parseAutoRejectArg("-1", None).isLeft)
+    assert(SessionCommands.parseAutoRejectArg("86401", None).isLeft)
+    assert(SessionCommands.parseAutoRejectArg("later", None).isLeft)
 
   test("SessionCommands.formatEntry formats picker rows for current and other directories"):
     val now = java.time.Instant.parse("2026-12-01T12:00:00Z").nn

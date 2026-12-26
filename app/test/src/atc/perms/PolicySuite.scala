@@ -755,3 +755,54 @@ class PolicySuite extends munit.FunSuite:
       ),
     )
     assert(pProjectSub.hasAnyMemoryRead(ScopeId.Base))
+
+  test("autoReject(0) rejects without asking, timed-out prompts record rejections, and deny lists stay final"):
+    val env = TestEnv(denyCommands = List("rm *"))
+    env.policy.autoReject = Some(0)
+    val outside = TestEnv.outsideDir()
+    val file = intercept[SecurityException](env.policy.requestFile(ScopeId.Base, outside, Access.Read, "look"))
+    assert(file.getMessage.nn.contains("auto-reject is on"), file.getMessage)
+    val before = env.policy.rejectionCount
+    intercept[SecurityException](env.policy.requestExec(ScopeId.Base, List("npm test"), "test"))
+    intercept[SecurityException](env.policy.requestExec(ScopeId.Base, List("npm test"), "again"))
+    val denied = intercept[SecurityException](env.policy.requestExec(ScopeId.Base, List("rm -rf x"), "clean"))
+    assert(denied.getMessage.nn.contains("configuration"), denied.getMessage)
+    assert(env.requests.isEmpty, "nobody was asked")
+    assertEquals(env.policy.rejectedSince(before).map(_._2), List("commands npm test"), "once, as the turn lists it")
+    assertEquals(
+      env.policy.rejected.map(_._2),
+      List(s"read on '${PlatformPath.portable(outside)}'", "commands npm test")
+    )
+    val countBeforeGrant = env.policy.rejectionCount
+    assertEquals(env.policy.grant(env.policy.rejected(1)._1), true)
+    assertEquals(env.policy.rejectionCount, countBeforeGrant, "grant must not shrink monotonic rejectionCount")
+    assert(env.policy.commandAllowed(ScopeId.Base, "npm test"), "granted for the session")
+    assertEquals(env.policy.rejected.size, 1, "a granted request is no longer offered")
+    // Granting a write request in read-only mode is refused.
+    intercept[SecurityException](env.policy.requestFile(ScopeId.Base, outside, Access.Write, "write"))
+    val writeReq = env.policy.rejected.last._1
+    env.policy.mode = Mode.ReadOnly
+    assertEquals(env.policy.grant(writeReq), false)
+    assert(!env.policy.effective(ScopeId.Base, outside).canWrite)
+    env.policy.mode = Mode.Full
+
+    // With a positive timeout, the prompter runs; a TimedOut decision is recorded both as
+    // a model-visible decision and in `rejected` so `/perms grant` can allow it later.
+    env.policy.autoReject = Some(30)
+    val decisionsBefore = env.policy.decisionCount
+    val rejectionsBeforeTimeout = env.policy.rejectionCount
+    env.decisions = List(Decision.TimedOut)
+    val timedOut = intercept[SecurityException](env.policy.requestExec(ScopeId.Base, List("cargo test"), "run"))
+    assert(timedOut.getMessage.nn.contains("auto-rejected"), timedOut.getMessage)
+    assertEquals(env.requests.size, 1, "prompted when autoReject > 0")
+    assertEquals(env.policy.decisionsSince(decisionsBefore), List(Decision.TimedOut -> "commands cargo test"))
+    assertEquals(env.policy.rejectedSince(rejectionsBeforeTimeout).map(_._2), List("commands cargo test"))
+    assertEquals(env.policy.grant(env.policy.rejected.last._1), true)
+    assert(env.policy.commandAllowed(ScopeId.Base, "cargo test"), "timed-out request granted for the session")
+
+    env.policy.autoReject = None
+    env.decisions = List(Decision.AllowOnce)
+    env.policy.requestFile(ScopeId.Base, outside, Access.Read, "look")
+    assertEquals(env.requests.size, 2, "asked normally once auto-reject is off")
+    env.policy.resetSession()
+    assert(env.policy.rejected.isEmpty)

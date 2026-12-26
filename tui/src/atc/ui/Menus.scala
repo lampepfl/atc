@@ -7,6 +7,8 @@ enum Decision:
   case AllowOnce, AllowSession, AllowAlways, Deny
   /** Denied, with instructions for the agent. */
   case Revise(instructions: String)
+  /** Auto-rejected because nobody answered before the countdown expired. */
+  case TimedOut
 
   /** The answer as the server reads it, and its instructions. */
   def answer: (String, Option[String]) = this match
@@ -15,6 +17,7 @@ enum Decision:
     case AllowAlways => ("allow_always", None)
     case Deny => ("deny", None)
     case Revise(instructions) => ("revise", Some(instructions))
+    case TimedOut => ("timed_out", None)
 
 /** Shared labels for dialog menus, plus plain-terminal permission reply parsing. */
 private[ui] object Menus:

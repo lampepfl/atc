@@ -2,7 +2,7 @@ package atc.server
 
 import atc.{Debug, Main, Models, SessionCore, Threads}
 import atc.agent.Agent
-import atc.commands.{ConfigCommands, ModelCommands}
+import atc.commands.{ConfigCommands, ModelCommands, SlashCommand}
 import atc.concurrent.Locks.withLock
 import atc.config.{Config, Configuration, ModelCatalog}
 import atc.host.Host
@@ -247,7 +247,10 @@ private[server] final class StatePublisher(
       ),
       configLayers = models.configuration.layers.map(_.describe),
       skills = ServerProtocol.skillInfos(skills, cwd),
-      commands = ServerProtocol.commandInfos(Skills.active(skills)),
+      commands = ServerProtocol.commandInfos(
+        Skills.active(skills),
+        if onboarding.terminal.isDefined then SlashCommand.values.toList else SlashCommand.panelCommands,
+      ),
       conventions = conventions.map(_._1),
       cwdReadable = SessionCore.cwdReadable(policy, cwd),
       projectConfigExists = static.projectConfigExists,
@@ -262,6 +265,7 @@ private[server] final class StatePublisher(
       defaultEffort = settings.effort,
       parentProjectConfig = static.parentProjectConfig,
       terminalTitle = settings.terminalTitle,
+      autoRejectSeconds = policy.autoReject,
     )
 
 private[server] object StatePublisher:

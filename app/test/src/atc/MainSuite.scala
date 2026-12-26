@@ -242,3 +242,37 @@ class MainSuite extends munit.FunSuite:
       ))
     )
     assert(tooMany.getMessage.nn.contains("Too many images"), tooMany.getMessage)
+
+  test("--auto-reject parses optional seconds (default 0), validates range, and checks conflicts"):
+    assertEquals(parse().autoReject, None)
+    assertEquals(parse("--auto-reject").autoReject, Some(0))
+    assertEquals(parse("--auto-reject", "30").autoReject, Some(30))
+    assertEquals(parse("--auto-reject=45").autoReject, Some(45))
+    assertEquals(parse("--auto-reject", "0").autoReject, Some(0))
+    val withNextFlag = parse("--auto-reject", "--mode", "local")
+    assertEquals(withNextFlag.autoReject, Some(0))
+    assertEquals(withNextFlag.mode, Some(atc.perms.Mode.Local))
+    val withShortFlag = parse("--auto-reject", "-m", "gpt-5")
+    assertEquals(withShortFlag.autoReject, Some(0))
+    assertEquals(withShortFlag.model, Some("gpt-5"))
+
+    for bad <- List(List("--auto-reject", "-5"), List("--auto-reject", "86401"), List("--auto-reject=-1")) do
+      val err = intercept[IllegalArgumentException](parse(bad*))
+      assert(err.getMessage.nn.contains("0 to 86400"), err.getMessage)
+    for bad <- List(List("--auto-reject", "abc"), List("--auto-reject=abc"), List("--auto-reject=")) do
+      val err = intercept[IllegalArgumentException](parse(bad*))
+      assert(err.getMessage.nn.contains("--auto-reject expects an integer"), err.getMessage)
+
+    val cwd = TestEnv.tempDir("atc-main-auto-reject")
+    val outOfRange = intercept[IllegalArgumentException](Cli.validate(Cli.Args(cwd = cwd, autoReject = Some(-1))))
+    assert(outOfRange.getMessage.nn.contains("0 to 86400"), outOfRange.getMessage)
+    val conflict = intercept[IllegalArgumentException](Cli.validate(parse("--auto-reject", "--approve-all")))
+    assert(conflict.getMessage.nn.contains("pick one"), conflict.getMessage)
+    val conflictTimed = intercept[IllegalArgumentException](Cli.validate(parse("--auto-reject", "30", "--approve-all")))
+    assert(conflictTimed.getMessage.nn.contains("pick one"), conflictTimed.getMessage)
+    val ideAutoReject =
+      intercept[IllegalArgumentException](Cli.validate(Cli.Args(cwd = cwd, server = true, autoReject = Some(0))))
+    assert(ideAutoReject.getMessage.nn.contains("cannot be used with --auto-reject"), ideAutoReject.getMessage)
+    // Terminal server clients (`menus` / `plain`) may use `--auto-reject`.
+    Cli.validate(Cli.Args(cwd = cwd, server = true, client = Cli.Client.Menus, autoReject = Some(30)))
+    Cli.validate(Cli.Args(cwd = cwd, server = true, client = Cli.Client.Plain, autoReject = Some(0)))

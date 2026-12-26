@@ -41,4 +41,13 @@ class ClientOptionsSuite extends munit.FunSuite:
       ClientOptions.of(List("--output", "json", "--output", "text", "-p", "hi")),
       Some(ClientOptions(prompt = true))
     )
-    assertEquals(ClientOptions.of(List("--output", "text", "--output", "json", "-p", "hi")), None)
+    assertEquals(
+      ClientOptions.of(List("--output", "text", "--output", "json", "-p", "hi")),
+      None,
+    )
+
+  test("--auto-reject with or without seconds forwards to the terminal server and yields to --ide"):
+    for args <- List(List("--auto-reject"), List("--auto-reject", "30"), List("--auto-reject=45")) do
+      assertEquals(ClientOptions.of(args).map(_.serverArguments(args, "menus").drop(3)), Some(args))
+    assertEquals(ClientOptions.of(List("--auto-reject", "-p", "hi")), Some(ClientOptions(prompt = true)))
+    assertEquals(ClientOptions.of(List("--auto-reject", "--ide")), None)

@@ -547,6 +547,31 @@ class SkillsSuite extends munit.FunSuite, ReplAssertions:
       assert(renderedForModel.contains("Include a rollback checklist"), renderedForModel)
       assert(renderedForModel.contains("[permissions:"), renderedForModel)
 
+      // 6. Immediate auto-reject refuses skill creation without prompting; timed-out prompts fail cleanly.
+      val proposalsBeforeAuto = env.skillProposals.size
+      env.policy.autoReject = Some(0)
+      assertFails(
+        session.run("""createSkill(Skill("auto-blocked", "Should not prompt", "Nope"))"""),
+        "auto-reject is on"
+      )
+      assertEquals(env.skillProposals.size, proposalsBeforeAuto, "nobody was asked")
+      assert(!Files.exists(env.root.resolve(".atc/skills/auto-blocked")))
+
+      env.policy.autoReject = Some(30)
+      env.skillDecisions = List(Decision.TimedOut)
+      val beforeTimeout = env.policy.decisionCount
+      assertFails(
+        session.run("""createSkill(Skill("timed-out", "Nobody answered", "Nope"))"""),
+        "auto-rejected"
+      )
+      assertEquals(env.skillProposals.size, proposalsBeforeAuto + 1)
+      assertEquals(
+        env.policy.decisionsSince(beforeTimeout),
+        List(Decision.TimedOut -> "creating project skill '/timed-out'")
+      )
+      assert(!Files.exists(env.root.resolve(".atc/skills/timed-out")))
+      env.policy.autoReject = None
+
   test("createSkill is rejected at compile time in ReadOnly mode, Classified.map, and monitors"):
     // 1. ReadOnly mode: `fs` is read-only (`FileSystem^{io.rd}`), so `createSkill` (needs `FileSystem^`) fails to compile.
     val roEnv = TestEnv()

@@ -2,7 +2,7 @@ package atc.commands
 
 import atc.{Debug, Models, SandboxRepl, SessionCore, TextFiles}
 import atc.agent.{Agent, AgentMessages, InputPredictor, SessionSnapshot, SessionStore}
-import atc.config.{Config, ConfigEdits, ProjectTrust}
+import atc.config.{Config, ConfigEdits, ConfigValidation, ProjectTrust}
 import atc.host.Host
 import atc.perms.{Mode, Policy}
 import atc.platform.PlatformPath
@@ -214,6 +214,21 @@ object SessionCommands:
       if raw.isEmpty then "(no request)"
       else TextFiles.truncateEllipsis(raw, PreviewMaxChars)
     s"$where$age · ${Format.plural(summary.messages, "msg")} · ${summary.model} · $preview"
+
+  /** Parse the argument to `/auto-reject [sec|off]`: empty toggles between off and `0`
+    * (immediate), `on` sets `0`, `off` disables, and an integer in
+    * [[ConfigValidation.AutoRejectSeconds]] sets the delay in seconds. */
+  private[atc] def parseAutoRejectArg(arg: String, current: Option[Int]): Either[String, Option[Int]] =
+    val range = ConfigValidation.AutoRejectSeconds
+    arg.trim.toLowerCase(java.util.Locale.ROOT) match
+      case "" => Right(if current.isDefined then None else Some(0))
+      case "on" => Right(Some(0))
+      case "off" => Right(None)
+      case s =>
+        s.toIntOption match
+          case Some(n) if range.contains(n) => Right(Some(n))
+          case Some(n) => Left(s"auto-reject seconds must be from ${range.start} to ${range.end} (was $n)")
+          case None => Left(s"Usage: /auto-reject [sec|off] (0 = immediate, 1..${range.end} = seconds)")
 
   private def shortDir(displayPath: String): String =
     val trimmed = displayPath.stripSuffix("/").stripSuffix("\\")

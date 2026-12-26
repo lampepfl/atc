@@ -145,6 +145,8 @@ private[ui] object MenuState:
 
   enum Outcome:
     case Continue, Cancelled
+    /** A countdown ran out before the user gave input ([[ListMenu.open]]). */
+    case TimedOut
     case Chosen(items: List[Int])
 
 /** A menu in the terminal: a title, then a window of rows that scrolls with the cursor,
@@ -181,10 +183,29 @@ private[ui] final class ListMenu(
     indent: String = "",
     toggleLast: Boolean = false,
   ): Option[List[Int]] =
-    if labels.isEmpty then None
+    open(title, labels, multi, initial, checked, escape, indent, toggleLast) match
+      case MenuState.Outcome.Chosen(items) => Some(items)
+      case _ => None
+
+  /** As [[run]], with how the menu ended: chosen, cancelled, or, with a running `countdown`,
+    * [[MenuState.Outcome.TimedOut]] when its time ran out before the user did anything.
+    * While it runs, the keys end with `auto-reject in <time left>`; any input except the
+    * terminal losing focus stops it (see [[read]]), and the menu then waits for the user. */
+  def open(
+    title: String,
+    labels: List[String],
+    multi: Boolean,
+    initial: Int,
+    checked: Set[Int],
+    escape: String,
+    indent: String = "",
+    toggleLast: Boolean = false,
+    countdown: Option[Countdown] = None,
+  ): MenuState.Outcome =
+    if labels.isEmpty then MenuState.Outcome.Cancelled
     else
       val state = MenuState(labels.toIndexedSeq, multi, initial, checked, toggleLast)
-      val keys = ListMenu.hint(state, escape, screen.g.dot)
+      def keys: String = ListMenu.hint(state, escape, screen.g.dot, countdown)
       val region = screen.withLock:
         screen.stopSpinner()
         screen.ensureNewline()
@@ -196,13 +217,16 @@ private[ui] final class ListMenu(
         page = rows
         drawnSize = (screen.width, screen.height)
         region.redraw(lines, force)
+      def showKeys(): Unit =
+        status.changeHint(keys)
+        draw()
       val outcome = status.withHint(keys):
         screen.withLock:
           activeRedraw = Some(() => draw(force = true))
         try
           screen.frame(screen.writeStyle(Ansi.HideCursor))
           draw()
-          read(state, () => page, () => drawnSize, draw)
+          read(state, () => page, () => drawnSize, draw, countdown, () => showKeys())
         finally
           screen.withLock:
             activeRedraw = None
@@ -219,19 +243,22 @@ private[ui] final class ListMenu(
             region.redraw(List(line), force = true)
             region.freeze()
           case _ => region.clear()
-      outcome match
-        case MenuState.Outcome.Chosen(items) => Some(items)
-        case _ => None
+      outcome
 
   /** Read keys until the menu ends. A resize while it waits is redrawn at the new size.
     * Nothing pasted is a key, and Enter counts only [[ListMenu.EnterDelayNanos]] after
     * the menu opened: a newline typed or pasted just before must not choose the first
-    * row, which in a permission request allows it. */
+    * row, which in a permission request allows it. Every input shows that someone is
+    * there, so any of them stops `countdown` — a key the menu ignores, a paste, and the
+    * terminal gaining focus included; only the terminal losing focus leaves it running.
+    * `showKeys` refreshes the displayed time left as it changes. */
   private def read(
     state: MenuState,
     page: () => Int,
     drawnSize: () => (Int, Int),
     draw: Boolean => Unit,
+    countdown: Option[Countdown],
+    showKeys: () => Unit,
   ): MenuState.Outcome =
     val terminal = screen.terminal
     // Enter and hotkeys count once the menu has been open, and free of typed text it ignores, for
@@ -239,6 +266,7 @@ private[ui] final class ListMenu(
     var quietSince = clock()
     var pasting = false
     var skipLf = false
+    var shown = countdown.filter(_.running).map(_.secondsLeft)
     var outcome: MenuState.Outcome = MenuState.Outcome.Continue
     def confirmReady(): Boolean =
       val now = clock()
@@ -262,7 +290,9 @@ private[ui] final class ListMenu(
           case '\n' if skipLf => skipLf = false
           case c =>
             skipLf = c == '\r'
-            MenuKey.decode(c, () => terminal.read(30L)) match
+            val key = MenuKey.decode(c, () => terminal.read(30L))
+            if key != MenuKey.FocusOut then countdown.foreach(_.stop())
+            key match
               case MenuKey.PasteStart => pasting = true
               case MenuKey.PasteEnd => pasting = false
               case _ if pasting => ()
@@ -289,14 +319,24 @@ private[ui] final class ListMenu(
               case key =>
                 alerts.touch()
                 dispatch(key)
+      // Checked whatever arrived, so a stream of input the menu ignores cannot hold it off.
+      if outcome == MenuState.Outcome.Continue then
+        val running = countdown.filter(_.running)
+        if running.exists(_.expired) then outcome = MenuState.Outcome.TimedOut
+        else
+          val left = running.map(_.secondsLeft)
+          if left != shown then
+            shown = left
+            showKeys()
     outcome
 
 private[ui] object ListMenu:
   /** How long after a menu opens, or after text typed into a menu that takes none, Enter is ignored. */
   val EnterDelayNanos: Long = 300_000_000L
 
-  /** The keys a menu takes, for the footer, separated by `dot`. */
-  def hint(state: MenuState, escape: String, dot: String): String =
+  /** The keys a menu takes, for the footer, separated by `dot`, and the time left while
+    * `countdown` runs: `Esc deny · auto-reject in 42 s`. */
+  def hint(state: MenuState, escape: String, dot: String, countdown: Option[Countdown] = None): String =
     val choose =
       if state.multi then s"Space tick $dot Enter save"
       else if state.toggleLast && state.numbered then s"Space or ${state.labels.size} toggle $dot Enter choose"
@@ -304,7 +344,8 @@ private[ui] object ListMenu:
       else if state.numbered then s"1..${state.labels.size} / Enter choose"
       else "Enter choose"
     val filter = if state.filterable then s" $dot type to filter" else ""
-    s"Arrows move $dot $choose$filter $dot Esc $escape"
+    val left = countdown.filter(_.running).fold("")(c => s" $dot auto-reject in ${Format.seconds(c.secondsLeft)}")
+    s"Arrows move $dot $choose$filter $dot Esc $escape$left"
 
   /** The menu's lines for the screen's height, and how many item rows are in view. The
     * region cuts each line to one row. The window leaves room for the title, the filter

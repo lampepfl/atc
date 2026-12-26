@@ -61,6 +61,8 @@ object ServerEvent:
     parentProjectConfig: Option[String] = None,
     /** Whether ATC is allowed to update the terminal tab title. */
     terminalTitle: Boolean = true,
+    /** Auto-reject timeout in seconds (`0` = immediate, `> 0` = countdown, `None` = off). */
+    autoRejectSeconds: Option[Int] = None,
   ) extends ServerEvent
 
   @key("setup_required") final case class SetupRequired(
@@ -208,6 +210,8 @@ object ServerEvent:
     stages: Option[List[String]] = None,
     environment: Option[List[String]] = None,
     hosts: Option[List[String]] = None,
+    /** Seconds to wait before auto-rejecting this prompt when unanswered. */
+    timeoutSeconds: Option[Int] = None,
   ) extends ServerEvent
   @key("ask_request") final case class AskRequest(
     id: String,
@@ -228,6 +232,8 @@ object ServerEvent:
     reason: String,
     notes: List[String],
     files: List[SkillFile],
+    /** Seconds to wait before auto-rejecting this prompt when unanswered. */
+    timeoutSeconds: Option[Int] = None,
   ) extends ServerEvent
   @key("continue_request") final case class ContinueRequest(id: String, used: Int, budget: Int) extends ServerEvent
   @key("trust_request") final case class TrustRequest(

@@ -1193,3 +1193,44 @@ class LayerSuite extends munit.FunSuite:
     intercept[IllegalArgumentException](World(project =
       """{ "memory": [{ "pattern": "project", "access": "admin" }] }"""
     ))
+
+  test("autoReject defaults to off, and project layers may enable or shorten it but never lengthen or disable it"):
+    def autoReject(global: String, project: String = "", explicit: String = "") =
+      World(global = global, project = project, explicit = explicit).settings.autoReject
+    assertEquals(autoReject(""), None, "off when no layer mentions it")
+    assertEquals(autoReject("""{ "autoReject": 0 }"""), Some(0), "immediate when global sets 0")
+    assertEquals(autoReject("""{ "autoReject": 60 }"""), Some(60), "timed when global sets seconds")
+    assertEquals(autoReject("""{ "autoReject": 0 }""", """{ "autoReject": null }"""), Some(0), "project cannot disable")
+    assertEquals(autoReject("""{ "autoReject": 0 }""", """{ "autoReject": 30 }"""), Some(0), "project cannot loosen")
+    assertEquals(
+      autoReject("""{ "autoReject": 60 }""", """{ "autoReject": null }"""),
+      Some(60),
+      "project cannot disable"
+    )
+    assertEquals(
+      autoReject("""{ "autoReject": 60 }""", """{ "autoReject": 120 }"""),
+      Some(60),
+      "project cannot lengthen"
+    )
+    assertEquals(autoReject("""{ "autoReject": 60 }""", """{ "autoReject": 30 }"""), Some(30), "project may shorten")
+    assertEquals(
+      autoReject("""{ "autoReject": 60 }""", """{ "autoReject": 0 }"""),
+      Some(0),
+      "project may set immediate"
+    )
+    assertEquals(autoReject(GrantCwd, """{ "autoReject": 30 }"""), Some(30), "project may enable timed")
+    assertEquals(autoReject(GrantCwd, """{ "autoReject": 0 }"""), Some(0), "project may enable immediate")
+    assertEquals(
+      autoReject("""{ "autoReject": 60 }""", explicit = """{ "autoReject": 120 }"""),
+      Some(120),
+      "granting -c layer may lengthen"
+    )
+    assertEquals(
+      autoReject("""{ "autoReject": 60 }""", explicit = """{ "autoReject": null }"""),
+      None,
+      "granting -c layer may disable"
+    )
+    val badProject = intercept[IllegalArgumentException](
+      World(global = """{ "autoReject": 0 }""", project = """{ "autoReject": -5 }""")
+    )
+    assert(badProject.getMessage.nn.contains("autoReject must be from 0 to 86400"), badProject.getMessage)

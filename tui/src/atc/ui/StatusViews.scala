@@ -293,6 +293,7 @@ private[ui] object StatusViews:
     snapshot: PolicyInfo,
     grants: List[GrantInfo],
     approveAll: Boolean = false,
+    autoRejectSeconds: Option[Int] = None,
   ): List[String] =
     import screen.{g, styled}
     val sep = styled(s" ${g.dot} ", Dim)
@@ -310,6 +311,14 @@ private[ui] object StatusViews:
       out ++= headerLine(screen, "Permissions", modeStyled, Yellow)
       out ++= wrapGuttered(screen, styled(cleanModeDesc, Dim))
     out += blankGutter(screen)
+
+    autoRejectSeconds.foreach: seconds =>
+      val note =
+        if seconds == 0 then "Auto-reject (/auto-reject) is active: permission requests are rejected without asking."
+        else
+          s"Auto-reject (/auto-reject) is active: unanswered permission requests are rejected after ${Format.seconds(seconds)}."
+      out ++= wrapGuttered(screen, styled(s"${g.warn} $note", Yellow, Bold))
+      out += blankGutter(screen)
 
     if approveAll then
       out ++= wrapGuttered(

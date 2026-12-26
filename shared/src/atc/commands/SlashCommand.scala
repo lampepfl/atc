@@ -35,10 +35,16 @@ enum SlashCommand(
       )
   case Mode
       extends SlashCommand("/mode [name]", "change mode and restart the REPL", SlashCommand.Section.SandboxPerms)
+  case AutoReject
+      extends SlashCommand(
+        "/auto-reject [sec|off]",
+        "auto-reject unanswered permission requests (default 0s, immediate)",
+        SlashCommand.Section.SandboxPerms,
+      )
   case Perms
       extends SlashCommand(
-        "/perms [revoke [number|all]]",
-        "show permissions or revoke session grants",
+        "/perms [grant|revoke [number|all]]",
+        "show permissions, grant auto-rejected requests or revoke session grants",
         SlashCommand.Section.SandboxPerms,
         "/permissions",
       )
@@ -177,11 +183,17 @@ object SlashCommand:
   val reservedNames: Set[String] =
     values.toList.flatMap(c => c.name :: c.aliases.toList).map(_.lowerCase).toSet
 
+  /** Commands exposed to editor panel clients (terminal-only commands omitted). */
+  val panelCommands: List[SlashCommand] = values.toList.filterNot(Set(AutoReject))
+
   /** Commands with their aliases, grouped by section for `/help`, followed by any `skills`
     * (`(usage, help)` pairs). */
-  def helpSections(skills: List[(String, String)] = Nil): List[(String, List[(String, String)])] =
+  def helpSections(
+    skills: List[(String, String)] = Nil,
+    commands: List[SlashCommand] = values.toList,
+  ): List[(String, List[(String, String)])] =
     val builtIn = Section.values.toList.map: sec =>
-      sec.title -> values.toList.filter(_.section == sec).map(c => c.helpUsage -> c.help)
+      sec.title -> commands.filter(_.section == sec).map(c => c.helpUsage -> c.help)
     builtIn ++ Option.when(skills.nonEmpty)("Skills" -> skills)
 
   /** Split a trimmed line into its first whitespace-delimited token and the trimmed remainder. */

@@ -101,6 +101,13 @@
       "default": true,
       "description": "Compile agent Scala code with `import language.experimental.safe`. Cannot be disabled by a project config."
     },
+    "autoReject": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "maximum": 86400,
+      "default": null,
+      "description": "Auto-reject unanswered permission requests after this many seconds (0 rejects immediately without prompting; null waits indefinitely). A project config may enable or shorten it, but cannot lengthen or disable it."
+    },
     "mode": {
       "type": ["string", "null"],
       "enum": ["readonly", "read-only", "local", "full", null],

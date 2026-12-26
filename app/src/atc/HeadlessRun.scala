@@ -13,6 +13,7 @@ import atc.ui.Ansi
 
 import java.io.PrintStream
 import java.nio.file.Path
+import scala.concurrent.duration.FiniteDuration
 import scala.util.control.NonFatal
 
 /** Executes `atc -p ... --output json`: a single non-interactive turn reported via `reporter`.
@@ -48,8 +49,8 @@ private[atc] object HeadlessRun:
         memoryStore = MemoryStore(globalDir, projectRoot),
         frontend = new SessionCore.Frontend:
           // Never reached: non-interactive runs decide these without prompting.
-          def askPermission(request: PermissionRequest): Decision = Decision.Deny
-          def confirmSkill(preview: SkillWritePreview): Decision = Decision.Deny
+          def askPermission(request: PermissionRequest, timeout: Option[FiniteDuration]): Decision = Decision.Deny
+          def confirmSkill(preview: SkillWritePreview, timeout: Option[FiniteDuration]): Decision = Decision.Deny
           def askUser(question: String, options: List[String], multiple: Boolean): Option[String] = None
           def isInterrupted: Boolean = false
           def skills(): List[Skill] = Skills.load(globalDir, Some(projectRoot), SlashCommand.reservedNames)

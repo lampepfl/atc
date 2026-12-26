@@ -6,7 +6,7 @@ import atc.commands.{ConfigCommands, MemoryCommands, MenuUi, ModelCommands, Sess
 import atc.config.{Config, ModelCatalog, ModelConfig, ModelSpec, ProviderConfig, ProviderEdits, ProviderPreset}
 import atc.llm.ChatModel
 import atc.memory.{MemoryStore, StoredMemory}
-import atc.perms.{Policy, SessionGrant}
+import atc.perms.{PermissionRequest, Policy, SessionGrant}
 import atc.platform.PlatformPath
 import atc.skills.{Skill, SkillManager, Skills}
 import atc.ui.Format
@@ -132,6 +132,17 @@ private[server] final class ServerMenus(
       val listed = grants.zipWithIndex.map((grant, index) => s"  ${index + 1}. ${grant.describe}")
       ui.println(("Session grants (use /perms revoke <number|all>):" :: listed).mkString("\n"))
     else ui.chooseIndex("Revoke a session grant", grants.map(_.describe)).flatMap(grants.lift).foreach(actions.revoke)
+
+  def grantRejected(): Unit =
+    val rejected = policy.rejected
+    if rejected.isEmpty then ui.info("No auto-rejected requests.")
+    else if !ui.menusAvailable then
+      val listed = rejected.zipWithIndex.map((entry, index) => s"  ${index + 1}. ${entry._2}")
+      ui.println(("Auto-rejected requests (/perms grant <number|all>):" :: listed).mkString("\n"))
+    else
+      ui.chooseIndex("Allow an auto-rejected request for the session", rejected.map(_._2))
+        .flatMap(rejected.lift)
+        .foreach((request, what) => actions.grant(request, what))
 
   // ── saved sessions ────────────────────────────────────────────────
 
@@ -393,5 +404,6 @@ private[server] object ServerMenus:
     def showConfig(): Unit
     def applySetting(setting: ConfigCommands.Setting, value: String, scope: String): Unit
     def revoke(grant: SessionGrant): Unit
+    def grant(request: PermissionRequest, what: String): Unit
     def setSkillEnabled(skill: Skill, enabled: Boolean): Unit
     def deleteSkill(skill: Skill): Unit

@@ -16,6 +16,7 @@ import atc.ui.Ansi
 
 import java.nio.file.{Files, Path}
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
+import scala.concurrent.duration.FiniteDuration
 import scala.util.control.NonFatal
 
 /** Active server session wiring models, permission policy, host, sandbox, and agent.
@@ -80,13 +81,14 @@ private[server] final class ServerSession(
     val dir = Option(cwd.getFileName).fold(PlatformPath.display(cwd))(_.toString)
     customTitle.getOrElse(s"atc · $dir")
 
-  private def askPermission(request: PermissionRequest): Decision =
+  private def askPermission(request: PermissionRequest, timeout: Option[FiniteDuration]): Decision =
+    val timeoutSeconds = timeout.map(_.toSeconds.toInt)
     SessionCore.askAndPersist(
       request,
       req => ProjectRules.plan(cwd, req).map(plan => ProjectRules.displayTarget(cwd, plan.config)),
       (req, target) =>
         transport.requestPopup("permission_response", Some(transport.activeGeneration))(id =>
-          ServerProtocol.permissionRequest(id, req, target)
+          ServerProtocol.permissionRequest(id, req, target, timeoutSeconds)
         )
           .map(ServerProtocol.parsePermissionDecision(_, allowAlwaysPermitted = target.isDefined))
           .getOrElse(Decision.Deny),
@@ -96,10 +98,12 @@ private[server] final class ServerSession(
     )
 
   private val frontend: SessionCore.Frontend = new SessionCore.Frontend:
-    def askPermission(request: PermissionRequest): Decision = ServerSession.this.askPermission(request)
-    def confirmSkill(preview: SkillWritePreview): Decision =
+    def askPermission(request: PermissionRequest, timeout: Option[FiniteDuration]): Decision =
+      ServerSession.this.askPermission(request, timeout)
+    def confirmSkill(preview: SkillWritePreview, timeout: Option[FiniteDuration]): Decision =
+      val timeoutSeconds = timeout.map(_.toSeconds.toInt)
       transport.requestPopup("skill_response", Some(transport.activeGeneration))(id =>
-        ServerProtocol.skillRequest(id, preview)
+        ServerProtocol.skillRequest(id, preview, timeoutSeconds)
       )
         .map(ServerProtocol.parseSkillDecision)
         .getOrElse(Decision.Deny)
@@ -234,6 +238,7 @@ private[server] final class ServerSession(
     modelActions = modelActions,
     onboarding = onboarding,
     autoSaveFile = autoSaveFile,
+    approveAll = args.approveAll,
     terminal = onboarding.terminal,
     ops = sessionOps,
   )
@@ -527,6 +532,7 @@ private[server] final class ServerSession(
         state.emitStateLocked()
       val started = System.nanoTime()
       val (usageBefore, callsBefore) = (agent.usage, agent.toolCalls)
+      val rejectedBefore = policy.rejectionCount
       var reported = false
       def emitEnd(outcome: TurnOutcome): Unit =
         if !reported then
@@ -558,6 +564,12 @@ private[server] final class ServerSession(
               Debug.trace(e)
               TurnOutcome.Failed
         emitEnd(outcome)
+        if !scripted then
+          val rejected = policy.rejectedSince(rejectedBefore)
+          if rejected.nonEmpty then
+            transport.emit(ServerEvent.Info(
+              s"Auto-rejected ${rejected.map(_._2).mkString("; ")}. /perms grant allows them for the session."
+            ))
         outcome
       finally
         if !reported then state.withPublishLock(transport.endTurn())

@@ -166,6 +166,13 @@ object Prompts:
       s"- OS: ${quoted(environment.operatingSystem)}",
       s"- REPL: $replDescription",
       s"- user: $userLine",
+      policy.autoReject match
+        case Some(0) =>
+          "- Auto-reject is on (immediate). Permission requests are rejected without asking. Report missing permissions."
+        case Some(n) =>
+          s"- Auto-reject is on (${n}s timeout). Unanswered permission requests are rejected automatically after ${n}s."
+        case None =>
+          "- Auto-reject is off.",
       s"- classified model (trusted isolated model used by `classifiedChat`): $classifiedLine",
     ) ++ gitignoreLine
     val environmentSection = environmentLines.mkString("\n")

@@ -364,3 +364,24 @@ class TerminalClientSuite extends munit.FunSuite:
       assertEquals(s.server.next[M.AskResponse].answer, Some("b"))
       s.endTurn(id)
       s.server.next[M.HoldMonitors]
+
+  test("auto-reject state shows in banner and prompt, and timed permission prompts reply with timed_out"):
+    session(state = FakeServer.state.copy(autoRejectSeconds = Some(30))): s =>
+      s.shows("unanswered requests auto-rejected after 30 s (/auto-reject)")
+      s.shows("auto-reject:30s > ")
+      val id = s.turn("run")
+      s.server.emit(
+        PermissionRequest(
+          id = "p1",
+          kind = "exec",
+          title = "Run commands",
+          reason = "check",
+          details = List("reason:    check", "command 1: echo hi"),
+          saveTarget = None,
+          timeoutSeconds = Some(1),
+        )
+      )
+      val reply = s.server.next[M.PermissionResponse]
+      assertEquals(reply, M.PermissionResponse("p1", "timed_out", None))
+      s.shows("auto-rejected: no answer within 1 s")
+      s.endTurn(id)

@@ -266,6 +266,11 @@ final case class Config(
   /** Initial sandbox mode: `readonly` (read files only), `local` (read/write
     * files, run commands) or `full` (also network). `/mode` switches at run time. */
   mode: Option[String] = None,
+  /** Seconds a permission prompt waits before auto-rejecting the request (`0` rejects
+    * immediately without asking; `1..86400` shows a countdown; `null` waits indefinitely).
+    * `/auto-reject` switches it at run time. A project layer may enable or shorten it,
+    * never lengthen or disable it. */
+  autoReject: Option[Int] = None,
   /** Wall-clock limit for one snippet, excluding time spent waiting for the user
     * or for a command (`exec` has its own `ExecOptions.timeoutMs`). `null` sets no limit. */
   executionTimeoutMs: Option[Long] = Some(300000L),

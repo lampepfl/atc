@@ -291,3 +291,57 @@ class ServerTerminalSuite extends munit.FunSuite, ServerFixture:
         },
         answers,
       )
+
+  test("/auto-reject supports immediate rejection, timed prompts with timed_out, and /perms grant"):
+    val (project, globalDir) = setupEchoProject()
+    withServer(menus(project), globalDir): h =>
+      // 1. Toggle on (default 0s, immediate rejection).
+      h.command("/auto-reject", "ar-on")
+      val onEvents = h.finish("ar-on")
+      assert(
+        onEvents.collect { case s: ServerEvent.State => s.autoRejectSeconds }.contains(Some(0)),
+        onEvents,
+      )
+      h.tell(ClientMessage.Prompt("""run: requestExec(Set("echo hi"), "say hi") { "ok" }""", requestId = Some("p-imm")))
+      val immEvents = h.finish("p-imm")
+      assert(!immEvents.exists(_.isInstanceOf[ServerEvent.PermissionRequest]), immEvents)
+      assert(
+        immEvents.exists {
+          case i: ServerEvent.Info => i.message.contains("Auto-rejected commands echo hi")
+          case _ => false
+        },
+        immEvents,
+      )
+
+      // 2. Grant the auto-rejected request via /perms grant 1.
+      h.command("/perms grant 1", "grant-1")
+      val grantEvents = h.finish("grant-1")
+      assert(
+        grantEvents.exists { case s: ServerEvent.Success => s.message.contains("echo hi"); case _ => false },
+        grantEvents,
+      )
+
+      // 3. Switch to timed auto-reject (5s): server sends timeoutSeconds and handles timed_out.
+      h.command("/auto-reject 5", "ar-5")
+      val timedState = h.finish("ar-5")
+      assert(timedState.collect { case s: ServerEvent.State => s.autoRejectSeconds }.contains(Some(5)), timedState)
+      h.tell(ClientMessage.Prompt(
+        """run: requestExec(Set("echo bye"), "say bye") { "ok" }""",
+        requestId = Some("p-to")
+      ))
+      val permReq = h.until { case r: ServerEvent.PermissionRequest => r }
+      assertEquals(permReq.timeoutSeconds, Some(5))
+      h.tell(ClientMessage.PermissionResponse(permReq.id, "timed_out"))
+      val toEvents = h.finish("p-to")
+      assert(
+        toEvents.exists {
+          case i: ServerEvent.Info => i.message.contains("Auto-rejected commands echo bye")
+          case _ => false
+        },
+        toEvents,
+      )
+
+      // 4. Turn off.
+      h.command("/auto-reject off", "ar-off")
+      val offEvents = h.finish("ar-off")
+      assert(offEvents.collect { case s: ServerEvent.State => s.autoRejectSeconds }.contains(None), offEvents)
