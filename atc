@@ -1341,11 +1341,17 @@ download_latest_release() (
       verify_status=$?
     fi
     if [[ $verify_status -eq 0 ]]; then
+      if [[ -n "$TUI_NAME" ]] && ! printf '%s\n' "$assets_info" | grep -qF "${TUI_NAME}"$'\t'; then
+        rm -f -- "${CACHE_DIR}/${TUI_NAME}"
+      fi
       info "ATC ${tag} is already up to date in ${CACHE_DIR}."
       tower_set verify_done 1 ready 1
       [[ -z "$started" ]] || tower_finish
       return 0
     elif [[ $verify_status -eq 2 ]]; then
+      if [[ -n "$TUI_NAME" ]] && ! printf '%s\n' "$assets_info" | grep -qF "${TUI_NAME}"$'\t'; then
+        rm -f -- "${CACHE_DIR}/${TUI_NAME}"
+      fi
       # Cannot re-verify (no sha256 tool, or a digest is missing). The cached jars
       # already match this release; keep them rather than deleting a working install
       # only to fail the re-download's own verification for the same reason.
@@ -1360,7 +1366,8 @@ download_latest_release() (
     tower_set have "" verify ""
     # Invalidate first: if the download fails, 'atc run' must not keep using
     # jars that just failed verification.
-    rm -f "$RELEASE_MARKER" "$APP_JAR" "$LIB_JAR" || fail "cannot remove the invalid cached release."
+    rm -f -- "$RELEASE_MARKER" "$APP_JAR" "$LIB_JAR" ${TUI_NAME:+"${CACHE_DIR}/${TUI_NAME}"} \
+      || fail "cannot remove the invalid cached release."
   fi
 
   tmp_dir="$(mktemp -d "${CACHE_DIR}/download.XXXXXX")" || fail "cannot create a download directory."
@@ -1430,6 +1437,9 @@ download_latest_release() (
   info "ATC ${tag} is ready:"
   info "- ${APP_JAR}"
   info "- ${LIB_JAR}"
+  if [[ -n "$TUI_NAME" && -x "${CACHE_DIR}/${TUI_NAME}" ]]; then
+    info "- ${CACHE_DIR}/${TUI_NAME}"
+  fi
   tower_set ready 1
   [[ -z "$started" ]] || tower_finish
 )
@@ -1736,6 +1746,14 @@ dev_build_stale() {
     -path "$dir/*/test" -prune -o -type f -newer "$ref" -print 2>/dev/null | head -n1)" ]]
 }
 
+# Whether a file the native terminal binary is built from is newer than $2.
+# Tests are not among those files.
+dev_tui_stale() {
+  local dir="$1" tui="$2"
+  [[ -n "$(find "$dir/build.mill" "$dir/shared" "$dir/tui" \
+    -path "$dir/*/test" -prune -o -type f -newer "$tui" -print 2>/dev/null | head -n1)" ]]
+}
+
 # The checkout a dev-marked cache came from; empty when the cache holds a release.
 dev_source() {
   [[ -f "$RELEASE_MARKER" ]] || return 0
@@ -1750,7 +1768,7 @@ dev_source() {
 # The marker then names the checkout instead of a release, so 'atc update'
 # (which compares it with the latest release) downloads the release again.
 install_dev_build() (
-  local dir="$1" dist app lib tmp_dir=""
+  local dir="$1" dist app lib tui_src="" jars_stale=false tui_stale=false tmp_dir=""
 
   require_not_distro_managed "atc dev"
   [[ -n "$dir" ]] || fail "atc dev needs the checkout directory: atc dev <checkout> (build it first with './mill dist')."
@@ -1761,8 +1779,19 @@ install_dev_build() (
   lib="${dist}/${LIB_JAR_NAME}"
   [[ -f "$app" && -f "$lib" ]] \
     || fail "no local build in ${dist}: run './mill dist' (or ./start.sh) in ${dir} first."
-  if dev_build_stale "$dir" "$app"; then
+  if [[ -n "$TUI_NAME" && -f "${dir}/${DIST_TUI_SUBDIR}/${TUI_NAME}" ]]; then
+    tui_src="${dir}/${DIST_TUI_SUBDIR}/${TUI_NAME}"
+  fi
+  ! dev_build_stale "$dir" "$app" || jars_stale=true
+  if [[ -n "$tui_src" ]] && dev_tui_stale "$dir" "$tui_src"; then
+    tui_stale=true
+  fi
+  if [[ "$jars_stale" == true && "$tui_stale" == true ]]; then
+    echo "Note: sources in ${dir} changed since this build; run './mill dist + distTui' there to refresh it." >&2
+  elif [[ "$jars_stale" == true ]]; then
     echo "Note: sources in ${dir} changed since this build; run './mill dist' there to refresh it." >&2
+  elif [[ "$tui_stale" == true ]]; then
+    echo "Note: TUI sources in ${dir} changed since ${TUI_NAME} was built; run './mill distTui' there to refresh it." >&2
   fi
 
   mkdir -p "$CACHE_DIR"
@@ -1770,8 +1799,8 @@ install_dev_build() (
   trap '[[ -z "$tmp_dir" ]] || rm -rf -- "$tmp_dir"' EXIT
   cp "$app" "${tmp_dir}/${APP_JAR_NAME}" && cp "$lib" "${tmp_dir}/${LIB_JAR_NAME}" \
     || fail "failed to copy the jars from ${dist}."
-  if [[ -n "$TUI_NAME" && -f "${dir}/${DIST_TUI_SUBDIR}/${TUI_NAME}" ]]; then
-    cp "${dir}/${DIST_TUI_SUBDIR}/${TUI_NAME}" "${tmp_dir}/${TUI_NAME}" || fail "failed to copy ${TUI_NAME}."
+  if [[ -n "$tui_src" ]]; then
+    cp "$tui_src" "${tmp_dir}/${TUI_NAME}" || fail "failed to copy ${TUI_NAME}."
   fi
   printf '%s\n' "$INCOMPLETE_MARKER" > "${tmp_dir}/release.txt"
   mv "${tmp_dir}/release.txt" "$RELEASE_MARKER"
@@ -1786,6 +1815,9 @@ install_dev_build() (
   echo "Installed the local build from ${dist} into ${CACHE_DIR}:"
   echo "- ${APP_JAR}"
   echo "- ${LIB_JAR}"
+  if [[ -n "$TUI_NAME" && -x "${CACHE_DIR}/${TUI_NAME}" ]]; then
+    echo "- ${CACHE_DIR}/${TUI_NAME}"
+  fi
   echo "'atc' now runs it; 'atc update' restores the latest release."
 )
 

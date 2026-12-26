@@ -944,6 +944,7 @@ if have_sha256_tool; then
   rm -rf "$CACHE_DIR"
   out="$(download_latest_release)"
   assert_contains "the program is verified" "$TUI_NAME: verified (sha256)" "$out"
+  assert_contains "the installed summary lists the native program" "- $tui_file" "$out"
   assert_succeeds "and installed as a program" test -x "$tui_file"
 
   tui_bin="$TEST_TMP/tui-java"
@@ -980,14 +981,31 @@ if have_sha256_tool; then
   RELEASE_JSON_OVERRIDE="$(make_release_json 2003 v2.0.3 "$(sha256_of "$ASSETS_DIR/atc.jar")" "$(sha256_of "$ASSETS_DIR/atc-lib.jar")")"
   download_latest_release >/dev/null
   assert_fails "a release without the program removes the old one" test -e "$tui_file"
+  run_out="$(PATH="$tui_bin:$PATH" ATC_STARTUP_CACHE=0 main -C /work 2>/dev/null)"
+  assert_contains "a release without the program runs the jar directly" $'-jar\n'"$APP_JAR"$'\n-C\n/work' "$run_out"
+  write_mock_tui "$tui_file" 2
+  assert_contains "an up-to-date jar-only release stays up to date" "already up to date" "$(download_latest_release)"
+  assert_fails "and cleans up a stray native program" test -e "$tui_file"
 
   # A checkout's own build.
   tui_checkout="$TEST_TMP/tui-checkout"
-  mkdir -p "$tui_checkout/out/dist.dest" "$tui_checkout/out/distTui.dest"
+  mkdir -p "$tui_checkout/out/dist.dest" "$tui_checkout/out/distTui.dest" "$tui_checkout/tui/src" "$tui_checkout/tui/test"
   cp "$ASSETS_DIR/atc.jar" "$ASSETS_DIR/atc-lib.jar" "$tui_checkout/out/dist.dest/"
   write_mock_tui "$tui_checkout/out/distTui.dest/$TUI_NAME" 2
-  main dev "$tui_checkout" >/dev/null 2>&1
+  out="$(main dev "$tui_checkout" 2>/dev/null)"
   assert_succeeds "dev installs the checkout's program" test -x "$tui_file"
+  assert_contains "dev summary lists the native program" "- $tui_file" "$out"
+
+  # Stale TUI binary warnings: TUI-only stale vs both stale vs tests ignored.
+  touch -t 202001010000 "$tui_checkout/out/distTui.dest/$TUI_NAME"
+  touch -t 202101010000 "$tui_checkout/tui/src/Ui.scala"
+  touch -t 202201010000 "$tui_checkout/out/dist.dest/atc.jar" "$tui_checkout/out/dist.dest/atc-lib.jar"
+  assert_contains "stale TUI binary alone suggests distTui" "./mill distTui" "$(stderr_of main dev "$tui_checkout")"
+  touch -t 202001010000 "$tui_checkout/out/dist.dest/atc.jar"
+  assert_contains "stale jars and TUI suggest dist + distTui" "./mill dist + distTui" "$(stderr_of main dev "$tui_checkout")"
+  touch -t 202201010000 "$tui_checkout/out/dist.dest/atc.jar" "$tui_checkout/out/distTui.dest/$TUI_NAME"
+  printf 'class TuiSuite\n' > "$tui_checkout/tui/test/TuiSuite.scala"
+  assert_eq "a changed TUI test is not noted" "" "$(stderr_of main dev "$tui_checkout")"
 
   main self uninstall >/dev/null 2>&1
   assert_fails "uninstall removes it with the jars" test -e "$CACHE_DIR"
