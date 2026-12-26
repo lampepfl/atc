@@ -43,7 +43,8 @@ $needsBuild = $env:ATC_SKIP_BUILD -ne '1' -and (-not (Test-Path -LiteralPath $ja
 if (-not $needsBuild -and $env:ATC_SKIP_BUILD -ne '1') {
   $builtAt = (Get-Item -LiteralPath $stamp).LastWriteTimeUtc
   # What the distribution is built from; the tests are not part of it.
-  $sources = @('build.mill', (Join-Path 'app' 'src'), (Join-Path 'app' 'resources'), (Join-Path 'lib' 'src')) |
+  $sources = @('build.mill', (Join-Path 'app' 'src'), (Join-Path 'app' 'resources'), (Join-Path 'lib' 'src'),
+    (Join-Path 'shared' 'src'), (Join-Path 'shared' 'src-jvm'), (Join-Path 'tui' 'src'), (Join-Path 'tui' 'src-jvm')) |
     ForEach-Object { Join-Path $root $_ }
   $needsBuild = Get-ChildItem -LiteralPath $sources -File -Recurse |
     Where-Object LastWriteTimeUtc -GT $builtAt | Select-Object -First 1

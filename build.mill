@@ -2,12 +2,16 @@
 //| mill-jvm-version: system
 package build
 
-import mill.*, scalalib.*
+import mill.*, scalalib.*, scalanativelib.*
+import mill.scalanativelib.api.ReleaseMode
 import mill.scalalib.scalafmt.ScalafmtModule
 
 object Versions:
   val atc = "0.3.1"
   val scala = "3.11.0-RC1-bin-20261218-8c93bd5-NIGHTLY"
+  // Scala Native's compiler plugin is published for releases only, not for the nightly above.
+  val scalaForNative = "3.10.1"
+  val scalaNative = "0.5.14"
   val jline = "4.7.1"
   val upickle = "4.4.3"
   val openai = "5.10.0"
@@ -41,9 +45,59 @@ object lib extends AtcScalaModule:
     "-language:experimental.captureChecking",
   )
 
-/** The agent application: TUI, LLM providers, permission policy, sandbox host. */
+/** Module compiled for both the JVM and Scala Native from shared sources in `src/`, plus
+  * platform-specific sources in `src-jvm/` and `src-native/`. Because Scala Native uses a
+  * released Scala compiler, shared sources must stay compatible with both compilers. */
+trait CrossSources extends ScalaModule, ScalafmtModule:
+  def platform: String
+  def sources = Task.Sources(moduleDir / os.up / "src", moduleDir / os.up / s"src-$platform")
+
+trait AtcNativeModule extends CrossSources, ScalaNativeModule:
+  def platform = "native"
+  def scalaVersion = Versions.scalaForNative
+  def scalaNativeVersion = Versions.scalaNative
+  def scalacOptions = Seq("-deprecation", "-feature", "-unchecked", "-Yexplicit-nulls", "-Wsafe-init")
+  trait NativeTests extends CrossSources, ScalaNativeTests, TestModule.Munit:
+    def platform = "native"
+    def mvnDeps = super.mvnDeps() ++ Seq(mvn"org.scalameta::munit::${Versions.munit}")
+
+/** Code shared by the agent server and its clients: wire protocol, slash-command table,
+  * and small text/concurrency helpers. */
+object shared extends Module:
+  object jvm extends CrossSources, AtcScalaModule:
+    def platform = "jvm"
+    def mvnDeps = Seq(mvn"com.lihaoyi::upickle:${Versions.upickle}")
+    object test extends AtcTests, CrossSources:
+      def platform = "jvm"
+      def moduleDir = shared.moduleDir / "test" / "jvm"
+  object native extends AtcNativeModule:
+    def mvnDeps = Seq(mvn"com.lihaoyi::upickle::${Versions.upickle}")
+    object test extends NativeTests:
+      def moduleDir = shared.moduleDir / "test" / "native"
+
+/** Terminal client (`atc-tui`). The native target produces the standalone launcher binary;
+  * the JVM target runs the same client in-process beside the server on Windows or wherever
+  * no native binary is available. */
+object tui extends Module:
+  object jvm extends CrossSources, AtcScalaModule:
+    def platform = "jvm"
+    def moduleDeps = Seq(shared.jvm)
+    def mvnDeps = Seq(mvn"org.jline:jline-terminal-jni:${Versions.jline}")
+    object test extends AtcTests, CrossSources:
+      def platform = "jvm"
+      def moduleDir = tui.moduleDir / "test" / "jvm"
+  object native extends AtcNativeModule:
+    def moduleDeps = Seq(shared.native)
+    def mainClass = Some("atc.client.NativeMain")
+    def resources = Task.Sources(tui.moduleDir / "resources-native")
+    def releaseMode = ReleaseMode.ReleaseFast
+    object test extends NativeTests:
+      def releaseMode = ReleaseMode.Debug // links in a fraction of the time
+      def moduleDir = tui.moduleDir / "test" / "native"
+
+/** The agent application: LLM providers, permission policy, sandbox host. */
 object app extends AtcScalaModule:
-  def moduleDeps = Seq(lib)
+  def moduleDeps = Seq(lib, shared.jvm, tui.jvm)
   def mainClass = Some("atc.Main")
   /** No self-executing shell prefix on `atc.jar`: every launcher runs `java -jar`, and the
     * assembly has more zip entries (> 65535) than Mill allows a prefixed jar to carry. */
@@ -51,8 +105,6 @@ object app extends AtcScalaModule:
   def mvnDeps = Seq(
     mvn"org.scala-lang::scala3-compiler:${Versions.scala}",
     mvn"org.scala-lang::scala3-repl:${Versions.scala}",
-    mvn"org.jline:jline-reader:${Versions.jline}",
-    mvn"org.jline:jline-terminal-jni:${Versions.jline}",
     mvn"com.lihaoyi::upickle:${Versions.upickle}",
     mvn"com.openai:openai-java:${Versions.openai}",
     mvn"com.anthropic:anthropic-java:${Versions.anthropic}",
@@ -89,6 +141,7 @@ object app extends AtcScalaModule:
   }
   def forkArgs = Task { Seq(libClasspathArg(), "-Dfile.encoding=UTF-8") }
   object test extends AtcTests:
+    def moduleDeps = super.moduleDeps ++ Seq(tui.jvm.test)
     def forkArgs = Task { app.forkArgs() ++ Seq("-Djava.awt.headless=true") }
     // Mill's dynamic test queue can let several Windows workers claim the same
     // suite. Besides duplicating work, that starts several compiler-heavy REPLs.
@@ -102,5 +155,21 @@ def dist = Task {
   val appJar = app.assembly().path
   os.copy(libJar, Task.dest / "atc-lib.jar", replaceExisting = true)
   os.copy(appJar, Task.dest / "atc.jar", replaceExisting = true)
+  PathRef(Task.dest)
+}
+
+/** Build the native terminal binary for the current machine as `out/distTui.dest/atc-tui-<os>-<arch>`
+  * (matching the release asset naming). Requires clang on Linux or macOS; kept separate from `dist`
+  * because each platform builds its own binary while the JARs remain platform-independent. */
+def distTui = Task {
+  val osName =
+    if scala.util.Properties.isMac then "macos"
+    else if scala.util.Properties.isLinux then "linux"
+    else sys.error(s"distTui only supports Linux and macOS (found ${scala.util.Properties.osName})")
+  val arch = System.getProperty("os.arch") match
+    case "amd64" | "x86_64" => "x86_64"
+    case "arm64" => "aarch64"
+    case other => other
+  os.copy(tui.native.nativeLink().path, Task.dest / s"atc-tui-$osName-$arch")
   PathRef(Task.dest)
 }

@@ -1,6 +1,7 @@
 package atc.config
 
 import atc.{Debug, Threads}
+import atc.concurrent.StateRef
 
 import java.time.Duration
 import java.util.Locale
@@ -93,24 +94,33 @@ final class ModelCatalog(
   /** Manual refresh also updates the metadata behind an explicit shortlist. */
   val refreshable: List[ModelSpec] = (discoverable ++ configuredEndpoints).sortBy(_.provider)
 
+  /** Monotonic version incremented whenever a provider listing or failure is recorded. */
+  def listingVersion: Long = listings.version
+
   /** Availability is advisory. Cached data alone says nothing about the current session. */
   def providerUnavailable(name: String): Option[String] =
     if missingKeys.contains(name) then Some("missing key")
-    else Option.when(listings.failed.contains(name))("model list failed")
+    else Option.when(listings.state.get.failed.contains(name))("model list failed")
 
   def modelUnavailable(provider: String, modelId: String): Option[String] =
     providerUnavailable(provider).orElse:
-      Option(listings.latest.get(provider)).collect:
+      listings.state.get.latest.get(provider).collect:
         case listing if !listing.ids.contains(lower(modelId)) => "not listed by provider"
 
   def unavailable(spec: ModelSpec): Option[String] = modelUnavailable(spec.provider, spec.modelId)
 
   /** Keep the last successful list through a failed request and while a retry is running. */
-  private[atc] def recordListing(name: String, result: Option[List[ModelSpec]]): Unit = result match
-    case Some(models) =>
-      listings.latest.put(name, Listing(models))
-      listings.failed.remove(name)
-    case None => listings.failed.add(name)
+  private[atc] def recordListing(name: String, result: Option[List[ModelSpec]]): Unit =
+    listings.state.update: s =>
+      result match
+        case Some(models) =>
+          s.copy(
+            version = s.version + 1L,
+            latest = s.latest.updated(name, Listing(models)),
+            failed = s.failed - name,
+          )
+        case None =>
+          s.copy(version = s.version + 1L, failed = s.failed + name)
 
   private lazy val stored = store.fold(Map.empty[String, Listing]): cache =>
     cache.load(refreshable).map((name, models) => name -> Listing(models))
@@ -137,7 +147,7 @@ final class ModelCatalog(
       ).nn
 
   private def latest(name: String): Option[Listing] =
-    Option(listings.latest.get(name)).orElse(stored.get(name))
+    listings.state.get.latest.get(name).orElse(stored.get(name))
 
   /** Project and granting catalogs share discovery, but each retains its own web-search policy. */
   private def known(provider: ModelSpec): List[ModelSpec] =
@@ -222,7 +232,7 @@ final class ModelCatalog(
       provided(wanted) match
         case Some((provider, id)) =>
           known(provider).find(m => lower(m.alias) == id).getOrElse {
-            if listings.latest.containsKey(provider.provider) then throw unknown(reference)
+            if listings.state.get.latest.contains(provider.provider) then throw unknown(reference)
             val rawId = trimmed.drop(trimmed.indexOf('/') + 1).trim
             provider.listed(rawId, provider.settings)
           }
@@ -284,11 +294,17 @@ object ModelCatalog:
     lazy val byId: Map[String, ModelConfig] = models.iterator.map(m => m.modelId -> m.settings).toMap
     lazy val ids: Set[String] = byId.keysIterator.map(_.toLowerCase(Locale.ROOT)).toSet
 
+  private[ModelCatalog] final case class ListingState(
+    version: Long = 0L,
+    latest: Map[String, Listing] = Map.empty,
+    failed: Set[String] = Set.empty,
+  )
+
   /** Shared only by the two catalogs of one configuration snapshot. Project layers cannot change endpoints. */
   final class Listings:
     private[ModelCatalog] val fetches = ConcurrentHashMap[String, CompletableFuture[Option[Int]]]()
-    private[ModelCatalog] val latest = ConcurrentHashMap[String, Listing]()
-    private[ModelCatalog] val failed: java.util.Set[String] = ConcurrentHashMap.newKeySet[String]().nn
+    private[ModelCatalog] val state = StateRef(ListingState())
+    def version: Long = state.get.version
 
   final case class RefreshResult(counts: List[(String, Option[Int])]):
     val failed: List[String] = counts.collect { case (provider, None) => provider }

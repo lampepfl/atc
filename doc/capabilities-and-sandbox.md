@@ -374,9 +374,9 @@ REPL output capture is capped at 4 MiB with explicit truncation reporting; top-l
 echoes have a separate 2000-character cap. Agent `print`/`println` calls are recorded via
 `ReplSession.recordAgentPrint` into the chronological model-visible capture (`ExecutionResult.output`)
 while staying separate from compiler diagnostics, value echoes, and uncaught exception traces
-(`ExecutionResult.replOutput`), so result panels in both the TUI and IDE frontends render
-`replOutput` directly without string subtraction, and `ReplOutput.firstProblem` summarizes the
-first failure diagnostic. Host and runtime stack frames are stripped only from uncaught REPL
+(`ExecutionResult.replOutput`), so result panels in both clients render
+`replOutput` directly without string subtraction, and the terminal's `ToolResult.firstProblem`
+summarizes the first failure diagnostic. Host and runtime stack frames are stripped only from uncaught REPL
 exception traces (`CappedRendering.renderError`); printed text (which may contain command stack
 traces) reaches the model verbatim.
 

@@ -1,16 +1,17 @@
 package atc
 
+import atc.client.{AgentProcess, ClientOptions, Launch}
 import atc.config.{Config, ProjectTrust}
-import atc.ide.{IdeProtocol, IdeServer}
-import atc.platform.PlatformPath./
-import atc.ui.{Ansi, Tui}
+import atc.protocol.ServerEvent
+import atc.server.{AgentServer, ServerTransport}
+import atc.ui.{Ansi, JvmTerminal}
 
-import java.io.{FileDescriptor, FileOutputStream, PrintStream}
+import java.io.{FileDescriptor, FileOutputStream, InputStream, PrintStream}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Path
 import scala.util.control.NonFatal
 
-/** Command line entry point: parses the flags and starts [[App]]. */
+/** Command line entry point: parses the flags and starts the server, a scripted run or the terminal UI. */
 object Main:
   /** Written by the build (`Versions.atc` in `build.mill`) into `atc/version.txt`. */
   lazy val Version: String = Resources.text("/atc/version.txt").map(_.trim).filter(_.nonEmpty).getOrElse("dev")
@@ -25,7 +26,8 @@ object Main:
        |  -p, --prompt <text>   run one turn non-interactively and exit
        |  -i, --image <file>    attach an image file (repeatable; use with -p or interactive start)
        |      --output <fmt>    output format for -p: text (default) | json (JSONL events on stdout)
-       |      --ide             run interactive JSONL protocol over stdin/stdout (for IDE plugins)
+       |      --server          serve a UI or an editor plugin: JSONL protocol on stdin/stdout (alias: --ide)
+       |      --client <kind>   client type for --server: panels (editors; default) | menus | plain
        |      --mode <mode>     sandbox mode: readonly | local | full (default: the config's "mode", else full)
        |      --approve-all     auto-approve permission requests (trusted setups only)
        |      --init            write a starter ./.atc/config.json (project layer) and exit
@@ -59,8 +61,9 @@ object Main:
             ProjectTrust.initProject(args.cwd, Config.globalDir),
             "edit the project's permissions"
           )
-      else if args.ide then runIde(args)
-      else run(args)
+      else if args.server then serve(args)
+      else if args.outputJson then runHeadless(args)
+      else runTui(args)
     sys.exit(exitCode)
 
   /** Run `--init` or `--init-global`, reporting failures sanitized to stderr rather than
@@ -81,38 +84,50 @@ object Main:
     System.setOut(System.err)
     out
 
-  private def runIde(args: Cli.Args): Int =
+  private def serve(args: Cli.Args): Int =
     val protocolIn = System.in.nn
-    val protocolOut = captureUtf8Stdout()
-    try IdeServer(args, protocolIn, protocolOut).run()
+    serve(args, protocolIn, captureUtf8Stdout())
+
+  private def serve(args: Cli.Args, in: InputStream, out: PrintStream): Int =
+    // The terminal client shows the event; anyone else may only see stderr.
+    reporting(
+      message => ServerTransport.write(out, ServerEvent.Error(message)),
+      log = args.client == Cli.Client.Panels
+    ):
+      AgentServer(args, in, out).run()
+
+  private def runHeadless(args: Cli.Args): Int =
+    val reporter = JsonReporter(captureUtf8Stdout())
+    reporting(reporter.error)(HeadlessRun(args, reporter, System.err.nn))
+
+  /** Run `body` and return its exit code; failures are reported via `tell` and, when `log` is true, to stderr. */
+  private def reporting(tell: String => Unit, log: Boolean = true)(body: => Int): Int =
+    try body
     catch
       case SessionCore.Exit(code) => code
       case e: Throwable =>
         val msg = Debug.message(e)
-        IdeProtocol.writeLine(protocolOut, IdeProtocol.error(msg))
-        System.err.println(Ansi.sanitize(s"atc: $msg"))
+        tell(msg)
+        if log then System.err.println(Ansi.sanitize(s"atc: $msg"))
         Debug.trace(e)
         1
 
-  private def run(args: Cli.Args): Int =
-    // Open Tui outside App construction so signal handlers and the footer clean up even if
-    // configuration or model initialization fails. In `--output json` mode, keep stdout strictly
-    // reserved for JSONL events by capturing UTF-8 stdout and routing plain TUI messages to stderr.
-    val json = Option.when(args.outputJson)(JsonReporter(captureUtf8Stdout()))
-    val historyPath = Config.globalDir / "history"
-    val tui =
-      if args.outputJson then Tui.plainOn(System.err.nn, historyPath)
-      else Tui(historyPath, nonInteractive = args.prompt.nonEmpty)
-    try App(args, tui, json).run()
-    catch
-      case SessionCore.Exit(code) => code
-      case e: Throwable =>
-        val msg = Debug.message(e)
-        json.foreach(_.error(msg))
-        System.err.println(Ansi.sanitize(s"atc: $msg"))
-        Debug.trace(e)
-        1
-    finally tui.close()
+  /** Run the terminal UI in-process when the native client is unavailable. */
+  private def runTui(args: Cli.Args): Int =
+    val options = ClientOptions(prompt = args.prompt.isDefined, images = args.images.map(_.toString))
+    val in = System.in.nn
+    val out = captureUtf8Stdout()
+    val streams = Launch.Streams(
+      in = in,
+      out = out,
+      err = PrintStream(FileOutputStream(FileDescriptor.err), true, UTF_8),
+      inIsTerminal = System.console() != null,
+      interactive = () => JvmTerminal.open(),
+    )
+    Launch.run(options, streams): kind =>
+      val client = if kind == AgentProcess.Menus then Cli.Client.Menus else Cli.Client.Plain
+      val images = if options.prompt then args.images else Nil
+      InProcessServer(serve(args.copy(server = true, client = client, images = images), _, _))
 
   /** Report created starter files or fail if the target already exists. */
   private def report(target: Path, created: List[Path], todo: String): Int =

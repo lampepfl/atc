@@ -7,34 +7,35 @@ Back to [Development guide](development.md).
 | Component | Responsibility |
 |---|---|
 | `lib` | Agent-facing capability types, data types and `Interface`; compiled with capture checking |
-| `app` root package | `Main` and `Cli` parse the command line; `SessionCore` holds UI-free session wiring (`Runtime`, `Frontend`, permission gating, model reload, config/provider saves) shared by `App` and `IdeSession`; `App` drives the terminal loop; `JsonReporter` emits `--output json` JSONL; `Setup` and `FirstRun` handle startup and onboarding; `Models` holds the catalog and clients; `SandboxRepl` owns REPL warmup and lifecycle |
-| `commands/` | `SlashCommand` defines the command table; `Commands` parses, dispatches and completes commands; `ConfigCommands`, `ImageCommands`, `MemoryCommands`, `ModelCommands`, `ProvidersMenu`, `SessionCommands`, `SkillCommands`, and `StatusCommands` implement them |
+| `shared/` | Code shared by the server and its clients, compiled for both the JVM and Scala Native: the wire protocol (`protocol/`: `ServerEvent`, `ClientMessage`, `Wire`), the `SlashCommand` table, `CommandLine`, `Locks`, `StateRef`, `Ansi`, `Format`, and `Debug` |
+| `tui/` | Terminal client, also compiled for both the JVM and Scala Native: `client/` (`TerminalClient`, `Launch`) and `ui/`; see [Server, terminal and IDE](terminal-and-ide.md) |
+| `app` root package | `Main` and `Cli` parse the command line; `SessionCore` holds UI-free session wiring (`Runtime`, `Frontend`, permission gating, model reload, config/provider saves) shared by `ServerSession` and `HeadlessRun`; `HeadlessRun` and `JsonReporter` drive `--output json`; `InProcessServer` runs the server in-process beside the JVM terminal client; `Setup` and `FirstRun` handle startup and onboarding; `Models` holds the catalog and clients; `SandboxRepl` owns REPL warmup and lifecycle |
+| `commands/` | UI-free slash-command logic: `Commands` provides Tab completion; `ConfigCommands`, `MemoryCommands`, `ModelCommands`, `SessionCommands`, `SkillCommands`, and `StatusCommands` implement the commands; `MenuUi` defines the callbacks their menus need from a client |
 | `agent/` | Turn loop (`Agent`), completion decisions (`CompletionPolicy`), history (`Conversation`), context estimates (`ContextManager`), compaction (`ContextCompaction`), tool execution/rendering (`ToolRunner`, `ToolOutput`), prompts (`Prompts`), sessions (`SessionStore`), and `InputPredictor` |
-| `concurrent/` | Immutable state updates (`StateRef`), background work that keeps the latest request (`LatestTask`), and inline lock helpers (`Locks.withLock`, `Locks.withInterruptibleLock`) |
+| `concurrent/` | Immutable state updates (`StateRef`), background work that keeps the latest request (`LatestTask`), and inline lock helpers (`Locks.withLock`, `Locks.withInterruptibleLock`); `StateRef` and `Locks` live in `shared/` |
 | `config/` | Configuration layers (`Layers`), atomic config edits (`ConfigEdits`), validation (`ConfigValidation`), `ProjectTrust`, `ProjectRules`, `ProjectConventions` (`AGENTS.md` / `CLAUDE.md`), `KeyBindings`, `ProviderEdits`, `ModelPresets`, `ModelCatalog`, and its on-disk cache (`ModelListStore`) |
 | `host/` | File, memory, process, network, monitor, skill, and user operations implementing `Interface` |
-| `ide/` | Interactive `--ide` bidirectional JSONL stdio server (`IdeServer`, `IdeTransport`, `IdeOnboarding`, `IdeProviderEdits`, `IdeSession`, `IdeStatePublisher`, `IdeModelActions`, `IdeCommands`, `IdeAgentUi`, `IdeProtocol`, `IdeStateJson`) |
+| `server/` | Agent server (`--server`): single JSONL API shared by the terminal client and the VS Code extension (`AgentServer`, `ServerTransport`, `Onboarding`, `ProviderChanges`, `ServerSession`, `StatePublisher`, `ModelActions`, `ServerCommands`, `ServerMenus`, `ClientUi`, `ImageLoading`, `ServerAgentUi`, `ServerProtocol`, `StateEncoding`) |
 | `llm/` | Provider-neutral messages, HTTP/SDK adapters, shared CLI session driver (`CliSessionModel`), image preparation (`Images`), and request cancellation (`ModelRequest`) |
 | `memory/` | User-private, owner-only persistent memory store (`~/.atc/memory/`, partitioned into `plain/` and `classified/`) |
 | `perms/` | Unified file/memory `Policy`, permission scopes, `PathPattern`, `MemoryPattern`, `EnvironmentRule`, `Mode`, and `GitIgnore` visibility |
 | `platform/` | OS behavior, `PlatformPath`, `OwnerOnlyFiles`, `Clipboard`, `Interruptible`, `PathGlob`, and `WindowsExecutable` |
-| `sandbox/` | Compiler setup, `SandboxPlugin`/`SandboxPolicy` (`SandboxPolicyTables`) AST checks, `ReplSession`, `ReplOutput`, `Sandbox` class loading, and interruption |
+| `sandbox/` | Compiler setup, `SandboxPlugin`/`SandboxPolicy` (`SandboxPolicyTables`) AST checks, `ReplSession`, `Sandbox` class loading, and interruption |
 | `skills/` | Discovery of `~/.atc/skills` and `.atc/skills` (`Skills`), enable/delete management (`SkillManager`), `/<skill>` expansion, and user-approved `createSkill` writes (`SkillWriter`, `SkillDiff`) |
-| `ui/` | JLine input (`PromptReader`, `CommandPopup`, `KeyReader`), streaming output (`MarkdownStream`, `ToolBlock`, `ThinkingView`), `StatusLine`, `Dialogs`, `ListMenu`, and `Highlight` |
 | `vscode/` | TypeScript VS Code extension host (`src/`), modular webview (`webview/`), and `schemas/atc-config.schema.json` talking to `atc --ide` |
 
 One turn follows this path:
 
 ```text
-App / IdeSession → SessionCore.Runtime → Agent → ChatModel.complete → CompletionPolicy
-                                            ↓ tool calls
-                                    ScalaToolRunner → ReplSession → Host
-                                            ↑ execution result and permission decisions
+ServerSession → SessionCore.Runtime → Agent → ChatModel.complete → CompletionPolicy
+                                       ↓ tool calls
+                               ScalaToolRunner → ReplSession → Host
+                                       ↑ execution result and permission decisions
 ```
 
 `SessionCore.Runtime` constructs the `Policy`, `MemoryStore`, `Host`, `SandboxRepl`, `Agent`,
-and `InputPredictor` once for both the terminal (`App`) and IDE (`IdeSession`), binding
-frontend-specific callbacks through `SessionCore.Frontend` and wrapping blocking user prompts
+and `InputPredictor` once for the agent server (`ServerSession`) and `--output json` (`HeadlessRun`), binding
+their callbacks through `SessionCore.Frontend` and wrapping blocking user prompts
 with `sandbox.withClockPaused`.
 
 `Agent` controls turn state. `Conversation` owns history and protocol repair;
@@ -90,7 +91,7 @@ work. The interactive tool budget may be extended by the user; non-interactive r
 `TurnOutcome` records why the loop ended. `Finished` means the model produced a final
 response, not that the user's overall objective was independently verified or that every
 tool succeeded. Interruption, provider refusal, exhausted limits and empty terminal
-responses have distinct outcomes. `App` maps them to the turn's summary line, which also
+responses have distinct outcomes. `turn_end` carries them to the client's summary line, which also
 shows its cost and how full the context window is, and to the exit code of a `-p` run: `0`
 when finished, `130` when interrupted and `1` otherwise. Uncaught execution errors remain
 exceptions within the loop and are reported as `Failed` by the application.

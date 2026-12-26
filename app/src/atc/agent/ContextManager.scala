@@ -200,7 +200,7 @@ object ContextManager:
 
   final case class Preparation(history: List[Msg], estimatedInput: Long, warnings: List[String])
 
-  private[agent] inline val CharsPerToken = 4
+  private[agent] inline val CharsPerToken = StreamRate.CharsPerToken
 
   /** A rough token count: about four characters per token, corrected at run
     * time by [[ContextManager]]'s calibration against provider counts. */

@@ -2,16 +2,20 @@ package atc
 
 import atc.config.{Config, Configuration, KeyBindings, ModelListStore, ProjectTrust, ProviderPreset}
 import atc.llm.{ChatGPTAuth, ChatModel}
+import atc.perms.PermissionRequest
 import atc.platform.{Platform, PlatformPath}
 import atc.platform.PlatformPath./
-import atc.ui.Tui
+import atc.commands.MenuUi
 
 import java.nio.file.{Files, LinkOption, Path}
-import java.util.concurrent.CompletableFuture
 
 /** Pre-session bootstrap: first-run provider setup, starter project configuration,
   * and untrusted project grant confirmation. */
 object Setup:
+  /** UI callbacks for setup menus and project-trust prompts. */
+  private[atc] trait Ui extends MenuUi:
+    /** Returns `"trust"`, `"quit"`, or another value (or `None`) to run without the grants. */
+    def askTrust(summary: ProjectTrust.PromptSummary): Option[String]
 
   /** Load configuration layers, prompting to create missing files or trust project
     * grants when running interactively. Nothing is written or prompted in `-p` mode:
@@ -26,61 +30,67 @@ object Setup:
     *    those grants, or exit. Non-interactive runs omit them unless `--approve-all` is set.
     *
     * Throws [[SessionCore.Exit]] when the user opts to edit the starter config manually or quit. */
-  def load(args: Cli.Args, tui: Tui, globalDir: Path = Config.globalDir): Configuration =
+  def load(
+    args: Cli.Args,
+    ui: Ui,
+    globalDir: Path = Config.globalDir,
+    auth: ChatGPTAuth = ChatGPTAuth.default,
+  ): Configuration =
     val interactive = args.prompt.isEmpty
     val globalPath = globalDir / "config.json"
     val globalKeysPath = globalDir / Config.KeysFile
-    val bundledGlobal = firstRunOnboarding(args, tui, globalDir, globalPath, globalKeysPath, interactive)
+    val bundledGlobal = firstRunOnboarding(args, ui, globalDir, globalPath, globalKeysPath, interactive, auth)
 
     def loadConfig(): Configuration =
       Config.load(args.cwd, args.config, globalPath, bundledGlobal = bundledGlobal, trustProject = args.approveAll)
 
     for (dir, owner) <- Config.foreignProjects(args.cwd) do
       val shown = PlatformPath.display(dir / ".atc")
-      tui.warn(s"Ignoring the project config in $shown: it belongs to another user ($owner).")
+      ui.warn(s"Ignoring the project config in $shown: it belongs to another user ($owner).")
 
     // Offered whenever cwd has no `.atc/config.json` of its own and nothing
     // grants it, whatever an ancestor's project config (or the home `.atc`,
     // which the walk-up also finds) says: the new file becomes the nearest
     // project config and takes over from there.
-    val withProject = offerProjectConfig(args, tui, globalDir, globalPath, interactive, loadConfig(), loadConfig)
-    val configuration = confirmTrust(args, tui, globalDir, interactive, withProject, loadConfig)
-    configuration.keys.warnings.foreach(tui.warn)
+    val withProject = offerProjectConfig(args, ui, globalDir, globalPath, interactive, loadConfig(), loadConfig)
+    val configuration = confirmTrust(args, ui, globalDir, interactive, withProject, loadConfig)
+    configuration.keys.warnings.foreach(ui.warn)
 
     // A config above the working directory governs this run without being in sight.
     Config.projectRoot(args.cwd)
       .filterNot(root => Config.samePath(root, args.cwd) || Config.samePath(root / ".atc", globalDir))
       .foreach: root =>
-        tui.info(s"Project config: ${PlatformPath.display(root / ".atc")}, above this directory.")
+        ui.info(s"Project config: ${PlatformPath.display(root / ".atc")}, above this directory.")
     configuration
 
   private def firstRunOnboarding(
     args: Cli.Args,
-    tui: Tui,
+    ui: Ui,
     globalDir: Path,
     globalPath: Path,
     globalKeysPath: Path,
     interactive: Boolean,
+    auth: ChatGPTAuth,
   ): Boolean =
     val globalMissing = !Files.isRegularFile(globalPath)
     // A `-c` file may define the providers itself, so only a plain start asks.
     val firstRun =
       if !globalMissing || !interactive || args.config.nonEmpty then FirstRun.Outcome.NotNow
       else
-        tui.println(s"Welcome to atc. There is no configuration at ${PlatformPath.display(globalPath)} yet.")
-        if tui.menusAvailable then
+        ui.println(s"Welcome to atc. There is no configuration at ${PlatformPath.display(globalPath)} yet.")
+        if ui.menusAvailable then
           // Only the user's own keys: a project's key file is not trusted yet.
           val keys = KeyBindings.load(List(globalKeysPath))
-          FirstRun.run(firstRunUi(tui), ProviderPreset.all, keys, ChatModel.listModels(_, keys.names.toSet), signIn)
-        else if tui.confirm("Write the starter config and key bindings there?") then
+          FirstRun.run(ui, ProviderPreset.all, keys, ChatModel.listModels(_, keys.names.toSet), signIn(_, _, auth))
+        else if ui.confirm("Write the starter config and key bindings there?") then
           FirstRun.Outcome.ConfigureYourself
         else FirstRun.Outcome.NotNow
     firstRun match
       case FirstRun.Outcome.ConfigureYourself =>
         val written = Config.ensureGlobal(globalPath)
-        if written.nonEmpty then tui.println(s"Wrote ${written.map(PlatformPath.display).mkString(" and ")}.")
-        KeyBindings.load(List(globalKeysPath)).warnings.foreach(tui.warn)
-        tui.println(
+        if written.nonEmpty then ui.println(s"Wrote ${written.map(PlatformPath.display).mkString(" and ")}.")
+        KeyBindings.load(List(globalKeysPath)).warnings.foreach(ui.warn)
+        ui.println(
           s"Add your providers and models to ${PlatformPath.display(globalPath)} and their API keys to ${PlatformPath.display(globalKeysPath)} " +
             "(or export them in the environment), then start atc again."
         )
@@ -89,7 +99,7 @@ object Setup:
         saveKeyAndModels(ready, globalDir)
         Config.writeGlobalConfig(globalPath, List(ready.provider))
         Models.rememberLast(globalDir, ready.model.ref)
-        tui.success(
+        ui.success(
           s"Wrote ${PlatformPath.display(globalPath)}${
               if ready.key.isDefined then s" and ${PlatformPath.display(globalKeysPath)}" else ""
             }; " +
@@ -98,12 +108,12 @@ object Setup:
         false
       case FirstRun.Outcome.NotNow =>
         if globalMissing then
-          tui.info("Using the built-in starter config for this run (`atc --init-global` writes it).")
+          ui.info("Using the built-in starter config for this run (`atc --init-global` writes it).")
         globalMissing
 
   private def offerProjectConfig(
     args: Cli.Args,
-    tui: Tui,
+    ui: Ui,
     globalDir: Path,
     globalPath: Path,
     interactive: Boolean,
@@ -116,11 +126,11 @@ object Setup:
       !Files.exists(project, LinkOption.NOFOLLOW_LINKS) && !Config.samePath(project, globalPath)
     if !shouldOffer then current
     else
-      tui.println(
+      ui.println(
         s"No configuration grants access to ${PlatformPath.display(args.cwd)}, so the agent would have to ask for every file."
       )
       val accepted =
-        tui.confirm(
+        ui.confirm(
           "Write a starter project config to .atc/config.json here? It opens this directory to the agent, " +
             "with read-only git commands, documentation hosts and the provider's web search."
         )
@@ -128,14 +138,14 @@ object Setup:
       else
         val created = ProjectTrust.initProject(args.cwd, globalDir)
           .map(p => PlatformPath.portable(args.cwd.relativize(p)))
-        tui.success(
+        ui.success(
           s"Wrote ${created.mkString(" and ")}; edit .atc/config.json to change what the agent may touch here."
         )
         loadConfig()
 
   private def confirmTrust(
     args: Cli.Args,
-    tui: Tui,
+    ui: Ui,
     globalDir: Path,
     interactive: Boolean,
     current: Configuration,
@@ -145,56 +155,30 @@ object Setup:
       case None => current
       case Some(pending) =>
         val summary = ProjectTrust.promptSummary(pending)
-        val config = PlatformPath.display(summary.file)
-        val state = if summary.changed then "has changed since you trusted it" else "is not yet trusted"
-        def showRow(row: List[ProjectTrust.DiffPart]): Unit =
-          tui.diffLine(row.map:
-            case ProjectTrust.DiffPart.Plain(v) => Tui.DiffSpan.Plain(v)
-            case ProjectTrust.DiffPart.Added(v) => Tui.DiffSpan.Added(v)
-            case ProjectTrust.DiffPart.Removed(v) => Tui.DiffSpan.Removed(v))
-        def showNotes(): Unit = summary.notes.foreach(tui.info)
         if !interactive then
-          tui.warn(s"$config $state, so its extra grants are skipped for this run (pass --approve-all to apply them):")
-          summary.rows.foreach(showRow)
-          showNotes()
+          val state = if summary.changed then "has changed since you trusted it" else "is not yet trusted"
+          val config = PlatformPath.display(summary.file)
+          ui.warn(s"$config $state, so its extra grants are skipped for this run (pass --approve-all to apply them):")
+          summary.rows.foreach(row => ui.println("  " + row.map(part => PermissionRequest.visible(part.text)).mkString))
+          summary.notes.foreach(ui.info)
           current
         else
-          tui.warn(s"The ${summary.what} $config $state. This file:")
-          summary.rows.foreach(showRow)
-          showNotes()
-          val trustIt = "Trust it"
-          val without = "Run without these grants"
-          val answer =
-            // The menu opens on running without them: Enter alone must not trust a config
-            // the user has not read.
-            if tui.menusAvailable then
-              tui.choose("Trust this project's config?", List(trustIt, without, "Quit"), initial = 1)
-            else Some(if tui.confirm("Trust this project's config?") then trustIt else without)
-          answer match
-            case Some(`trustIt`) =>
+          ui.askTrust(summary) match
+            case Some("trust") =>
               ProjectTrust.trust(pending, globalDir)
               loadConfig()
-            case Some("Quit") => throw SessionCore.Exit(0)
+            case Some("quit") => throw SessionCore.Exit(0)
             case _ =>
-              tui.info("Running without untrusted project grants; the agent will ask for commands and hosts as needed.")
+              ui.info("Running without untrusted project grants; the agent will ask for commands and hosts as needed.")
               current
 
-  /** Save what setting up a provider produced besides its config entry: the key
-    * the user typed, and the model list fetched with it. */
+  /** Save auxiliary artifacts produced during provider setup: any bound API key
+    * and the fetched model list. */
   def saveKeyAndModels(ready: FirstRun.Outcome.Ready, globalDir: Path = Config.globalDir): Unit =
     val keysPath = globalDir / Config.KeysFile
     for name <- ready.provider.keyVariable; value <- ready.key do KeyBindings.bind(keysPath, name, value)
     ModelListStore.in(globalDir).save(ready.endpoint, ready.models)
 
-  /** Sign in with a ChatGPT plan, keeping a sign-in already saved unless `again`. */
-  def signIn(ui: FirstRun.Ui, again: Boolean): Boolean =
-    FirstRun.signIn(ui, ChatGPTAuth.default, Platform.openBrowser, again)
-
-  def firstRunUi(tui: Tui): FirstRun.Ui = new FirstRun.Ui:
-    def choose(title: String, options: List[String]): Option[String] = tui.choose(title, options)
-    def askSecret(question: String): Option[String] = tui.askSecret(question)
-    override def askSecretOrWait(question: String, done: CompletableFuture[?]): Option[String] =
-      tui.askSecretOrWait(question, done)
-    def askText(question: String): Option[String] = tui.askText(question)
-    def info(text: String): Unit = tui.info(text)
-    def error(text: String): Unit = tui.error(text)
+  /** Sign in with a ChatGPT account, reusing an existing sign-in unless `again` is true. */
+  def signIn(ui: FirstRun.Ui, again: Boolean, auth: ChatGPTAuth = ChatGPTAuth.default): Boolean =
+    FirstRun.signIn(ui, auth, Platform.openBrowser, again)

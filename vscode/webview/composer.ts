@@ -137,6 +137,13 @@ export class ComposerController {
     this.dom.promptInput.focus();
   }
 
+  /** Prepend unconsumed steering input ahead of any text typed since. */
+  returnText(text: string): void {
+    if (!text) return;
+    const typed = this.dom.promptInput.value;
+    this.replaceInput(typed ? `${text}\n${typed}` : text);
+  }
+
   insertCodeForRun(code: string): void {
     this.replaceInput(code.includes('\n') ? `/run\n${code}` : `/run ${code}`);
   }

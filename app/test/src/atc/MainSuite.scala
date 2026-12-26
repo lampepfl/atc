@@ -188,24 +188,28 @@ class MainSuite extends munit.FunSuite:
     val badFmt = intercept[IllegalArgumentException](parse("--output", "yaml"))
     assert(badFmt.getMessage.nn.contains("Unknown output format"), badFmt.getMessage)
 
-  test("parses and validates --ide flag constraints"):
+  test("parses and validates --server flag constraints"):
     val parsed = parse("--ide", "--mode", "local")
-    assert(parsed.ide)
+    assert(parsed.server)
+    assertEquals(parsed.client, Cli.Client.Panels)
+    assert(parse("--server").server)
+    assertEquals(parse("--server", "--client", "menus").client, Cli.Client.Menus)
+    intercept[IllegalArgumentException](parse("--server", "--client", "browser"))
     assertEquals(parsed.mode, Some(Mode.Local))
     val cwd = TestEnv.tempDir("atc-main-ide")
-    Cli.validate(Cli.Args(cwd = cwd, ide = true))
+    Cli.validate(Cli.Args(cwd = cwd, server = true))
     val withPrompt = intercept[IllegalArgumentException](
-      Cli.validate(Cli.Args(cwd = cwd, ide = true, prompt = Some("hi")))
+      Cli.validate(Cli.Args(cwd = cwd, server = true, prompt = Some("hi")))
     )
-    assert(withPrompt.getMessage.nn.contains("--ide cannot be used with -p"), withPrompt.getMessage)
+    assert(withPrompt.getMessage.nn.contains("--server cannot be used with -p"), withPrompt.getMessage)
     val withJson = intercept[IllegalArgumentException](
-      Cli.validate(Cli.Args(cwd = cwd, ide = true, output = Cli.OutputFormat.Json))
+      Cli.validate(Cli.Args(cwd = cwd, server = true, output = Cli.OutputFormat.Json))
     )
-    assert(withJson.getMessage.nn.contains("--ide cannot be used with --output json"), withJson.getMessage)
+    assert(withJson.getMessage.nn.contains("--server cannot be used with --output json"), withJson.getMessage)
     val withInit = intercept[IllegalArgumentException](
-      Cli.validate(Cli.Args(cwd = cwd, ide = true, init = true))
+      Cli.validate(Cli.Args(cwd = cwd, server = true, init = true))
     )
-    assert(withInit.getMessage.nn.contains("--ide cannot be used with --init"), withInit.getMessage)
+    assert(withInit.getMessage.nn.contains("--server cannot be used with --init"), withInit.getMessage)
 
   test("parses and validates repeatable -i / --image flags"):
     val cwd = TestEnv.tempDir("atc-main-images")
@@ -226,9 +230,9 @@ class MainSuite extends munit.FunSuite:
     assert(dir.getMessage.nn.contains("not a regular file"), dir.getMessage)
 
     val withIde = intercept[IllegalArgumentException](
-      Cli.validate(Cli.Args(cwd = cwd, ide = true, images = List(img1)))
+      Cli.validate(Cli.Args(cwd = cwd, server = true, images = List(img1)))
     )
-    assert(withIde.getMessage.nn.contains("-i / --image cannot be used with --ide"), withIde.getMessage)
+    assert(withIde.getMessage.nn.contains("-i / --image cannot be used with --server"), withIde.getMessage)
 
     val tooMany = intercept[IllegalArgumentException](
       Cli.validate(Cli.Args(

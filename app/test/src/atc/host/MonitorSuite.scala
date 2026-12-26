@@ -5,7 +5,8 @@ import atc.perms.*
 import atc.sandbox.{ExecutionResult, ReplSession}
 
 import java.nio.charset.StandardCharsets
-import java.nio.file.{AtomicMoveNotSupportedException, Files, StandardCopyOption}
+import java.nio.file.{AccessDeniedException, AtomicMoveNotSupportedException, Files, StandardCopyOption}
+import scala.annotation.tailrec
 import scala.util.Using
 
 /** Monitors at run time, through a real REPL: their schedule, what reaches the agent and the
@@ -67,13 +68,24 @@ class MonitorSuite extends munit.FunSuite, ReplAssertions:
   test("a monitor tracks a file over time and reports each change once"):
     val notes = env.file("notes.md", "v1")
     // Publish complete versions so a monitor cannot read between truncation and writing.
+    // On Windows NTFS, replacing a file while the monitor has it open for reading raises a
+    // transient AccessDeniedException, so retry briefly until the read handle closes.
     def publish(content: String): Unit =
       val staged = env.file("notes.next", content)
-      try Files.move(staged, notes, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-      catch
-        case _: AtomicMoveNotSupportedException =>
-          Files.move(staged, notes, StandardCopyOption.REPLACE_EXISTING)
-      ()
+      @tailrec def move(attemptsLeft: Int): Unit =
+        val done =
+          try
+            try Files.move(staged, notes, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            catch
+              case _: AtomicMoveNotSupportedException =>
+                Files.move(staged, notes, StandardCopyOption.REPLACE_EXISTING)
+            true
+          catch
+            case _: AccessDeniedException if attemptsLeft > 0 =>
+              Thread.sleep(25L)
+              false
+        if !done then move(attemptsLeft - 1)
+      move(40)
     assertOk(run(
       """addMonitor("notes", Schedule(everyMs = 1000)) { () =>
         |  var last = read("notes.md")

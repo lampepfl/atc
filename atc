@@ -31,6 +31,23 @@ APP_JAR_NAME="atc.jar"
 LIB_JAR_NAME="atc-lib.jar"
 APP_JAR="${CACHE_DIR}/${APP_JAR_NAME}"
 LIB_JAR="${CACHE_DIR}/${LIB_JAR_NAME}"
+# Native terminal client binary that spawns the agent server in the JARs. Releases include one
+# per supported platform; elsewhere the JARs run the JVM terminal UI directly.
+native_tui_name() {
+  local os arch
+  case "$(uname -s)" in
+    Linux) os=linux ;;
+    Darwin) os=macos ;;
+    *) return 0 ;;
+  esac
+  case "$(uname -m)" in
+    x86_64|amd64) arch=x86_64 ;;
+    aarch64|arm64) arch=aarch64 ;;
+    *) return 0 ;;
+  esac
+  printf 'atc-tui-%s-%s\n' "$os" "$arch"
+}
+TUI_NAME="$(native_tui_name)"
 RELEASE_MARKER="${CACHE_DIR}/release.txt"
 # Present in package-managed installations (e.g. Nix, Homebrew, Linux distros): disables
 # operations that modify the cache or wrapper (setup, update, self update/uninstall, dev,
@@ -39,6 +56,7 @@ DISTRO_MARKER="${CACHE_DIR}/distro.txt"
 # 'atc dev <checkout>' copies the jars a checkout's `./mill dist` built from
 # this directory, and marks the cache with "dev|<that directory>".
 DIST_SUBDIR="out/dist.dest"
+DIST_TUI_SUBDIR="out/distTui.dest"
 DEV_MARKER_PREFIX="dev|"
 # The marker while the jars are replaced: a launch refuses it, so an interrupted update
 # cannot start a new app jar with an old library jar.
@@ -82,6 +100,8 @@ Environment:
   ATC_JAVA_OPTS        extra JVM flags for 'atc run'
   ATC_STARTUP_CACHE=0  run without the JVM startup cache (AOT cache on Java 25+,
                        class-data-sharing archive on Java 21-24)
+  ATC_TUI=<path>       native terminal client binary to use, or 'jvm' for the in-JVM
+                       terminal UI (default: the release binary for this platform)
   ATC_CHECK_UPDATES=0  skip the release and wrapper checks on interactive startup
   ATC_NO_ANIMATION=1   print plain progress lines in setup and update instead of the tower
   GITHUB_TOKEN        raises the GitHub API rate limit for release checks and the
@@ -264,7 +284,8 @@ release_tag_of_key() {
   printf '%s\n' "${1#*|}"
 }
 
-# One "name<TAB>url<TAB>digest" line per required jar. jq parses the JSON
+# One "name<TAB>url<TAB>digest" line per required jar, and one for the native terminal
+# program when the release has it for this platform. jq parses the JSON
 # structurally when available; the grep fallback relies on the field order
 # GitHub uses (name before digest before browser_download_url in each asset).
 extract_assets() {
@@ -278,9 +299,9 @@ extract_assets() {
 extract_assets_jq() {
   local json="$1" parsed
 
-  parsed="$(printf '%s' "$json" | jq -r --arg app "$APP_JAR_NAME" --arg lib "$LIB_JAR_NAME" '
+  parsed="$(printf '%s' "$json" | jq -r --arg app "$APP_JAR_NAME" --arg lib "$LIB_JAR_NAME" --arg tui "$TUI_NAME" '
     [ .assets[]?
-      | select(.name == $app or .name == $lib)
+      | select(.name == $app or .name == $lib or (.name == $tui and $tui != ""))
       | "\(.name)\t\(.browser_download_url)\t\(.digest // "")"
     ] | unique | .[]
   ' 2>/dev/null)" || fail "failed to parse the latest release metadata with jq."
@@ -295,7 +316,7 @@ extract_assets_jq() {
 
 extract_assets_grep() {
   local json="$1"
-  local app_url="" app_digest="" lib_url="" lib_digest=""
+  local app_url="" app_digest="" lib_url="" lib_digest="" tui_url="" tui_digest=""
   local current_name="" current_digest="" token
 
   while IFS= read -r token; do
@@ -317,6 +338,10 @@ extract_assets_grep() {
           if [[ -z "$app_url" ]]; then app_url="${BASH_REMATCH[1]}"; app_digest="$current_digest"; fi ;;
         "$LIB_JAR_NAME")
           if [[ -z "$lib_url" ]]; then lib_url="${BASH_REMATCH[1]}"; lib_digest="$current_digest"; fi ;;
+        *)
+          if [[ -n "$TUI_NAME" && "$current_name" == "$TUI_NAME" && -z "$tui_url" ]]; then
+            tui_url="${BASH_REMATCH[1]}"; tui_digest="$current_digest"
+          fi ;;
       esac
       current_name=""
       current_digest=""
@@ -329,9 +354,10 @@ extract_assets_grep() {
   printf '%s\t%s\t%s\n%s\t%s\t%s\n' \
     "$APP_JAR_NAME" "$app_url" "$app_digest" \
     "$LIB_JAR_NAME" "$lib_url" "$lib_digest"
+  [[ -z "$tui_url" ]] || printf '%s\t%s\t%s\n' "$TUI_NAME" "$tui_url" "$tui_digest"
 }
 
-# One "name<TAB>size" line per required jar with a size in the metadata, for the progress
+# One "name<TAB>size" line per file of extract_assets with a size in the metadata, for the progress
 # the tower and the plain lines show; nothing when the sizes are missing.
 extract_asset_sizes() {
   if command -v jq >/dev/null 2>&1; then
@@ -342,14 +368,14 @@ extract_asset_sizes() {
 }
 
 extract_asset_sizes_jq() {
-  printf '%s' "$1" | jq -r --arg app "$APP_JAR_NAME" --arg lib "$LIB_JAR_NAME" '
-    [ .assets[]? | select((.name == $app or .name == $lib) and (.size | type) == "number")
+  printf '%s' "$1" | jq -r --arg app "$APP_JAR_NAME" --arg lib "$LIB_JAR_NAME" --arg tui "$TUI_NAME" '
+    [ .assets[]? | select((.name == $app or .name == $lib or (.name == $tui and $tui != "")) and (.size | type) == "number")
       | "\(.name)\t\(.size)" ] | unique | .[]' 2>/dev/null || true
 }
 
 # As extract_assets_grep: a size follows its asset's name, and the first one wins.
 extract_asset_sizes_grep() {
-  local json="$1" current_name="" token app_size="" lib_size=""
+  local json="$1" current_name="" token app_size="" lib_size="" tui_size=""
   while IFS= read -r token; do
     if [[ "$token" =~ \"name\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then
       current_name="${BASH_REMATCH[1]}"
@@ -357,15 +383,20 @@ extract_asset_sizes_grep() {
       case "$current_name" in
         "$APP_JAR_NAME") [[ -n "$app_size" ]] || app_size="${BASH_REMATCH[1]}" ;;
         "$LIB_JAR_NAME") [[ -n "$lib_size" ]] || lib_size="${BASH_REMATCH[1]}" ;;
+        *)
+          if [[ -n "$TUI_NAME" && "$current_name" == "$TUI_NAME" && -z "$tui_size" ]]; then
+            tui_size="${BASH_REMATCH[1]}"
+          fi ;;
       esac
       current_name=""
     fi
   done < <(printf '%s' "$json" | grep -oE '"name"[[:space:]]*:[[:space:]]*"[^"]+"|"size"[[:space:]]*:[[:space:]]*[0-9]+')
   [[ -z "$app_size" ]] || printf '%s\t%s\n' "$APP_JAR_NAME" "$app_size"
   [[ -z "$lib_size" ]] || printf '%s\t%s\n' "$LIB_JAR_NAME" "$lib_size"
+  [[ -z "$tui_size" ]] || printf '%s\t%s\n' "$TUI_NAME" "$tui_size"
 }
 
-# The size of one jar from extract_asset_sizes' lines; empty when unknown.
+# The size of one file from extract_asset_sizes' lines; empty when unknown.
 asset_size_of() {
   local name size
   while IFS=$'\t' read -r name size; do
@@ -373,12 +404,14 @@ asset_size_of() {
   done <<< "$1"
 }
 
-# The bytes of both jars, or 0 when a size is unknown (the tower then shows no fraction).
+# Total byte size of the release assets, or 0 if either JAR size is unknown (so the tower omits a fraction).
 sum_asset_sizes() {
-  local app lib
+  local app lib tui=""
   app="$(asset_size_of "$1" "$APP_JAR_NAME")"
   lib="$(asset_size_of "$1" "$LIB_JAR_NAME")"
-  if [[ "$app" =~ ^[0-9]+$ && "$lib" =~ ^[0-9]+$ ]]; then echo $(( app + lib )); else echo 0; fi
+  [[ -z "$TUI_NAME" ]] || tui="$(asset_size_of "$1" "$TUI_NAME")"
+  [[ "$tui" =~ ^[0-9]+$ ]] || tui=0
+  if [[ "$app" =~ ^[0-9]+$ && "$lib" =~ ^[0-9]+$ ]]; then echo $(( app + lib + tui )); else echo 0; fi
 }
 
 # Megabytes with one decimal: 196141622 -> 196.1.
@@ -419,13 +452,13 @@ digest_hex() {
   printf '%s' "${BASH_REMATCH[1]}" | tr 'A-F' 'a-f'
 }
 
-# Verify a downloaded jar against the "sha256:<hex>" digest from the release
-# metadata. Fails closed: a jar without a digest is never installed.
+# Verify a downloaded file against the "sha256:<hex>" digest from the release
+# metadata. Fails closed: a file without a digest is never installed.
 verify_jar() {
   local file="$1" digest="$2" name expected actual
 
   name="$(basename "$file")"
-  [[ -n "$digest" ]] || fail "no digest in release metadata for ${name}; refusing to install an unverified jar."
+  [[ -n "$digest" ]] || fail "no digest in release metadata for ${name}; refusing to install an unverified file."
   expected="$(digest_hex "$digest")" \
     || fail "unrecognised digest format '${digest}' for ${name}; expected 'sha256:' followed by 64 hex characters."
   actual="$(sha256_of "$file")" \
@@ -443,9 +476,10 @@ cached_release_matches() {
   [[ "$(cat "$RELEASE_MARKER")" == "$release_key" ]]
 }
 
-# Whether the cached jars still match the digests of the release they came from.
-# Exit status: 0 = every jar verified against its digest; 1 = a digest mismatched
-# (real corruption, so the caller re-downloads); 2 = cannot verify (no sha256 tool,
+# Whether the cached files still match the digests of the release they came from.
+# Exit status: 0 = every file verified against its digest; 1 = a file is missing (the
+# terminal program, after an older wrapper downloaded the release) or its digest
+# mismatched (real corruption), so the caller re-downloads; 2 = cannot verify (no sha256 tool,
 # or an asset lacks a usable digest). On 2 the caller keeps the existing install
 # rather than deleting a working cache it has no way to re-check.
 cached_jars_match_digests() {
@@ -453,7 +487,7 @@ cached_jars_match_digests() {
 
   have_sha256_tool || return 2
   while IFS=$'\t' read -r name _url digest; do
-    [[ -n "$name" ]] || return 1
+    [[ -n "$name" && -f "${CACHE_DIR}/${name}" ]] || return 1
     [[ -n "$digest" ]] || return 2
     expected="$(digest_hex "$digest")" || return 2
     actual="$(sha256_of "${CACHE_DIR}/${name}" 2>/dev/null)" || return 2
@@ -467,7 +501,7 @@ cached_jars_match_digests() {
 # ---------------------------------------------------------------------------
 
 # While setup or update works, the tower of ATC's start-up banner (Banner.tower in
-# app/src/atc/ui/Banner.scala) lights up one part per stage, each with a label on its row:
+# tui/src/atc/ui/Banner.scala) lights up one part per stage, each with a label on its row:
 #
 #      . * .  ....  ready                  the beacon: the release is installed
 #   +====+====+
@@ -1253,6 +1287,27 @@ _tw_flush() {
 # Download
 # ---------------------------------------------------------------------------
 
+# Install the native terminal binary from $1, or remove any stale cached binary if this
+# release omits it (it must match the JARs' wire protocol). If the binary cannot run on this
+# host (e.g. an older glibc), keep it non-executable so ATC falls back to the JVM terminal UI.
+install_native_tui() {
+  local file="$1" target status=0
+  [[ -n "$TUI_NAME" ]] || return 0
+  target="${CACHE_DIR}/${TUI_NAME}"
+  if [[ -z "$file" || ! -f "$file" ]]; then
+    rm -f -- "$target"
+    return 0
+  fi
+  chmod 755 "$file"
+  # Invoked with no arguments, atc-tui prints usage and exits with status 2.
+  "$file" </dev/null >/dev/null 2>&1 || status=$?
+  if [[ $status -ne 2 ]]; then
+    chmod 644 "$file"
+    info_after "- ${TUI_NAME} does not run on this system; using the terminal UI in the jars."
+  fi
+  mv "$file" "$target" || fail "cannot install ${TUI_NAME}."
+}
+
 download_latest_release() (
   local json release_key assets_info tmp_dir name url _digest digest tag sizes total size done_bytes=0 started=""
 
@@ -1286,11 +1341,17 @@ download_latest_release() (
       verify_status=$?
     fi
     if [[ $verify_status -eq 0 ]]; then
+      if [[ -n "$TUI_NAME" ]] && ! printf '%s\n' "$assets_info" | grep -qF "${TUI_NAME}"$'\t'; then
+        rm -f -- "${CACHE_DIR}/${TUI_NAME}"
+      fi
       info "ATC ${tag} is already up to date in ${CACHE_DIR}."
       tower_set verify_done 1 ready 1
       [[ -z "$started" ]] || tower_finish
       return 0
     elif [[ $verify_status -eq 2 ]]; then
+      if [[ -n "$TUI_NAME" ]] && ! printf '%s\n' "$assets_info" | grep -qF "${TUI_NAME}"$'\t'; then
+        rm -f -- "${CACHE_DIR}/${TUI_NAME}"
+      fi
       # Cannot re-verify (no sha256 tool, or a digest is missing). The cached jars
       # already match this release; keep them rather than deleting a working install
       # only to fail the re-download's own verification for the same reason.
@@ -1301,11 +1362,12 @@ download_latest_release() (
       [[ -z "$started" ]] || tower_finish
       return 0
     fi
-    info_after "Cached ATC jars failed checksum verification; downloading again."
+    info_after "The cached ATC files are incomplete or failed checksum verification; downloading again."
     tower_set have "" verify ""
     # Invalidate first: if the download fails, 'atc run' must not keep using
     # jars that just failed verification.
-    rm -f "$RELEASE_MARKER" "$APP_JAR" "$LIB_JAR" || fail "cannot remove the invalid cached release."
+    rm -f -- "$RELEASE_MARKER" "$APP_JAR" "$LIB_JAR" ${TUI_NAME:+"${CACHE_DIR}/${TUI_NAME}"} \
+      || fail "cannot remove the invalid cached release."
   fi
 
   tmp_dir="$(mktemp -d "${CACHE_DIR}/download.XXXXXX")" || fail "cannot create a download directory."
@@ -1362,6 +1424,7 @@ download_latest_release() (
   mv "${tmp_dir}/release.txt" "$RELEASE_MARKER" || fail "cannot install the release marker."
   mv "${tmp_dir}/${APP_JAR_NAME}" "$APP_JAR" || fail "cannot install ${APP_JAR_NAME}."
   mv "${tmp_dir}/${LIB_JAR_NAME}" "$LIB_JAR" || fail "cannot install ${LIB_JAR_NAME}."
+  install_native_tui "${TUI_NAME:+${tmp_dir}/${TUI_NAME}}"
   printf '%s\n' "$release_key" > "${tmp_dir}/release.txt" || fail "cannot write the release marker."
   mv "${tmp_dir}/release.txt" "$RELEASE_MARKER" || fail "cannot install the release marker."
 
@@ -1374,6 +1437,9 @@ download_latest_release() (
   info "ATC ${tag} is ready:"
   info "- ${APP_JAR}"
   info "- ${LIB_JAR}"
+  if [[ -n "$TUI_NAME" && -x "${CACHE_DIR}/${TUI_NAME}" ]]; then
+    info "- ${CACHE_DIR}/${TUI_NAME}"
+  fi
   tower_set ready 1
   [[ -z "$started" ]] || tower_finish
 )
@@ -1407,8 +1473,8 @@ should_check_update() {
   update_terminal_available || return 1
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      -p|--prompt|--prompt=*|--ide|-h|--help|-v|--version|--init|--init-global) return 1 ;;
-      -c|--config|-C|--cwd|-m|--model|-i|--image|--mode|--output)
+      -p|--prompt|--prompt=*|--ide|--server|-h|--help|-v|--version|--init|--init-global) return 1 ;;
+      -c|--config|-C|--cwd|-m|--model|-i|--image|--mode|--output|--client)
         [[ $# -ge 2 ]] || return 1
         shift
         ;;
@@ -1676,8 +1742,16 @@ require_cached_jars() {
 dev_build_stale() {
   local dir="$1" app="$2" stamp="${2%/*}/build.stamp" ref="$2"
   [[ -f "$stamp" ]] && ref="$stamp"
-  [[ -n "$(find "$dir/build.mill" "$dir/app/src" "$dir/app/resources" "$dir/lib/src" \
-    -type f -newer "$ref" 2>/dev/null | head -n1)" ]]
+  [[ -n "$(find "$dir/build.mill" "$dir/app/src" "$dir/app/resources" "$dir/lib/src" "$dir/shared" "$dir/tui" \
+    -path "$dir/*/test" -prune -o -type f -newer "$ref" -print 2>/dev/null | head -n1)" ]]
+}
+
+# Whether a file the native terminal binary is built from is newer than $2.
+# Tests are not among those files.
+dev_tui_stale() {
+  local dir="$1" tui="$2"
+  [[ -n "$(find "$dir/build.mill" "$dir/shared" "$dir/tui" \
+    -path "$dir/*/test" -prune -o -type f -newer "$tui" -print 2>/dev/null | head -n1)" ]]
 }
 
 # The checkout a dev-marked cache came from; empty when the cache holds a release.
@@ -1689,11 +1763,12 @@ dev_source() {
   return 0
 }
 
-# Copy <checkout>/out/dist.dest/{atc.jar,atc-lib.jar} over the cached jars.
+# Copy <checkout>/out/dist.dest/{atc.jar,atc-lib.jar} over the cached jars, and the native
+# terminal program from out/distTui.dest when the checkout has built it.
 # The marker then names the checkout instead of a release, so 'atc update'
 # (which compares it with the latest release) downloads the release again.
 install_dev_build() (
-  local dir="$1" dist app lib tmp_dir=""
+  local dir="$1" dist app lib tui_src="" jars_stale=false tui_stale=false tmp_dir=""
 
   require_not_distro_managed "atc dev"
   [[ -n "$dir" ]] || fail "atc dev needs the checkout directory: atc dev <checkout> (build it first with './mill dist')."
@@ -1704,8 +1779,19 @@ install_dev_build() (
   lib="${dist}/${LIB_JAR_NAME}"
   [[ -f "$app" && -f "$lib" ]] \
     || fail "no local build in ${dist}: run './mill dist' (or ./start.sh) in ${dir} first."
-  if dev_build_stale "$dir" "$app"; then
+  if [[ -n "$TUI_NAME" && -f "${dir}/${DIST_TUI_SUBDIR}/${TUI_NAME}" ]]; then
+    tui_src="${dir}/${DIST_TUI_SUBDIR}/${TUI_NAME}"
+  fi
+  ! dev_build_stale "$dir" "$app" || jars_stale=true
+  if [[ -n "$tui_src" ]] && dev_tui_stale "$dir" "$tui_src"; then
+    tui_stale=true
+  fi
+  if [[ "$jars_stale" == true && "$tui_stale" == true ]]; then
+    echo "Note: sources in ${dir} changed since this build; run './mill dist + distTui' there to refresh it." >&2
+  elif [[ "$jars_stale" == true ]]; then
     echo "Note: sources in ${dir} changed since this build; run './mill dist' there to refresh it." >&2
+  elif [[ "$tui_stale" == true ]]; then
+    echo "Note: TUI sources in ${dir} changed since ${TUI_NAME} was built; run './mill distTui' there to refresh it." >&2
   fi
 
   mkdir -p "$CACHE_DIR"
@@ -1713,10 +1799,14 @@ install_dev_build() (
   trap '[[ -z "$tmp_dir" ]] || rm -rf -- "$tmp_dir"' EXIT
   cp "$app" "${tmp_dir}/${APP_JAR_NAME}" && cp "$lib" "${tmp_dir}/${LIB_JAR_NAME}" \
     || fail "failed to copy the jars from ${dist}."
+  if [[ -n "$tui_src" ]]; then
+    cp "$tui_src" "${tmp_dir}/${TUI_NAME}" || fail "failed to copy ${TUI_NAME}."
+  fi
   printf '%s\n' "$INCOMPLETE_MARKER" > "${tmp_dir}/release.txt"
   mv "${tmp_dir}/release.txt" "$RELEASE_MARKER"
   mv "${tmp_dir}/${APP_JAR_NAME}" "$APP_JAR"
   mv "${tmp_dir}/${LIB_JAR_NAME}" "$LIB_JAR"
+  install_native_tui "${TUI_NAME:+${tmp_dir}/${TUI_NAME}}"
   printf '%s%s\n' "$DEV_MARKER_PREFIX" "$dir" > "${tmp_dir}/release.txt"
   mv "${tmp_dir}/release.txt" "$RELEASE_MARKER"
   rmdir "$tmp_dir"
@@ -1725,6 +1815,9 @@ install_dev_build() (
   echo "Installed the local build from ${dist} into ${CACHE_DIR}:"
   echo "- ${APP_JAR}"
   echo "- ${LIB_JAR}"
+  if [[ -n "$TUI_NAME" && -x "${CACHE_DIR}/${TUI_NAME}" ]]; then
+    echo "- ${CACHE_DIR}/${TUI_NAME}"
+  fi
   echo "'atc' now runs it; 'atc update' restores the latest release."
 )
 
@@ -1910,7 +2003,7 @@ cmd_uninstall() {
     # Remove known artifacts only. A dev.* or download.* directory name does not
     # establish ownership, especially when ATC_CACHE_DIR points to a shared directory.
     rm -f -- "$RELEASE_MARKER" "$APP_JAR" "$LIB_JAR" "${APP_JAR}.tmp" "${LIB_JAR}.tmp" \
-      "${CACHE_DIR}/self-check"
+      "${CACHE_DIR}/self-check" ${TUI_NAME:+"${CACHE_DIR}/${TUI_NAME}"}
     rm -f -- "${STARTUP_CACHE_DIR}/atc.aot" "${STARTUP_CACHE_DIR}/atc.jsa" "$STARTUP_CACHE_KEY"
     rmdir -- "$STARTUP_CACHE_DIR" 2>/dev/null || true
     if rmdir -- "$CACHE_DIR" 2>/dev/null; then
@@ -1933,14 +2026,14 @@ cmd_dev() {
 # java, and ATC itself does not know them. Leaves the rest, in order, in RUN_ARGS and the
 # flags in JVM_OPTS. The value of an ATC option that takes one (-p 'text', -C dir, ...) is
 # forwarded untouched even when it starts with -Xm: the list of those options mirrors
-# `FlagsWithValues` in app/src/atc/Cli.scala (Split-HeapOptions in atc.ps1 carries the same
+# `CommandLine.FlagsWithValues` in shared/src/atc/CommandLine.scala (Split-HeapOptions in atc.ps1 carries the same
 # list). Bash 3.2: an empty array must be expanded as ${A[@]+"${A[@]}"} under `set -u`.
 extract_jvm_options() {
   JVM_OPTS=()
   RUN_ARGS=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      -c|--config|-C|--cwd|-m|--model|-p|--prompt|-i|--image|--mode|--output)
+      -c|--config|-C|--cwd|-m|--model|-p|--prompt|-i|--image|--mode|--output|--client)
         RUN_ARGS+=("$1"); shift
         [[ $# -eq 0 ]] || { RUN_ARGS+=("$1"); shift; } ;;
       -Xmx*|-Xms*)
@@ -2057,7 +2150,7 @@ cmd_rebuild_cache() {
 }
 
 cmd_run() {
-  local dev_dir
+  local dev_dir tui java_command
   extract_jvm_options "$@"
   set -- ${RUN_ARGS[@]+"${RUN_ARGS[@]}"}
   ensure_java
@@ -2070,7 +2163,15 @@ cmd_run() {
   # They are split into words, not matched against file names (see build_startup_cache).
   set -f
   # shellcheck disable=SC2086
-  exec java ${DEFAULT_JVM_OPTS} ${VERSIONED_JVM_OPTS[@]+"${VERSIONED_JVM_OPTS[@]}"} ${STARTUP_CACHE_OPTS[@]+"${STARTUP_CACHE_OPTS[@]}"} ${ATC_JAVA_OPTS:-} ${JVM_OPTS[@]+"${JVM_OPTS[@]}"} -Dfile.encoding=UTF-8 -Datc.lib.classpath="$LIB_JAR" -jar "$APP_JAR" "$@"
+  java_command=(java ${DEFAULT_JVM_OPTS} ${VERSIONED_JVM_OPTS[@]+"${VERSIONED_JVM_OPTS[@]}"} ${STARTUP_CACHE_OPTS[@]+"${STARTUP_CACHE_OPTS[@]}"} ${ATC_JAVA_OPTS:-} ${JVM_OPTS[@]+"${JVM_OPTS[@]}"} -Dfile.encoding=UTF-8 -Datc.lib.classpath="$LIB_JAR" -jar "$APP_JAR")
+  # The native terminal binary spawns the server with `java_command`, and directly execs
+  # `java_command` for flags that need no terminal UI (such as --help or --server).
+  tui="${ATC_TUI:-${TUI_NAME:+${CACHE_DIR}/${TUI_NAME}}}"
+  if [[ -n "$tui" && "$tui" != jvm && -f "$tui" && -x "$tui" ]]; then
+    exec "$tui" "${java_command[@]}" -- "$@"
+  fi
+  [[ -z "${ATC_TUI:-}" || "$tui" == jvm ]] || fail "ATC_TUI is not an executable file: ${ATC_TUI}"
+  exec "${java_command[@]}" "$@"
 }
 
 main() {

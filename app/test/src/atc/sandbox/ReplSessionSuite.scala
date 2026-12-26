@@ -605,4 +605,4 @@ class ReplSessionSuite extends munit.FunSuite, ReplAssertions:
       val failed = assertFails(repl.run("""println("before-boom"); throw RuntimeException("kaboom")"""))
       assert(failed.output.contains("before-boom"), failed.output)
       assert(!failed.replText.contains("before-boom"), failed.replText)
-      assert(ReplOutput.firstProblem(failed).exists(_.contains("kaboom")), ReplOutput.firstProblem(failed).toString)
+      assert(failed.error.getOrElse(failed.replText).contains("kaboom"), failed.toString)

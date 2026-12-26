@@ -526,7 +526,7 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
       val resultRef = AtomicReference[Evaluated]()
       val started = CountDownLatch(1)
       val worker = Threads.daemon("atc-repl-eval")(() => resultRef.set(evaluate(res, started)))
-      // Keep fatal errors (including `ThreadDeath`) off the terminal's stderr, which JLine owns.
+      // Keep fatal errors (including `ThreadDeath`) off the terminal's stderr, which the terminal client owns.
       worker.setUncaughtExceptionHandler((_, error) =>
         if !Threads.isThreadDeath(error) then atc.Debug.trace(error)
       )

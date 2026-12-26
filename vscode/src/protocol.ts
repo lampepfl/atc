@@ -1,4 +1,7 @@
-/** Shared TypeScript types for ATC's `--ide` JSONL stdio protocol and webview bridge. */
+/**
+ * TypeScript types for the JSONL protocol of ATC's agent server and for the webview bridge.
+ * The Scala side is `shared/src/atc/protocol/`; `unit.test.mjs` compares the two.
+ */
 
 export type SandboxMode = 'read-only' | 'local' | 'full';
 export type ModeArg = 'readonly' | 'local' | 'full';
@@ -263,6 +266,8 @@ export interface StateEvent {
   cwdReadable: boolean;
   projectConfigExists: boolean;
   parentProjectConfig?: string;
+  /** Whether ATC is allowed to update the terminal tab title (defaults to true when omitted). */
+  terminalTitle?: boolean;
   hasAutoSave: boolean;
   busy: boolean;
   title: string;
@@ -371,6 +376,8 @@ export interface AskRequestEvent {
   multiple: boolean;
   /** Startup has two fixed choices and an optional preference to save. */
   startupRememberLabel?: string;
+  /** Optional preview context for the prompt (such as the saved session offered for resume). */
+  detail?: string;
 }
 
 export interface SkillDiffLine {
@@ -463,15 +470,47 @@ export interface ImageAttachmentInfo {
   dataUri: string;
 }
 
+export interface ToolTextInfo {
+  name: string;
+  chars: number;
+  content?: string;
+}
+
 export interface RestoredMessage {
   role: 'user' | 'continuation' | 'monitor' | 'assistant' | 'tools';
   text?: string;
   images?: ImageAttachmentInfo[];
   imageLabels?: string[];
   imageCount?: number;
-  calls?: Array<{ id: string; name: string; code: string; texts?: Array<{ name: string; chars: number }> }>;
+  calls?: Array<{ id: string; name: string; code: string; texts?: ToolTextInfo[] }>;
   results?: Array<{ callId: string; output: string; isError: boolean }>;
 }
+
+/** Events not used by the VS Code extension: responses to terminal-only requests and
+ * interactive prompts sent to terminal clients (`--client menus` / `plain`). */
+export type TerminalEvent =
+  | { type: 'request_done'; requestId: string }
+  | { type: 'completions'; requestId: string; candidates: string[] }
+  | {
+      type: 'images_loaded';
+      requestId: string;
+      images?: ImageAttachmentInfo[];
+      error?: string;
+      classified?: string[];
+      /** Defaults to true when omitted. */
+      matched?: boolean;
+    }
+  | {
+      type: 'menu_request';
+      id: string;
+      title: string;
+      options: string[];
+      initial?: number;
+      multiple?: boolean;
+      checked?: number[];
+    }
+  | { type: 'confirm_request'; id: string; question: string }
+  | { type: 'input_request'; id: string; question: string; secret?: boolean };
 
 export type ServerEvent =
   | ReadyEvent
@@ -494,12 +533,13 @@ export type ServerEvent =
       id: number;
       title: string;
       code: string;
-      texts: Array<{ name: string; chars: number }>;
+      texts: ToolTextInfo[];
     }
   | { type: 'tool_print'; text: string; classified: boolean }
   | { type: 'command_running'; command: string }
   | { type: 'command_output'; text: string }
-  | { type: 'file_changed'; path: string; summary: string; preview: string }
+  /** `hasDiff` defaults to true when omitted. */
+  | { type: 'file_changed'; path: string; summary: string; preview: string; hasDiff?: boolean }
   | {
       type: 'tool_end';
       id: number;
@@ -508,8 +548,11 @@ export type ServerEvent =
       output: string;
       error?: string;
       images?: ImageAttachmentInfo[];
+      modelOutput?: string;
     }
   | { type: 'input_accepted'; text: string; images?: ImageAttachmentInfo[] }
+  /** Unconsumed steering input from an interrupted turn, returned to the draft buffer. */
+  | { type: 'input_returned'; text: string }
   | { type: 'monitor_message'; text: string }
   | { type: 'process_event'; text: string }
   | { type: 'todos'; items: TodoItem[] }
@@ -533,13 +576,14 @@ export type ServerEvent =
   | PathPolicyEvent
   | { type: 'output_block'; title: string; content: string; language: 'text' | 'scala' | 'markdown' }
   | { type: 'session_cleared' }
-  | { type: 'history_restored'; model: string; messages: RestoredMessage[] }
+  | { type: 'history_restored'; model: string; messages: RestoredMessage[]; title?: string }
   | { type: 'sessions_list'; requestId?: string; sessions: SavedSessionSummary[] }
   | PermissionRequestEvent
   | AskRequestEvent
   | SkillRequestEvent
   | ContinueRequestEvent
-  | TrustRequestEvent;
+  | TrustRequestEvent
+  | TerminalEvent;
 
 export type ClientMessage =
   | { type: 'prompt'; text: string; images?: ImageAttachmentInput[] }
@@ -627,6 +671,20 @@ export type ClientMessage =
   | { type: 'check_path_policy'; requestId: string; path: string }
   | { type: 'init_project' }
   | { type: 'get_state' }
+  | { type: 'hold_monitors' }
+  | { type: 'complete'; requestId: string; words: string[] }
+  | {
+      type: 'load_images';
+      requestId: string;
+      paths?: string[];
+      text?: string;
+      clipboard?: boolean;
+      allowClassified?: boolean;
+      literal?: boolean;
+    }
+  | { type: 'menu_response'; id: string; selected: number[] | null }
+  | { type: 'confirm_response'; id: string; yes: boolean }
+  | { type: 'input_response'; id: string; text: string | null }
   | { type: 'quit' };
 
 export type ConnectionStatus = 'stopped' | 'starting' | 'ready' | 'error';

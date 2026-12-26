@@ -8,7 +8,7 @@
 #
 # Needs bash for the `atc` wrapper, which starts the JVM.
 # Environment (see .env.example): ANTHROPIC_API_KEY, OPENAI_API_KEY, ATC_MODEL,
-# ATC_CONFIG, ATC_CWD, ATC_JAVA_OPTS, ATC_DEBUG, ATC_ENV_FILE, ATC_SKIP_BUILD.
+# ATC_CONFIG, ATC_CWD, ATC_JAVA_OPTS, ATC_TUI, ATC_DEBUG, ATC_ENV_FILE, ATC_SKIP_BUILD.
 set -eu
 
 ROOT=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
@@ -75,19 +75,33 @@ if [ "${ATC_SKIP_BUILD:-0}" != "1" ]; then
     needs_build=1
   # What the distribution is built from; the tests are not part of it.
   elif [ -n "$(find "$ROOT/build.mill" "$ROOT/app/src" "$ROOT/app/resources" "$ROOT/lib/src" \
-      -type f -newer "$STAMP" | head -1)" ]; then
+      "$ROOT/shared" "$ROOT/tui" -path "$ROOT/*/test" -prune -o -type f -newer "$STAMP" -print | head -1)" ]; then
     needs_build=1
   fi
 fi
 if [ "$needs_build" = 1 ]; then
-  echo "[start.sh] building distribution (./mill dist)..." >&2
-  (cd "$ROOT" && ./mill dist >/dev/null)
+  # Building the native terminal client requires clang; without it, the JARs run the JVM UI.
+  targets=dist
+  if command -v clang >/dev/null 2>&1; then targets='dist + distTui'; fi
+  echo "[start.sh] building distribution (./mill $targets)..." >&2
+  # shellcheck disable=SC2086 # one word per Mill argument
+  (cd "$ROOT" && ./mill $targets >/dev/null)
   touch "$STAMP"
 fi
 load_env
 if [ ! -f "$JAR" ] || [ ! -f "$LIBJAR" ]; then
   echo "[start.sh] no distribution in $DIST: run ./mill dist, or start without ATC_SKIP_BUILD=1" >&2
   exit 1
+fi
+
+if [ -z "${ATC_TUI:-}" ]; then
+  # Use the locally built native terminal binary when present.
+  for tui in "$ROOT"/out/distTui.dest/atc-tui-*; do
+    if [ -x "$tui" ]; then
+      export ATC_TUI="$tui"
+      break
+    fi
+  done
 fi
 
 [ -n "${ATC_MODEL:-}" ]  && set -- -m "$ATC_MODEL" "$@"

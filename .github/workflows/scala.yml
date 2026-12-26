@@ -68,10 +68,18 @@ jobs:
       if: runner.os == 'Windows'
       shell: pwsh
       run: ./mill.bat --no-daemon dist
+    - name: Build the native terminal program
+      if: runner.os != 'Windows'
+      shell: bash
+      run: ./mill distTui
+    - name: Run terminal-emulator TUI tests (native and JVM)
+      if: runner.os != 'Windows'
+      shell: bash
+      run: python3 tests/tui_pty_test.py --mode both
     - name: Run tests
       if: ${{ !cancelled() && runner.os != 'Windows' }}
       shell: bash
-      run: ./mill app.test
+      run: ./mill app.test + shared.jvm.test + shared.native.test + tui.jvm.test + tui.native.test
     - name: Run REPL interruption suite in isolation
       if: ${{ !cancelled() && runner.os != 'Windows' }}
       shell: bash
@@ -79,7 +87,7 @@ jobs:
     - name: Run tests (Windows, serial)
       if: ${{ !cancelled() && runner.os == 'Windows' }}
       shell: pwsh
-      run: ./mill.bat --no-daemon app.test
+      run: ./mill.bat --no-daemon app.test + shared.jvm.test + tui.jvm.test
     - name: Run REPL interruption suite in isolation (Windows)
       if: ${{ !cancelled() && runner.os == 'Windows' }}
       shell: pwsh
@@ -194,10 +202,10 @@ jobs:
         fi
         exit 1
 
-  # Publishing a GitHub release (tag X.Y.Z or vX.Y.Z) builds the distribution jars
-  # and the compiled VS Code extension (.vsix) in separate, cache-free jobs so npm
-  # packaging cannot touch the tested CLI jars. Only `publish-release` receives
-  # `contents: write`, and only `publish-vscode-marketplace` receives
+  # Publishing a GitHub release (tag X.Y.Z or vX.Y.Z) builds the distribution jars,
+  # the native terminal programs (one job per platform) and the compiled VS Code
+  # extension (.vsix) in separate, cache-free jobs so npm packaging cannot touch the
+  # tested CLI jars. Only `publish-release` receives `contents: write`, and only `publish-vscode-marketplace` receives
   # `id-token: write` (scoped to the `vscode-marketplace` environment for OIDC
   # Trusted Publishing); neither runs project code. Manual `workflow_dispatch`
   # runs only the VSIX build and Marketplace publish for an existing tag.
@@ -228,12 +236,8 @@ jobs:
         fi
     - name: Build distribution
       run: ./mill dist
-    - name: Run one turn with the built jars
-      run: |
-        printf '%s\n' '{"providers":{"echo":{"api":"echo","models":{"echo":{}}}},"model":"echo"}' > "$RUNNER_TEMP/echo.json"
-        java -Datc.lib.classpath=out/dist.dest/atc-lib.jar -jar out/dist.dest/atc.jar \
-          -c "$RUNNER_TEMP/echo.json" -C "$RUNNER_TEMP" -p 'run: 1 + 1' | tee "$RUNNER_TEMP/turn.txt"
-        grep -q 'res0: Int = 2' "$RUNNER_TEMP/turn.txt"
+    - name: Run terminal-emulator TUI tests (JVM)
+      run: python3 tests/tui_pty_test.py --mode jvm
     - name: Stage release jars
       run: |
         mkdir -p "$RUNNER_TEMP/release-jars"
@@ -243,6 +247,65 @@ jobs:
       with:
         name: release-jars
         path: ${{ runner.temp }}/release-jars/
+        if-no-files-found: error
+
+  # Build one native terminal binary per supported platform on the oldest available runner
+  # images so the binaries remain compatible with older glibc and macOS versions. Runs on
+  # pull requests too because linux-aarch64 and macos-x86_64 are not built in `build`, and
+  # a GitHub release is published before its binaries finish building.
+  build-release-tui:
+    if: github.event_name != 'workflow_dispatch'
+    name: Build ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, name: atc-tui-linux-x86_64 }
+          - { os: ubuntu-22.04-arm, name: atc-tui-linux-aarch64 }
+          - { os: macos-latest, name: atc-tui-macos-aarch64 }
+          - { os: macos-15-intel, name: atc-tui-macos-x86_64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - name: Set up JDK 21
+      uses: actions/setup-java@v6
+      with:
+        java-version: '21'
+        distribution: 'temurin'
+    # Ubuntu 22.04 defaults to clang 14; Scala Native requires clang 15+.
+    - name: Set up clang 15
+      if: runner.os == 'Linux'
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y clang-15
+        echo "LLVM_BIN=/usr/lib/llvm-15/bin" >> "$GITHUB_ENV"
+    - name: Build native terminal binary and jars for smoke test
+      run: ./mill distTui + dist
+    - name: Inspect dynamic library dependencies
+      env:
+        NAME: ${{ matrix.name }}
+      run: |
+        if [ "$RUNNER_OS" = macOS ]; then
+          otool -L "out/distTui.dest/$NAME"
+          vtool -show-build "out/distTui.dest/$NAME"
+        else
+          ldd "out/distTui.dest/$NAME"
+          echo "newest glibc symbol: $(objdump -T "out/distTui.dest/$NAME" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -1)"
+        fi
+    - name: Run terminal-emulator TUI tests (native)
+      env:
+        NAME: ${{ matrix.name }}
+      run: python3 tests/tui_pty_test.py --mode native --native-bin "out/distTui.dest/$NAME"
+    - uses: actions/upload-artifact@v7
+      with:
+        name: release-${{ matrix.name }}
+        path: out/distTui.dest/${{ matrix.name }}
         if-no-files-found: error
 
   build-release-vsix:
@@ -324,7 +387,7 @@ jobs:
 
   publish-release:
     if: github.event_name == 'release'
-    needs: [build-release-jars, build-release-vsix]
+    needs: [build-release-jars, build-release-tui, build-release-vsix]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -339,7 +402,12 @@ jobs:
       with:
         name: release-vsix
         path: assets
-    - name: Upload the jars and VS Code extension to the GitHub release
+    - uses: actions/download-artifact@v8
+      with:
+        pattern: release-atc-tui-*
+        merge-multiple: true
+        path: assets
+    - name: Upload the terminal programs, jars and VS Code extension to the GitHub release
       env:
         GH_TOKEN: ${{ github.token }}
         GH_REPO: ${{ github.repository }}
@@ -350,6 +418,8 @@ jobs:
           echo "::error::expected exactly one .vsix asset in assets/, found: ${vsix[*]}"
           exit 1
         fi
+        # Upload the JARs last: launchers treat the release as ready once both JARs are present.
+        gh release upload "$TAG" assets/atc-tui-*
         gh release upload "$TAG" assets/atc.jar assets/atc-lib.jar "${vsix[0]}"
         gh release view "$TAG" --json assets --jq '.assets[] | "\(.name)\t\(.size) bytes"'
 

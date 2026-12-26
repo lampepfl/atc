@@ -2,7 +2,7 @@ package atc
 
 import atc.config.{KeyBindings, ModelCatalog, ModelSpec, ProviderConfig, ProviderEdits, ProviderPreset}
 import atc.llm.ChatGPTAuth
-import atc.ui.Menus
+import atc.commands.MenuUi
 
 import java.nio.file.Path
 import java.time.Duration
@@ -231,7 +231,7 @@ object FirstRun:
   /** A sub-menu: Back returns to where the provider was chosen. */
   private def chooseModel(ui: Ui, models: List[ModelSpec]): Option[ModelSpec] =
     val labels = models.map(m => m.displayName.fold(m.modelId)(name => s"$name  (${m.modelId})"))
-    ui.choose("Choose a model", labels :+ Menus.BackLabel).flatMap: label =>
+    ui.choose("Choose a model", labels :+ MenuUi.BackLabel).flatMap: label =>
       models.zip(labels).collectFirst { case (m, l) if l == label => m }
 
   /** The messages of `e` and its causes (an SDK's "Request failed" alone does not explain why).

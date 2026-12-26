@@ -129,7 +129,7 @@ function Get-ReleaseSize($Assets) {
 # ---------------------------------------------------------------------------
 
 # While setup or update works, the tower of ATC's start-up banner (Banner.tower in
-# app/src/atc/ui/Banner.scala) lights up one part per stage, each with a label on its row:
+# tui/src/atc/ui/Banner.scala) lights up one part per stage, each with a label on its row:
 #
 #      . * .  ....  ready                  the beacon: the release is installed
 #   +====+====+
@@ -1171,13 +1171,13 @@ function Test-Terminal {
 }
 
 # Whether a start may ask about updates: a terminal and an interactive ATC. The options whose
-# value is skipped mirror `FlagsWithValues` in app/src/atc/Cli.scala.
+# value is skipped mirror `FlagsWithValues` in shared/src/atc/CommandLine.scala.
 function Test-StartupCheck([string[]]$Arguments) {
   if ($env:ATC_CHECK_UPDATES -eq '0' -or -not (Test-Terminal)) { return $false }
   for ($i = 0; $i -lt $Arguments.Count; $i++) {
     $arg = $Arguments[$i]
-    if ($arg -cin '-p', '--prompt', '--ide', '-h', '--help', '-v', '--version', '--init', '--init-global' -or $arg.StartsWith('--prompt=')) { return $false }
-    if ($arg -cin '-c', '--config', '-C', '--cwd', '-m', '--model', '-i', '--image', '--mode', '--output') {
+    if ($arg -cin '-p', '--prompt', '--ide', '--server', '-h', '--help', '-v', '--version', '--init', '--init-global' -or $arg.StartsWith('--prompt=')) { return $false }
+    if ($arg -cin '-c', '--config', '-C', '--cwd', '-m', '--model', '-i', '--image', '--mode', '--output', '--client') {
       if ($i + 1 -ge $Arguments.Count) { return $false }
       $i++
     }
@@ -1322,7 +1322,7 @@ function Test-Java {
 
 # The arguments for ATC and, apart from them, the JVM's -Xmx<size> and -Xms<size>. The value of
 # an ATC option that takes one (-p 'text', -C dir, ...) is forwarded untouched even when it
-# starts with -Xm: those options mirror `FlagsWithValues` in app/src/atc/Cli.scala.
+# starts with -Xm: those options mirror `FlagsWithValues` in shared/src/atc/CommandLine.scala.
 function Split-HeapOptions([string[]]$Arguments) {
   $heap = [Collections.Generic.List[string]]::new()
   $atc = [Collections.Generic.List[string]]::new()
@@ -1331,7 +1331,7 @@ function Split-HeapOptions([string[]]$Arguments) {
     if ($expectValue) {
       $expectValue = $false
       $atc.Add($arg)
-    } elseif ($arg -cin '-c', '--config', '-C', '--cwd', '-m', '--model', '-p', '--prompt', '-i', '--image', '--mode', '--output') {
+    } elseif ($arg -cin '-c', '--config', '-C', '--cwd', '-m', '--model', '-p', '--prompt', '-i', '--image', '--mode', '--output', '--client') {
       $expectValue = $true
       $atc.Add($arg)
     } elseif ($arg -cmatch '^-Xm[sx]') {

@@ -8,7 +8,6 @@ import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.{
   AtomicMoveNotSupportedException,
-  FileAlreadyExistsException,
   FileSystems,
   Files,
   LinkOption,
@@ -16,7 +15,7 @@ import java.nio.file.{
 }
 import java.nio.file.{OpenOption, Path, StandardCopyOption}
 import java.nio.file.StandardOpenOption.{CREATE, CREATE_NEW, WRITE}
-import java.nio.file.attribute.{PosixFileAttributeView, PosixFilePermissions, UserPrincipal}
+import java.nio.file.attribute.{PosixFilePermissions, UserPrincipal}
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
@@ -24,7 +23,7 @@ import scala.jdk.CollectionConverters.*
 import scala.util.Using
 import scala.util.control.NonFatal
 
-/** Files that can hold secrets: API keys, tokens, prompts, and saved sessions. A file created
+/** Files that can hold secrets: API keys, tokens, and saved sessions. A file created
   * by these methods is readable and writable by its owner only on POSIX filesystems, and uses
   * the filesystem's default access elsewhere. */
 private[atc] object OwnerOnlyFiles:
@@ -114,29 +113,3 @@ private[atc] object OwnerOnlyFiles:
       if !moved then
         try Files.deleteIfExists(temp)
         catch case _: IOException => ()
-
-  /** Prepare the prompt-history file without following a final symlink and
-    * make it owner-only on POSIX systems: user prompts can contain secrets.
-    * Returning a path under the resolved parent also prevents a parent symlink
-    * from being swapped after this check. */
-  def secureHistoryFile(path: Path): Path =
-    val absolute = path.toAbsolutePath.nn.normalize.nn
-    val parent = Option(absolute.getParent).getOrElse(
-      throw IllegalArgumentException(s"history path has no parent: $path")
-    )
-    Files.createDirectories(parent)
-    val resolved = parent.toRealPath().nn / absolute.getFileName.nn
-    if Files.isSymbolicLink(resolved) then
-      throw IllegalArgumentException(s"refusing a symbolic link as the history file: $path")
-    if !Files.exists(resolved, LinkOption.NOFOLLOW_LINKS) then
-      try create(resolved, Array.emptyByteArray)
-      catch case _: FileAlreadyExistsException => () // a concurrent ATC created it; validate below
-    if !Files.isRegularFile(resolved, LinkOption.NOFOLLOW_LINKS) then
-      throw IllegalArgumentException(s"history path is not a regular file: $path")
-    val posix = Files.getFileAttributeView(
-      resolved,
-      classOf[PosixFileAttributeView],
-      LinkOption.NOFOLLOW_LINKS,
-    )
-    if posix != null then posix.setPermissions(PosixFilePermissions.fromString("rw-------"))
-    resolved

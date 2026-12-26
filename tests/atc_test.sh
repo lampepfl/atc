@@ -19,6 +19,7 @@ export ATC_CACHE_DIR="$TEST_TMP/cache"
 export ATC_INSTALL_DIR="$TEST_TMP/bin"
 # The tower has tests of its own; the rest read the plain lines, even run from a terminal.
 export ATC_NO_ANIMATION=1
+unset ATC_TUI
 mkdir -p "$HOME"
 
 # shellcheck source=../atc
@@ -870,7 +871,7 @@ if have_sha256_tool; then
   # A release without digests is refused (fail closed).
   RELEASE_JSON_OVERRIDE="$(make_release_json 1004 v4.0.0 x x | grep -v '"digest"')"
   assert_fails "missing digest refuses the release" download_latest_release
-  assert_contains "missing digest message" "refusing to install an unverified jar" "$(stderr_of download_latest_release)"
+  assert_contains "missing digest message" "refusing to install an unverified file" "$(stderr_of download_latest_release)"
 
   unset -f release_json curl
   rm -rf "$CACHE_DIR"
@@ -904,6 +905,115 @@ EOF
 assert_succeeds "update without a sha256 tool keeps a matching install under bash -e" \
   env ERREXIT_TMP="$TEST_TMP/errexit" WRAPPER_UNDER_TEST="$WRAPPER" FIXTURE_PATH="$SCRIPT_DIR/fixtures/release.json" \
   bash -e "$errexit_script"
+
+# ---------------------------------------------------------------------------
+echo "--- the native terminal program ---"
+
+if have_sha256_tool; then
+  # On a system without a release program of its own the rest still has to work under a name.
+  TUI_NAME="${TUI_NAME:-atc-tui-test-arch}"
+  tui_file="$CACHE_DIR/$TUI_NAME"
+  ASSETS_DIR="$TEST_TMP/assets-tui"
+  mkdir -p "$ASSETS_DIR"
+  printf 'the app jar\n' > "$ASSETS_DIR/atc.jar"
+  printf 'the lib jar\n' > "$ASSETS_DIR/atc-lib.jar"
+  write_mock_tui() { # $1 = path, $2 = exit code without arguments
+    printf '%s\n' '#!/bin/sh' "[ \$# -gt 0 ] || exit $2" "printf 'tui=<%s>\\n' \"\$@\"" > "$1"
+    chmod +x "$1"
+  }
+  write_mock_tui "$ASSETS_DIR/$TUI_NAME" 2
+  tui_release() { # $1 = id, $2 = tag: a release that has the program
+    local asset="    { \"name\": \"$TUI_NAME\", \"size\": 5000000, \"digest\": \"sha256:$(sha256_of "$ASSETS_DIR/$TUI_NAME")\", \"browser_download_url\": \"https://example.com/$TUI_NAME\" },"
+    make_release_json "$1" "$2" "$(sha256_of "$ASSETS_DIR/atc.jar")" "$(sha256_of "$ASSETS_DIR/atc-lib.jar")" \
+      | awk -v asset="$asset" '{ print } /"assets": \[/ { print asset }'
+  }
+  RELEASE_JSON_OVERRIDE="$(tui_release 2001 v2.0.1)"
+  release_json() { printf '%s\n' "$RELEASE_JSON_OVERRIDE"; }
+  curl() { fake_asset_curl "$@"; }
+
+  assert_contains "assets: grep finds the program" "$TUI_NAME"$'\t'"https://example.com/$TUI_NAME" \
+    "$(extract_assets_grep "$RELEASE_JSON_OVERRIDE")"
+  assert_eq "sizes: the program counts" "155000000" "$(sum_asset_sizes "$(extract_asset_sizes_grep "$RELEASE_JSON_OVERRIDE")")"
+  if command -v jq >/dev/null 2>&1; then
+    assert_eq "assets: jq agrees with grep" "$(extract_assets_grep "$RELEASE_JSON_OVERRIDE" | sort)" \
+      "$(extract_assets_jq "$RELEASE_JSON_OVERRIDE" | sort)"
+    assert_eq "sizes: jq agrees with grep" "$(extract_asset_sizes_grep "$RELEASE_JSON_OVERRIDE" | sort)" \
+      "$(extract_asset_sizes_jq "$RELEASE_JSON_OVERRIDE" | sort)"
+  fi
+
+  rm -rf "$CACHE_DIR"
+  out="$(download_latest_release)"
+  assert_contains "the program is verified" "$TUI_NAME: verified (sha256)" "$out"
+  assert_contains "the installed summary lists the native program" "- $tui_file" "$out"
+  assert_succeeds "and installed as a program" test -x "$tui_file"
+
+  tui_bin="$TEST_TMP/tui-java"
+  write_mock_java "$tui_bin/java" 'openjdk version "21.0.4" 2024-07-16 LTS'
+  run_out="$(PATH="$tui_bin:$PATH" ATC_STARTUP_CACHE=0 main -Xmx4g -C '/my work' 2>/dev/null)"
+  assert_eq "atc starts the program with the server's command" "tui=<java>" "$(printf '%s\n' "$run_out" | head -n1)"
+  assert_contains "the heap option goes to the server's JVM" "tui=<-Xmx4g>" "$run_out"
+  assert_contains "ATC's own arguments follow the separator" \
+    "tui=<$APP_JAR>"$'\n'"tui=<-->"$'\n'"tui=<-C>"$'\n'"tui=</my work>" "$run_out"
+  run_out="$(PATH="$tui_bin:$PATH" ATC_STARTUP_CACHE=0 ATC_TUI=jvm main -C /work 2>/dev/null)"
+  assert_contains "ATC_TUI=jvm starts the jar" $'-jar\n'"$APP_JAR"$'\n-C\n/work' "$run_out"
+  write_mock_tui "$TEST_TMP/my-tui" 2
+  run_out="$(PATH="$tui_bin:$PATH" ATC_STARTUP_CACHE=0 ATC_TUI="$TEST_TMP/my-tui" main 2>/dev/null)"
+  assert_contains "ATC_TUI names another program" "tui=<java>" "$run_out"
+  assert_contains "invalid ATC_TUI fails clearly" "ATC_TUI is not an executable file" \
+    "$(PATH="$tui_bin:$PATH" ATC_STARTUP_CACHE=0 ATC_TUI=/nope stderr_of main)"
+
+  # An older wrapper downloaded this release without the program.
+  rm -f "$tui_file"
+  out="$(download_latest_release)"
+  assert_contains "a missing program is downloaded" "incomplete or failed checksum verification" "$out"
+  assert_succeeds "and is there again" test -x "$tui_file"
+
+  # One that cannot start, as with an older C library: the terminal UI of the jars.
+  write_mock_tui "$ASSETS_DIR/$TUI_NAME" 127
+  RELEASE_JSON_OVERRIDE="$(tui_release 2002 v2.0.2)"
+  out="$(download_latest_release)"
+  assert_contains "a program that does not start is reported" "$TUI_NAME does not run on this system" "$out"
+  run_out="$(PATH="$tui_bin:$PATH" ATC_STARTUP_CACHE=0 main -C /work 2>/dev/null)"
+  assert_contains "and the jar is started instead" $'-jar\n'"$APP_JAR"$'\n-C\n/work' "$run_out"
+  assert_contains "the release still counts as installed" "already up to date" "$(download_latest_release)"
+
+  # A program of another release would not match the jars.
+  RELEASE_JSON_OVERRIDE="$(make_release_json 2003 v2.0.3 "$(sha256_of "$ASSETS_DIR/atc.jar")" "$(sha256_of "$ASSETS_DIR/atc-lib.jar")")"
+  download_latest_release >/dev/null
+  assert_fails "a release without the program removes the old one" test -e "$tui_file"
+  run_out="$(PATH="$tui_bin:$PATH" ATC_STARTUP_CACHE=0 main -C /work 2>/dev/null)"
+  assert_contains "a release without the program runs the jar directly" $'-jar\n'"$APP_JAR"$'\n-C\n/work' "$run_out"
+  write_mock_tui "$tui_file" 2
+  assert_contains "an up-to-date jar-only release stays up to date" "already up to date" "$(download_latest_release)"
+  assert_fails "and cleans up a stray native program" test -e "$tui_file"
+
+  # A checkout's own build.
+  tui_checkout="$TEST_TMP/tui-checkout"
+  mkdir -p "$tui_checkout/out/dist.dest" "$tui_checkout/out/distTui.dest" "$tui_checkout/tui/src" "$tui_checkout/tui/test"
+  cp "$ASSETS_DIR/atc.jar" "$ASSETS_DIR/atc-lib.jar" "$tui_checkout/out/dist.dest/"
+  write_mock_tui "$tui_checkout/out/distTui.dest/$TUI_NAME" 2
+  out="$(main dev "$tui_checkout" 2>/dev/null)"
+  assert_succeeds "dev installs the checkout's program" test -x "$tui_file"
+  assert_contains "dev summary lists the native program" "- $tui_file" "$out"
+
+  # Stale TUI binary warnings: TUI-only stale vs both stale vs tests ignored.
+  touch -t 202001010000 "$tui_checkout/out/distTui.dest/$TUI_NAME"
+  touch -t 202101010000 "$tui_checkout/tui/src/Ui.scala"
+  touch -t 202201010000 "$tui_checkout/out/dist.dest/atc.jar" "$tui_checkout/out/dist.dest/atc-lib.jar"
+  assert_contains "stale TUI binary alone suggests distTui" "./mill distTui" "$(stderr_of main dev "$tui_checkout")"
+  touch -t 202001010000 "$tui_checkout/out/dist.dest/atc.jar"
+  assert_contains "stale jars and TUI suggest dist + distTui" "./mill dist + distTui" "$(stderr_of main dev "$tui_checkout")"
+  touch -t 202201010000 "$tui_checkout/out/dist.dest/atc.jar" "$tui_checkout/out/distTui.dest/$TUI_NAME"
+  printf 'class TuiSuite\n' > "$tui_checkout/tui/test/TuiSuite.scala"
+  assert_eq "a changed TUI test is not noted" "" "$(stderr_of main dev "$tui_checkout")"
+
+  main self uninstall >/dev/null 2>&1
+  assert_fails "uninstall removes it with the jars" test -e "$CACHE_DIR"
+  unset -f release_json curl
+  rm -rf "$CACHE_DIR"
+else
+  echo "  SKIP: no sha256 tool"
+fi
 
 # ---------------------------------------------------------------------------
 echo "--- setup tower ---"

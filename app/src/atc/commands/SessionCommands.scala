@@ -1,10 +1,9 @@
 package atc.commands
 
-import atc.{App, Debug, Models, SandboxRepl, SessionCore, TextFiles}
-import atc.agent.{Agent, AgentMessages, InputPredictor, ScalaToolRunner, SessionSnapshot, SessionStore}
+import atc.{Debug, Models, SandboxRepl, SessionCore, TextFiles}
+import atc.agent.{Agent, AgentMessages, InputPredictor, SessionSnapshot, SessionStore}
 import atc.config.{Config, ConfigEdits, ProjectTrust}
 import atc.host.Host
-import atc.llm.CancelledException
 import atc.perms.{Mode, Policy}
 import atc.platform.PlatformPath
 import atc.platform.PlatformPath./
@@ -15,183 +14,14 @@ import java.time.Instant
 import scala.util.Try
 import scala.util.control.NonFatal
 
-/** The conversation and its REPL: starting over, compacting, saving and
-  * resuming, `/run` and `/mode`, which needs a new REPL. */
-final class SessionCommands(app: App):
-  import app.{agent, cwd, host, policy, predictor, sandbox, tui}
-
-  /** Where the conversation is kept between runs in this directory. */
-  private lazy val autoSaveFile = SessionStore.autoSavePath(PlatformPath.userHome, cwd)
-
-  /** Clear the conversation, task state, output history and session grants; keep the models and mode. */
-  private def startOver(): Boolean =
-    SessionCore.startOver(
-      predictor,
-      sandbox,
-      agent,
-      host,
-      policy,
-      afterReset = () =>
-        tui.resetTodos()
-        tui.clearOutputHistory()
-        app.resetMonitorsHeld()
-        app.clearStagedImages(),
-    )
-
-  /** `/new`: also clears the window, so the new session starts on an empty screen. */
-  def newSession(): Unit =
-    if startOver() then
-      // The next start must not offer the conversation the user just discarded.
-      try Files.deleteIfExists(autoSaveFile)
-      catch case NonFatal(error) => Debug.trace(error)
-      tui.nameTab("")
-      app.updateStatus()
-      tui.clearScreen()
-      tui.success("new session: conversation, task notes and session grants cleared")
-
-  /** `/reset`. */
-  def reset(): Unit =
-    if SessionCore.restartRepl(sandbox, agent, predictor, "you asked for /reset") then
-      tui.success("REPL cleared; starts with the next tool call")
-
-  /** Return input queued during an interrupted command to the next prompt instead of auto-sending it. */
-  private def restoreQueuedInput(): Unit =
-    val queued = agent.takeQueuedInput()
-    if queued.nonEmpty then tui.draft(queued.mkString("\n"))
-
-  /** `/compact`. */
-  def compact(instructions: String): Unit =
-    predictor.invalidate()
-    tui.beginTurn()
-    var finished = false
-    try
-      SessionCommands.describeCompact(agent.compact(instructions, () => tui.isInterrupted)) match
-        case SessionCommands.CompactNotice.Success(msg) => tui.success(msg)
-        case SessionCommands.CompactNotice.Info(msg) => tui.info(msg)
-        case SessionCommands.CompactNotice.Warn(msg) => tui.warn(msg)
-      finished = true
-    catch
-      case _: CancelledException =>
-        restoreQueuedInput()
-        tui.info("Compaction cancelled; history unchanged.")
-    finally
-      tui.endTurn()
-      app.updateStatus()
-      if finished && !app.hasPendingInput then predictor.start()
-
-  /** `/mode`: cycle (no argument) or set the sandbox mode. A new REPL starts
-    * with only that mode's capabilities; its definitions are gone, the
-    * conversation stays. */
-  def switchMode(arg: String): Unit =
-    SessionCommands.switchMode(policy, sandbox, agent, predictor, app.models, arg) match
-      case SessionCommands.ModeResult.Invalid(err) => tui.error(err)
-      case SessionCommands.ModeResult.Unchanged(msg) => tui.info(msg)
-      case SessionCommands.ModeResult.Changed(_, msg) =>
-        app.updateStatus()
-        tui.success(msg)
-      case SessionCommands.ModeResult.Failed => ()
-
-  /** `/run`: the user runs Scala in the sandbox with the same API, givens and
-    * permissions as the agent. It is shown as a code block like an agent tool
-    * call, with the same keys (Ctrl-C interrupts, Ctrl-O expands). The code is
-    * the rest of the line (Enter continues it while brackets are open, see
-    * `Continuation`; a pasted block keeps its newlines), or else a block typed
-    * next that an empty line submits. The REPL is shared, so the agent is told
-    * on its next turn what was run and what came of it. */
-  def run(arg: String): Unit =
-    // `/run` mutates the persistent REPL and queues a note that is not part of
-    // history until the next real user turn. A prediction made before it is stale.
-    predictor.invalidate()
-    val code = if arg.nonEmpty then arg else readCode()
-    if code.trim.nonEmpty then
-      tui.beginTurn()
-      try
-        // The session first: starting it reports progress of its own, and when it fails the
-        // code block would otherwise stay open without its closing verdict line.
-        val s = sandbox.ensure()
-        tui.toolStart(code, "/run", inlineOutput = true)
-        val (result, decisions) = ScalaToolRunner.evaluate(s, policy, tui, code, Map.empty, () => tui.isInterrupted)
-        agent.noteUserRan(code, result, decisions)
-        if tui.isInterrupted then restoreQueuedInput()
-      catch
-        case _: CancelledException =>
-          restoreQueuedInput()
-          tui.info("Cancelled.")
-        case NonFatal(e) =>
-          tui.error(Debug.describe(e))
-          Debug.trace(e)
-      finally tui.endTurn()
-
-  /** The block of code typed after a bare `/run`; empty when cancelled (Ctrl-C, Ctrl-D). */
-  private def readCode(): String =
-    tui.info("Scala code; Enter on an empty line runs it, Ctrl-C cancels")
-    tui.suggest(None) // no ghost text while typing code
-    tui.readBlock(app.prompt).getOrElse("")
-
-  /** `/save`. A bare `/save` writes beside the automatic saves, outside the project, where a
-    * transcript cannot be committed with the repository or follow a symlink the repository planted. */
-  def save(arg: String): Unit =
-    SessionCommands.save(autoSaveFile, cwd, agent, arg, tui.customTitle) match
-      case Right(msg) => tui.success(msg)
-      case Left(err) => tui.error(err)
-
-  /** `/resume`. With no argument in an interactive terminal, opens a picker over recent saved
-    * sessions in `~/.atc/sessions/` (with this directory's auto-save listed first). */
-  def resume(arg: String): Unit =
-    val cleaned = SessionStore.unquotePath(arg)
-    if cleaned.nonEmpty then restore(SessionStore.read(SessionCommands.sessionPath(cwd, cleaned)))
-    else if !tui.menusAvailable then
-      if !Files.exists(autoSaveFile) then tui.info("No saved session for this directory.")
-      else restore(SessionStore.read(autoSaveFile))
-    else
-      val ordered = SessionCommands.listOrdered(autoSaveFile)
-      if ordered.isEmpty then tui.info("No saved sessions found.")
-      else
-        val now = Instant.now().nn
-        val labels = ordered.map((summary, isHere) => SessionCommands.formatEntry(summary, isHere, now))
-        tui.chooseIndex("Resume a saved session", labels).flatMap(ordered.lift).foreach: (selected, _) =>
-          restore(SessionStore.read(selected.path))
-
-  /** Apply this directory's startup preference before warming the REPL. */
-  def offerResume(): Unit =
-    SessionCommands.startInteractive(autoSaveFile, cwd, Config.globalDir, app.models, restore, tui.warn, tui.success):
-      (saved, rememberLabel) =>
-        val age = SessionStore.formatRelativeAge(Files.getLastModifiedTime(autoSaveFile).nn.toInstant.nn)
-        val title = saved.title.fold("")(t => s"$t · ")
-        val meta = s"${title}Saved $age · ${Format.plural(saved.history.size, "message")} · ${saved.model}"
-        val snippet =
-          if saved.task.goal.nonEmpty then s"Goal: ${saved.task.goal}"
-          else saved.userRequests.lastOption.fold("")(text => s"Last request: $text")
-        tui.preview(if snippet.isEmpty then meta else s"$meta — $snippet")
-        tui.chooseWithToggle(SessionCommands.ResumeQuestion, SessionCommands.ResumeOptions, rememberLabel)
-
-  /** After a turn: keep the conversation for [[offerResume]]. An empty conversation
-    * leaves the previous save in place. True when the conversation was written. */
-  def checkpoint(): Boolean =
-    SessionCommands.checkpoint(autoSaveFile, agent, cwd, tui.error, tui.customTitle)
-
-  /** At the end: save once more and say where the conversation is kept. */
-  def saveOnExit(): Unit =
-    if checkpoint() then tui.info("Session saved. Start ATC in this directory to resume.")
-
-  private def restore(saved: SessionSnapshot): Unit =
-    if startOver() then
-      val (modelHint, successMsg) = SessionCommands.restoreInto(saved, app.models, agent, host)
-      tui.nameTab(saved.title.getOrElse(""))
-      tui.showHistory(saved.history)
-      StatusCommands.formatTask(saved.task, saved.todos.size, includeTodosHint = false).foreach(tui.println)
-      if saved.todos.nonEmpty then tui.showTodosNow(saved.todos)
-      app.updateStatus()
-      modelHint.foreach(tui.info)
-      tui.success(successMsg)
-
+/** Saving, resuming and compacting the conversation, and switching the sandbox mode. */
 object SessionCommands:
   private val PreviewMaxChars = 48
   private[atc] val ResumeQuestion = "How would you like to start?"
   private[atc] val ResumeLabel = "Resume last session"
   private[atc] val ResumeOptions = List(ResumeLabel, "Start fresh")
 
-  /** Report the project preference after restoring, since the IDE replaces its timeline on resume. */
+  /** Report the project preference after restoring, since clients replace their timeline on resume. */
   private[atc] def startInteractive(
     path: => Path,
     cwd: Path,
@@ -219,6 +49,16 @@ object SessionCommands:
           warn(s"$message Automatic resume requires project trust.")
         else warn(s"$message An explicit config overrides it.")
       catch case NonFatal(error) => warn(s"Could not save the startup preference: ${Debug.message(error)}")
+
+  /** One-line summary of the saved session offered by the startup resume prompt. */
+  def describeSaved(saved: SessionSnapshot, path: Path): String =
+    val age = SessionStore.formatRelativeAge(Files.getLastModifiedTime(path).nn.toInstant.nn)
+    val title = saved.title.fold("")(t => s"$t · ")
+    val meta = s"${title}Saved $age · ${Format.plural(saved.history.size, "message")} · ${saved.model}"
+    val snippet =
+      if saved.task.goal.nonEmpty then s"Goal: ${saved.task.goal}"
+      else saved.userRequests.lastOption.fold("")(text => s"Last request: $text")
+    if snippet.isEmpty then meta else s"$meta — $snippet"
 
   /** Fresh startup skips the checkpoint entirely. Keep it available for a later manual resume. */
   private[atc] def startupSession(
@@ -360,7 +200,7 @@ object SessionCommands:
     (modelHint, msg)
 
   /** One picker row for `/resume`: location tag, relative age, message count, model, and snippet. */
-  private[commands] def formatEntry(
+  private[atc] def formatEntry(
     summary: SessionStore.Summary,
     isCurrentDirectory: Boolean,
     now: Instant = Instant.now().nn,

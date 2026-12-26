@@ -1,39 +1,139 @@
-# Terminal UI, IDE protocol and VS Code extension
+# Agent server, terminal client and VS Code extension
 
 Back to [Development guide](development.md).
 
-## The terminal
+ATC consists of an agent server and its clients. The server (`app/`, on the JVM) owns the model,
+sandbox, permission policy, and session state, exposing a single JSONL protocol. Both the
+terminal client (`tui/`) and the VS Code extension (`vscode/`) spawn their own server process
+and render its events.
 
-`Tui` implements `AgentUI` and coordinates turn lifecycle, prose rendering, input, and
-popup framing across focused components under `app/src/atc/ui/`:
+```text
+atc (launcher) ─→ atc-tui (Scala Native) ─ spawns ─→ java -jar atc.jar --server --client menus
+                                                       ↑ JSONL on stdin/stdout ↓
+VS Code extension ─────────── spawns ──────────────→ java -jar atc.jar --ide
+```
 
+## The agent server
+
+`atc --server` (alias `--ide`) runs `atc.server.AgentServer` over UTF-8
+newline-delimited JSON on stdin/stdout. `Main` captures the original streams and redirects
+`System.out` to `System.err` before starting the server, so REPL output-capture swaps or stray
+library prints never corrupt JSONL framing.
+
+The wire protocol lives in `shared/src/atc/protocol/`: `ServerEvent` and `ClientMessage` are
+uPickle case classes tagged by `type`, `Model.scala` defines the nested records, and
+`vscode/src/protocol.ts` mirrors them (`vscode/test/unit.test.mjs` verifies discriminator parity).
+Clients ignore unknown event types and new fields remain optional so the VS Code extension stays
+compatible across minor server version skew; the native terminal binary ships alongside the JARs
+in each release.
+
+`--client` tells the server what UI capabilities the connected client provides:
+
+| `--client` | Client | Behavior |
+|---|---|---|
+| `panels` (default) | VS Code | Bare `/model`, `/config`, … emit `open_panel`; first-run setup uses `setup_required` and webview panels |
+| `menus` | `atc-tui` on an interactive TTY | The server drives menus and first-run setup via `menu_request`, `confirm_request`, and `input_request` (`ServerMenus`) |
+| `plain` | `atc-tui` with `-p`, piped stdio, or a dumb terminal | Commands print plain lists; `-p` runs one non-interactive turn without prompting and exits with the turn's outcome |
+
+Tracked actions (`prompt`, `run_scala`, `command`, `get_state`) sent with a `requestId` receive
+`request_done` once the action and any turns it triggered complete, telling the terminal client
+when to open the next prompt. `complete` and `load_images` reply directly with `completions` and
+`images_loaded`. Image files and clipboard contents are loaded on the server so classified-file
+policy checks are enforced centrally; classified paths are returned by name without being read
+until the user confirms.
+
+The modules under `app/src/atc/server/`:
+
+- `AgentServer` — entry point orchestrating `ServerTransport`, `Onboarding`, and `ServerSession`.
+- `ServerTransport` — buffered JSONL reader/writer (64 MiB maximum line cap, matching the
+  extension client) and blocking prompt-response futures. Prompt responses
+  (`permission_response`, `menu_response`, …), `cancel`, and mid-turn `steer` resolve
+  immediately without waiting on the active turn; `kill_process` and image decoding are
+  offloaded off the reader thread so `cancel` and prompt responses never stall behind
+  child-process waits or large images.
+- `Onboarding` — configuration loading, `trust_request` prompts (using the shared
+  `ProjectTrust.promptSummary` model), first-run provider setup, provider model probing, and
+  ChatGPT OAuth sign-in.
+- `ProviderChanges` — origin checks shared by probing and saving, validation of provider
+  changes, and translation of partial model settings into configuration edits.
+- `ServerSession` — active session lifecycle, turn/REPL execution, and session persistence,
+  delegating to `StatePublisher` (monotonic state revisions, static metadata cache, and
+  coalescing background emission), `ModelActions` (mode/model/effort/provider updates),
+  `ServerCommands` and `ServerMenus` (slash commands and grant/skill/memory/process/monitor
+  control), and `ServerAgentUi` (`AgentUI` event bridge).
+- `ServerProtocol` & `StateEncoding` — encode server domain types into protocol events: blocking
+  prompts and structured session state (`policy`, `sessionGrants`, `skills`, `settingSpecs`,
+  reasoning efforts, attachment limits).
+
+Security boundaries live in the server so they hold identically across every client: untrusted
+project configs emit `trust_request` before `ready` and fail closed unless explicitly trusted
+(or `--approve-all`); permission prompts escape every model-supplied value through
+`PermissionRequest.visible`, pause the REPL timeout clock, and serialize concurrent `parallel`
+prompts; an unknown answer denies; skill creation never accepts session-wide grants;
+destructive memory clears/deletes require confirmation; and `tool_print` tags `Classified`
+output separately from model-visible `Classified(***)`.
+
+## The terminal client
+
+`tui/` compiles for both Scala Native and the JVM. Shared sources in `src/` stay within the
+subset accepted by both compilers (a released Scala compiler, no JLine, no Ox or virtual threads,
+and no `java.util.Locale`). Platform-specific code lives in `src-native/`, `src-jvm/`, and the
+C terminal shim (`resources-native/scala-native/atc_terminal.c`).
+
+- **Native binary (`atc-tui`, `NativeMain`):** invoked by the launcher as
+  `atc-tui <server command> -- [atc options]`. `ClientOptions` extracts the client-relevant
+  flags; invocations that need no terminal UI (`--help`, `--init`, `--server`, `--output json`, …)
+  replace the process with the server command via `execvp`. Otherwise the server runs as a child
+  process (`ChildServer`). In plain mode (or when stderr is redirected), server stderr is
+  inherited; otherwise the client buffers the tail of stderr and displays it if the server exits
+  unexpectedly.
+- **JVM variant (`Main.runTui`):** runs the same client over JLine (`JvmTerminal`) with the
+  server on a daemon thread in the same JVM (`InProcessServer`), connected by pipes carrying the
+  same JSONL protocol. Used on Windows, when invoking `java -jar atc.jar` directly without
+  `--server`, when a platform has no native binary, or when `ATC_TUI=jvm` is set.
+
+`TerminalClient` coordinates three threads: the main thread reads prompts when idle and waits
+while the server works, the event thread renders incoming server events, and the prompt thread
+displays server-initiated dialogs sequentially so a dialog can wait or be withdrawn while events
+keep streaming. Only one thread reads the terminal at a time: when a dialog or background turn
+starts while the main thread is at the prompt, `takeTerminal` interrupts that prompt read and
+carries any partial input forward as a steering draft. Because non-interactive (`plain`) reads
+cannot be interrupted, the client sends `hold_monitors` before each read. Terminal-local commands
+(`/help`, `/todos`, `/output`, `/image`, and `/quit`) are handled directly in the client.
+
+`Tui` coordinates turn lifecycle, prose rendering, input, and popup framing across focused
+components under `tui/src/atc/ui/`:
+
+- `Terminal` — decoded key input and text/escape output. An interactive terminal stays in raw
+  mode while open, enabling bracketed paste and (where supported) focus reporting so Ctrl-C and
+  Ctrl-Z arrive as keys. `SIGINT`, `SIGTERM`, and `SIGHUP` restore the terminal and shut down
+  cleanly.
 - `Screen` — line-boundary tracking (`markNewline`), ANSI styles, terminal width caching,
   `LiveRegion`, and the spinner; its monitor is the TUI's lock.
 - `Banner` — startup ATC tower emblem, title, aligned metadata rows, and key hints
   (stacking on narrow terminals).
-- `StatusLine` & `TmuxWindow` — reserved footer row, window title (OSC 0), tmux window name,
+- `StatusLine`, `Footer` & `TmuxWindow` — reserved footer row, window title (OSC 0), tmux window name,
   and Program Status Protocol (OSC 7501).
 - `ToolBlock` & `ToolHistory` — compact/expanded tool call rendering, live output via
-  `TailBuffer`, summaries via `ReplOutput.firstProblem`, and `/output` history replay.
+  `TailBuffer`, summaries via `ToolResult.firstProblem`, and `/output` history replay.
 - `ThinkingView`, `TodoView`, `ProcessLog` — incremental reasoning, TODO progress diffs,
   and deferred process/monitor event formatting.
 - `Dialogs` & `ListMenu` — interactive menus (`MenuState`, `MenuKey`) and unified approval
   flows (`Dialogs.runApproval`).
-- `PromptReader`, `CommandPopup`, `KeyReader` — JLine line reader, `/` slash-command popup
+- `PromptReader`, `LineBuffer`, `PromptHistory`, `CommandPopup`, `KeyReader` — line editor, `/` slash-command popup
   state machine, and turn-time steering key reader.
 - `PastedText`, `PastedImages` — numbered inline placeholders for long
   pastes and attached/pasted images.
 - `MarkdownStream`, `Highlight`, `TextLayout`, `Format`, `Glyphs`, `Ansi`, `Alerts`, `Notifier`.
 
 `Glyphs` chooses Unicode or ASCII markers, menu markers and control separators included:
-ASCII with `ATC_ASCII` or on a terminal that reports no UTF encoding. `Ansi` removes terminal
+ASCII with `ATC_ASCII` or in a locale without UTF-8. `Ansi` removes terminal
 controls from external text before display (`Ansi.sanitize`, `Ansi.sanitizeInline`). Keep
 model-visible capture text unchanged; sanitize only at display boundaries. A `-p` run uses
 a dumb UTF-8 terminal on standard error and writes the model's own answer to standard output
 (`Screen.writeAnswer`), without bullets or indentation, so a script can take the answer
 alone. Notices, progress lines, tool blocks and statistics go to standard error. With
-`--output json`, `Main` isolates UTF-8 `stdout` (redirecting `System.out` to `System.err`,
-matching `--ide`) and `JsonReporter` writes newline-delimited JSON events (`start`, `status`,
+`--output json`, no client runs: `Main` isolates UTF-8 `stdout` as for `--server`, and `JsonReporter` writes newline-delimited JSON events (`start`, `status`,
 `thinking`, `tool_start`, `file_changed`, `tool_end`, `delta`, `note`, `info`, `warn`,
 `error`, and `result`) to standard output while suppressing terminal tool/print output.
 
@@ -43,7 +143,7 @@ cancels block input. During a turn, `KeyReader` collects corrections and unsent 
 (supporting Backspace, Ctrl-W to delete the last word, and Ctrl-U or lone Esc to discard the
 draft) and handles escape sequences, stopping on timeout or EOF. Menu reads pause `KeyReader`.
 
-Slash-command menus follow a consistent navigation model through `Tui`. Single-selection
+Slash-command menus follow a consistent navigation model defined by the server's `MenuUi`. Single-selection
 pickers (`/model`, `/effort`, `/perms revoke`) apply the chosen option and close.
 Repeating menus (`/providers`, `/config`, `/memory`, `/skills`) use `menuLoop`, rebuilding
 rows after each edit to reflect updated state and ending with a `Done` entry. Nested submenus
@@ -53,7 +153,7 @@ looping menu, while choosing `Back` or canceling a nested step navigates up one 
 always navigates up one level with matching footer hints (`Esc back`, `Esc cancel` for agent
 questions, and `Esc deny` for permission prompts).
 
-All menus are rendered by `ListMenu` inside a `LiveRegion` with raw-mode input; `MenuState`
+All menus are rendered by `ListMenu` inside a `LiveRegion`; `MenuState`
 encapsulates pure selection, filtering, and viewport state, while `MenuKey` shares
 escape-sequence decoding with `KeyReader`. Dialog menus (permission requests, questions, and
 confirmations) omit a title row because their prompt text stands directly above, indenting
@@ -65,13 +165,11 @@ identity so selections survive filter changes, and initially checked items appea
 Menus open on the active value (or the last chosen item in `menuLoop`) and print a one-line
 summary upon exit. Short non-filterable single-choice menus (2 to 9 options) number their
 rows automatically and accept `1` through `N` as direct selection shortcuts. Menus handle
-focus reports and redraw on terminal resize. Bracketed paste is enabled while reading so
-pasted newlines or digits cannot act as confirmations, and both Enter and number shortcuts are
+focus reports and redraw on terminal resize. Bracketed paste is always on, so pasted newlines or digits cannot act as confirmations, and both Enter and number shortcuts are
 ignored for 300 ms after opening (`ListMenu.EnterDelayNanos`, injectable for tests and
 restarted by premature confirmations or unsolicited typing in non-filterable menus) so stray
-input typed as a permission dialog opens cannot accidentally approve an option. Cleanup steps
-in `ListMenu.run` (`setAttributes`, `PasteOff`, `ShowCursor`) are isolated so a terminal
-attribute failure cannot leave the cursor hidden or paste mode stuck on. Permission detail
+input typed as a permission dialog opens cannot accidentally approve an option. If the server
+withdraws a pending prompt (`prompt_cancelled`), its menu closes automatically. Permission detail
 rows dim field labels, keep `reason:` values unstyled, tint target paths or commands yellow,
 and bold-highlight `note:` warnings. Project trust dialogs default to running without
 untrusted grants and display each classified model's resolved `provider/alias` and model ID.
@@ -80,8 +178,8 @@ and opens with `Deny` preselected. After any dialog closes, the turn key reader 
 mode in case the dialog consumed the closing paste sequence.
 
 While the main prompt holds a single word starting with `/`, `CommandPopup` lists the
-matching `Commands.commandTable` rows (built-in commands, their aliases when matched via an
-alias as `usage (/alias)`, and discovered skills) in JLine's `post` area under the buffer,
+matching rows of the state's `commands` (built-in commands, their aliases when matched via an
+alias as `usage (/alias)`, and discovered skills) under the line being edited,
 with an exact name or alias preselected. Tab cycles through the list; Shift-Tab goes back.
 The only match fills in a space when the command takes arguments, and Tab then completes
 those. ↑/↓ move the selection; Enter runs the selection, so no alias may be a prefix of
@@ -94,50 +192,47 @@ three lines or 800 characters (`PastedText.isLong`) displays a numbered placehol
 `[Pasted text #1: 120 lines]` in main prompts and answer fields and expands back on
 submission; Backspace immediately after a placeholder removes it as a unit. `PastedImages`
 uses the same inline chip model (`[Image #1: shot.png 1280x720]`) for terminal image input:
-`Ctrl-V` (and `Alt-V`) reads clipboard images via `Clipboard` (`osascript` on macOS,
+`Ctrl-V` (and `Alt-V`) has the server read clipboard images via `Clipboard` (`osascript` on macOS,
 `wl-paste`/`xclip` on Linux, and `powershell.exe -STA` on Windows, avoiding AWT
 initialization and macOS Dock icons, with bounded concurrent stdout draining so timeouts
 never hang), and bracketed paste auto-detects dragged or pasted local image paths
 (`Images.parsePastedPaths`, skipped inside slash commands). `/image` (alias `/attach`,
-`ImageCommands`) manages staged images sharing capacity with inline chips, and `-i`/`--image`
-attaches images from the CLI; all local file entry points guard paths marked `classified` by
-policy before reading.
+`StagedImages`) manages staged images sharing capacity with inline chips, and `-i`/`--image`
+attaches images from the CLI; the server guards paths marked `classified` by
+policy before it reads them.
 
 During a turn, Enter submits a steering message while unsent text previews in the status
 line. Bracketed pastes preserve newlines without submitting individual lines, and the footer
-refreshes when the paste finishes or pauses rather than on every byte. `StatusLine` uses
-JLine `Status` to reserve a terminal row for the active operation, elapsed time, mode, model,
+refreshes when the paste finishes or pauses rather than on every byte. `StatusLine` keeps
+a terminal row, below a scroll region set by `Footer`, for the active operation, elapsed time, mode, model,
 directory, live spawned process/monitor counts, expanded badge, streaming speed, and right-aligned
-context usage. The host pushes count updates through `HostOutput.backgroundChanged` after releasing
-its locks to prevent lock-order deadlock; while the prompt reads, `Tui.backgroundChanged`
-updates the footer inside `PromptReader.whileReading` (`callWidget`). Every footer update
-flows through `StatusLine.draw`, which flushes the terminal writer after `Status.update` so
-JLine's closing synchronized-output sequence (`ESC[?2026l`) is never left buffered. Before
+context usage. Counts and usage come with the server's `state` events. Each footer draw is one
+synchronized update (`ESC[?2026h` … `ESC[?2026l`) that leaves the cursor where it was. Before
 clearing the screen (`/new`, Ctrl-L), `Screen.beforeClear` resets the footer's scroll region
 and clears its row so terminals move the entire viewport into scrollback.
 
 `StreamRate` estimates output tokens per second from the character count of streamed reasoning
 and reply text, using the same four characters per token as `ContextManager`. The first chunk
 sets the baseline. Samples cover the last two seconds and update at most four times a second.
-The IDE sends fresh samples in the optional `tokensPerSecond` field on `thinking` and `delta`
+The server sends fresh samples in the optional `tokensPerSecond` field on `thinking` and `delta`
 events. The footer and the sidebar clear the reading on a search, a stall or the end of a
 response. Provider-reported usage and cost accounting are unchanged.
 
-Resize signals update the footer even while a menu has paused the turn's key reader. `Screen`
-caches terminal dimensions per resize. Streaming text flushes once per incoming update.
+The terminal size is polled on each key read so resizes update the footer even while a menu has
+paused the turn's key reader. `Screen` caches dimensions between polls. Streaming text flushes once per incoming update.
 `LiveRegion.redraw` compares rows against the previous view, repaints from the first changed
 row, fits every row to one terminal row (`Screen.fit` stops scanning once full), and erases
 individual lines rather than to end-of-screen so the footer is never disturbed.
 
 `Notifier` and `Alerts` send notifications (`auto`, `system`, `terminal`, `bell`, `off`) only
 after `QuestionDelayMillis` (10 s) or `TurnDelayMillis` (30 s) without typing or terminal
-focus. Focus reports (`ESC[?1004h`) are active only during raw-mode reads. `StatusLine.refreshTitle`
+focus. Focus reports (`ESC[?1004h`) are on while the terminal is open. `StatusLine.refreshTitle`
 maintains OSC 0 tab titles (pushing/popping xterm's title stack), delegates tmux window
 renaming to `TmuxWindow`, and emits Program Status Protocol sequences (OSC 7501).
 
 `TextLayout` wraps complete lines by terminal cell width while preserving ANSI styles and
 Unicode code points. `MarkdownStream` incrementally renders headings, lists, quotes, rules,
-fenced code blocks (`Highlight` uses the Scala 3 scanner with bounded preceding context),
+fenced code blocks (`Highlight` scans for comments, literals and keywords with bounded preceding context),
 tables (switching wide multi-column tables to labeled records), and inline styles with
 zero-per-char allocations in `flow()`.
 
@@ -145,50 +240,12 @@ In compact view (the terminal default), an active tool block renders in a single
 with O(1) live-row windowing, bounded `TailBuffer.headLines` / `endsWithNewline`, and ~30 fps
 compact redraw throttling so high-throughput command output stays responsive. On completion,
 it collapses into a summary with inline file diffs and the first problem from
-`ReplOutput.firstProblem`. Ctrl-O toggles expanded view. `ToolHistory` retains up to 200
+`ToolResult.firstProblem`. Ctrl-O toggles expanded view. `ToolHistory` retains up to 200
 results within an 8-million-character memory budget for `/output <n|last> [line]` replay
 (excluding classified user-only output). Prompt history is owner-only on POSIX systems
-(`OwnerOnlyFiles.secureHistoryFile`) and rejects final symlinks.
+(`PromptHistory.secure`) and rejects final symlinks.
 
-## IDE protocol and VS Code extension
-
-`atc --ide` runs `atc.ide.IdeServer` over UTF-8 newline-delimited JSON (`JSONL`) on
-stdin/stdout so editor extensions can drive a persistent REPL session without scraping
-terminal escape codes. `Main` captures the original `System.in` and UTF-8 `System.out`
-streams and redirects `System.out` to `System.err` before starting the server, ensuring REPL
-output-capture swaps or stray library prints never corrupt stdout JSONL framing.
-
-The IDE backend under `app/src/atc/ide/` is split into focused modules sharing
-`SessionCore` with the terminal frontend:
-
-- `IdeServer` — entry point orchestrating `IdeTransport`, `IdeOnboarding`, and `IdeSession`.
-- `IdeTransport` — buffered JSONL reader/writer (64 MiB maximum line cap, matching the
-  extension client) and blocking prompt-response futures. Prompt responses
-  (`permission_response`, `ask_response`, `skill_response`, `continue_response`,
-  `trust_response`), `cancel`, and mid-turn `steer` resolve immediately without waiting on
-  the active turn; `kill_process` and image decoding are offloaded off the reader thread so
-  `cancel` and prompt responses never stall behind child-process waits or large images.
-- `IdeOnboarding` — configuration loading, `trust_request` prompts (using the shared
-  `ProjectTrust.promptSummary` model), first-run provider setup, provider model probing, and
-  ChatGPT OAuth sign-in.
-- `IdeProviderEdits` — origin checks shared by probing and saving, validation of provider
-  changes, and translation of partial model settings into configuration edits.
-- `IdeSession` — active session lifecycle, turn/REPL execution, and session persistence,
-  delegating to `IdeStatePublisher` (monotonic state revisions, static metadata cache, and
-  coalescing background emission), `IdeModelActions` (mode/model/effort/provider updates),
-  `IdeCommands` (slash commands and grant/skill/memory/process/monitor control), and
-  `IdeAgentUi` (`AgentUI` event bridge).
-- `IdeProtocol` & `IdeStateJson` — JSONL codecs for client commands, server events,
-  blocking prompts, and structured state fragments (`policy`, `sessionGrants`, `skills`,
-  `settingSpecs`, reasoning efforts, attachment limits), verified against `vscode/src/protocol.ts`
-  by `vscode/test/unit.test.mjs`.
-
-All security boundaries match the terminal UI: untrusted project configs emit `trust_request`
-before `ready` and fail closed unless explicitly trusted (or `--approve-all`); permission
-prompts escape every model-supplied value through `PermissionRequest.visible`, pause the REPL
-timeout clock, and serialize concurrent `parallel` prompts; skill creation never accepts
-session-wide grants; destructive memory clears/deletes require confirmation; and `tool_print`
-tags `Classified` output separately from model-visible `Classified(***)`.
+## VS Code extension
 
 The TypeScript VS Code extension lives in `vscode/`:
 
@@ -206,7 +263,7 @@ The TypeScript VS Code extension lives in `vscode/`:
   `events.ts`, `markdown.ts`, `highlight.ts`, `settingsUi.ts` + `settings/`, `sheets.ts` +
   `sheets/`, modular CSS partials under `styles/`), featuring incremental finalized-block
   Markdown rendering, `requestAnimationFrame`-batched streaming output, form-preserving
-  settings updates, IME `isComposing` guards, and exhaustive `assertNever` event handling.
+  settings updates, IME `isComposing` guards, and event handling checked for exhaustiveness.
 - **Configuration schema (`vscode/schemas/atc-config.schema.json`):** JSON Schema for
   `.atc/config.json`, kept in verified parity with Scala's `Config`, `Access`, `Mode`,
   `ProviderConfig.Apis`, and `ModelConfig.ReasoningEfforts` by `ConfigSuite`.
