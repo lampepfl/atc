@@ -163,6 +163,12 @@ private[ui] final class ListMenu(
 ):
   import screen.styled
 
+  private var activeRedraw: Option[() => Unit] = None
+
+  /** Redraw the active menu immediately on terminal resize (called inside [[Tui]]'s resize frame). */
+  def resize(): Unit = screen.withLock:
+    activeRedraw.foreach(_())
+
   /** The chosen items, `None` when the menu was left without a choice. Every row starts
     * with `indent`; an empty `title` draws no title row, for a menu under its question. */
   def run(
@@ -184,16 +190,23 @@ private[ui] final class ListMenu(
         screen.ensureNewline()
         screen.LiveRegion()
       var page = MenuState.MaxRows
+      var drawnSize = (screen.width, screen.height)
       def draw(force: Boolean = false): Unit = screen.frame:
         val (lines, rows) = ListMenu.render(state, title, keys, !status.shown, screen, indent)
         page = rows
+        drawnSize = (screen.width, screen.height)
         region.redraw(lines, force)
       val outcome = status.withHint(keys):
+        screen.withLock:
+          activeRedraw = Some(() => draw(force = true))
         try
           screen.frame(screen.writeStyle(Ansi.HideCursor))
           draw()
-          read(state, () => page, draw)
-        finally screen.frame(screen.writeStyle(Ansi.ShowCursor))
+          read(state, () => page, () => drawnSize, draw)
+        finally
+          screen.withLock:
+            activeRedraw = None
+          screen.frame(screen.writeStyle(Ansi.ShowCursor))
       screen.frame:
         outcome match
           case MenuState.Outcome.Chosen(items) =>
@@ -214,14 +227,18 @@ private[ui] final class ListMenu(
     * Nothing pasted is a key, and Enter counts only [[ListMenu.EnterDelayNanos]] after
     * the menu opened: a newline typed or pasted just before must not choose the first
     * row, which in a permission request allows it. */
-  private def read(state: MenuState, page: () => Int, draw: Boolean => Unit): MenuState.Outcome =
+  private def read(
+    state: MenuState,
+    page: () => Int,
+    drawnSize: () => (Int, Int),
+    draw: Boolean => Unit,
+  ): MenuState.Outcome =
     val terminal = screen.terminal
     // Enter and hotkeys count once the menu has been open, and free of typed text it ignores, for
     // `enterDelayNanos`: a line the user was typing as the menu opened must not end on a choice.
     var quietSince = clock()
     var pasting = false
     var skipLf = false
-    var size = (screen.width, screen.height)
     var outcome: MenuState.Outcome = MenuState.Outcome.Continue
     def confirmReady(): Boolean =
       val now = clock()
@@ -233,10 +250,7 @@ private[ui] final class ListMenu(
       outcome = state(key, page())
       if outcome == MenuState.Outcome.Continue then draw(false)
     while outcome == MenuState.Outcome.Continue do
-      val currentSize = (screen.width, screen.height)
-      if currentSize != size then
-        size = currentSize
-        draw(true)
+      if (screen.width, screen.height) != drawnSize() then draw(true)
       if dismissed() then outcome = MenuState.Outcome.Cancelled
       else
         terminal.read(100L) match

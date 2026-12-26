@@ -11,7 +11,9 @@ final class TestTerminal(
   output: ByteArrayOutputStream,
   val plain: Boolean = false,
   override val hasScrollRegion: Boolean = true,
+  reflows: Boolean = true,
 ) extends ByteTerminal, AutoCloseable:
+  override def reflowsOnResize: Boolean = !plain && reflows
   private val keys = LinkedBlockingQueue[Int]()
   @volatile private var ended = false
   private val screen = Utf8Output(output)
@@ -77,7 +79,8 @@ object TestTerminal:
     height: Int = 24,
     output: ByteArrayOutputStream = ByteArrayOutputStream(),
     plain: Boolean = false,
-  ): TestTerminal = new TestTerminal((width, height), output, plain)
+    reflows: Boolean = true,
+  ): TestTerminal = new TestTerminal((width, height), output, plain, reflows = reflows)
 
   /** A screen with Unicode glyphs on a terminal `width` columns wide. */
   def screen(width: Int = 80, output: ByteArrayOutputStream = ByteArrayOutputStream()): Screen =

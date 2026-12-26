@@ -19,7 +19,10 @@ private[atc] final class JvmTerminal private (terminal: org.jline.terminal.Termi
   private val original: Attributes = terminal.getAttributes.nn
   def plain: Boolean = false
   val unicode: Boolean = Option(terminal.encoding()).exists(_.name.nn.lowerCase.contains("utf"))
-  override val reportsFocus: Boolean = Terminal.reportsFocus(Option(terminal.getType).getOrElse(""))
+  private val termType = Option(terminal.getType).getOrElse("")
+  override val reportsFocus: Boolean = Terminal.reportsFocus(termType)
+  override val reflowsOnResize: Boolean =
+    Terminal.reflowsOnResize(termType, Option(System.getenv("TMUX")).exists(_.nonEmpty))
   def size: (Int, Int) = (terminal.getColumns, terminal.getRows)
   def write(text: String): Unit =
     val _ = pending.append(text)
@@ -36,7 +39,7 @@ private[atc] final class JvmTerminal private (terminal: org.jline.terminal.Termi
 
   private val reader = terminal.reader().nn
   private val closed = AtomicBoolean(false)
-  private val onExit = Thread((() => close()): Runnable, "atc-restore-terminal")
+  private lazy val onExit = Thread((() => close()): Runnable, "atc-restore-terminal")
 
   locally:
     try

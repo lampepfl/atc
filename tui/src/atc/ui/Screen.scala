@@ -201,21 +201,33 @@ private[ui] final class Screen(
     private var tailBefore = _tail
     /** The rows this region owns, and what is on them. */
     private var previousLines = List.empty[String]
+    /** Terminal width when `previousLines` was drawn; narrowing below this can wrap lines. */
+    private var drawnWidth = 0
     def redraw(lines: List[String], force: Boolean = false, preFitted: Boolean = false): Unit =
+      val currentWidth = width
       val rows = if preFitted then lines else lines.map(fit(_, 0))
-      if force || rows != previousLines then
+      val narrowed = previousLines.nonEmpty && drawnWidth > 0 && currentWidth < drawnWidth
+      val beforeRows =
+        if narrowed && terminal.reflowsOnResize then
+          val maxRows = (height - 1).max(1).max(previousLines.size)
+          previousLines.map(Screen.wrappedRows(_, currentWidth)).sum.min(maxRows)
+        else previousLines.size
+      if force || narrowed || rows != previousLines then
         if previousLines.isEmpty then
           ensureNewline()
           tailBefore = _tail
-        write(Screen.replaceRows(previousLines, rows, force))
+        write(Screen.replaceRows(previousLines, rows, force || narrowed, beforeRows))
         _tail = rows.lastOption match
           case Some("") => "\n\n"
           case Some(last) => last.takeRight(1) + "\n"
           case None => tailBefore
         previousLines = rows
+        drawnWidth = if rows.isEmpty then 0 else currentWidth
     def clear(): Unit = redraw(Nil)
     /** Keep what is drawn as ordinary output. */
-    def freeze(): Unit = previousLines = Nil
+    def freeze(): Unit =
+      previousLines = Nil
+      drawnWidth = 0
 
   // ── spinner ───────────────────────────────────────────────────────
 
@@ -270,18 +282,52 @@ private[ui] final class Screen(
 
 object Screen:
   /** Replace owned rows with the cursor initially just below them. Leave everything below
-    * that region intact and finish immediately below the replacement. */
-  private[ui] def replaceRows(before: List[String], after: List[String], force: Boolean = false): String =
-    val prefix = if force then 0 else before.zip(after).takeWhile((a, b) => a == b).size
+    * that region intact and finish immediately below the replacement. `beforeRows` is the
+    * physical row count occupied by `before` on screen (which can exceed `before.size` when
+    * a reflowing terminal wraps lines on horizontal narrow). */
+  private[ui] def replaceRows(
+    before: List[String],
+    after: List[String],
+    force: Boolean = false,
+    beforeRows: Int = -1,
+  ): String =
+    val physicalBefore = if beforeRows >= 0 then beforeRows else before.size
+    val wrapped = physicalBefore != before.size
+    val prefix = if force || wrapped then 0 else before.zip(after).takeWhile((a, b) => a == b).size
     val update = StringBuilder()
-    if before.size > prefix then update.append(s"\r${Ansi.Esc}[${before.size - prefix}A")
+    if physicalBefore > prefix then update.append(s"\r${Ansi.Esc}[${physicalBefore - prefix}A")
     after.drop(prefix).foreach(line => update.append(Ansi.ClearLine).append(line).append('\n'))
-    val removed = (before.size - after.size).max(0)
+    val removed = (physicalBefore - after.size).max(0)
     for row <- 0 until removed do
       if row > 0 then update.append(s"${Ansi.Esc}[1B")
       update.append(Ansi.ClearLine)
     if removed > 1 then update.append(s"${Ansi.Esc}[${removed - 1}A")
     update.toString
+
+  /** Physical terminal rows a previously single-row string occupies after a reflowing
+    * terminal narrows to `columns`. Trailing spaces do not add wrapped rows because
+    * terminals do not reflow empty cells past the last visible glyph. */
+  private[ui] def wrappedRows(line: String, columns: Int): Int =
+    if columns <= 0 then 1
+    else
+      var rows = 1
+      var visibleRows = 1
+      var col = 0
+      var i = 0
+      while i < line.length do
+        val styleEnd = sgrEnd(line, i)
+        if styleEnd > 0 then i = styleEnd
+        else
+          val cp = line.codePointAt(i)
+          val w = cellWidth(cp, col)
+          if w > 0 then
+            if col > 0 && col + w > columns then
+              rows += 1
+              col = w
+            else col += w
+            if cp != ' ' then visibleRows = rows
+          i += Character.charCount(cp)
+      visibleRows
 
   /** Width in terminal cells of one code point placed at column `col`: a tab
     * advances to the next multiple of 8, wide (CJK) code points count 2, other

@@ -344,3 +344,33 @@ class PromptReaderSuite extends munit.FunSuite:
     val (prompt, _, _) = promptOn("/model \t\u001b[Z\r")
     prompt.completions = _ => List("alpha", "beta", "gamma")
     assertEquals(line(prompt), "/model gamma")
+
+  test("redisplay(anew = true) clears all wrapped physical rows after narrowing a long prompt"):
+    val out = ByteArrayOutputStream()
+    val terminal = TestTerminal.open(80, 24, out)
+    val screen = Screen(terminal, Glyphs.ascii)
+    val alerts = Alerts(plain = false, _ => ())
+    val prompt = PromptReader(screen, None, alerts)
+    terminal.onResize = () =>
+      screen.frame:
+        screen.resized()
+        prompt.redisplay(anew = true)
+    try
+      @volatile var result: PromptReader.Outcome | Null = null
+      val worker = Background.start("test-prompt-narrow"):
+        result = prompt.read("> ", "please refactor the authentication module")
+      atc.TestHelpers.eventually("initial prompt")(out.toString(UTF_8).contains("authentication module"))
+      out.reset()
+      terminal.size = (30, 24)
+      // At 30 cols, "> please refactor the authentication module" (43 cols) wraps to 2 rows;
+      // erase() must step up 1 physical row and clear both rows before redrawing.
+      atc.TestHelpers.eventually("narrow prompt erase")(
+        out.toString(UTF_8).contains(s"\r\u001b[1A\u001b[2K\n\u001b[2K\u001b[1A\r")
+      )
+      terminal.send("\r")
+      worker.join(5000)
+      assertEquals(result, PromptReader.Outcome.Line("please refactor the authentication module"))
+    finally
+      terminal.end()
+      alerts.close()
+      terminal.close()

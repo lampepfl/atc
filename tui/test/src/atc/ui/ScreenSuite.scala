@@ -174,3 +174,102 @@ class ScreenSuite extends munit.FunSuite:
     assertEquals(buf.cursor, "hello 😀 ".length)
     buf.deleteBefore(100)
     assertEquals(buf.toString, "world")
+
+  test("wrappedRows counts reflowed physical rows accurately including SGR, wide chars, and trailing spaces"):
+    assertEquals(Screen.wrappedRows("", 35), 1)
+    assertEquals(Screen.wrappedRows("a" * 35, 35), 1)
+    assertEquals(Screen.wrappedRows("a" * 36, 35), 2)
+    assertEquals(Screen.wrappedRows("a" * 35 + "   ", 35), 1)
+    assertEquals(Screen.wrappedRows("a" * 34 + "中", 35), 2)
+    assertEquals(Screen.wrappedRows(s"${Ansi.sgr(Ansi.Cyan)}${"a" * 41}${Ansi.Reset}", 35), 2)
+    assertEquals(Screen.wrappedRows("a" * 80, 35), 3)
+
+  test("Terminal.reflowsOnResize distinguishes reflowing emulators from clipping terminals"):
+    assert(Terminal.reflowsOnResize("xterm-256color", inTmux = false))
+    assert(Terminal.reflowsOnResize("xterm-ghostty", inTmux = false))
+    assert(Terminal.reflowsOnResize("tmux-256color", inTmux = true))
+    assert(Terminal.reflowsOnResize("screen-256color", inTmux = true))
+    assert(!Terminal.reflowsOnResize("screen-256color", inTmux = false))
+    assert(!Terminal.reflowsOnResize("linux", inTmux = false))
+    assert(!Terminal.reflowsOnResize("vt100", inTmux = false))
+    assert(!Terminal.reflowsOnResize("dumb", inTmux = false))
+
+  test("LiveRegion leaves no stale line when a reflowing terminal narrows over a long menu option"):
+    val out = ByteArrayOutputStream()
+    val term = TestTerminal.open(80, 24, out, reflows = true)
+    val screen = Screen(term, Glyphs.ascii)
+    val region = screen.LiveRegion()
+    val initial = List(
+      "    > 1. Allow once",
+      "      2. Allow for this session",
+      "      3. Always allow in .atc/config.json",
+      "      4. Deny",
+      "      5. Revise with instructions",
+    )
+    screen.frame(region.redraw(initial))
+    out.reset()
+
+    // Simulate a reflowing terminal narrowing 80 -> 35: row 3 (41 cols) wraps onto 2 rows,
+    // so rows 2..7 hold the 6 physical lines and the cursor sits at row 8.
+    val grid = Array.fill(12)("")
+    grid(0) = "Permission request: Run commands"
+    grid(1) = "  command 1: rm -rf build"
+    grid(2) = initial(0)
+    grid(3) = initial(1)
+    grid(4) = initial(2).take(35)
+    grid(5) = initial(2).drop(35)
+    grid(6) = initial(3)
+    grid(7) = initial(4)
+    grid(11) = "footer"
+    var row = 8
+    var col = 0
+
+    term.size = (35, 24)
+    assert(screen.resized())
+    screen.frame(region.redraw(initial, force = true))
+
+    val control = "\u001b\\[([0-9]+)([ABK])".r
+    var remaining = out.toString(UTF_8)
+    while remaining.nonEmpty do
+      control.findPrefixMatchOf(remaining) match
+        case Some(seq) =>
+          val count = seq.group(1).nn.toInt
+          seq.group(2) match
+            case "A" => row -= count
+            case "B" => row += count
+            case "K" => assertEquals(count, 2); grid(row) = ""
+            case _ => fail("Unexpected cursor op")
+          remaining = remaining.drop(seq.end)
+        case None =>
+          remaining.head match
+            case '\r' => col = 0
+            case '\n' => row += 1; col = 0
+            case '\u001b' => fail("Unexpected escape")
+            case ch =>
+              grid(row) = grid(row).take(col).padTo(col, ' ') + ch + grid(row).drop(col + 1)
+              col += 1
+          remaining = remaining.tail
+
+    assertEquals(grid(0), "Permission request: Run commands")
+    assertEquals(grid(1), "  command 1: rm -rf build")
+    assertEquals(grid(2), initial(0))
+    assertEquals(grid(3), initial(1))
+    assert(grid(4).startsWith("      3. Always allow in") && grid(4).endsWith("..."), grid(4))
+    assertEquals(grid(5), initial(3))
+    assertEquals(grid(6), initial(4))
+    assertEquals(grid(7), "", "wrapped sixth row must be cleared")
+    assertEquals(grid(11), "footer")
+    assertEquals(row, 7)
+
+  test("LiveRegion on a non-reflowing terminal moves up only logical rows so lines above stay intact"):
+    val out = ByteArrayOutputStream()
+    val term = TestTerminal.open(80, 24, out, reflows = false)
+    val screen = Screen(term, Glyphs.ascii)
+    val region = screen.LiveRegion()
+    val lines = List("    > 1. Allow once", "      2. Always allow in .atc/config.json")
+    screen.frame(region.redraw(lines))
+    out.reset()
+    term.size = (30, 24)
+    assert(screen.resized())
+    screen.frame(region.redraw(lines, force = true))
+    assert(out.toString(UTF_8).startsWith(s"\r${Ansi.Esc}[2A"), out.toString(UTF_8).replace("\u001b", "ESC"))

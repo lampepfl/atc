@@ -226,6 +226,7 @@ final class Tui(
       statusLine.redraw()
       thinking.resize()
       tool.resize()
+      dialogs.resize()
       prompt.redisplay(anew = true)
 
   /** Redraw what depends on the terminal's size. */
@@ -233,6 +234,7 @@ final class Tui(
     statusLine.refresh()
     thinking.resize()
     tool.resize()
+    dialogs.resize()
 
   def beginTurn(): Unit =
     frame:

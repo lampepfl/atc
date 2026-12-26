@@ -134,8 +134,7 @@ private[ui] final class PromptReader(
   private def readKeys(): Outcome =
     screen.withLock:
       reading = true
-      drawn = Nil
-      drawnRow = 0
+      resetDrawn()
       draw()
     var outcome: Option[Outcome] = None
     try
@@ -198,8 +197,7 @@ private[ui] final class PromptReader(
     case "\u000c" =>
       screen.withLock:
         onClear()
-        drawn = Nil
-        drawnRow = 0
+        resetDrawn()
       None
     // Alt-V helps on Windows Terminal, where Ctrl-V pastes text.
     case "\u0016" | "\u001bv" => if mainPrompt then pasteImage(); None
@@ -408,9 +406,17 @@ private[ui] final class PromptReader(
 
   // ── drawing ───────────────────────────────────────────────────────
 
-  /** The rows on the screen, and the one the cursor is on. */
+  /** The rows on the screen, cursor coordinates, and terminal width when last drawn. */
   private var drawn = List.empty[String]
   private var drawnRow = 0
+  private var drawnColumn = 0
+  private var drawnWidth = 0
+
+  private def resetDrawn(): Unit =
+    drawn = Nil
+    drawnRow = 0
+    drawnColumn = 0
+    drawnWidth = 0
 
   /** Write `body` above the prompt while it reads, keeping the user's input. */
   def above(body: => Unit): Unit = screen.frame:
@@ -432,10 +438,22 @@ private[ui] final class PromptReader(
 
   /** Take the prompt off the screen, leaving the cursor where it began. */
   private def erase(): Unit =
-    val rows = drawn.map(_ => s"$Esc[2K").mkString("\n")
-    screen.writeStyle("\r" + up(drawnRow) + rows + up(drawn.size - 1) + "\r")
-    drawn = Nil
-    drawnRow = 0
+    if drawn.nonEmpty then
+      val reflowed = screen.terminal.reflowsOnResize && drawnWidth > 0 && screen.width < drawnWidth
+      val (cursorPhysRow, totalPhysRows) =
+        if !reflowed then (drawnRow, drawn.size)
+        else
+          val w = screen.width
+          val heights = drawn.map(Screen.wrappedRows(_, w))
+          val before = heights.take(drawnRow).sum
+          val inRow = if drawnColumn > 0 && w > 0 then (drawnColumn - 1) / w else 0
+          val maxRows = (screen.height - 1).max(1).max(drawn.size)
+          val total = heights.sum.min(maxRows)
+          val at = (before + inRow).min(total - 1)
+          (at, total)
+      val rows = (0 until totalPhysRows).map(_ => s"$Esc[2K").mkString("\n")
+      screen.writeStyle("\r" + up(cursorPhysRow) + rows + up(totalPhysRows - 1) + "\r")
+    resetDrawn()
 
   /** Bring the screen up to date, writing only the rows that changed. `closing`: this is what
     * stays there, in full, without a list or ghost text, and with the cursor at its end. */
@@ -460,6 +478,8 @@ private[ui] final class PromptReader(
     screen.flush()
     drawn = rows
     drawnRow = row
+    drawnColumn = cursorColumn
+    drawnWidth = screen.width
 
   /** Lay out the prompt, input text, ghost text, and popup rows, along with the cursor position. */
   private def layout(closing: Boolean): (List[String], Int, Int) =

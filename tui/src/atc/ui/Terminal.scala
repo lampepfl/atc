@@ -18,6 +18,8 @@ abstract class Terminal:
   def unicode: Boolean
   /** Whether the terminal reports focus changes (`ESC[I` / `ESC[O`). */
   def reportsFocus: Boolean = false
+  /** Whether the terminal reflows (wraps) existing lines when narrowed. */
+  def reflowsOnResize: Boolean = !plain
   /** Whether the terminal supports scroll regions for pinning the footer. */
   def hasScrollRegion: Boolean = !plain
   /** Columns and rows, or `(0, 0)` when unknown. */
@@ -86,6 +88,15 @@ object Terminal:
 
   /** Whether terminals of type `term` support focus reporting. */
   private[ui] def reportsFocus(term: String): Boolean = term.startsWith("xterm")
+
+  /** Whether a terminal of type `term` reflows existing lines on horizontal narrow.
+    * Modern emulators and `tmux` reflow; classic `screen`, `linux` console, and `vt*` clip. */
+  private[ui] def reflowsOnResize(term: String, inTmux: Boolean): Boolean =
+    val lower = atc.Letters.lowerCase(term)
+    !isDumb(lower) &&
+    !lower.startsWith("linux") &&
+    !lower.startsWith("vt") &&
+    (!lower.startsWith("screen") || inTmux)
 
   /** Whether `term` indicates a dumb/non-interactive terminal unsuitable for menus. */
   private[ui] def isDumb(term: String): Boolean = term.isEmpty || term.startsWith("dumb")

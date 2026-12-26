@@ -211,3 +211,38 @@ class ListMenuSuite extends munit.FunSuite:
     finally
       status.close()
       alerts.close()
+
+  test("ListMenu.resize redraws an open permission menu immediately using reflowed row counts"):
+    val out = ByteArrayOutputStream()
+    val terminal = TestTerminal.open(80, 24, out)
+    val screen = Screen(terminal, Glyphs.ascii)
+    val alerts = Alerts(plain = false, _ => ())
+    val status = StatusLine(screen, () => true, () => true, () => 0)
+    val menu = ListMenu(screen, status, alerts, enterDelayNanos = 0L)
+    terminal.onResize = () =>
+      screen.frame:
+        screen.resized()
+        menu.resize()
+    val choices = List(
+      "Allow once",
+      "Allow for this session",
+      "Always allow in .atc/config.json",
+      "Deny",
+      "Revise with instructions",
+    )
+    try
+      @volatile var result = Option.empty[List[Int]]
+      val worker = Background.start("test-menu-resize"):
+        result = menu.run("", choices, multi = false, 0, Set.empty, "deny", indent = "    ")
+      atc.TestHelpers.eventually("initial menu")(out.toString(UTF_8).contains("Always allow in .atc/config.json"))
+      out.reset()
+      terminal.size = (35, 24)
+      atc.TestHelpers.eventually("narrow redraw")(out.toString(UTF_8).contains(s"\r${Ansi.Esc}[6A"))
+      terminal.send("1")
+      worker.join(5000)
+      assertEquals(result, Some(List(0)))
+    finally
+      terminal.end()
+      status.close()
+      alerts.close()
+      terminal.close()

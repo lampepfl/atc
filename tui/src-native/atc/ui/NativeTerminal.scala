@@ -6,11 +6,16 @@ import java.io.OutputStream
 import scala.scalanative.unsafe.*
 
 /** Interactive POSIX terminal on stdin/stdout backed by `atc_terminal.c`. */
-private[atc] final class NativeTerminal private (out: OutputStream, val unicode: Boolean, focus: Boolean)
-    extends ByteTerminal:
+private[atc] final class NativeTerminal private (
+  out: OutputStream,
+  val unicode: Boolean,
+  focus: Boolean,
+  reflows: Boolean,
+) extends ByteTerminal:
   private val output = Utf8Output(out)
   def plain: Boolean = false
   override def reportsFocus: Boolean = focus
+  override def reflowsOnResize: Boolean = reflows
   def size: (Int, Int) =
     val packed = TerminalCalls.atc_terminal_size()
     (packed >>> 16, packed & 0xffff)
@@ -50,9 +55,10 @@ private[atc] object NativeTerminal:
     if !isTerminal(0) || !isTerminal(1) || Terminal.isDumb(term) then None
     else
       val focus = Terminal.reportsFocus(term)
+      val reflows = Terminal.reflowsOnResize(term, Option(System.getenv("TMUX")).exists(_.nonEmpty))
       val opened = Zone:
         TerminalCalls.atc_terminal_open(toCString(Terminal.reportsOn(focus)), toCString(Terminal.reportsOff(focus)))
-      Option.when(opened == 0)(NativeTerminal(out, unicodeLocale, focus))
+      Option.when(opened == 0)(NativeTerminal(out, unicodeLocale, focus, reflows))
 
   def isTerminal(descriptor: Int): Boolean = scala.scalanative.posix.unistd.isatty(descriptor) == 1
 

@@ -25,6 +25,9 @@ private[ui] final class Dialogs(
 
   private val menus = ListMenu(screen, status, alerts, enterDelayNanos, dismissed = dismissed)
 
+  /** Redraw any open menu after a terminal resize. */
+  def resize(): Unit = menus.resize()
+
   /** A single-choice menu, its cursor on `initial` at first: the index of the chosen label. */
   def menuIndex(message: String, labels: List[String], escape: String, initial: Int): Option[Int] =
     menus.run(message, labels, multi = false, initial, Set.empty, escape).flatMap(_.headOption)
