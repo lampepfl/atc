@@ -75,6 +75,14 @@ commands (`update`, `uninstall`, etc.), or see
 nix run github:lampepfl/atc
 ```
 
+**Arch Linux:** Install the [`atc`](https://aur.archlinux.org/packages/atc) AUR package, which builds
+the latest release from source, or [`atc-git`](https://aur.archlinux.org/packages/atc-git) to build
+`main` (see [distributions/aur](./distributions/aur) for the PKGBUILDs):
+
+```bash
+yay -S atc
+```
+
 <details>
 <summary><strong>Windows (best-effort support)</strong></summary>
 
