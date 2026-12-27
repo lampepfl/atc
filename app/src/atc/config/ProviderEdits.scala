@@ -34,6 +34,9 @@ object ProviderEdits:
   /** Clear explicit model entries so the provider falls back to dynamic model discovery. */
   def showAll(provider: String): List[Edit] = List(Edit(List("providers", provider, "models"), None))
 
+  /** Delete `provider`, with its model entries and settings, from every file naming it. */
+  def remove(provider: String): List[Edit] = List(Edit(List("providers", provider), None))
+
   /** Configured model entries sorted by alias, followed by unconfigured discovered models. */
   def choices(provider: ProviderConfig, listed: List[ModelSpec]): List[Choice] =
     val configured = provider.models.toList.sortBy(_._1)

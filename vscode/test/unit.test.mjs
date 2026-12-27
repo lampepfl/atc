@@ -36,7 +36,11 @@ import {
 import { TimelineController } from '../dist/test-lib/webview/timeline.js';
 import { SettingsUiController } from '../dist/test-lib/webview/settingsUi.js';
 import { SheetsController } from '../dist/test-lib/webview/sheets.js';
-import { renderProviderFooterHtml, renderProvidersListHtml } from '../dist/test-lib/webview/settings/providerDetail.js';
+import {
+  renderProviderDetailHtml,
+  renderProviderFooterHtml,
+  renderProvidersListHtml,
+} from '../dist/test-lib/webview/settings/providerDetail.js';
 import { renderModelQuickListHtml } from '../dist/test-lib/webview/settings/quickPickers.js';
 import { renderModelEditorHtml, renderModelsTabListHtml } from '../dist/test-lib/webview/settings/modelEditor.js';
 import { renderGeneralTabHtml } from '../dist/test-lib/webview/settings/generalTab.js';
@@ -847,6 +851,78 @@ describe('startup preference', () => {
       assert.doesNotMatch(html, /data-config-select="startup" disabled/);
       assert.match(html, /value="ask" selected/);
       for (const choice of spec.choices) assert.match(render(scope, choice), new RegExp(`value="${choice}" selected`));
+    }
+  });
+});
+
+describe('provider removal', () => {
+  const provider = {
+    name: 'gateway', api: 'openai', canonicalApi: 'openai', enabled: true, keyVariable: 'GATEWAY_KEY', keyBound: true,
+    requiresKey: true, isChatGPT: false, inUse: false, offeredSummary: '1 model on', hasExplicitModels: true,
+    models: [{ alias: 'm', modelId: 'm', enabled: true }], configFiles: ['~/.atc/config.json', '~/a&b/.atc/config.json'],
+  };
+  const render = (fields, confirmingRemove) => renderProviderDetailHtml({
+    provider: { ...provider, ...fields }, detail: { subview: 'main', draftApiKey: '', confirmingRemove }, oauth: {},
+  });
+
+  it('names what a removal changes, and is offered only by servers that support it for unused providers', () => {
+    assert.match(render({}), /data-prov-remove title="[^"]*"\s*>Remove Provider/);
+    assert.doesNotMatch(render({}), /data-prov-remove-confirm/);
+    const question = render({}, true);
+    assert.match(question, /Remove gateway and its 1 model entry from ~\/\.atc\/config\.json and ~\/a&amp;b/);
+    assert.match(question, /keys\.properties are kept/);
+    assert.match(question, /data-prov-remove-confirm/);
+    for (const confirming of [false, true]) {
+      const used = render({ inUse: true }, confirming);
+      assert.match(used, /data-prov-remove title="In use[^"]*"\s+disabled/);
+      assert.doesNotMatch(used, /data-prov-remove-confirm/);
+      assert.doesNotMatch(render({ configFiles: undefined }, confirming), /data-prov-remove/);
+    }
+  });
+
+  it('asks before sending, and leaves the page once the provider is gone despite an unsaved draft', () => {
+    const element = (hidden) => ({
+      addEventListener(name, fn) { this[name] = fn; },
+      classList: { contains: () => hidden, toggle() {}, add() {}, remove() {} },
+      querySelectorAll: () => [],
+      contains: () => false,
+    });
+    const els = Object.fromEntries([
+      'configPanel', 'configBody', 'configFooter', 'onboardingView', 'timeline', 'dockWrap',
+      'modelPanel', 'modelBody', 'effortPanel', 'effortBody',
+    ].map((name) => [name, element(name !== 'configPanel')]));
+    const sent = [];
+    const settings = new SettingsUiController(els, { sendAtc: (message) => sent.push(message), getConnectionInfo: () => ({}) });
+    const click = (selector, dataset = {}) => els.configPanel.click({
+      target: { closest: (s) => s.split(', ').includes(selector) ? { dataset } : null },
+    });
+    const original = globalThis.document;
+    globalThis.document = { activeElement: null };
+    try {
+      const state = {
+        providers: [provider], models: [], settings: {}, sessionGrants: [], mode: 'full', projectConfigExists: true,
+      };
+      settings.setState(state);
+      settings.setTab('providers');
+      click('[data-prov-open]', { provOpen: 'gateway' });
+      click('[data-prov-remove]');
+      assert.match(els.configBody.innerHTML, /data-prov-remove-confirm/);
+      click('[data-prov-remove-cancel]');
+      assert.doesNotMatch(els.configBody.innerHTML, /data-prov-remove-confirm/);
+      assert.deepEqual(sent, []);
+
+      settings.providerDetail.draftApiKey = 'unsaved';
+      click('[data-prov-remove]');
+      click('[data-prov-remove-confirm]');
+      assert.deepEqual(sent, [{ type: 'remove_provider', name: 'gateway' }]);
+      // Until the server confirms, the page stays, as it does when the server refuses.
+      settings.setState(state);
+      assert.match(els.configBody.innerHTML, /Remove Provider/);
+      settings.setState({ ...state, providers: [] });
+      assert.match(els.configBody.innerHTML, /No providers configured yet/);
+    } finally {
+      if (original === undefined) delete globalThis.document;
+      else globalThis.document = original;
     }
   });
 });

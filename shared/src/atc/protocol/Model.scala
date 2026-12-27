@@ -105,6 +105,8 @@ final case class ProviderInfo(
   keyUrl: Option[String] = None,
   chatGPTEmail: Option[String] = None,
   unavailableReason: Option[String] = None,
+  /** The config files naming the provider, all of which `remove_provider` changes. */
+  configFiles: List[String] = Nil,
 ) derives ReadWriter
 
 final case class ProviderChoiceInfo(

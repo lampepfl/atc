@@ -310,6 +310,25 @@ provider or model in use, by the session or as `model`/`classifiedModel`, cannot
 off, and a provider with a model in use keeps its entries. A `chatgpt` provider also offers
 *Sign in with ChatGPT*, which replaces the saved sign-in.
 
+**Reconfiguring and removing providers.** For a provider reached with a key (`api`
+`anthropic`, `openai` or `openai-responses`), its `/providers` menu sets or replaces the API
+key and changes the base URL, through the same `ModelActions.saveProvider` as the VS Code
+detail page. A key is bound in `~/.atc/keys.properties` under the variable the provider
+already names; a literal key in the config is replaced by a reference to a new variable. When
+a project's `keys.properties` binds that variable too, its value still wins and a warning
+says so. A URL on another server asks for a new key, bound to a variable of its own, and a
+provider with custom `headers` cannot move to another server (`ProviderChanges.providerUrl`).
+The model list is then fetched to show whether the server accepts the change.
+
+*Remove this provider*, or **Remove Provider** on the VS Code detail page, deletes its entry,
+with its models and their settings, from every config file in force that names it
+(`ModelActions.removeProvider`), after a question naming those files. The extension gets them
+from the provider's `configFiles` and hides the button when an older server omits them. It is
+refused while one of its models is in use, like turning it off. The key stays
+bound, because another provider may share it. ATC cannot see the configs of other projects:
+one that adds models to a removed provider is invalid until they are removed as well, so
+turning the provider off is the safer choice there.
+
 **Refreshing model information.** `/providers refresh` and the VS Code **Refresh All Models**
 button fetch the model lists of enabled providers, including those with a shortlist. The echo
 provider and providers with unresolved key references are skipped. `/providers refresh <name>`

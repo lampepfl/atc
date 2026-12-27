@@ -3,7 +3,7 @@ package atc
 import atc.concurrent.Locks.withLock
 import atc.concurrent.StateRef
 import atc.config.{
-  Config, ConfigLayer, Configuration, KeyBindings, ModelCatalog, ModelConfig, ModelListStore, ModelSpec, ReasoningStyle
+  Config, ConfigLayer, Configuration, ModelCatalog, ModelConfig, ModelListStore, ModelSpec, ReasoningStyle
 }
 import atc.llm.ChatModel
 import atc.perms.Mode
@@ -101,7 +101,7 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
     for
       provider <- cfg.settings.providers.get(providerName)
       if cfg.keys.apiKey(provider).isEmpty
-      variable <- provider.key.flatMap(KeyBindings.envRefName).orElse(provider.keyEnv)
+      variable <- provider.keyVariable
       if cfg.keys.get(variable).isEmpty
     do
       warn(

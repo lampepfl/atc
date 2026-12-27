@@ -123,7 +123,9 @@ final case class ProviderConfig(
   models: Map[String, ModelConfig] = Map.empty,
   /** `false` turns the provider off: none of its models is offered or fetched. */
   enabled: Boolean = true,
-) derives ReadWriter
+) derives ReadWriter:
+  /** The variable the key may be read from, whether `key` refers to it or `keyEnv` names it. */
+  def keyVariable: Option[String] = key.flatMap(KeyBindings.envRefName).orElse(keyEnv)
 
 /** A provider's own way to ask for reasoning and to return it. Gemini, for example, takes
   * a `thinking_config` of its own, refuses it beside `reasoning_effort`, and writes its
@@ -179,6 +181,9 @@ object ProviderConfig:
   /** The canonical `api` that `name` stands for, ignoring case and surrounding whitespace;
     * `None` for an unknown name. */
   def canonicalApi(name: String): Option[String] = Apis.get(name.trim.toLowerCase(Locale.ROOT))
+
+  /** The canonical `api`s reached at a base URL with an API key; the others sign in or run locally. */
+  val KeyApis: Set[String] = Set("anthropic", "openai", "openai-responses")
 
   /** The canonical `api` names, sorted, for diagnostic messages. */
   def apiNames: String = Apis.values.toList.distinct.sorted.mkString(" | ")

@@ -286,6 +286,7 @@ private[server] final class ServerSession(
         )
       case save: ServerAction.SaveProvider => modelActions.saveProvider(save)
       case ServerAction.ToggleProvider(name, enabled) => modelActions.toggleProvider(name, enabled)
+      case ServerAction.RemoveProvider(name) => modelActions.removeProvider(name)
       case ServerAction.ShortlistProviderModels(name, mode, selectedIds) =>
         modelActions.shortlistProviderModels(name, mode, selectedIds)
       case cfg: ServerAction.ConfigureModel => modelActions.configureModel(cfg)

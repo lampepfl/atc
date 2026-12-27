@@ -142,6 +142,10 @@ class ProviderEditsSuite extends munit.FunSuite:
       Configuration.combine(edited).settings.providers("p")
     assertEquals(merged(ProviderEdits.showAll("p")).models, Map.empty[String, ModelConfig])
     assertEquals(merged(ProviderEdits.setEnabled("p", on = true)).enabled, true)
+    // Left in the project config alone, the provider would make it invalid.
+    val removal = ProviderEdits.remove("p").head
+    assertEquals(ProviderEdits.files(layers, removal, Path.of("global")), List(Path.of("global"), Path.of("project")))
+    texts.foreach((_, text) => assertEquals(ujson.read(apply(text, removal))("providers"), ujson.Obj()))
     // A change still goes to the one file that owns it.
     val off = ProviderEdits.setEnabled("p", on = false).head
     assertEquals(ProviderEdits.files(layers, off, Path.of("global")), List(Path.of("project")))

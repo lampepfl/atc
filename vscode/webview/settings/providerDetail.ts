@@ -93,6 +93,28 @@ export function renderShortlistItemsHtml(detail: ProviderDetailState): string {
     .join('');
 }
 
+/** Remove button, or its confirmation naming the config files that would change. */
+function renderRemoveProviderHtml(p: ProviderSummary, confirming: boolean): string {
+  if (!p.configFiles?.length) {
+    return '';
+  }
+  if (!confirming || p.inUse) {
+    const hint = p.inUse ? 'In use by an active or configured model. Switch models first.' : 'Delete this provider from the config';
+    return `<hr class="config-divider" />
+      <button type="button" class="btn btn-danger btn-xs" data-prov-remove title="${hint}"
+        ${p.inUse ? 'disabled' : ''}>Remove Provider</button>`;
+  }
+  const count = p.models.length;
+  const models = count > 0 ? ` and its ${count} model ${count === 1 ? 'entry' : 'entries'}` : '';
+  const keys = p.keyVariable ? ' Keys saved in keys.properties are kept.' : '';
+  return `<hr class="config-divider" />
+    <div class="status-banner is-warn" role="alert">Remove ${escapeHtml(p.name + models)} from ${escapeHtml(p.configFiles.join(' and '))}?${keys}</div>
+    <div class="action-grid">
+      <button type="button" class="btn btn-danger btn-xs" data-prov-remove-confirm>Remove</button>
+      <button type="button" class="btn btn-secondary btn-xs" data-prov-remove-cancel>Cancel</button>
+    </div>`;
+}
+
 export function renderProviderDetailHtml(params: {
   provider: ProviderSummary;
   detail: ProviderDetailState;
@@ -195,5 +217,6 @@ export function renderProviderDetailHtml(params: {
       </div>
       ${explicitRows ? `<div class="mini-model-list">${explicitRows}</div>` : ''}
     </div>
+    ${renderRemoveProviderHtml(p, detail.confirmingRemove === true)}
   `;
 }
