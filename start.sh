@@ -14,6 +14,16 @@ set -eu
 ROOT=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 ENV_FILE=${ATC_ENV_FILE:-$ROOT/.env}
 
+# Keep trailing whitespace intact in unquoted values.
+trim_indent() {
+  while :; do
+    case "$line" in
+      ' '*|"$tab"*) line=${line#?} ;;
+      *) return ;;
+    esac
+  done
+}
+
 # Load literal KEY=value entries without replacing non-empty exported values; with an
 # argument, only that key.
 load_env() {
@@ -22,23 +32,10 @@ load_env() {
   tab=$(printf '\t')
   while IFS= read -r line || [ -n "$line" ]; do
     line=${line%"$cr"}
-    while :; do
-      case "$line" in
-        ' '*|"$tab"*) line=${line#?} ;;
-        *) break ;;
-      esac
-    done
-    case "$line" in ''|'#'*) continue ;; esac
+    trim_indent
     case "$line" in
-      'export '*|"export${tab}"*)
-        line=${line#export}
-        while :; do
-          case "$line" in
-            ' '*|"$tab"*) line=${line#?} ;;
-            *) break ;;
-          esac
-        done
-        ;;
+      ''|'#'*) continue ;;
+      'export '*|"export${tab}"*) line=${line#export}; trim_indent ;;
     esac
     case "$line" in *=*) ;; *) continue ;; esac
     key=${line%%=*}
@@ -69,17 +66,13 @@ STAMP="$DIST/build.stamp"
 # The build runs before the rest of .env is loaded, so a Mill server it starts does not keep
 # the API keys in its environment.
 load_env ATC_SKIP_BUILD
-needs_build=0
-if [ "${ATC_SKIP_BUILD:-0}" != "1" ]; then
-  if [ ! -f "$JAR" ] || [ ! -f "$LIBJAR" ] || [ ! -f "$STAMP" ]; then
-    needs_build=1
-  # What the distribution is built from; the tests are not part of it.
-  elif [ -n "$(find "$ROOT/build.mill" "$ROOT/app/src" "$ROOT/app/resources" "$ROOT/lib/src" \
-      "$ROOT/shared" "$ROOT/tui" -path "$ROOT/*/test" -prune -o -type f -newer "$STAMP" -print | head -1)" ]; then
-    needs_build=1
-  fi
-fi
-if [ "$needs_build" = 1 ]; then
+needs_build() {
+  [ "${ATC_SKIP_BUILD:-0}" != 1 ] || return 1
+  [ -f "$JAR" ] && [ -f "$LIBJAR" ] && [ -f "$STAMP" ] || return 0
+  [ -n "$(find "$ROOT/build.mill" "$ROOT/app/src" "$ROOT/app/resources" "$ROOT/lib/src" \
+      "$ROOT/shared" "$ROOT/tui" -path "$ROOT/*/test" -prune -o -type f -newer "$STAMP" -print | head -1)" ]
+}
+if needs_build; then
   # Building the native terminal client requires clang; without it, the JARs run the JVM UI.
   targets=dist
   if command -v clang >/dev/null 2>&1; then targets='dist + distTui'; fi

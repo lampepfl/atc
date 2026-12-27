@@ -22,6 +22,9 @@ private[ui] final class Placeholders[A]:
   /** Return the placeholder ending `prefix`, if any (removed as a unit by Backspace). */
   def endingWith(prefix: String): Option[String] = held.keysIterator.find(prefix.endsWith)
 
+  /** Offsets used to highlight intact placeholders in the editor. */
+  def spans(line: String): List[(Int, Int)] = in(line).map((from, until, _) => (from, until))
+
   /** Locate all intact placeholders in `text` from left to right as `(start, end, value)`. */
   def in(text: String): List[(Int, Int, A)] =
     if held.isEmpty then Nil

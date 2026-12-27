@@ -378,6 +378,15 @@ class SkillsSuite extends munit.FunSuite, ReplAssertions:
       SkillWriter.prepare(projectRoot, globalDir, SlashCommand.reservedNames, valid)
     )
 
+  test("skill diff keeps old and new line numbers across separate insertion and deletion hunks"):
+    def headers(before: String, after: String) =
+      SkillDiff.diffLines(before, after)._3.collect { case SkillDiffLine(DiffLineKind.Hunk, text) => text }
+    val shared = (1 to 8).mkString("\n")
+    assertEquals(headers(s"$shared\nold", s"extra\n$shared"), List("@@ -1,2 +1,3 @@", "@@ -7,3 +8,2 @@"))
+    assertEquals(headers("", "new\n"), List("@@ -0,0 +1,1 @@"))
+    assertEquals(headers("old\r\n", ""), List("@@ -1,1 +0,0 @@"))
+    assertEquals(headers("a\nb\nc\nd", "x\na\nb\nc\nd\ny"), List("@@ -1,4 +1,6 @@"))
+
   test("SkillWriter computes targeted unified diffs, handles companion deletions, and notes shadowing"):
     val globalDir = TestEnv.tempDir("atc-sw-diff-g")
     val projectRoot = TestEnv.tempDir("atc-sw-diff-p")
@@ -847,3 +856,41 @@ class SkillsSuite extends munit.FunSuite, ReplAssertions:
       SkillManager.setEnabled(skill, enabled = false, globalDir, Some(projectRoot))
     )
     assert(err.getMessage.nn.contains("not valid UTF-8"), err.getMessage)
+
+  test("readSkill/searchSkill omit classified companion files and SkillWriter caps aggregate companion size"):
+    val globalDir = TestEnv.tempDir("atc-sw-secret-g")
+    var envRef: TestEnv | Null = null
+    val env = TestEnv(
+      mkRules = TestEnv.withSecrets,
+      skills = () =>
+        val e = envRef
+        if e == null then Nil else Skills.load(globalDir, Some(e.root), SlashCommand.reservedNames)
+      ,
+      skillGlobalDir = globalDir,
+    )
+    envRef = env
+    val skillDir = Files.createDirectories(env.root.resolve(".atc/skills/audit/secrets")).nn
+    Files.writeString(
+      env.root.resolve(".atc/skills/audit/SKILL.md"),
+      "---\nname: audit\ndescription: Audit helper\n---\n\nCheck code.\n",
+    )
+    Files.writeString(skillDir.resolve("token.txt"), "SUPER_SECRET_TOKEN")
+    Files.writeString(env.root.resolve(".atc/skills/audit/guide.md"), "Public guide text")
+    import env.given
+    val skill = env.host.readSkill("audit").get
+    assertEquals(skill.files.keySet, Set("guide.md"))
+    assertEquals(env.host.searchSkill("SUPER_SECRET_TOKEN"), Nil)
+    assert(env.host.searchSkill("Public guide").nonEmpty)
+
+    // Aggregate companion bytes beyond Skills.MaxTotalResourceBytes (512 KiB) are rejected.
+    val chunk = "a" * (30 * 1024)
+    val oversizedFiles = (1 to 20).map(i => s"docs/f$i.txt" -> chunk).toMap
+    val err = intercept[IllegalArgumentException](
+      SkillWriter.prepare(
+        env.root,
+        TestEnv.tempDir("atc-sw-limit-g"),
+        SlashCommand.reservedNames,
+        LibSkill("big", "Too large", "Body", files = oversizedFiles),
+      )
+    )
+    assert(err.getMessage.nn.contains("Total companion file size"), err.getMessage)

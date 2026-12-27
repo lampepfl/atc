@@ -210,9 +210,6 @@ private[host] trait HostPaths:
   private[host] def fromCwd(path: Path): String =
     PlatformPath.relativeTo(canonicalCwd, path).getOrElse(PlatformPath.portable(path))
 
-  /** `absolute` relative to the working directory when inside it, with `/` separators. */
-  private[host] def fromCwd(absolute: String): String = fromCwd(Paths.get(absolute).nn)
-
 /** A listed directory entry: its canonical path, or a link's own path under its canonical
   * parent; the permission of what it reaches; whether the entry itself is a symlink or another
   * reparse point; and whether what it reaches is a directory. */

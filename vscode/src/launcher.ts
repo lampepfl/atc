@@ -104,7 +104,8 @@ function quoteCmdArg(arg: string): string {
     );
   }
   if (arg.length === 0 || /[\s()!]/.test(arg)) {
-    return `"${arg}"`;
+    // Double any trailing backslashes so they do not escape the closing quote in Windows argv parsing.
+    return `"${arg.replace(/(\\+)$/, '$1$1')}"`;
   }
   return arg;
 }
@@ -260,9 +261,10 @@ export function buildLaunchSpec(options: LaunchOptions, ideMode = true): LaunchS
   }
   const configPath = options.configPath?.trim();
   if (configPath) {
-    const resolvedConfig = path.isAbsolute(configPath)
-      ? configPath
-      : path.resolve(options.workspaceRoot, configPath);
+    const expandedConfig = expandHome(configPath, os.homedir());
+    const resolvedConfig = path.isAbsolute(expandedConfig)
+      ? expandedConfig
+      : path.resolve(options.workspaceRoot, expandedConfig);
     atcArgs.push('-c', resolvedConfig);
   }
   if (options.extraArgs && options.extraArgs.length > 0) {

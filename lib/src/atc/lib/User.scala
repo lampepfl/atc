@@ -61,7 +61,7 @@ trait UserApi:
   def ask(question: String, options: List[String], multiple: Boolean)(using UserIO^): Option[String]
 
   // @api setTodos
-  // @short Replace the TODO list shown to the user.
+  // @short Replace the TODO list shown to the user (up to 500 items, 2000 characters each).
   // @show
   def setTodos(items: List[Todo])(using UserIO^): Unit
   // @end

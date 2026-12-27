@@ -259,3 +259,10 @@ class RenderSuite extends munit.FunSuite:
     assert(lines.size >= 2, lines)
     // "bbbb" appears before **bold**, so it must not inherit Bold styling on wrap.
     assert(!lines.exists(l => l.contains(s"${Ansi.sgr(Ansi.Bold)}bbbb")), lines)
+
+  test("MarkdownStream caps horizontal rules to narrow columns and honors backtick count on nested fences"):
+    val narrow = MarkdownStream(glyphs, MarkdownStream.verbatim, () => 20)
+    assertEquals(plain(narrow.push("---\n") + narrow.finish()), "─" * 18 + "\n")
+
+    val nested = render("````markdown\n```scala\nval x = 1\n```\n````\n")
+    assertEquals(nested, s"G ${D}scala${R}\nG H:val x = 1\n")

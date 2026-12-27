@@ -21,6 +21,12 @@ private[atc] object PathGlob:
       case e: PatternSyntaxException =>
         throw IllegalArgumentException(s"bad glob '$glob': ${e.getDescription}")
 
+  /** Matchers covering both `glob` and every path beneath what it matches. */
+  def subtreePatterns(glob: String, caseSensitive: Boolean = !Platform.caseInsensitivePaths): List[Pattern] =
+    val direct = pattern(glob, caseSensitive)
+    if direct.matcher("").matches() then List(pattern("**", caseSensitive))
+    else List(direct, pattern(s"$glob/**", caseSensitive))
+
   private def source(glob: String): String =
     val result = StringBuilder("\\A")
     var index = 0

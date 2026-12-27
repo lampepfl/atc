@@ -44,6 +44,17 @@ class TerminalClientSuite extends munit.FunSuite:
       id
     def endTurn(id: Option[String], label: String = "finished"): Unit =
       server.emit(TurnEnd(label, label, 0, 1.0, 0, Usage(), ContextInfo(1000)), RequestDone(id.get))
+    /** Wait until a turn finishes, `KeyReader` stops, and the next prompt is drawn. */
+    def awaitPrompt(label: String = "finished")(using munit.Location): Unit =
+      shows(s"$label in")
+      try
+        TuiHelpers.eventually(s"prompt after '$label in'"):
+          val text = screen
+          val ended = text.lastIndexOf(s"$label in")
+          ended >= 0 && text.indexOf("\u001b[2K> ", ended) >= 0
+      catch
+        case e: munit.FailException =>
+          fail(s"prompt never appeared after '$label in':\n${screen.replace("\u001b", "ESC")}", e)
     def join()(using munit.Location): Unit =
       main.join(10000)
       assert(!main.isAlive, "TerminalClient main thread did not exit within 10s")
@@ -76,7 +87,7 @@ class TerminalClientSuite extends munit.FunSuite:
       assertEquals(s.server.next[M.Steer].text, "and test it")
       s.server.emit(InputAccepted("and test it"))
       s.endTurn(id)
-      s.shows("finished in")
+      s.awaitPrompt()
       s.terminal.send("next\r")
       assertEquals(s.server.next[M.Prompt].text, "next")
 
@@ -93,11 +104,14 @@ class TerminalClientSuite extends munit.FunSuite:
       val id = s.turn("go")
       s.terminal.send("\u0003")
       s.server.next[M.Cancel]
-      s.server.emit(InputReturned("use the other file"))
+      val image = ImageInfo("draft.png", "image/png", 4, 3, 3, "data:image/png;base64,AAAA")
+      s.server.emit(InputReturned("use the other file", Some(List(image))))
       s.endTurn(id, "interrupted")
       s.shows("use the other file")
       s.terminal.send(" please\r")
-      assertEquals(s.server.next[M.Prompt].text, "use the other file please")
+      val prompt = s.server.next[M.Prompt]
+      assertEquals(prompt.text, "use the other file please")
+      assertEquals(prompt.images, Some(List(image.attachment)))
 
   test("a permission request takes the terminal, and its answer names the request"):
     session(): s =>
@@ -201,6 +215,7 @@ class TerminalClientSuite extends munit.FunSuite:
       s.server.emit(ToolStart(1, "run_scala", "1 + 1", Nil), ToolEnd(1, success = true, 5, "val res0: Int = 2"))
       s.endTurn(id)
       s.shows("/output 1")
+      s.awaitPrompt()
       s.clear()
       s.terminal.send("/output last\r")
       s.shows("val res0: Int = 2")
@@ -328,7 +343,7 @@ class TerminalClientSuite extends munit.FunSuite:
         Completions(req.requestId, List("echo")),
         TurnEnd("finished", "finished", 0, 1.0, 0, Usage(), ContextInfo(1000))
       )
-      s.shows("finished in")
+      s.awaitPrompt()
       s.terminal.send("echo\r")
       val cmd = s.server.next[M.Command]
       assertEquals(cmd.line, "/model echo")
@@ -341,7 +356,7 @@ class TerminalClientSuite extends munit.FunSuite:
       s.shows("Withdraw me?")
       s.server.emit(PromptCancelled(List("q1"), "cancelled"))
       s.endTurn(id)
-      s.shows("finished in")
+      s.awaitPrompt()
       // Now request a classified image: confirmation must wait for user input instead of self-cancelling.
       s.terminal.send("/image secret.png\r")
       val first = s.server.next[M.LoadImages]

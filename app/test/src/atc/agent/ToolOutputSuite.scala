@@ -23,6 +23,9 @@ class ToolOutputSuite extends munit.FunSuite:
     assert(interpolated != plain && !ToolOutput.hasEscapedQuoteInRawLiteral(interpolated), interpolated)
     assert(!ToolOutput.hasEscapedQuoteInRawLiteral("write(\"a.py\", \"\\\"\\\"\\\"doc\\\"\\\"\\\"\")"))
     assert(!ToolOutput.hasEscapedQuoteInRawLiteral("val q = \"\"\"plain text\"\"\""))
+    assert(!ToolOutput.hasEscapedQuoteInRawLiteral("// comment with \"\"\"\\\"\"\"\"\nval x = 1"))
+    assert(!ToolOutput.hasEscapedQuoteInRawLiteral("/* \"\"\"\\\"\"\"\" */\nval x = \"\"\"clean\"\"\""))
+    assert(!ToolOutput.hasEscapedQuoteInRawLiteral("val a = \"\" + \"\\\"\" + \"\""))
     assertEquals(ToolOutput.renderForModel(ExecutionResult(true, "ok"), 10000, Nil, "val q = \"\"\"a\"\"\""), "ok")
 
   test("adds diagnostic guidance and leaves permission decisions uncut"):

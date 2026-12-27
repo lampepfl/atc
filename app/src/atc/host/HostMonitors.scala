@@ -4,11 +4,8 @@ import atc.{TextFiles, Threads}
 import atc.concurrent.StateRef
 import atc.lib.*
 
-import ox.sleep
-
 import java.util.Locale
 import scala.collection.immutable.VectorMap
-import scala.concurrent.duration.*
 import scala.util.control.NonFatal
 
 /** Monitors: agent code that runs in the background on a schedule and reports to the agent.
@@ -45,7 +42,7 @@ private[host] trait HostMonitors:
       val currentRepl = repl
       if !currentRepl.readyForMonitor() then
         throw IllegalStateException("addMonitor: the sandbox session is closed")
-      val id = reg.nextId + 1
+      val id = reg.nextId
       val monitor = HostMonitors.Scheduled(id, name, schedule.maxRuns, made, currentRepl)
       (HostMonitors.Registry(reg.monitors.updated(id, monitor), id), monitor)
     val thread = Threads.startVirtual(s"atc-monitor-m${added.id}")(() =>
@@ -69,10 +66,10 @@ private[host] trait HostMonitors:
 
   def stopMonitor(id: Int)(using UserIO): Unit =
     val reg = registry.get
-    reg.monitors.get(id) match
+    reg.byNumber(id) match
       case Some(m) => end(m)
       case None =>
-        if !(id >= 1 && id <= reg.nextId) then throw IllegalArgumentException(s"stopMonitor: there is no monitor m$id")
+        if !(id >= 1 && id <= reg.lastId) then throw IllegalArgumentException(s"stopMonitor: there is no monitor m$id")
 
   private def takeAllMonitors(): List[HostMonitors.Scheduled] =
     registry.modify(reg => (reg.copy(monitors = VectorMap.empty), reg.monitors.values.toList))
@@ -107,7 +104,7 @@ private[host] trait HostMonitors:
           reportBackground()
           Right(s"stopped ${all.map(m => s"m${m.id}").mkString(", ")}")
       case value =>
-        value.stripPrefix("m").toIntOption.flatMap(registry.get.monitors.get) match
+        HostMonitors.parseId(value).flatMap(registry.get.monitors.get) match
           case Some(m) =>
             end(m)
             Right(s"stopped m${m.id} (${m.name})")
@@ -126,10 +123,10 @@ private[host] trait HostMonitors:
 
   private def monitorLoop(m: HostMonitors.Scheduled, delayMs: Long, everyMs: Long): Unit =
     try
-      if delayMs > 0L then sleep(delayMs.millis)
+      if delayMs > 0L then Thread.sleep(delayMs)
       while !m.isStopped do
         run(m)
-        if !m.isStopped then sleep(everyMs.millis)
+        if !m.isStopped then Thread.sleep(everyMs)
     catch case _: InterruptedException => ()
 
   /** One run. Nothing may escape: an unhandled error would exit the monitor loop silently. */
@@ -177,10 +174,15 @@ private[host] trait HostMonitors:
       end(m)
 
 private[atc] object HostMonitors:
+  private[host] opaque type MonitorId <: Int = Int
+  private def parseId(ref: String): Option[MonitorId] = ref.stripPrefix("m").toIntOption
+
   private[host] final case class Registry(
-    monitors: VectorMap[Int, Scheduled] = VectorMap.empty,
-    nextId: Int = 0,
-  )
+    monitors: VectorMap[MonitorId, Scheduled] = VectorMap.empty,
+    lastId: Int = 0,
+  ):
+    def nextId: MonitorId = lastId + 1
+    def byNumber(id: Int): Option[Scheduled] = monitors.get(id)
 
   private[host] enum RunOutcome:
     case Stopped, Succeeded
@@ -198,7 +200,7 @@ private[atc] object HostMonitors:
 
   /** An added monitor: the agent's `Monitor`, its virtual thread and what its runs came to. */
   private[host] final class Scheduled(
-    val id: Int,
+    val id: MonitorId,
     val name: String,
     val maxRuns: Int,
     val monitor: Monitor,

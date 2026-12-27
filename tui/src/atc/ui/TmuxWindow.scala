@@ -40,16 +40,23 @@ private[ui] final class TmuxWindow(
     val safe = name.replace("#", "")
     if !restored && before.isDefined then named = run(List("rename-window", "-t", pane, "--", safe)).isDefined || named
 
+  /** Hand window naming back to tmux temporarily while keeping future [[rename]] calls enabled
+    * (for toggling `terminalTitle` off and back on mid-session). */
+  def unname(): Unit =
+    if !restored then executor.execute(() => resetAutomaticRename())
+
   /** Let tmux name the window again, as it did before; later names are ignored. */
   def restore(): Unit =
     restored = true
-    executor.execute: () =>
-      if named then
-        named = false
-        // Unset, the window follows the session's setting again, which was on.
-        val handBack = if before.contains("") then List("-u", "automatic-rename") else List("automatic-rename", "on")
-        run(List("set-option", "-w", "-t", pane) ++ handBack)
-        ()
+    executor.execute(() => resetAutomaticRename())
+
+  private def resetAutomaticRename(): Unit =
+    if named then
+      named = false
+      // Unset, the window follows the session's setting again, which was on.
+      val handBack = if before.contains("") then List("-u", "automatic-rename") else List("automatic-rename", "on")
+      run(List("set-option", "-w", "-t", pane) ++ handBack)
+      ()
 
   /** Restore window naming and release executor resources. */
   def close(): Unit =

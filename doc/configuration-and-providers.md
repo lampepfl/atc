@@ -42,7 +42,7 @@ an edit that changes the provider, model id or settings it names is put to the u
 `Config.load` leaves these grants out while the fingerprint is not recorded, judging that on
 the same reading of the files that the layer and the keys come from, so every reload agrees
 with the decision. `ProjectTrust.promptSummary` computes the exact trust-prompt rows and
-notes shared by both `Setup` (CLI) and `IdeOnboarding` (IDE), highlighting additions and
+notes shared by both `Setup` (CLI) and `Onboarding` (server/IDE), highlighting additions and
 removals with their source file when a trusted config changed, escaped like permission
 details, and offering Trust, Run without these grants, or Quit. Trust records the
 fingerprint of what was shown, so a file that changed meanwhile stays untrusted. A `-p` run
@@ -92,7 +92,7 @@ clients (`ChatModel.useWebSearch`); clients are not recreated, since Claude Code
 Antigravity clients hold a CLI session. The sandbox keeps the policy it started with.
 
 Every multi-file config edit ATC makes (`/config`, `/providers`, and `/model`, `/effort`,
-`/classifiedmodel` saves) goes through `ConfigEdits.applyAtomic`: it snapshots existing
+`/classifiedmodel` saves) goes through `ConfigEdits.editConfigs`: it snapshots existing
 files, applies updates, re-trusts a project that was already trusted so the user's own edit
 does not re-prompt, and reloads. If writing or reloading fails, files are restored to their
 previous contents, newly created files are removed, and trust state is rolled back cleanly.
@@ -349,6 +349,12 @@ permission request, thirty for a finished turn.
 with `●` in front while a turn runs and `?` while it waits for an answer, and inside tmux
 also the window, unless the user named it (see [The terminal](terminal-and-ide.md#the-terminal)).
 `false` leaves both alone.
+
+**Auto-reject.** `autoReject` (`null` by default, or an integer `0..86400` seconds) sets the
+initial `/auto-reject` timeout for unattended runs: `0` rejects permission requests
+immediately without prompting, a positive value rejects unanswered prompts after that many
+seconds, and `null` waits indefinitely. A project config may enable or shorten it, never
+lengthen or disable it.
 
 ## File rules and command patterns
 

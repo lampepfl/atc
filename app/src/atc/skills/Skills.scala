@@ -64,9 +64,11 @@ final case class Skill(
     case Some(skillDir) => Skills.readResource(name, skillDir, source, relativePath)
 
   /** Convert this discovered skill into the agent-facing [[atc.lib.Skill]] value,
-    * eagerly loading all readable UTF-8 text companion files inside its directory. */
-  def toLibSkill: atc.lib.Skill =
-    val loadedFiles = dir.map(Skills.readTextResources(_, source)).getOrElse(Map.empty)
+    * eagerly loading all readable unclassified UTF-8 text companion files inside its directory. */
+  def toLibSkill: atc.lib.Skill = toLibSkill(_ => false)
+
+  def toLibSkill(isClassified: Path => Boolean): atc.lib.Skill =
+    val loadedFiles = dir.map(Skills.readTextResources(_, source, isClassified)).getOrElse(Map.empty)
     atc.lib.Skill(
       name = name,
       description = description,
@@ -92,7 +94,7 @@ object Skills:
   private[skills] val MaxHelpDescriptionChars = 72
   private[skills] val MaxResourceDepth = 4
   private[skills] val MaxResourceFiles = 50
-  private val MaxTotalResourceBytes = 512 * 1024
+  private[skills] val MaxTotalResourceBytes = 512 * 1024
 
   /** Normalize a user- or model-supplied skill name (trim, strip leading `/`, lowercase). */
   private[atc] def normalizeName(raw: String): String =
@@ -247,12 +249,12 @@ object Skills:
         None
 
   /** Search model-invocable skills by case-insensitive whitespace-separated keywords
-    * across name, description, instructions, and companion files. Empty/blank queries
-    * return all model-invocable skills sorted by name. */
-  def search(skills: List[Skill], query: String): List[atc.lib.Skill] =
+    * across name, description, instructions, and unclassified companion files. Empty/blank
+    * queries return all model-invocable skills sorted by name. */
+  def search(skills: List[Skill], query: String, isClassified: Path => Boolean = _ => false): List[atc.lib.Skill] =
     val visible = skills.filter(_.modelInvocable)
     val normalized = query.trim.toLowerCase(Locale.ROOT)
-    if normalized.isEmpty then visible.sortBy(_.name).map(_.toLibSkill)
+    if normalized.isEmpty then visible.sortBy(_.name).map(_.toLibSkill(isClassified))
     else
       val terms = normalized.split("\\s+").toList.filter(_.nonEmpty)
       visible
@@ -267,10 +269,10 @@ object Skills:
               else if terms.forall(nameLower.contains) then 1
               else if terms.forall(t => nameLower.contains(t) || descLower.contains(t)) then 2
               else 3
-            Some((rank, skill.name, skill.toLibSkill))
+            Some((rank, skill.name, skill.toLibSkill(isClassified)))
           else
             skill.dir.flatMap: skillDir =>
-              val loadedFiles = readTextResources(skillDir, skill.source)
+              val loadedFiles = readTextResources(skillDir, skill.source, isClassified)
               val filesLower = loadedFiles.map((p, c) => p.toLowerCase(Locale.ROOT) -> c.toLowerCase(Locale.ROOT))
               val matched = unmatched.forall(t => filesLower.exists((p, c) => p.contains(t) || c.contains(t)))
               Option.when(matched):
@@ -285,16 +287,20 @@ object Skills:
         .sortBy((rank, name, _) => (rank, name))
         .map(_._3)
 
-  /** Load all readable UTF-8 text companion files under `skillDir` (skipping binary,
-    * unreadable, or oversized files) up to [[MaxTotalResourceBytes]]. */
-  private[skills] def readTextResources(skillDir: Path, source: Skill.Source): Map[String, String] =
+  /** Load all readable unclassified UTF-8 text companion files under `skillDir` (skipping
+    * classified, binary, unreadable, or oversized files) up to [[MaxTotalResourceBytes]]. */
+  private[skills] def readTextResources(
+    skillDir: Path,
+    source: Skill.Source,
+    isClassified: Path => Boolean = _ => false,
+  ): Map[String, String] =
     val entries = listResourceEntries(skillDir, source)
     if entries.isEmpty then Map.empty
     else
       val out = mutable.LinkedHashMap[String, String]()
       var totalBytes = 0
       entries.foreach: (rel, canonical) =>
-        if totalBytes < MaxTotalResourceBytes then
+        if totalBytes < MaxTotalResourceBytes && !isClassified(canonical) then
           try
             val bytes = Using.resource(Files.newInputStream(canonical).nn)(_.readNBytes(MaxFileBytes + 1).nn)
             if bytes.length <= MaxFileBytes && totalBytes + bytes.length <= MaxTotalResourceBytes then

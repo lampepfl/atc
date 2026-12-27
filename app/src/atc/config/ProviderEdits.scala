@@ -121,10 +121,14 @@ object ProviderEdits:
     )
 
   /** Owning layer for `path`: the highest-precedence file-backed layer containing the
-    * longest prefix of `path` (at least `providers.<name>`). */
+    * longest prefix of `path` (at least `providers.<name>`). Granting-only provider fields
+    * (`url`, `key`, `keyEnv`, `api`, `headers`, `reasoningStyle`) always target a granting layer. */
   def owner(layers: List[ConfigLayer], path: List[String]): Option[ConfigLayer] =
+    val grantsOnly = path match
+      case "providers" :: _ :: field :: _ => field != "models" && field != "enabled"
+      case _ => false
     layers.reverseIterator
-      .filter(_.origin != Origin.Session)
+      .filter(l => l.origin != Origin.Session && (!grantsOnly || l.origin.grants))
       .map(l => l -> depth(l.json, path))
       .filter(_._2 >= 2)
       .maxByOption(_._2)

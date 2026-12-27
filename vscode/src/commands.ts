@@ -4,10 +4,13 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { AtcClient } from './atcClient';
 import { AtcChatViewProvider, BackendStarter } from './chatViewProvider';
+import { projectSettingsTarget } from './format';
 import { sanitizeUiText } from './hostSecurity';
 import { buildLaunchSpec, LaunchOptions } from './launcher';
 import { confirmEditorContentAccess } from './pathPolicyGuard';
-import { ModeArg, SavedSessionSummary, ServerEvent } from './protocol';
+import { ClientMessage, ConnectionStatus, ModeArg, ModelSpecInfo, SavedSessionSummary } from './protocol';
+import { requestReply } from './serverRequest';
+import { editorPath, formatEditorSelection } from './workspaceContext';
 
 export interface CommandDeps {
   client: AtcClient;
@@ -48,11 +51,43 @@ export async function showSavedSessionsQuickPick(
   }
 }
 
+function modelItem(m: ModelSpecInfo, active?: string, classified?: string) {
+  const description = [
+    m.displayName ?? (m.modelId !== m.alias ? m.modelId : ''),
+    m.ref === active ? '• active' : '',
+    m.ref === classified ? '• classified' : '',
+    m.unavailableReason ? `• unavailable (${m.unavailableReason})` : '',
+  ].filter(Boolean).join(' ');
+  return { label: m.ref, description, ref: m.ref };
+}
+
 let listSessionsSeq = 0;
 
 /** Register all native VS Code commands contributed by the ATC extension. */
 export function registerCommands(context: vscode.ExtensionContext, deps: CommandDeps): void {
   const { client, chatView, starter, outputChannel, getLaunchOptions, pendingResumeRequests } = deps;
+
+  const waitForInitialState = (): Promise<void> => {
+    if (client.state || !client.isRunning || client.status === 'error' || client.status === 'stopped') {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        client.off('state', done);
+        client.off('status', onStatus);
+        resolve();
+      };
+      const onStatus = (status: ConnectionStatus) => {
+        if (status === 'error' || status === 'stopped') {
+          done();
+        }
+      };
+      const timer = setTimeout(done, 4000);
+      client.on('state', done);
+      client.on('status', onStatus);
+    });
+  };
 
   const ensureReady = async (): Promise<boolean> => {
     if (!client.isRunning) {
@@ -65,31 +100,41 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
     return true;
   };
 
-  const formatEditorSelection = (editor: vscode.TextEditor): { label: string; block: string; rawCode: string } => {
-    const root = starter.getWorkspaceRoot();
-    const rel = root
-      ? path.relative(root, editor.document.uri.fsPath).replace(/\\/g, '/')
-      : editor.document.uri.fsPath;
-    const sel = editor.selection;
-    const startLine = sel.start.line + 1;
-    const endLine = sel.end.line + 1;
-    const lang = editor.document.languageId;
-    const rawCode = editor.document.getText(sel);
-    const label = `${rel}:${startLine}-${endLine}`;
-    const block = `\`${label}\`:\n\`\`\`${lang}\n${rawCode}\n\`\`\``;
-    return { label, block, rawCode };
+  const readyCommand = (name: string, run: () => Promise<void>) =>
+    vscode.commands.registerCommand(name, async () => {
+      if (await ensureReady()) {
+        await run();
+      }
+    });
+
+  const stateCommand = (name: string, run: () => Promise<void>) =>
+    readyCommand(name, async () => {
+      await waitForInitialState();
+      await run();
+    });
+
+  const panelCommand = (name: string, panel: 'providers' | 'permissions' | 'skills') =>
+    vscode.commands.registerCommand(name, async () => {
+      await chatView.reveal();
+      if (await ensureReady()) {
+        chatView.openPanel(panel);
+      }
+    });
+
+  const editorAccess = async (editor: vscode.TextEditor, label: string, mode: 'draft' | 'send' = 'send') => {
+    if (mode === 'send') {
+      await chatView.reveal();
+      if (!(await ensureReady())) {
+        return false;
+      }
+    }
+    return confirmEditorContentAccess(client, starter.getWorkspaceRoot(), editor.document.uri, label);
   };
 
   context.subscriptions.push(
     vscode.commands.registerCommand('atc.openChat', async () => {
       await chatView.reveal();
-      if (!client.isRunning) {
-        try {
-          await starter.ensureStarted();
-        } catch {
-          // Error already surfaced via notification.
-        }
-      }
+      await ensureReady();
     }),
 
     vscode.commands.registerCommand('atc.sendSelection', async () => {
@@ -98,16 +143,10 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
         void vscode.window.showInformationMessage('Select some code first to send to ATC.');
         return;
       }
-      const allowed = await confirmEditorContentAccess(
-        client,
-        starter.getWorkspaceRoot(),
-        editor.document.uri,
-        'Send Selection to Chat'
-      );
-      if (!allowed) {
+      if (!(await editorAccess(editor, 'Send Selection to Chat', 'draft'))) {
         return;
       }
-      const { block } = formatEditorSelection(editor);
+      const { block } = formatEditorSelection(editor, starter.getWorkspaceRoot());
       await chatView.reveal();
       chatView.insertInput(`Regarding ${block}\n\n`, false);
     }),
@@ -118,20 +157,10 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
         void vscode.window.showInformationMessage('Select some code first to explain.');
         return;
       }
-      await chatView.reveal();
-      if (!(await ensureReady())) {
+      if (!(await editorAccess(editor, 'Explain Selection'))) {
         return;
       }
-      const allowed = await confirmEditorContentAccess(
-        client,
-        starter.getWorkspaceRoot(),
-        editor.document.uri,
-        'Explain Selection'
-      );
-      if (!allowed) {
-        return;
-      }
-      const { block } = formatEditorSelection(editor);
+      const { block } = formatEditorSelection(editor, starter.getWorkspaceRoot());
       client.send({ type: 'prompt', text: `Explain this code in ${block}` });
     }),
 
@@ -148,23 +177,10 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
         void vscode.window.showInformationMessage('No errors or warnings in the active file.');
         return;
       }
-      await chatView.reveal();
-      if (!(await ensureReady())) {
+      if (!(await editorAccess(editor, 'Fix Diagnostics in File'))) {
         return;
       }
-      const allowed = await confirmEditorContentAccess(
-        client,
-        starter.getWorkspaceRoot(),
-        editor.document.uri,
-        'Fix Diagnostics in File'
-      );
-      if (!allowed) {
-        return;
-      }
-      const root = starter.getWorkspaceRoot();
-      const rel = root
-        ? path.relative(root, editor.document.uri.fsPath).replace(/\\/g, '/')
-        : editor.document.uri.fsPath;
+      const rel = editorPath(editor, starter.getWorkspaceRoot());
       const formatted = diagnostics
         .slice(0, 20)
         .map((d) => {
@@ -189,26 +205,13 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
       if (!code) {
         return;
       }
-      await chatView.reveal();
-      if (!(await ensureReady())) {
-        return;
-      }
-      const allowed = await confirmEditorContentAccess(
-        client,
-        starter.getWorkspaceRoot(),
-        editor.document.uri,
-        'Run Selection in ATC Scala REPL'
-      );
-      if (!allowed) {
+      if (!(await editorAccess(editor, 'Run Selection in ATC Scala REPL'))) {
         return;
       }
       client.send({ type: 'run_scala', code });
     }),
 
-    vscode.commands.registerCommand('atc.switchMode', async () => {
-      if (!(await ensureReady())) {
-        return;
-      }
+    readyCommand('atc.switchMode', async () => {
       const current = client.state?.mode;
       const items: Array<vscode.QuickPickItem & { mode: ModeArg }> = [
         {
@@ -236,27 +239,13 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
       }
     }),
 
-    vscode.commands.registerCommand('atc.switchModel', async () => {
-      if (!(await ensureReady())) {
-        return;
-      }
+    stateCommand('atc.switchModel', async () => {
       const state = client.state;
       if (!state || state.models.length === 0) {
         void vscode.window.showInformationMessage('No models available yet. Wait for ATC to finish starting.');
         return;
       }
-      const items = state.models.map((m) => ({
-        label: m.ref,
-        description: [
-          m.displayName ?? (m.modelId !== m.alias ? m.modelId : ''),
-          m.ref === state.model.ref ? '• active' : '',
-          state.classifiedModel?.ref === m.ref ? '• classified' : '',
-          m.unavailableReason ? `• unavailable (${m.unavailableReason})` : '',
-        ]
-          .filter(Boolean)
-          .join(' '),
-        ref: m.ref,
-      }));
+      const items = state.models.map((m) => modelItem(m, state.model.ref, state.classifiedModel?.ref));
       const picked = await vscode.window.showQuickPick(items, {
         title: 'ATC: Switch Agent Model',
         placeHolder: `Current model: ${state.model.ref}`,
@@ -267,10 +256,7 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
       }
     }),
 
-    vscode.commands.registerCommand('atc.switchEffort', async () => {
-      if (!(await ensureReady())) {
-        return;
-      }
+    stateCommand('atc.switchEffort', async () => {
       const model = client.state?.model;
       if (!model || model.efforts.length === 0) {
         void vscode.window.showInformationMessage(`${model?.ref ?? 'Current model'} does not expose reasoning effort choices.`);
@@ -291,10 +277,7 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
       }
     }),
 
-    vscode.commands.registerCommand('atc.switchClassifiedModel', async () => {
-      if (!(await ensureReady())) {
-        return;
-      }
+    stateCommand('atc.switchClassifiedModel', async () => {
       const state = client.state;
       if (!state) {
         return;
@@ -305,17 +288,7 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
           description: state.classifiedModel === null ? '(active) classifiedChat disabled' : 'Disable classifiedChat',
           ref: 'none',
         },
-        ...state.classifiedModels.map((m) => ({
-          label: m.ref,
-          description: [
-            m.displayName ?? (m.modelId !== m.alias ? m.modelId : ''),
-            state.classifiedModel?.ref === m.ref ? '• active' : '',
-            m.unavailableReason ? `• unavailable (${m.unavailableReason})` : '',
-          ]
-            .filter(Boolean)
-            .join(' '),
-          ref: m.ref,
-        })),
+        ...state.classifiedModels.map((m) => modelItem(m, state.classifiedModel?.ref)),
       ];
       const picked = await vscode.window.showQuickPick(items, {
         title: 'ATC: Classified Model (trusted isolated endpoint for classifiedChat)',
@@ -327,22 +300,9 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
       }
     }),
 
-    vscode.commands.registerCommand('atc.manageProviders', async () => {
-      await chatView.reveal();
-      if (!client.isRunning) {
-        try {
-          await starter.ensureStarted();
-        } catch {
-          return;
-        }
-      }
-      chatView.openPanel('providers');
-    }),
+    panelCommand('atc.manageProviders', 'providers'),
 
-    vscode.commands.registerCommand('atc.configureSettings', async () => {
-      if (!(await ensureReady())) {
-        return;
-      }
+    stateCommand('atc.configureSettings', async () => {
       const current = client.state?.settings ?? {};
       const serverSpecs = client.state?.settingSpecs ?? client.readyCapabilities?.settingSpecs;
       const defs =
@@ -353,6 +313,7 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
               choices: spec.kind === 'toggle' ? ['true', 'false'] : (spec.choices ?? []),
             }))
           : [
+              { key: 'startup', help: 'On startup: resume the last session, start fresh, or ask', choices: ['resume', 'fresh', 'ask'] },
               { key: 'predictInput', help: 'Suggest the next request after each turn', choices: ['true', 'false'] },
               { key: 'webSearch', help: 'Provider web search unless model overrides', choices: ['true', 'false'] },
               { key: 'apiReference', help: 'API docs verbosity in system prompt', choices: ['compact', 'full'] },
@@ -382,9 +343,10 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
       if (!val) {
         return;
       }
+      const project = projectSettingsTarget(client.state);
       const scopes = [
-        { label: 'session', description: 'This session only' },
-        ...(client.state?.projectConfigExists ? [{ label: 'project', description: 'Save to .atc/config.json' }] : []),
+        ...(setting.def.key === 'startup' ? [] : [{ label: 'session', description: 'This session only' }]),
+        ...(project ? [{ label: 'project', description: `Save to ${sanitizeUiText(project)}` }] : []),
         { label: 'global', description: 'Save to ~/.atc/config.json' },
       ];
       const scope = await vscode.window.showQuickPick(scopes, {
@@ -395,22 +357,15 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
       }
     }),
 
-    vscode.commands.registerCommand('atc.newSession', async () => {
-      if (await ensureReady()) {
-        client.send({ type: 'new_session' });
-      }
+    readyCommand('atc.newSession', async () => {
+      client.send({ type: 'new_session' });
     }),
 
-    vscode.commands.registerCommand('atc.resetRepl', async () => {
-      if (await ensureReady()) {
-        client.send({ type: 'reset_repl' });
-      }
+    readyCommand('atc.resetRepl', async () => {
+      client.send({ type: 'reset_repl' });
     }),
 
-    vscode.commands.registerCommand('atc.compact', async () => {
-      if (!(await ensureReady())) {
-        return;
-      }
+    readyCommand('atc.compact', async () => {
       const focus = await vscode.window.showInputBox({
         title: 'ATC: Compact Context',
         prompt: 'Optional focus instructions for compaction (leave empty for default)',
@@ -421,10 +376,7 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
       }
     }),
 
-    vscode.commands.registerCommand('atc.saveSession', async () => {
-      if (!(await ensureReady())) {
-        return;
-      }
+    readyCommand('atc.saveSession', async () => {
       const target = await vscode.window.showInputBox({
         title: 'ATC: Save Conversation',
         prompt: 'Leave empty to save a timestamped file under ~/.atc/sessions/, or enter a path',
@@ -435,37 +387,17 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
       }
     }),
 
-    vscode.commands.registerCommand('atc.resumeSession', async () => {
-      if (!(await ensureReady())) {
-        return;
-      }
+    readyCommand('atc.resumeSession', async () => {
       const requestId = `ls-${++listSessionsSeq}-${Date.now()}`;
       pendingResumeRequests?.add(requestId);
       let sessions: SavedSessionSummary[] | undefined;
       try {
-        sessions = await new Promise<SavedSessionSummary[] | undefined>((resolve) => {
-          const timeout = setTimeout(() => {
-            client.off('event', listener);
-            resolve(undefined);
-          }, 5000);
-          const listener = (ev: ServerEvent) => {
-            if (ev.type !== 'sessions_list') {
-              return;
-            }
-            // Match exact requestId when echoed by the backend, or accept an untagged legacy reply.
-            if (ev.requestId !== undefined && ev.requestId !== requestId) {
-              return;
-            }
-            clearTimeout(timeout);
-            client.off('event', listener);
-            resolve(ev.sessions);
-          };
-          client.on('event', listener);
-          if (!client.send({ type: 'list_sessions', requestId })) {
-            clearTimeout(timeout);
-            client.off('event', listener);
-            resolve(undefined);
+        sessions = await requestReply(client, { type: 'list_sessions', requestId }, 5000, (event) => {
+          // Only legacy servers omit the list request id.
+          if (event.type === 'sessions_list' && (event.requestId === undefined || event.requestId === requestId)) {
+            return event.sessions;
           }
+          return undefined;
         });
       } finally {
         pendingResumeRequests?.delete(requestId);
@@ -478,74 +410,42 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
       await showSavedSessionsQuickPick(sessions, client, chatView);
     }),
 
-    vscode.commands.registerCommand('atc.managePermissions', async () => {
-      await chatView.reveal();
-      if (!(await ensureReady())) {
-        return;
-      }
-      chatView.openPanel('permissions');
-    }),
+    panelCommand('atc.managePermissions', 'permissions'),
 
-    vscode.commands.registerCommand('atc.manageSkills', async () => {
-      await chatView.reveal();
-      if (!(await ensureReady())) {
-        return;
-      }
-      chatView.openPanel('skills');
-    }),
+    panelCommand('atc.manageSkills', 'skills'),
 
-    vscode.commands.registerCommand('atc.manageBackground', async () => {
-      if (!(await ensureReady())) {
-        return;
-      }
+    stateCommand('atc.manageBackground', async () => {
       const state = client.state;
       if (!state) {
         return;
       }
-      const items: Array<vscode.QuickPickItem & { action: 'kill' | 'stop' | 'show_ps' | 'show_mon'; target?: string }> = [
-        { label: '$(terminal) Show Process Summary (/ps)', action: 'show_ps' },
-        { label: '$(eye) Show Monitor Summary (/monitors)', action: 'show_mon' },
-        ...state.processes.ids.map((id) => ({
-          label: `$(debug-stop) Kill process ${id}`,
-          action: 'kill' as const,
-          target: id,
-        })),
-        ...state.monitors.ids.map((id) => ({
-          label: `$(debug-stop) Stop monitor ${id}`,
-          action: 'stop' as const,
-          target: id,
-        })),
+      const items: Array<vscode.QuickPickItem & { message: ClientMessage }> = [
+        { label: '$(terminal) Show Process Summary (/ps)', message: { type: 'command', line: '/ps' } },
+        { label: '$(eye) Show Monitor Summary (/monitors)', message: { type: 'command', line: '/monitors' } },
       ];
+      for (const target of state.processes.ids.filter(Boolean)) {
+        items.push({ label: `$(debug-stop) Kill process ${target}`, message: { type: 'kill_process', target } });
+      }
+      for (const target of state.monitors.ids.filter(Boolean)) {
+        items.push({ label: `$(debug-stop) Stop monitor ${target}`, message: { type: 'stop_monitor', target } });
+      }
       if (state.processes.ids.length > 1) {
-        items.push({ label: '$(clear-all) Kill All Processes', action: 'kill', target: 'all' });
+        items.push({ label: '$(clear-all) Kill All Processes', message: { type: 'kill_process', target: 'all' } });
       }
       if (state.monitors.ids.length > 1) {
-        items.push({ label: '$(clear-all) Stop All Monitors', action: 'stop', target: 'all' });
+        items.push({ label: '$(clear-all) Stop All Monitors', message: { type: 'stop_monitor', target: 'all' } });
       }
-
-      const picked = await vscode.window.showQuickPick(items, {
-        title: 'ATC: Background Processes & Monitors',
-      });
-      if (!picked) {
-        return;
-      }
-      if (picked.action === 'show_ps') {
-        await chatView.reveal();
-        client.send({ type: 'command', line: '/ps' });
-      } else if (picked.action === 'show_mon') {
-        await chatView.reveal();
-        client.send({ type: 'command', line: '/monitors' });
-      } else if (picked.action === 'kill' && picked.target) {
-        client.send({ type: 'kill_process', target: picked.target });
-      } else if (picked.action === 'stop' && picked.target) {
-        client.send({ type: 'stop_monitor', target: picked.target });
+      const picked = await vscode.window.showQuickPick(items, { title: 'ATC: Background Processes & Monitors' });
+      if (picked) {
+        if (picked.message.type === 'command') {
+          await chatView.reveal();
+        }
+        client.send(picked.message);
       }
     }),
 
-    vscode.commands.registerCommand('atc.initProject', async () => {
-      if (await ensureReady()) {
-        client.send({ type: 'init_project' });
-      }
+    readyCommand('atc.initProject', async () => {
+      client.send({ type: 'init_project' });
     }),
 
     vscode.commands.registerCommand('atc.openConfig', async () => {
@@ -590,12 +490,16 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
           return;
         }
         const spec = buildLaunchSpec(opts, false);
+        const terminalEnv: Record<string, string> = { ATC_CHECK_UPDATES: '0' };
+        if (spec.env.ATC_SKIP_BUILD !== undefined) {
+          terminalEnv.ATC_SKIP_BUILD = spec.env.ATC_SKIP_BUILD;
+        }
         const terminal = vscode.window.createTerminal({
           name: 'ATC',
           cwd: spec.cwd,
           shellPath: spec.command,
           shellArgs: spec.args,
-          env: { ATC_CHECK_UPDATES: '0' },
+          env: terminalEnv,
         });
         terminal.show();
       } catch (err) {

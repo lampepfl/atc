@@ -17,6 +17,10 @@ enum Decision:
     * decide, and is probably away. */
   case TimedOut
 
+  def allows: Boolean = this match
+    case AllowOnce | AllowSession | AllowAlways => true
+    case Deny | Revise(_) | TimedOut => false
+
 /** One pop-up put to the user. Subclasses supply the `label -> value` rows;
   * [[rows]] sanitizes them after the reason, and [[details]] aligns them for the UI. */
 sealed trait PermissionRequest:
@@ -113,7 +117,7 @@ final case class ExecRequest(
     (if stages.isEmpty then commands else stages).zipWithIndex.map((command, index) =>
       s"command ${index + 1}" -> command
     ) ++
-      (environment ++ commands.flatMap(GlobMatcher.leadingAssignment)).distinct.map("env override" -> _) ++
+      (environment ++ commands.flatMap(GlobMatcher.leadingAssignments)).distinct.map("env override" -> _) ++
       Option.when(commands.exists(_.contains('*')))("note" ->
         "* matches any arguments; for an interpreter, any code") ++
       Option.when(environment.nonEmpty || commands.exists(GlobMatcher.startsWithAssignment))(

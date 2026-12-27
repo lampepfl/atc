@@ -1,3 +1,4 @@
+import { projectSettingsTarget } from '../src/format';
 import {
   ChatGptLoginResultEvent,
   ChatGptLoginStartedEvent,
@@ -100,10 +101,6 @@ export class SettingsUiController {
     return !this.els.onboardingView.classList.contains('hidden');
   }
 
-  get tab(): ConfigTab {
-    return this.activeTab;
-  }
-
   setCapabilities(caps: { settingSpecs?: SettingSpecInfo[]; reasoningEfforts?: string[] }): void {
     if (caps.settingSpecs) {
       this.serverSettingSpecs = caps.settingSpecs;
@@ -120,30 +117,26 @@ export class SettingsUiController {
       this.renderVisibleSheets(false);
       return;
     }
-    if (state.settingSpecs) {
-      this.serverSettingSpecs = state.settingSpecs;
-    }
-    if (state.reasoningEfforts) {
-      this.serverReasoningEfforts = state.reasoningEfforts;
-    }
+    this.setCapabilities(state);
     this.setupState = undefined;
     this.launchError = undefined;
     this.onboardingWizard = undefined;
-    if (!state.projectConfigExists && this.configScope === 'project') {
-      this.configScope = 'session';
-    }
-    if (!state.projectConfigExists && this.effortScope === 'project') {
-      this.effortScope = 'global';
+    if (!projectSettingsTarget(state)) {
+      if (this.configScope === 'project') {
+        this.configScope = 'session';
+      }
+      if (this.effortScope === 'project') {
+        this.effortScope = 'global';
+      }
     }
 
     // Clear the model editor only after an updated state acknowledges a pending save.
-    let ackedModelSave = false;
-    if (this.editingModel?.saving) {
+    const ackedModelSave = this.editingModel?.saving;
+    if (ackedModelSave) {
       this.editingModel = undefined;
       if (this.providerDetail && this.providerDetail.subview === 'add_model') {
         this.providerDetail.subview = 'main';
       }
-      ackedModelSave = true;
     }
 
     this.syncOnboardingVisibility();
@@ -186,7 +179,7 @@ export class SettingsUiController {
     this.renderConfigSheet();
   }
 
-  openModelEditorByRef(ref: string): boolean {
+  openModelEditorByRef(ref: string, render = true): boolean {
     if (!this.state) {
       return false;
     }
@@ -199,7 +192,9 @@ export class SettingsUiController {
     this.addProviderWizard = undefined;
     this.editingModel = buildModelEditStateFromSpec(this.state, spec);
     this.syncTabButtons();
-    this.renderConfigSheet();
+    if (render) {
+      this.renderConfigSheet();
+    }
     return true;
   }
 
@@ -272,16 +267,16 @@ export class SettingsUiController {
       this.renderConfigSheet();
       return;
     }
-    if (this.onboardingWizard) {
-      this.onboardingWizard.saving = false;
-      this.onboardingWizard.probing = false;
-      this.onboardingWizard.probeError = message;
-      this.renderOnboarding();
-    } else if (this.addProviderWizard) {
-      this.addProviderWizard.saving = false;
-      this.addProviderWizard.probing = false;
-      this.addProviderWizard.probeError = message;
-      this.renderConfigSheet();
+    const wizard = this.onboardingWizard ?? this.addProviderWizard;
+    if (wizard) {
+      wizard.saving = false;
+      wizard.probing = false;
+      wizard.probeError = message;
+      if (wizard === this.onboardingWizard) {
+        this.renderOnboarding();
+      } else {
+        this.renderConfigSheet();
+      }
     }
   }
 
@@ -425,7 +420,9 @@ export class SettingsUiController {
 
   private syncTabButtons(): void {
     for (const btn of Array.from(this.els.configPanel.querySelectorAll<HTMLButtonElement>('[data-config-tab]'))) {
-      btn.classList.toggle('active', btn.dataset.configTab === this.activeTab);
+      const active = btn.dataset.configTab === this.activeTab;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
     }
   }
 
@@ -690,13 +687,16 @@ export class SettingsUiController {
 
     const copyTxt = target.closest<HTMLButtonElement>('[data-copy-text]');
     if (copyTxt?.dataset.copyText) {
-      void navigator.clipboard.writeText(decodeURIComponent(copyTxt.dataset.copyText)).then(() => {
-        const prev = copyTxt.textContent;
-        copyTxt.textContent = 'Copied';
-        window.setTimeout(() => {
-          copyTxt.textContent = prev;
-        }, 1200);
-      });
+      void navigator.clipboard
+        .writeText(decodeURIComponent(copyTxt.dataset.copyText))
+        .then(() => {
+          const prev = copyTxt.textContent;
+          copyTxt.textContent = 'Copied';
+          window.setTimeout(() => {
+            copyTxt.textContent = prev;
+          }, 1200);
+        })
+        .catch(() => {});
       return true;
     }
 

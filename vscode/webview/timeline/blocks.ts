@@ -222,9 +222,10 @@ export function createFileDiffItemEl(
   filePath: string,
   summary: string,
   preview: string,
-  postHost: (msg: WebviewToHostMessage) => void
+  postHost: (msg: WebviewToHostMessage) => void,
+  hasDiff = true
 ): HTMLDivElement {
-  const startLine = parseDiffStartLine(preview);
+  const startLine = hasDiff ? parseDiffStartLine(preview) : undefined;
 
   const item = document.createElement('div');
   item.className = 'file-diff-item';
@@ -247,23 +248,24 @@ export function createFileDiffItemEl(
   right.className = 'file-change-right';
   right.innerHTML = formatDiffSummaryHtml(summary);
 
-  const diffBtn = document.createElement('button');
-  diffBtn.type = 'button';
-  diffBtn.className = 'code-action-btn';
-  diffBtn.textContent = 'Diff';
-  diffBtn.dataset.tip = 'Open side-by-side Git diff';
-  diffBtn.dataset.tipSub = `Compares ${filePath} in VS Code's diff viewer`;
-  diffBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    postHost({ type: 'open_diff', path: filePath });
-  });
-
-  right.appendChild(diffBtn);
+  if (hasDiff) {
+    const diffBtn = document.createElement('button');
+    diffBtn.type = 'button';
+    diffBtn.className = 'code-action-btn';
+    diffBtn.textContent = 'Diff';
+    diffBtn.dataset.tip = 'Open side-by-side Git diff';
+    diffBtn.dataset.tipSub = `Compares ${filePath} in VS Code's diff viewer`;
+    diffBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      postHost({ type: 'open_diff', path: filePath });
+    });
+    right.appendChild(diffBtn);
+  }
   header.appendChild(linkBtn);
   header.appendChild(right);
   item.appendChild(header);
 
-  if (preview.trim().length > 0) {
+  if (hasDiff && preview.trim().length > 0) {
     const diffBody = document.createElement('div');
     diffBody.className = 'diff-body';
     diffBody.innerHTML = renderDiffHtml(preview);

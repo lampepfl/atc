@@ -28,6 +28,7 @@ class StateRefSuite extends munit.FunSuite:
 
   test("concurrent updates and reads never lose updates or observe torn snapshots"):
     val cell = StateRef(Pair(0, 0))
+    def increment(p: Pair) = Pair(p.left + 1, p.right + 1)
     val threads = 8
     val perThread = 2000
     val pool = Executors.newFixedThreadPool(threads + 1)
@@ -48,7 +49,10 @@ class StateRefSuite extends munit.FunSuite:
           start.await()
           var i = 0
           while i < perThread do
-            val ticket = cell.modify(p => (Pair(p.left + 1, p.right + 1), p.left))
+            val ticket = i % 3 match
+              case 0 => cell.getAndUpdate(increment).left
+              case 1 => cell.updateAndGet(increment).left - 1
+              case _ => cell.modify(p => (increment(p), p.left))
             tickets.add(ticket)
             i += 1
           writersDone.countDown()

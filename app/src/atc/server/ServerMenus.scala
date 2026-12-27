@@ -1,12 +1,13 @@
 package atc.server
 
-import atc.{Debug, FirstRun, Models, SessionCore}
-import atc.agent.Agent
+import atc.{Debug, FirstRun, SessionCore}
 import atc.commands.{ConfigCommands, MemoryCommands, MenuUi, ModelCommands, SessionCommands, SkillCommands}
-import atc.config.{Config, ModelCatalog, ModelConfig, ModelSpec, ProviderConfig, ProviderEdits, ProviderPreset}
+import atc.config.{
+  Config, ModelCatalog, ModelConfig, ModelPresets, ModelSpec, ProviderConfig, ProviderEdits, ProviderPreset
+}
 import atc.llm.ChatModel
-import atc.memory.{MemoryStore, StoredMemory}
-import atc.perms.{PermissionRequest, Policy, SessionGrant}
+import atc.memory.StoredMemory
+import atc.perms.{PermissionRequest, SessionGrant}
 import atc.platform.PlatformPath
 import atc.skills.{Skill, SkillManager, Skills}
 import atc.ui.Format
@@ -24,18 +25,15 @@ import scala.util.control.NonFatal
   * server actions as explicit CLI arguments and editor panels. */
 private[server] final class ServerMenus(
   ui: MenuUi,
-  cwd: Path,
-  globalPath: Path,
+  runtime: SessionCore.Runtime,
   autoSaveFile: Path,
-  models: Models,
-  policy: Policy,
-  agent: Agent,
-  memoryStore: MemoryStore,
   onboarding: Onboarding,
   modelActions: ModelActions,
-  loadAllSkills: () => List[Skill],
   actions: ServerMenus.Actions,
 ):
+  import onboarding.globalPath
+  import runtime.{agent, cwd, memoryStore, models, policy, refreshSkills}
+
   // ── models ────────────────────────────────────────────────────────
 
   private def rows(catalog: ModelCatalog, all: List[ModelSpec], showModelId: Boolean = false): List[String] =
@@ -166,17 +164,17 @@ private[server] final class ServerMenus(
   // ── skills ────────────────────────────────────────────────────────
 
   def skills(): Unit =
-    val all = loadAllSkills()
+    val all = refreshSkills()
     if all.isEmpty then ui.info(SkillCommands.EmptyMessage)
     else if !ui.menusAvailable then ui.println(SkillCommands.formatList(all, cwd))
     else
       ui.menuLoop("Skills", exitWhenEmpty = true): () =>
-        val all = loadAllSkills()
+        val all = refreshSkills()
         SkillCommands.formatMenuRows(all, all, maxDesc = 54, includeTags = true).zip(all).map: (row, skill) =>
           row -> (() => skillActions(skill.name, skill.source))
 
   private def skillActions(name: String, source: Skill.Source): Unit =
-    SkillManager.findExact(loadAllSkills(), name, source).foreach: skill =>
+    SkillManager.findExact(refreshSkills(), name, source).foreach: skill =>
       val title = s"/${skill.name} (${skill.source.label}) — ${Skills.displayLocation(skill, cwd)}"
       ui.chooseOrBack(title, List(if skill.enabled then "Disable" else "Enable", "Delete")) match
         case Some(0) => actions.setSkillEnabled(skill, !skill.enabled)
@@ -187,7 +185,7 @@ private[server] final class ServerMenus(
 
   /** `/skills enable|disable|delete` without a name. */
   def pickSkill(sub: String): Option[Skill] =
-    val all = loadAllSkills()
+    val all = refreshSkills()
     val (candidates, title, none) = sub.toLowerCase(Locale.ROOT) match
       case "enable" => (all.filterNot(_.enabled), "Enable a skill", "All discovered skills are already enabled.")
       case "disable" => (all.filter(_.enabled), "Disable a skill", "All discovered skills are already disabled.")
@@ -331,13 +329,14 @@ private[server] final class ServerMenus(
           ui.error(s"Could not list models from $name; showing its configured ones (${Debug.message(e)})")
           Nil
     val choices = ProviderEdits.choices(p, listed)
+    val presets = ModelPresets.load(globalPath.getParent.nn)
     val used = SessionCore.modelsInUse(models, agent).filter(_._1.provider == name)
     val labels = choices.map:
       case Choice.Configured(alias, m) =>
         val label = s"$alias  ${m.displayName.orElse(m.name).getOrElse("")}".trim
         val issue = models.catalog.modelUnavailable(name, m.name.getOrElse(alias))
         issue.fold(label)(reason => s"$label  [unavailable ($reason)]")
-      case Choice.Listed(spec) => spec.displayName.fold(spec.modelId)(n => s"$n  (${spec.modelId})")
+      case Choice.Listed(spec) => presets(spec).displayName.fold(spec.modelId)(n => s"$n  (${spec.modelId})")
     val checked = choices.indices.filter: i =>
       choices(i) match
         case Choice.Configured(_, m) => m.enabled

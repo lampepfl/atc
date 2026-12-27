@@ -63,6 +63,8 @@ object ServerEvent:
     terminalTitle: Boolean = true,
     /** Auto-reject timeout in seconds (`0` = immediate, `> 0` = countdown, `None` = off). */
     autoRejectSeconds: Option[Int] = None,
+    /** Whether settings can target a project config, including one above the working directory. */
+    projectScopeAvailable: Option[Boolean] = None,
   ) extends ServerEvent
 
   @key("setup_required") final case class SetupRequired(
@@ -156,7 +158,8 @@ object ServerEvent:
   @key("input_accepted") final case class InputAccepted(text: String, images: Option[List[ImageInfo]] = None)
       extends ServerEvent
   /** Unconsumed steering input from an interrupted turn, returned to the user's draft buffer. */
-  @key("input_returned") final case class InputReturned(text: String) extends ServerEvent
+  @key("input_returned") final case class InputReturned(text: String, images: Option[List[ImageInfo]] = None)
+      extends ServerEvent
   @key("monitor_message") final case class MonitorMessage(text: String) extends ServerEvent
   @key("process_event") final case class ProcessEvent(text: String) extends ServerEvent
   @key("todos") final case class Todos(items: List[TodoItem]) extends ServerEvent
@@ -196,6 +199,11 @@ object ServerEvent:
   // ── prompts for the user ──────────────────────────────────────────
 
   @key("prompt_cancelled") final case class PromptCancelled(ids: List[String], reason: String) extends ServerEvent
+
+  /** Prompts stay pending until the client responds or the server withdraws this id. */
+  sealed trait Question extends ServerEvent derives ReadWriter:
+    def id: String
+
   /** `saveTarget`: project config path where an "always" grant can be saved, if writable. */
   @key("permission_request") final case class PermissionRequest(
     id: String,
@@ -212,7 +220,7 @@ object ServerEvent:
     hosts: Option[List[String]] = None,
     /** Seconds to wait before auto-rejecting this prompt when unanswered. */
     timeoutSeconds: Option[Int] = None,
-  ) extends ServerEvent
+  ) extends Question
   @key("ask_request") final case class AskRequest(
     id: String,
     question: String,
@@ -222,7 +230,7 @@ object ServerEvent:
     startupRememberLabel: Option[String] = None,
     /** Optional preview context for the prompt (such as the saved session offered for resume). */
     detail: Option[String] = None,
-  ) extends ServerEvent
+  ) extends Question
   @key("skill_request") final case class SkillRequest(
     id: String,
     name: String,
@@ -234,8 +242,8 @@ object ServerEvent:
     files: List[SkillFile],
     /** Seconds to wait before auto-rejecting this prompt when unanswered. */
     timeoutSeconds: Option[Int] = None,
-  ) extends ServerEvent
-  @key("continue_request") final case class ContinueRequest(id: String, used: Int, budget: Int) extends ServerEvent
+  ) extends Question
+  @key("continue_request") final case class ContinueRequest(id: String, used: Int, budget: Int) extends Question
   @key("trust_request") final case class TrustRequest(
     id: String,
     what: String,
@@ -243,7 +251,7 @@ object ServerEvent:
     changed: Boolean,
     diff: List[List[DiffSpan]],
     notes: List[String],
-  ) extends ServerEvent
+  ) extends Question
 
   // Sent to terminal clients: `menu_request` for `--client menus`, and `confirm_request` /
   // `input_request` for both `--client menus` and `--client plain`.
@@ -256,8 +264,8 @@ object ServerEvent:
     initial: Int = 0,
     multiple: Boolean = false,
     checked: List[Int] = Nil,
-  ) extends ServerEvent
-  @key("confirm_request") final case class ConfirmRequest(id: String, question: String) extends ServerEvent
+  ) extends Question
+  @key("confirm_request") final case class ConfirmRequest(id: String, question: String) extends Question
   /** Single-line text prompt, or a secret prompt whose input is masked and not saved to history. */
   @key("input_request") final case class InputRequest(id: String, question: String, secret: Boolean = false)
-      extends ServerEvent
+      extends Question

@@ -11,7 +11,7 @@ import {
   DEFAULT_MAX_LINE_CHARS,
   JsonlLineSplitter,
 } from '../dist/test-lib/src/atcClient.js';
-import { formatCompactTokens } from '../dist/test-lib/src/format.js';
+import { formatCompactTokens, projectSettingsTarget } from '../dist/test-lib/src/format.js';
 import {
   isAllowedChatGptLoginUrl,
   isAllowedWebviewCommand,
@@ -34,6 +34,7 @@ import {
   validateNetworkDraft,
 } from '../dist/test-lib/webview/prompts.js';
 import { TimelineController } from '../dist/test-lib/webview/timeline.js';
+import { SettingsUiController } from '../dist/test-lib/webview/settingsUi.js';
 import { SheetsController } from '../dist/test-lib/webview/sheets.js';
 import { renderProviderFooterHtml, renderProvidersListHtml } from '../dist/test-lib/webview/settings/providerDetail.js';
 import { renderModelQuickListHtml } from '../dist/test-lib/webview/settings/quickPickers.js';
@@ -132,6 +133,18 @@ describe('JsonlLineSplitter and AtcClient protocol handling', () => {
     assert.deepEqual(splitter.push('x'.repeat(25)), []);
     assert.deepEqual(splitter.push('y'.repeat(25) + '\n{"type":"ok"}\n'), ['{"type":"ok"}']);
     assert.deepEqual(overflows, [50]);
+  });
+
+  it('bounds incomplete lines, reports the entire discarded length and recovers across chunks', () => {
+    const overflows = [];
+    const splitter = new JsonlLineSplitter(4, (n) => overflows.push(n));
+    assert.deepEqual(splitter.push('1234\nabc'), ['1234']);
+    assert.deepEqual(splitter.push('def'), []);
+    assert.deepEqual(splitter.push('gh\nok\r\n12345\n123456'), ['ok']);
+    assert.deepEqual(splitter.flush(), []);
+    assert.deepEqual(splitter.flush(), []);
+    assert.deepEqual(overflows, [8, 5, 6]);
+    assert.deepEqual(splitter.push('next\n'), ['next']);
   });
 
   it('stops child process on protocol version mismatch and preserves error status', async () => {
@@ -518,6 +531,73 @@ describe('createBackendLifecycle', () => {
   });
 });
 
+describe('composer drafts and completions', () => {
+  function fixture(value) {
+    const input = {
+      value, selectionStart: value.length, style: {}, focus() {}, removeAttribute() {}, setAttribute() {},
+      setRangeText(text, start, end) {
+        this.value = this.value.slice(0, start) + text + this.value.slice(end);
+        this.selectionStart = start + text.length;
+      },
+    };
+    const popupMenu = { classList: { add() {}, remove() {} }, children: [] };
+    const commands = ['/model', '/models', '/mode'].map((name) => ({
+      name, usage: name, help: '', aliases: [], isSkill: false,
+    }));
+    const notices = [];
+    const composer = Object.assign(Object.create(ComposerController.prototype), {
+      dom: { promptInput: input, popupMenu },
+      host: {
+        getState: () => ({ commands }), setActiveSheet() {},
+        appendNotice: (_, text) => notices.push(text),
+      },
+      images: { toInputs: () => [] },
+      closePlusMenu() {}, syncPlaceholderAndSuggestion() {}, syncComposerButtons() {},
+    });
+    return { input, composer, notices };
+  }
+
+  it('prefers an exact command and inserts from the menu without replacing a draft', () => {
+    const { input, composer } = fixture('/mode');
+    composer.updateSlashPopup();
+    composer.acceptPopupCandidate(composer.popupIndex);
+    assert.equal(input.value, '/mode ');
+    input.value = 'preserve my draft';
+    composer.updateSlashPopup(true);
+    composer.acceptPopupCandidate(0);
+    assert.equal(input.value, '/model preserve my draft');
+  });
+
+  it('keeps the caret next to a completed file in the middle of a draft', () => {
+    const { input, composer } = fixture('read @src next');
+    input.selectionStart = 9;
+    composer.popupKind = 'file';
+    composer.popupRange = { start: 5, end: 9 };
+    composer.lastFileSearchQuery = 'src';
+    composer.handleFileMatches('s', [{ relativePath: 'wrong' }]);
+    composer.handleFileMatches('src', [{ relativePath: 'src/lib.ts', label: 'lib.ts' }]);
+    composer.acceptPopupCandidate(0);
+    assert.equal(input.value, 'read `src/lib.ts` next');
+    assert.equal(input.selectionStart, 'read `src/lib.ts`'.length);
+  });
+
+  it('keeps a command typed while busy and restores returned text and images ahead of the draft', () => {
+    const { input, composer, notices } = fixture('/compact keep decisions');
+    composer.isBusy = true;
+    composer.submitComposer();
+    assert.equal(notices.length, 1);
+    assert.equal(input.value, '/compact keep decisions');
+    const images = [];
+    composer.addPendingImage = (image) => images.push(image);
+    const dataUri = 'data:image/png;base64,AAAA';
+    dispatchServerEvent({
+      type: 'input_returned', text: 'see attached', images: [{ label: 'a.png', mediaType: 'image/png', dataUri }],
+    }, { composer });
+    assert.equal(input.value, 'see attached\n/compact keep decisions');
+    assert.deepEqual(images, [{ label: 'a.png', mediaType: 'image/png', data: dataUri }]);
+  });
+});
+
 describe('streaming speed above the composer', () => {
   it('keeps the latest sample across deltas and clears it on pauses, completion and disconnect', () => {
     const original = globalThis.window;
@@ -609,6 +689,55 @@ describe('restored session', () => {
   });
 });
 
+describe('project settings scope', () => {
+  it('uses an enclosing config with older servers and honors explicit availability from newer ones', () => {
+    const parent = '~/project/.atc/config.json';
+    const nested = { projectConfigExists: false, parentProjectConfig: parent };
+    assert.equal(projectSettingsTarget(nested), parent);
+    assert.equal(projectSettingsTarget({ projectConfigExists: true }), '.atc/config.json');
+    assert.equal(projectSettingsTarget({ projectConfigExists: false }), undefined);
+    // The home directory and a keys-only project have no separate project config.
+    assert.equal(projectSettingsTarget({ projectConfigExists: true, projectScopeAvailable: false }), undefined);
+    assert.equal(projectSettingsTarget({ ...nested, projectScopeAvailable: false }), undefined);
+  });
+
+  it('retains Project for model and effort changes when the workspace is a project subfolder', () => {
+    const element = () => ({
+      addEventListener(name, fn) { this[name] = fn; },
+      classList: { contains: () => true, toggle() {}, add() {}, remove() {} },
+      querySelectorAll: () => [],
+    });
+    const els = Object.fromEntries([
+      'configPanel', 'configBody', 'configFooter', 'onboardingView', 'timeline', 'dockWrap',
+      'modelPanel', 'modelBody', 'effortPanel', 'effortBody',
+    ].map((name) => [name, element()]));
+    const sent = [];
+    const settings = new SettingsUiController(els, {
+      sendAtc: (message) => sent.push(message),
+      getConnectionInfo: () => ({}),
+      closeSheets() {},
+    });
+    settings.setState({
+      projectConfigExists: false, parentProjectConfig: '~/a&b/.atc/config.json', projectScopeAvailable: true,
+      settings: {}, sessionGrants: [], mode: 'full', model: { ref: 'echo/one', label: 'one', efforts: ['high'] }, models: [],
+    });
+    settings.renderConfigSheet();
+    assert.match(els.configBody.innerHTML, /data-cfg-scope="project"\s+data-tip="Save to ~\/a&amp;b/);
+    settings.setTab('models');
+    settings.renderEffortQuickSheet();
+    for (const el of [els.configBody, els.effortBody]) {
+      assert.match(el.innerHTML, /aria-checked="true"[^>]*data-effort-scope="project"\s+data-tip=/);
+    }
+    const click = (selector, dataset) => ({ target: { closest: (s) => s === selector ? { dataset } : null } });
+    els.effortBody.click(click('[data-pick-effort]', { pickEffort: 'high' }));
+    els.configPanel.click(click('[data-models-tab-pick]', { modelsTabPick: 'echo/two' }));
+    assert.deepEqual(sent, [
+      { type: 'set_effort', effort: 'high', scope: 'project' },
+      { type: 'set_model', model: 'echo/two', scope: 'project' },
+    ]);
+  });
+});
+
 describe('startup preference', () => {
   it('keeps the welcome page through notices and empty restores, then resets it on a new session', () => {
     const original = globalThis.document;
@@ -685,6 +814,18 @@ describe('startup preference', () => {
       const ordinary = elements(mounted.pop());
       assert.ok(ordinary.some((c) => c.tag === 'textarea'));
       assert.ok(!ordinary.some((c) => c.type === 'checkbox'));
+      prompts.expirePromptCard('ordinary', 'Cancelled');
+      ordinary.find((c) => c.className === 'ask-option-btn').click();
+      assert.deepEqual(sent, []);
+
+      const budget = { type: 'continue_request', id: 'budget', used: 3, budget: 5 };
+      prompts.renderContinueCard(budget);
+      prompts.renderContinueCard(budget);
+      assert.equal(mounted.length, 1);
+      const buttons = elements(mounted.pop()).filter((c) => c.tag === 'button');
+      buttons[1].click();
+      buttons[0].click();
+      assert.deepEqual(sent, [{ type: 'continue_response', id: 'budget', allow: false }]);
     } finally {
       if (original === undefined) delete globalThis.document;
       else globalThis.document = original;
@@ -1267,6 +1408,13 @@ describe('IDE protocol Scala <-> TypeScript parity', () => {
 });
 
 describe('PendingEventQueue', () => {
+  it('ignores events when the pre-mount queue has zero capacity', () => {
+    const q = new PendingEventQueue(0);
+    q.enqueue({ type: 'turn_start', input: 'test', source: 'user' });
+    q.enqueue({ type: 'session_cleared' });
+    assert.deepEqual(q.drain(), []);
+  });
+
   it('coalesces adjacent stream chunks, supersedes status/todos, and resets on session clear', () => {
     const q = new PendingEventQueue(10);
     q.enqueue({ type: 'ready', protocolVersion: 1, version: '0.3.0', cwd: '.', state: {} });
@@ -1370,10 +1518,12 @@ describe('network permission prompt URL narrowing', () => {
     const original = globalThis.document;
     const makeEl = (tag) => {
       const classes = new Set();
+      const attrs = {};
       const el = {
         tag,
         children: [],
         dataset: {},
+        attrs,
         value: '',
         textContent: '',
         innerHTML: '',
@@ -1381,7 +1531,14 @@ describe('network permission prompt URL narrowing', () => {
         classList: {
           add: (...cs) => cs.forEach((c) => classes.add(c)),
           remove: (...cs) => cs.forEach((c) => classes.delete(c)),
-          toggle: (c) => (classes.has(c) ? classes.delete(c) : classes.add(c)),
+          toggle: (c) => {
+            if (classes.has(c)) {
+              classes.delete(c);
+              return false;
+            }
+            classes.add(c);
+            return true;
+          },
           contains: (c) => classes.has(c),
         },
         set className(v) {
@@ -1390,6 +1547,12 @@ describe('network permission prompt URL narrowing', () => {
         },
         get className() {
           return [...classes].join(' ');
+        },
+        setAttribute(k, v) {
+          attrs[k] = String(v);
+        },
+        getAttribute(k) {
+          return attrs[k] ?? null;
         },
         focus() {},
         setSelectionRange() {},
@@ -1459,6 +1622,46 @@ describe('network permission prompt URL narrowing', () => {
     } finally {
       if (original === undefined) delete globalThis.document;
       else globalThis.document = original;
+    }
+  });
+
+  it('covers PendingEventQueue setup_required skip, markdown link URL safety, headings h5/h6, and launcher ~ / backslash quoting', () => {
+    const queue = new PendingEventQueue();
+    queue.enqueue({
+      type: 'setup_required',
+      protocolVersion: 1,
+      version: '0.3.1',
+      cwd: '.',
+      reason: 'first_run',
+      globalConfigExists: false,
+      projectConfigExists: false,
+      cwdReadable: false,
+      canSkip: true,
+      presets: [],
+      providers: [],
+    });
+    assert.equal(queue.length, 0);
+
+    const md = renderMarkdown('##### Deep heading\n\nSee [**bold**](https://example.com/a~~b~~/c*d*)');
+    assert.match(md, /<h5 class="md-h md-h4">Deep heading<\/h5>/);
+    assert.match(md, /href="https:\/\/example\.com\/a~~b~~\/c\*d\*"/);
+    assert.match(md, /<strong>bold<\/strong>/);
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'atc-vscode-cfg-'));
+    try {
+      const cmdPath = path.join(tmp, 'atc.cmd');
+      fs.writeFileSync(cmdPath, '@echo off\r\n');
+      const spec = buildLaunchSpec({
+        executablePath: cmdPath,
+        workspaceRoot: 'C:\\my project\\',
+        configPath: '~/custom/atc.json',
+        platform: 'win32',
+        env: {},
+      });
+      assert.ok(spec.args.some((a) => a.includes(path.join(os.homedir(), 'custom', 'atc.json'))));
+      assert.ok(spec.args.some((a) => a.includes('"C:\\my project\\\\"')), spec.args.join(' '));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 });

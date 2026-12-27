@@ -11,6 +11,15 @@ class ProviderRequestSuite extends munit.FunSuite:
   private val answer =
     """{"id":"one","object":"chat.completion","created":1,"model":"test","choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":2,"total_tokens":44}}"""
 
+  private val streamedDone =
+    List(
+      """{"id":"one","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}""",
+      "[DONE]",
+    ).map(frame => s"data: $frame\n\n").mkString
+
+  /** Web search goes only with a request that offers tools. */
+  private val someTool = List(ToolSpec("run_scala", "Run Scala.", """{"type":"object","properties":{}}"""))
+
   private def withModel(response: ujson.Value => (String, String))(test: (ChatModel, () => ujson.Value) => Unit): Unit =
     withModel(None)(response)(test)
 
@@ -424,17 +433,8 @@ class ProviderRequestSuite extends munit.FunSuite:
         assertEquals(efforts, List(Some("low"), Some("high"), None))
       finally model.close()
 
-  private val streamedDone =
-    List(
-      """{"id":"one","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}""",
-      "[DONE]",
-    ).map(frame => s"data: $frame\n\n").mkString
-
   private def searching(url: String) =
     endpoint("openai", url).copy(alias = "m", modelId = "m", settings = ModelConfig(webSearch = Some(true)))
-
-  /** Web search goes only with a request that offers tools. */
-  private val someTool = List(ToolSpec("run_scala", "Run Scala.", """{"type":"object","properties":{}}"""))
 
   test("a header HTTP does not allow fails the request it was for"):
     withServer(_ => (200, "text/event-stream", streamedDone)): (url, requests) =>

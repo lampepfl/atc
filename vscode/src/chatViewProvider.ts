@@ -8,8 +8,9 @@ import {
   isAllowedWebviewCommand,
   sanitizeUiText,
 } from './hostSecurity';
-import { BlockingPromptEvent, isBlockingPromptEvent, PendingEventQueue } from './pendingEventQueue';
+import { isBlockingPromptEvent, PendingEventQueue } from './pendingEventQueue';
 import {
+  BlockingPromptEvent,
   ConnectionStatus,
   HostToWebviewMessage,
   SavedSessionSummary,
@@ -116,7 +117,11 @@ export class AtcChatViewProvider implements vscode.WebviewViewProvider, vscode.D
 
     webviewView.webview.onDidReceiveMessage(
       (msg: WebviewToHostMessage) => {
-        void this.handleWebviewMessage(msg);
+        void this.handleWebviewMessage(msg).catch((err) => {
+          void vscode.window.showErrorMessage(
+            `ATC action failed: ${err instanceof Error ? err.message : String(err)}`
+          );
+        });
       },
       undefined,
       this.viewDisposables
@@ -136,7 +141,9 @@ export class AtcChatViewProvider implements vscode.WebviewViewProvider, vscode.D
 
     const autoStart = vscode.workspace.getConfiguration('atc').get<boolean>('autoStart', true);
     if (autoStart && this.starter.getWorkspaceRoot() && !this.client.isRunning && this.client.status === 'stopped') {
-      void this.starter.ensureStarted();
+      void this.starter.ensureStarted().catch(() => {
+        // Error already surfaced via status & notification.
+      });
     }
   }
 
@@ -352,7 +359,11 @@ export class AtcChatViewProvider implements vscode.WebviewViewProvider, vscode.D
           await vscode.workspace
             .getConfiguration('atc')
             .update('executablePath', picked[0].fsPath, vscode.ConfigurationTarget.Global);
-          await this.starter.restart();
+          try {
+            await this.starter.restart();
+          } catch {
+            // Error already surfaced via status & notification.
+          }
         }
         break;
       }

@@ -159,6 +159,7 @@ class MonitorSuite extends munit.FunSuite, ReplAssertions:
     assert(env.host.stopMonitorsByUser("").left.exists(_.contains("/monitors stop all")))
     assert(env.host.stopMonitorsByUser("m999").isLeft)
     val first = idOf("first")
+    assert(env.host.stopMonitorsByUser("p" + first.stripPrefix("m")).isLeft)
     assertEquals(env.host.stopMonitorsByUser(first), Right(s"stopped $first (first)"))
     assert(!env.host.monitorSummary.contains("first") && env.host.monitorSummary.contains("second"))
     assert(env.host.stopMonitorsByUser("all").isRight)

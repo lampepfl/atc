@@ -116,7 +116,7 @@ export function dispatchServerEvent(ev: ServerEvent, ctx: EventDispatchContext):
       ctx.timeline.appendCommandOutput(ev.text);
       break;
     case 'file_changed':
-      ctx.timeline.appendFileChange(ev.path, ev.summary, ev.preview);
+      ctx.timeline.appendFileChange(ev.path, ev.summary, ev.preview, ev.hasDiff !== false);
       break;
     case 'tool_end':
       ctx.timeline.finishToolStep(ev.success, ev.millis, ev.output, ev.error, ev.images);
@@ -126,6 +126,9 @@ export function dispatchServerEvent(ev: ServerEvent, ctx: EventDispatchContext):
       break;
     case 'input_returned':
       ctx.composer.returnText(ev.text);
+      for (const { mediaType, dataUri, label } of ev.images ?? []) {
+        ctx.composer.addPendingImage({ mediaType, data: dataUri, label });
+      }
       break;
     case 'monitor_message':
       ctx.timeline.appendMonitorMessage(ev.text);

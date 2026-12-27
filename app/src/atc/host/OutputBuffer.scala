@@ -83,7 +83,9 @@ private[atc] sealed trait OutputBuffer:
         if isEnded then
           val verNow = withLock(version)
           if verNow == lastScanned then done = true
-        else if System.nanoTime() - deadline >= 0L then done = true
+        else if System.nanoTime() - deadline >= 0L then
+          if retries > 0 then matched = consumeThrough(pattern)
+          done = true
         else
           withLock:
             var timedOut = false

@@ -2,7 +2,7 @@ package atc.agent
 
 import atc.TextFiles
 import atc.concurrent.StateRef
-import atc.llm.{ImageInput, Msg, ToolResult}
+import atc.llm.{ImageInput, Msg, ToolCall, ToolResult}
 
 /** Stores conversation history and pending notes, and repairs incomplete
   * message sequences after failed or interrupted rounds. */
@@ -110,6 +110,13 @@ private[agent] final class Conversation:
         case Some(_) => s.copy(messages = s.messages :+ Msg.Assistant(AgentMessages.interrupted, Nil, None))
 
 private[agent] object Conversation:
+  /** Reject an unpairable batch before any call runs or enters a saved session. */
+  def checkedCallIds(calls: List[ToolCall]): Set[String] =
+    val ids = calls.iterator.map(_.id).toSet
+    if ids.exists(_.isBlank) then throw IllegalArgumentException("A tool call is missing its ID.")
+    if ids.size != calls.size then throw IllegalArgumentException("A tool batch contains duplicate tool call IDs.")
+    ids
+
   /** Recent user requests kept besides the first one. */
   val RecentRequests = 8
 

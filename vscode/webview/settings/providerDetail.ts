@@ -47,6 +47,7 @@ export function renderProvidersListHtml(providers: ProviderSummary[]): string {
               </button>
               <div class="prov-row-right">
                 <button type="button" class="config-toggle${p.enabled ? ' is-on' : ''}" role="switch" aria-checked="${p.enabled}"
+                  aria-label="Enable ${escapeHtml(p.name)}"
                   data-prov-toggle="${escapeHtml(p.name)}" data-enabled="${p.enabled ? 'true' : 'false'}"
                   data-tip="${p.enabled ? 'Disable' : 'Enable'} ${escapeHtml(p.name)}"
                   data-tip-sub="${p.inUse && p.enabled ? 'In use by active model — switch model first' : 'Toggles whether this provider is offered'}"></button>

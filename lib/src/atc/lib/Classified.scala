@@ -7,7 +7,7 @@ import caps.*
 // @section Classified data
 
 // @api Classified
-// @short Opaque confidential value (`toString` is `Classified(***)`): transform via read-only `map`/`flatMap`/`zip`; send only to `println`, `writeClassified`, `classifiedChat`, `httpPostClassified`, or `secretHeaders`.
+// @short Opaque confidential value (`toString` is `Classified(***)`): transform via read-only `map`/`flatMap`/`zip`; send only to `println`, `writeClassified`, `rememberClassified`, `classifiedChat`, `httpPostClassified`, or `secretHeaders`.
 // @full Confidential data: you can compute with it but never see it.
 //
 //   `map` and `flatMap` accept functions that may capture only **read-only**
@@ -25,6 +25,7 @@ import caps.*
 //
 //   The only supported destinations are `println` (the user sees the value while
 //   you still see `Classified(***)`), `writeClassified` (to a classified file),
+//   `rememberClassified` / `MemoryEntry.writeClassified` (to classified memory),
 //   `classifiedChat` with the classified model, and `httpPostClassified` or
 //   `secretHeaders` to an allowed host. Calls carrying classified input return a
 //   `Classified` response.

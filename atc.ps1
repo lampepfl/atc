@@ -1239,12 +1239,13 @@ function Remove-PathEntry([string]$Path, [string]$Dir) {
 # which [Environment]::SetEnvironmentVariable would expand and store as a plain string.
 function Get-UserPath {
   $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
+  if ($null -eq $key) { return '' }
   try { [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) }
   finally { $key.Dispose() }
 }
 
 function Set-UserPath([string]$Value) {
-  $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+  $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
   try { $key.SetValue('Path', $Value, [Microsoft.Win32.RegistryValueKind]::ExpandString) }
   finally { $key.Dispose() }
   # Windows rereads the environment when told it changed, so terminals opened later see the entry.
@@ -1421,9 +1422,12 @@ function Start-Atc([string]$Dir, [string[]]$Arguments) {
     [Environment]::SetEnvironmentVariable("ATC_INTERNAL_ARG_$index", "x$($atcArgs[$index])", 'Process')
   }
   Push-Location -LiteralPath $Dir
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
   try {
     & $java @javaArgs
   } finally {
+    $ErrorActionPreference = $prevEap
     Pop-Location
     foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }
   }

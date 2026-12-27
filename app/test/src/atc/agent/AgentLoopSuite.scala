@@ -189,6 +189,23 @@ class AgentLoopSuite extends munit.FunSuite:
     assert(tr.output.contains("Missing 'code'"), tr.output)
     assert(env.session.isEmpty, "the REPL was started")
 
+  test("invalid tool arguments report the first problem without starting the REPL"):
+    val calls = List(
+      ToolCall("a", Prompts.ToolName, """{"extra":0,"other":1,"code":false}"""),
+      ToolCall("b", Prompts.ToolName, """{"code":7,"texts":false}"""),
+      ToolCall("c", Prompts.ToolName, """{"code":"   "}"""),
+      ToolCall("d", Prompts.ToolName, """{"code":null}"""),
+    )
+    withLoop(ScriptedModel("m", Seq(ScriptedModel.Comp(completion("x", calls, reason = "tool_use"))))): loop =>
+      loop.turn("go")
+      val results = loop.toolResults.head.results
+      assertEquals(results.map(_.callId), calls.map(_.id))
+      assert(results.forall(_.isError))
+      assert(results.head.output.contains("Unexpected argument(s) 'extra', 'other'"))
+      assert(results(1).output.contains("The 'code' argument must be a string"))
+      assert(results.drop(2).forall(_.output.contains("Missing 'code'")))
+      assert(loop.env.session.isEmpty)
+
   /** A `run_scala` call with `texts`, its arguments built as a provider would send them. */
   private def withTexts(id: String, code: String, texts: ujson.Value): ToolCall =
     ToolCall(id, Prompts.ToolName, ujson.write(ujson.Obj("code" -> code, "texts" -> texts)))
@@ -541,6 +558,36 @@ class AgentLoopSuite extends munit.FunSuite:
     agent.restore(saved)
     assertEquals(agent.history, saved.history)
 
+  test("automatic compaction delivers new instructions and images even with no retention budget"):
+    val findings = "old findings " * 1000
+    val image = ImageInput("image/png", "AAAA", "bug.png")
+    val (loop, model) = sized(
+      Config(autoCompactThreshold = 0.5, compactKeepRatio = 0),
+      Msg.User("investigate"),
+      Msg.Assistant(findings, Nil, None),
+    ): afterFirst =>
+      ScriptedModel(
+        "m",
+        Seq(ScriptedModel.Reply(findings), ScriptedModel.Reply("summary"), ScriptedModel.Reply("done")),
+        contextWindow = Some((afterFirst * 2).toInt),
+      )
+    loop.turnStub("investigate")
+    val request = "Use the screenshot to reproduce the bug"
+    loop.agent.runTurn(stubRunner(), request, () => false, List(image))
+    val transcript = model.seenHistories(1).head.asInstanceOf[Msg.User].text
+    assert(!transcript.contains(request))
+    assertEquals(model.seenHistories(2).last, Msg.User(request, List(image)))
+
+  test("automatic compaction keeps a tool image paired with its call until the model sees it"):
+    val image = ImageInput("image/png", "AAAA", "plot.png")
+    val model = ScriptedModel("m", Seq(ScriptedModel.tool("plot"), ScriptedModel.Reply("done")), Some(100000))
+    withLoop(model, Config(autoCompactThreshold = 0.01, compactKeepRatio = 0)): loop =>
+      val runner = stubRunner(call => ToolResult(call.id, "plot" * 1000, isError = false, images = List(image)))
+      assertEquals(loop.turnStub("inspect the plot", runner), TurnOutcome.Finished)
+      assertEquals(model.i, 2)
+      assertEquals(model.seenHistories.last, loop.agent.history.init)
+      assertEquals(loop.toolResults.head.results.head.images, List(image))
+
   test("automatic compaction runs when the output reserve leaves less room than the threshold"):
     val big = "old findings " * 1000
     val (loop, model) =
@@ -570,7 +617,12 @@ class AgentLoopSuite extends munit.FunSuite:
     agent.submit("first")
     agent.submit("  ")
     agent.submit("second")
-    assertEquals(agent.takeQueuedInput(), List("first", "second"))
+    val image = ImageInput("image/png", "AAAA", "diagram.png")
+    agent.submit("", List(image))
+    assertEquals(
+      agent.takeQueuedSteering(),
+      List(Agent.QueuedInput("first"), Agent.QueuedInput("second"), Agent.QueuedInput("", List(image))),
+    )
     assertEquals(agent.queuedInputCount, 0)
 
   test("a tool call cut by the output limit is reported as not run and retried a bounded number of times"):

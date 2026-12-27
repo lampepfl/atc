@@ -142,30 +142,9 @@ object TextFiles:
       if lines.isEmpty then "" else lines.mkString(lineEnding) + (if trailingLineEnding then lineEnding else "")
 
   def splitLines(text: String): LineSplit =
-    val n = text.length
-    if n == 0 then LineSplit(Nil, DefaultLineEnding, trailingLineEnding = true)
-    else
-      val lines = List.newBuilder[String]
-      var firstEnding: String | Null = null
-      var start = 0
-      var i = 0
-      while i < n do
-        val c = text.charAt(i)
-        if c == '\n' then
-          if firstEnding == null then firstEnding = Lf
-          lines += text.substring(start, i)
-          i += 1
-          start = i
-        else if c == '\r' then
-          val step = if i + 1 < n && text.charAt(i + 1) == '\n' then 2 else 1
-          if firstEnding == null then firstEnding = if step == 2 then CrLf else Cr
-          lines += text.substring(start, i)
-          i += step
-          start = i
-        else i += 1
-      val trailing = start == n
-      if !trailing then lines += text.substring(start)
-      LineSplit(lines.result(), if firstEnding != null then firstEnding else DefaultLineEnding, trailing)
+    // linesIterator recognizes CR, LF and CRLF, omitting the phantom line after a final terminator.
+    val trailing = text.isEmpty || text.endsWith("\n") || text.endsWith("\r")
+    LineSplit(text.linesIterator.toList, lineEnding(text), trailing)
 
   /** Append one logical line, preserving the existing text and its first line
     * ending. A missing final ending is supplied; an existing one is replaced

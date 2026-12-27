@@ -6,12 +6,12 @@ import java.util.Locale
   * (type level, `ReplSession.preambleChunks`) and, as defense in depth, what the
   * policy lets through at run time. Ordered from least to most permissive. */
 enum Mode(val label: String, val description: String):
-  /** `io` and `fs` are read-only views: the agent can only read files. */
-  case ReadOnly extends Mode("read-only", "files can only be read; no commands, no network")
-  /** Full `io` grouping writable `fs` and `ex`; the mode provides no `net`. */
-  case Local extends Mode("local", "files can be read and written, commands run; no network")
-  /** Full `io` grouping `fs`, `ex`, and `net`. */
-  case Full extends Mode("full", "files, commands and network")
+  /** `io`, `fs`, and `mem` are read-only views: the agent can only read files and memories. */
+  case ReadOnly extends Mode("read-only", "files and memories can only be read; no commands, no network")
+  /** Full `io` grouping writable `fs`/`mem` and `ex`; the mode provides no `net`. */
+  case Local extends Mode("local", "files and memories can be read and written, commands run; no network")
+  /** Full `io` grouping `fs`, `mem`, `ex`, and `net`. */
+  case Full extends Mode("full", "files, memories, commands and network")
 
   def allowsWrite: Boolean = this != ReadOnly
   def allowsExec: Boolean = this != ReadOnly

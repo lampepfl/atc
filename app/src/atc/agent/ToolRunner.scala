@@ -1,8 +1,11 @@
 package atc.agent
 
+import atc.Debug
 import atc.llm.{SdkJson, ToolCall, ToolResult, ToolSpec}
 import atc.perms.{Decision, Policy}
 import atc.sandbox.{ExecutionResult, ReplSession}
+
+import scala.util.control.NonFatal
 
 /** Executes the tools exposed to the model. The agent loop owns when a tool may
   * run; a runner owns the tool-specific decoding and effects. */
@@ -31,31 +34,54 @@ private[atc] final class ScalaToolRunner(
       )
 
   private def runScala(call: ToolCall): ToolResult =
-    val arguments = SdkJson.parseObject(call.arguments)
-    val code = arguments.value.get("code").flatMap(_.strOpt).getOrElse("")
-    if code.trim.isEmpty then ToolResult(call.id, AgentMessages.missingCodeArgument, isError = true)
-    else
-      ScalaToolRunner.texts(arguments) match
-        case Left(problem) => ToolResult(call.id, AgentMessages.badTextsArgument(problem), isError = true)
-        case Right(texts) =>
-          // Start the sandbox before opening the tool block so a launch failure or cancellation
-          // never leaves an unclosed block in the terminal.
-          val current = repl
-          ui.toolStart(code, texts)
-          val (result, decisions) = ScalaToolRunner.evaluate(current, policy, ui, code, texts.toMap, cancelled)
-          val rendered = ToolOutput.renderForModel(result, maxOutputChars, decisions, code)
-          val needsReplan = decisions.exists:
-            case (Decision.Revise(_), _) => true
-            case _ => false
-          ToolResult(
-            call.id,
-            rendered,
-            isError = !result.success,
-            needsReplan = needsReplan,
-            images = result.images,
-          )
+    ScalaToolRunner.validatedInput(call.arguments) match
+      case Left(problem) => ToolResult(call.id, problem, isError = true)
+      case Right((code, texts)) =>
+        // Start the sandbox before opening the tool block so a launch failure or cancellation
+        // never leaves an unclosed block in the terminal.
+        val current = repl
+        ui.toolStart(code, texts)
+        val (result, decisions) = ScalaToolRunner.evaluate(current, policy, ui, code, texts.toMap, cancelled)
+        val needsReplan = decisions.exists:
+          case (Decision.Revise(_), _) => true
+          case _ => false
+        ToolResult(
+          call.id,
+          ToolOutput.renderForModel(result, maxOutputChars, decisions, code),
+          isError = !result.success,
+          needsReplan = needsReplan,
+          images = result.images,
+        )
 
 private[atc] object ScalaToolRunner:
+  /** Validate all fields before starting the REPL, keeping the original code and text order. */
+  private def validatedInput(raw: String): Either[String, (String, List[(String, String)])] =
+    for
+      args <- parseArguments(raw)
+      unknown = args.value.keysIterator.filterNot(k => k == "code" || k == "texts").toList
+      _ <- Either.cond(unknown.isEmpty, (), AgentMessages.unexpectedArguments(unknown))
+      code <- args.value.get("code") match
+        case None | Some(ujson.Null) => Left(AgentMessages.missingCodeArgument)
+        case Some(s: ujson.Str) => Either.cond(s.str.trim.nonEmpty, s.str, AgentMessages.missingCodeArgument)
+        case Some(_) => Left("The 'code' argument must be a string.")
+      attached <- texts(args).left.map(AgentMessages.badTextsArgument)
+    yield (code, attached)
+
+  /** Strictly parse `run_scala` arguments so malformed JSON produces a clear diagnostic. */
+  private[agent] def parseArguments(raw: String): Either[String, ujson.Obj] =
+    val trimmed = raw.trim
+    if trimmed.isEmpty then Right(ujson.Obj())
+    else
+      try
+        ujson.read(trimmed) match
+          case obj: ujson.Obj => Right(obj)
+          case _ => Left("Tool arguments must be a JSON object with a 'code' string and optional 'texts' map.")
+      catch
+        case NonFatal(e) =>
+          Left(
+            s"Invalid JSON in tool arguments (${Debug.message(e)}). Pass large or multi-line strings via the 'texts' argument."
+          )
+
   /** Decode a saved call for display only, keeping malformed arguments visible. */
   def displayInput(call: ToolCall): (String, List[(String, String)]) =
     val args = SdkJson.parseObject(call.arguments)
@@ -72,7 +98,7 @@ private[atc] object ScalaToolRunner:
     arguments.value.get("texts") match
       case None | Some(ujson.Null) => Right(Nil)
       case Some(ujson.Obj(fields)) =>
-        fields.toList.collectFirst { case (name, value) if value.strOpt.isEmpty => name } match
+        fields.iterator.collectFirst { case (name, value) if value.strOpt.isEmpty => name } match
           case Some(name) => Left(s"the value of \"$name\" is not a string")
           case None => Right(fields.toList.map((name, value) => name -> value.str))
       case Some(_: ujson.Str) => Left("it is a string; send the object itself, not its JSON text")

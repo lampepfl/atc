@@ -280,6 +280,7 @@ function applyConnection(status: ConnectionStatus, message?: string, launchInfo?
   }
 
   if (status === 'stopped' || status === 'error') {
+    timeline.handleDisconnect(status === 'error' ? 'disconnected' : 'stopped');
     currentState = undefined;
     lastStateRevision = -1;
     dom.modelBtn.textContent = status === 'error' ? 'Disconnected' : 'Stopped';

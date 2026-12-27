@@ -79,6 +79,16 @@ class AgentCoreLoopSuite extends munit.FunSuite:
     assertEquals(agent.toolCalls, ids.size)
     assertEquals(model.seenHistories(1).last, Msg.ToolResults(results))
 
+  test("an unpairable batch never runs and leaves a resumable conversation"):
+    for ids <- List(List("first", "first"), List("first", " ")) do
+      val (_, _, agent) = setup(Seq(toolStep(ids*), ScriptedModel.Reply("recovered")))
+      val runner = RecordingRunner()
+      intercept[IllegalArgumentException](agent.runTurn(runner, "go", () => false))
+      assertEquals(runner.calls.toList, Nil)
+      assertEquals(agent.toolCalls, 0)
+      assertEquals(SessionStore.decode(SessionStore.encode(agent.snapshot)), agent.snapshot)
+      assertEquals(agent.runTurn(runner, "again", () => false), TurnOutcome.Finished)
+
   test("budget errors preserve the complete call/result alignment"):
     val ids = List("allowed", "over-one", "over-two")
     val (_, ui, agent) = setup(

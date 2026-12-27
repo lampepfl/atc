@@ -10,8 +10,8 @@ import {
 import { isImeComposing, mustQueryEl } from './dom';
 import { escapeHtml } from './highlight';
 import {
-  appendPromptAnswerBox,
-  applyPromptOutcome,
+  actionButton,
+  createPromptCard,
   createReviseSection,
   networkPrefixSuggestions,
   OpenPromptEntry,
@@ -70,17 +70,12 @@ export class PromptCardsController {
   }
 
   expirePromptCard(id: string, label: string): void {
-    const entry = this.openPromptCards.get(id);
-    if (entry) {
-      this.openPromptCards.delete(id);
-      entry.expire(label);
-    }
+    this.openPromptCards.get(id)?.expire(label);
   }
 
   expireAllOpenPrompts(label: string, includeTrust: boolean): void {
-    for (const [id, entry] of Array.from(this.openPromptCards.entries())) {
+    for (const entry of this.openPromptCards.values()) {
       if (includeTrust || entry.kind !== 'trust') {
-        this.openPromptCards.delete(id);
         entry.expire(label);
       }
     }
@@ -90,20 +85,11 @@ export class PromptCardsController {
     if (this.openPromptCards.has(ev.id)) {
       return;
     }
-    const card = document.createElement('div');
-    card.className = `prompt-card kind-permission${ev.kind === 'memory' ? ' is-memory-perm' : ''}`;
-
-    const iconChar = ev.kind === 'memory' ? '◈' : '⚠';
-    const header = document.createElement('div');
-    header.className = 'prompt-card-header';
-    header.innerHTML =
-      `<span class="prompt-card-title"><span class="prompt-card-icon" aria-hidden="true">${iconChar}</span>` +
-      `<span class="prompt-card-title-text">${escapeHtml(ev.title)}</span></span>` +
-      '<span class="prompt-resolved-badge"></span>';
-    card.appendChild(header);
-
-    const body = document.createElement('div');
-    body.className = 'prompt-card-body';
+    const memory = ev.kind === 'memory';
+    const { card, body, controls, mount, reply } = createPromptCard(this.cardContext, ev, ev.title, memory ? '◈' : '⚠');
+    if (memory) {
+      card.classList.add('is-memory-perm');
+    }
 
     const detailLines = [...ev.details];
     if (detailLines.length === 0 && ev.memory) {
@@ -127,9 +113,6 @@ export class PromptCardsController {
       kvList.appendChild(row);
     }
     body.appendChild(kvList);
-
-    const controls = document.createElement('div');
-    controls.className = 'prompt-controls';
 
     const originalHosts = ev.kind === 'network' && ev.hosts && ev.hosts.length > 0 ? [...ev.hosts] : null;
     let networkInputs: HTMLInputElement[] = [];
@@ -160,31 +143,6 @@ export class PromptCardsController {
     const secondaryRow = document.createElement('div');
     secondaryRow.className = ev.saveTarget ? 'action-grid' : 'action-grid single-col';
 
-    let settled = false;
-    const finalizeCard = (
-      label: string,
-      outcome: PromptOutcome,
-      icon: string,
-      noteText?: string,
-      expired = false,
-      noteLabel = 'Instructions'
-    ) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      this.openPromptCards.delete(ev.id);
-      if (expired) {
-        card.classList.add('is-expired');
-      }
-      controls.remove();
-      applyPromptOutcome(card, header, label, outcome, icon);
-      if (noteText && noteText.trim().length > 0) {
-        appendPromptAnswerBox(body, noteLabel, noteText);
-      }
-      this.finishPromptOverlayCard(card);
-    };
-
     const resolve = (
       decision: 'allow_once' | 'allow_session' | 'allow_always' | 'deny' | 'revise',
       label: string,
@@ -192,9 +150,6 @@ export class PromptCardsController {
       icon: string,
       instructions?: string
     ) => {
-      if (settled || this.host.getConnectionStatus() !== 'ready') {
-        return;
-      }
       const isAllow = decision === 'allow_once' || decision === 'allow_session' || decision === 'allow_always';
       let approvedHosts: string[] | undefined;
       if (isAllow) {
@@ -209,18 +164,19 @@ export class PromptCardsController {
         }
         approvedHosts = edited.hosts;
       }
-      this.host.sendAtc({
+      reply({
         type: 'permission_response',
         id: ev.id,
         decision,
         instructions,
         ...(approvedHosts ? { hosts: approvedHosts } : {}),
+      }, {
+        label,
+        outcome,
+        icon,
+        note: approvedHosts ? approvedHosts.join('\n') : instructions,
+        noteLabel: approvedHosts ? 'Approved targets' : 'Instructions',
       });
-      if (approvedHosts) {
-        finalizeCard(label, outcome, icon, approvedHosts.join('\n'), false, 'Approved targets');
-      } else {
-        finalizeCard(label, outcome, icon, instructions);
-      }
     };
 
     if (originalHosts) {
@@ -229,6 +185,7 @@ export class PromptCardsController {
       const editToggle = document.createElement('button');
       editToggle.type = 'button';
       editToggle.className = 'text-link-btn';
+      editToggle.setAttribute('aria-expanded', 'false');
       editToggle.textContent = 'Edit URLs / narrow scope…';
 
       networkEditBox = document.createElement('div');
@@ -272,7 +229,8 @@ export class PromptCardsController {
         removeBtn.type = 'button';
         removeBtn.className = 'btn btn-secondary btn-sm network-edit-remove';
         removeBtn.textContent = '×';
-        removeBtn.title = 'Remove target';
+        removeBtn.setAttribute('aria-label', 'Remove target');
+        removeBtn.dataset.tip = 'Remove target';
         removeBtn.addEventListener('click', () => {
           if (networkInputs.length <= 1) {
             return;
@@ -296,7 +254,7 @@ export class PromptCardsController {
             chip.type = 'button';
             chip.className = 'network-edit-chip';
             chip.textContent = suggestion.label;
-            chip.title = suggestion.value;
+            chip.dataset.tip = suggestion.value;
             chip.addEventListener('click', () => {
               input.value = suggestion.value;
               clearError();
@@ -339,8 +297,9 @@ export class PromptCardsController {
         if (!networkEditBox) {
           return;
         }
-        networkEditBox.classList.toggle('hidden');
-        if (!networkEditBox.classList.contains('hidden')) {
+        const nowHidden = networkEditBox.classList.toggle('hidden');
+        editToggle.setAttribute('aria-expanded', String(!nowHidden));
+        if (!nowHidden) {
           networkInputs[0]?.focus();
         }
       });
@@ -350,11 +309,6 @@ export class PromptCardsController {
       controls.appendChild(networkEditBox);
     }
 
-    this.openPromptCards.set(ev.id, {
-      kind: 'turn',
-      expire: (label) => finalizeCard(label, 'muted', '–', undefined, true),
-    });
-
     const makeBtn = (
       parent: HTMLElement,
       label: string,
@@ -363,18 +317,13 @@ export class PromptCardsController {
       tip?: string,
       tipSub?: string
     ) => {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = `btn btn-sm ${cls}`;
-      b.textContent = label;
+      const b = actionButton(parent, label, `btn btn-sm ${cls}`, onClick);
       if (tip) {
         b.dataset.tip = tip;
       }
       if (tipSub) {
         b.dataset.tipSub = tipSub;
       }
-      b.addEventListener('click', onClick);
-      parent.appendChild(b);
     };
 
     makeBtn(
@@ -422,80 +371,36 @@ export class PromptCardsController {
     controls.appendChild(secondaryRow);
     controls.appendChild(linkRow);
     controls.appendChild(reviseBox);
-    body.appendChild(controls);
-    card.appendChild(body);
-    this.mountPromptCard(card);
+    mount();
   }
 
   renderAskCard(ev: AskRequestEvent): void {
     if (this.openPromptCards.has(ev.id)) {
       return;
     }
-    const card = document.createElement('div');
-    card.className = 'prompt-card kind-ask';
-
-    const header = document.createElement('div');
-    header.className = 'prompt-card-header';
-    const headerTitle = ev.startupRememberLabel ? 'Startup' : ev.multiple ? 'Question · Select one or more' : 'Question';
-    header.innerHTML =
-      `<span class="prompt-card-title"><span class="ask-header-dot" aria-hidden="true">?</span>${headerTitle}</span>` +
-      '<span class="prompt-resolved-badge"></span>';
-    card.appendChild(header);
-
-    const body = document.createElement('div');
-    body.className = 'prompt-card-body';
+    const title = ev.startupRememberLabel ? 'Startup' : ev.multiple ? 'Question · Select one or more' : 'Question';
+    const { card, body, controls, mount, reply } = createPromptCard(this.cardContext, ev, title);
 
     const questionEl = document.createElement('div');
     questionEl.className = 'ask-question';
     questionEl.textContent = ev.question;
     body.appendChild(questionEl);
 
-    const controls = document.createElement('div');
-    controls.className = 'ask-controls';
-    body.appendChild(controls);
-    card.appendChild(body);
+    if (ev.detail && ev.detail.trim().length > 0) {
+      const detailEl = document.createElement('div');
+      detailEl.className = 'prompt-meta';
+      detailEl.textContent = ev.detail.trim();
+      body.appendChild(detailEl);
+    }
+
     let remember: HTMLInputElement | undefined;
-
     const selected = new Set<string>();
-    let settled = false;
-    const finalizeCard = (statusBadge: string, outcome: PromptOutcome, answerText?: string, expired = false) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      this.openPromptCards.delete(ev.id);
-      if (remember) {
-        this.finishPromptOverlayCard(card);
-        card.remove();
-        return;
-      }
-      if (expired) {
-        card.classList.add('is-expired');
-      }
-      controls.remove();
-      applyPromptOutcome(card, header, statusBadge, outcome);
-      if (answerText && answerText.trim().length > 0) {
-        appendPromptAnswerBox(body, 'Answer', answerText);
-      }
-      this.finishPromptOverlayCard(card);
-    };
-
-    const resolve = (answer: string | null) => {
-      if (settled || this.host.getConnectionStatus() !== 'ready') {
-        return;
-      }
-      this.host.sendAtc({ type: 'ask_response', id: ev.id, answer, remember: remember?.checked });
-      if (answer !== null) {
-        finalizeCard('Answered', 'revise', answer);
-      } else {
-        finalizeCard('Skipped', 'muted');
-      }
-    };
-
-    this.openPromptCards.set(ev.id, {
-      kind: 'turn',
-      expire: (label) => finalizeCard(label, 'muted', undefined, true),
-    });
+    const resolve = (answer: string | null) => reply(
+      { type: 'ask_response', id: ev.id, answer, remember: remember?.checked },
+      answer === null
+        ? { label: 'Skipped', outcome: 'muted' }
+        : { label: 'Answered', outcome: 'revise', note: answer, noteLabel: 'Answer' }
+    );
 
     const submitBtn = document.createElement('button');
     submitBtn.type = 'button';
@@ -517,6 +422,9 @@ export class PromptCardsController {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'ask-option-btn';
+        if (ev.multiple) {
+          btn.setAttribute('aria-pressed', 'false');
+        }
         btn.innerHTML =
           `<span class="ask-option-label">${escapeHtml(opt)}</span>` +
           `<span class="ask-option-indicator">${ev.multiple ? '○' : '→'}</span>`;
@@ -528,10 +436,12 @@ export class PromptCardsController {
             if (selected.has(opt)) {
               selected.delete(opt);
               btn.classList.remove('selected');
+              btn.setAttribute('aria-pressed', 'false');
               check.textContent = '○';
             } else {
               selected.add(opt);
               btn.classList.add('selected');
+              btn.setAttribute('aria-pressed', 'true');
               check.textContent = '✓';
             }
             syncSubmitLabel();
@@ -550,7 +460,7 @@ export class PromptCardsController {
       label.className = 'ask-remember';
       label.append(remember, ev.startupRememberLabel);
       controls.appendChild(label);
-      this.mountPromptCard(card);
+      mount();
       return;
     }
 
@@ -603,7 +513,7 @@ export class PromptCardsController {
     skipRow.appendChild(skipBtn);
     controls.appendChild(skipRow);
 
-    this.mountPromptCard(card);
+    mount();
     if (ev.options.length === 0) {
       input.focus();
     }

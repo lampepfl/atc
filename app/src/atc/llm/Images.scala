@@ -7,7 +7,7 @@ import atc.platform.PlatformPath./
 import java.awt.{Color, RenderingHints}
 import java.awt.image.BufferedImage
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream}
-import java.net.{URI, URLDecoder}
+import java.net.URI
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
 import java.nio.file.attribute.BasicFileAttributes
@@ -120,10 +120,6 @@ private[atc] object Images:
       catch
         case e: IllegalArgumentException =>
           throw IllegalArgumentException(s"Invalid base64 image data: ${Option(e.getMessage).getOrElse("malformed")}")
-    if bytes.length > MaxRawInputBytes then
-      throw IllegalArgumentException(
-        s"Image exceeds the ${formatBytes(MaxRawInputBytes.toLong)} raw input limit"
-      )
     prepare(bytes, label)
 
   /** Validate, auto-resize/compress if necessary, and encode raw image bytes into an [[ImageInput]]. */
@@ -150,14 +146,10 @@ private[atc] object Images:
       throw IllegalArgumentException(
         s"WebP image (${formatBytes(bytes.length.toLong)}) exceeds the ${formatBytes(MaxBinaryBytes.toLong)} limit and cannot be re-encoded automatically; convert to PNG or JPEG first"
       )
-    ImageInput(
-      mediaType = "image/webp",
-      data = Base64.getEncoder.nn.encodeToString(bytes).nn,
-      label = label,
-      width = w,
-      height = h,
-      byteSize = bytes.length,
-    )
+    encode("image/webp", bytes, label, w, h)
+
+  private def encode(mediaType: String, bytes: Array[Byte], label: String, width: Int, height: Int): ImageInput =
+    ImageInput(mediaType, Base64.getEncoder.nn.encodeToString(bytes).nn, label, width, height, bytes.length)
 
   private def prepareWithImageIO(bytes: Array[Byte], detected: String, label: String): ImageInput =
     ensureHeadless()
@@ -165,25 +157,11 @@ private[atc] object Images:
     decodedOpt match
       case None =>
         // Already a supported wire format within dimension and byte limits: keep original bytes verbatim.
-        ImageInput(
-          mediaType = detected,
-          data = Base64.getEncoder.nn.encodeToString(bytes).nn,
-          label = label,
-          width = w,
-          height = h,
-          byteSize = bytes.length,
-        )
+        encode(detected, bytes, label, w, h)
       case Some(original) =>
         val scaled = scaleToFit(original, MaxDimension)
         val (outMedia, outBytes, outW, outH) = compress(scaled, preferPng = detected != "image/jpeg")
-        ImageInput(
-          mediaType = outMedia,
-          data = Base64.getEncoder.nn.encodeToString(outBytes).nn,
-          label = label,
-          width = outW,
-          height = outH,
-          byteSize = outBytes.length,
-        )
+        encode(outMedia, outBytes, label, outW, outH)
 
   /** Inspect dimensions before allocating pixel buffers. Returns `(w, h, None)` when the original
     * bytes can be sent verbatim without re-encoding, or `(w, h, Some(img))` when transcoding,
@@ -257,7 +235,8 @@ private[atc] object Images:
     if !writers.hasNext then throw IllegalStateException("JPEG image encoder unavailable")
     val writer = writers.next().nn
     try
-      val ios = ImageIO.createImageOutputStream(baos).nn
+      val ios = ImageIO.createImageOutputStream(baos)
+      if ios == null then throw IllegalStateException("JPEG image output stream unavailable")
       Using.resource(ios): out =>
         writer.setOutput(out)
         val param = writer.getDefaultWriteParam.nn
@@ -367,10 +346,7 @@ private[atc] object Images:
 
   private def resolveToken(token: String, cwd: Path): Path =
     val cleaned =
-      if token.regionMatches(true, 0, "file://", 0, 7) then
-        val uri = URI(token)
-        if Option(uri.getScheme).exists(_.equalsIgnoreCase("file")) then Path.of(uri).nn.toString
-        else URLDecoder.decode(token.drop(7), UTF_8).nn
+      if token.regionMatches(true, 0, "file://", 0, 7) then Path.of(URI(token)).nn.toString
       else token
     val parsed = PlatformPath.parse(cleaned)
     val abs = if parsed.isAbsolute then parsed else cwd / parsed

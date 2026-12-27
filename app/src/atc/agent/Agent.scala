@@ -60,7 +60,7 @@ final class Agent(
     * after one that produced nothing smaller or failed. Reset by a successful
     * compaction and by [[clear]], so a fresh conversation is never held back by the
     * old one. */
-  private var compactRetryAt: Long = 0
+  @volatile private var compactRetryAt: Long = 0
 
   def model: ChatModel = currentModel
 
@@ -83,7 +83,7 @@ final class Agent(
   def restore(saved: SessionSnapshot): Unit =
     clear()
     val notices = AgentMessages.resumeNotices
-    val pending = saved.pendingNotes.filterNot(notices.contains) ++ notices
+    val pending = notices ++ saved.pendingNotes.filterNot(notices.contains)
     conversation.restore(saved.history, pending, saved.userRequests)
 
   def clear(): Unit =
@@ -109,10 +109,6 @@ final class Agent(
   def interrupt(): Unit = request.recheck()
 
   def queuedInputCount: Int = queuedInput.size()
-
-  /** Remove and return the text of input queued during a turn, in the order it was typed. */
-  def takeQueuedInput(): List[String] =
-    takeQueuedSteering().map(_.text).filter(_.nonEmpty)
 
   /** Remove and return queued steering inputs (text and images), in the order they were sent. */
   def takeQueuedSteering(): List[Agent.QueuedInput] =
@@ -280,9 +276,16 @@ final class Agent(
     val current = model
     val modelCtx = ContextManager.ModelContext.from(current)
     val estimate = ContextManager.estimateTokens(_, current.providerKey, current.ref)
-    def size(messages: List[Msg]): Long = messages.map(estimate).sum
+    def size(messages: List[Msg]): Long = messages.iterator.map(estimate).sum
     val budget = context.compactionBudget(fixed, modelCtx, config.compactKeepRatio)
-    val (older, recent) = ContextManager.splitForCompaction(history, budget, estimate)
+    val messages = history
+    // A summary can lose a new instruction and only contains placeholders for images.
+    // Give the agent a chance to see these inputs before summarizing their exchange.
+    val keepLatest = inTurn && messages.lastOption.exists:
+      case _: Msg.User | _: Msg.Monitor => true
+      case Msg.ToolResults(results) => results.exists(r => r.needsReplan || r.images.nonEmpty)
+      case _ => false
+    val (older, recent) = ContextManager.splitForCompaction(messages, budget, estimate, keepLatest)
     if older.isEmpty then Agent.CompactOutcome.NothingToCompact
     else
       val olderSize = size(older)
@@ -379,12 +382,15 @@ final class Agent(
         val (prompt, fixed) = promptAndFixedTokens
         autoCompact(fixed)
         acceptQueuedInput() // input typed during a compaction ended it; the request must include it
-        val prepared =
-          context.prepare(fixed, history, ContextManager.ModelContext.from(model), retainedContext)
-        conversation.useHistory(prepared.history)
+        val messages = history
+        val prepared = context.prepare(fixed, messages, ContextManager.ModelContext.from(model), retainedContext)
+        if prepared.history ne messages then
+          conversation.useHistory(prepared.history)
+          // Trimming shrank history below the allowance; allow auto-compaction again once it grows back.
+          compactRetryAt = 0
         prepared.warnings.foreach(ui.warn)
         ui.status(AgentMessages.thinkingStatus)
-        completeRound(prompt) match
+        completeRound(prompt, prepared.history) match
           // Queued input cancelled the request; wait briefly for cooperative worker teardown
           // before starting the next round, then let `steer` close the open edge.
           case None if !cancelled() && !queuedInput.isEmpty =>
@@ -410,6 +416,7 @@ final class Agent(
                 else Done(TurnOutcome.Finished)
               case CompletionPolicy.Next.Resume(continuation, truncatedCall) =>
                 if cancelled() then interrupted()
+                else if !queuedInput.isEmpty then Continue
                 else if raw.stop == CompletionStop.Incomplete && incompleteResumes >= Agent.MaxIncompleteResumes then
                   ui.warn(AgentMessages.incompleteStreamExhausted(model.alias, Agent.MaxIncompleteResumes))
                   Done(TurnOutcome.Failed)
@@ -453,10 +460,9 @@ final class Agent(
               retryLater()
               ui.warn(AgentMessages.compactionFailedWarning(Debug.describe(e)))
 
-    private def completeRound(prompt: SystemPrompt): Option[Completion] =
+    private def completeRound(prompt: SystemPrompt, messages: List[Msg]): Option[Completion] =
       val active = AtomicBoolean(true)
       val current = model
-      val messages = history
       val guarded = StreamSink(
         text => if active.get() then sink.text(text),
         text => if active.get() then sink.note(text),

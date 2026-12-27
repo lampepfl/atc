@@ -170,9 +170,10 @@ and appends that directory to the user `Path` in the registry, keeping the value
 `REG_EXPAND_SZ` type and its unexpanded `%VARIABLE%` entries, then broadcasts
 `WM_SETTINGCHANGE` so new terminals see it. It installs the two JARs in
 `%USERPROFILE%\.atc\jars`, requires SHA-256 digests for both, and starts Java itself
-(`Start-Atc`) with the JVM options of the Unix wrapper. The marker is removed before the
-verified files are moved into place and written after, and a run without a complete install
-downloads the latest release first. Windows does not replace a JAR that a running ATC holds
+(`Start-Atc`) with the JVM options of the Unix wrapper. The marker is overwritten with
+`incomplete` before the verified files are moved into place and updated to the release key
+after, and a run without a complete install downloads the latest release first. Windows does
+not replace a JAR that a running ATC holds
 open, so an update checks that the files can be opened exclusively before downloading, and
 the startup offer is skipped while they cannot. The startup check has the Unix conditions.
 There is no `dev` command, startup cache or daily wrapper check; `atc self update` replaces

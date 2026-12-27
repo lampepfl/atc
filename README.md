@@ -66,7 +66,7 @@ chmod +x atc
 `setup` installs `atc` to `~/.local/bin/atc`, updates your `PATH`, and downloads + SHA-256 verifies
 the latest [GitHub release](https://github.com/lampepfl/atc/releases) (the agent JARs and a native
 terminal client for Linux or macOS). Run `atc help` for wrapper
-commands (`update`, `uninstall`, etc.), or see
+commands (`update`, `self uninstall`, etc.), or see
 [doc/development.md](doc/development.md#building-and-running) to build from source.
 
 **Nix:**
@@ -454,7 +454,7 @@ and write the final answer to stdout (or JSONL with `--output json`).
 
 ---
 
-## Further reading 
+## Further reading
 
 - [doc/development.md](doc/development.md) — architecture, capability & sandbox internals, full
   configuration reference, terminal/IDE details, and building from source.

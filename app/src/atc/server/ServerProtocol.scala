@@ -15,6 +15,8 @@ import atc.skills.{DiffLineKind, SkillFileAction, SkillWritePreview}
 
 import java.time.Instant
 import java.util.Locale
+import scala.util.boundary
+import scala.util.boundary.break
 
 /** Builds JSONL protocol events from server-side domain types and decodes client responses.
   * The wire message types live in [[ServerEvent]] and [[ClientMessage]].
@@ -50,7 +52,7 @@ private[atc] object ServerProtocol extends StateEncoding:
   private def imageInfos(images: List[ImageInput]): Option[List[ImageInfo]] =
     Option.when(images.nonEmpty)(images.map(imageInfo))
 
-  def turnStart(input: String, source: String, images: List[ImageInput] = Nil): ServerEvent =
+  def turnStart(input: String, source: String, images: List[ImageInput] = Nil): ServerEvent.TurnStart =
     ServerEvent.TurnStart(input, source, imageInfos(images))
 
   private def toolTexts(texts: List[(String, String)]): List[ToolText] =
@@ -76,6 +78,9 @@ private[atc] object ServerProtocol extends StateEncoding:
   def inputAccepted(text: String, images: List[ImageInput] = Nil): ServerEvent =
     ServerEvent.InputAccepted(text, imageInfos(images))
 
+  def inputReturned(text: String, images: List[ImageInput]): ServerEvent =
+    ServerEvent.InputReturned(text, imageInfos(images))
+
   def processEvent(text: String): ServerEvent = ServerEvent.ProcessEvent(PermissionRequest.visible(text))
 
   def todoItems(items: List[Todo]): List[TodoItem] = items.map(t => TodoItem(t.text, t.status.toString))
@@ -90,7 +95,7 @@ private[atc] object ServerProtocol extends StateEncoding:
     context: ContextManager.ContextUsage,
   ): ServerEvent =
     ServerEvent.TurnEnd(
-      outcome.toString.toLowerCase(Locale.ROOT),
+      outcome.wireName,
       outcome.label,
       outcome.exitCode,
       durationSeconds,
@@ -278,10 +283,6 @@ private[atc] object ServerProtocol extends StateEncoding:
 
   // ── client -> server decoding ─────────────────────────────────────
 
-  /** Decode an optional `"images"` attachment array from a client `prompt` or `steer` message. */
-  def parseImages(obj: ujson.Obj, cancelled: () => Boolean = () => false): Either[String, List[ImageInput]] =
-    parseImagesValue(obj.value.get("images"), cancelled)
-
   /** Decode a raw JSON `"images"` field value off the reader thread, aborting early if `cancelled` fires. */
   def parseImagesValue(
     raw: Option[ujson.Value],
@@ -289,14 +290,13 @@ private[atc] object ServerProtocol extends StateEncoding:
   ): Either[String, List[ImageInput]] =
     raw match
       case None | Some(ujson.Null) => Right(Nil)
+      case Some(ujson.Arr(items)) if items.size > Images.MaxImagesPerMessage =>
+        Left(s"Too many images (${items.size}); at most ${Images.MaxImagesPerMessage} allowed per message.")
       case Some(ujson.Arr(items)) =>
-        if items.size > Images.MaxImagesPerMessage then
-          Left(s"Too many images (${items.size}); at most ${Images.MaxImagesPerMessage} allowed per message.")
-        else
+        boundary:
           val out = List.newBuilder[ImageInput]
-          var failure: Option[String] = None
           val iter = items.iterator
-          while iter.hasNext && failure.isEmpty && !cancelled() do
+          while iter.hasNext && !cancelled() do
             iter.next() match
               case item: ujson.Obj =>
                 val data = item.value.get("data").flatMap(_.strOpt).getOrElse("")
@@ -304,9 +304,9 @@ private[atc] object ServerProtocol extends StateEncoding:
                 try out += Images.fromBase64(data, label)
                 catch
                   case e: IllegalArgumentException =>
-                    failure = Some(Option(e.getMessage).filter(_.nonEmpty).getOrElse("Invalid image attachment"))
-              case _ => failure = Some("Each entry in 'images' must be a JSON object with a 'data' string.")
-          failure.toLeft(out.result())
+                    break(Left(Option(e.getMessage).filter(_.nonEmpty).getOrElse("Invalid image attachment")))
+              case _ => break(Left("Each entry in 'images' must be a JSON object with a 'data' string."))
+          Right(out.result())
       case Some(_) => Left("'images' must be a JSON array.")
 
   /** Decode a permission response; unrecognized decisions fail closed to [[Decision.Deny]]. */
@@ -325,10 +325,8 @@ private[atc] object ServerProtocol extends StateEncoding:
   /** Decode a permission response including optional user-edited `hosts` URL patterns. */
   def parsePermissionAnswer(obj: ujson.Obj, allowAlwaysPermitted: Boolean): PermissionAnswer =
     val decision = parsePermissionDecision(obj, allowAlwaysPermitted)
-    val isAllow =
-      decision == Decision.AllowOnce || decision == Decision.AllowSession || decision == Decision.AllowAlways
     val hosts =
-      if !isAllow then None
+      if !decision.allows then None
       else
         obj.value.get("hosts").filterNot(_.isNull).map: value =>
           value.arrOpt match
@@ -338,11 +336,6 @@ private[atc] object ServerProtocol extends StateEncoding:
 
   /** Decode a skill approval response; skill creation never permits session-wide approval. */
   def parseSkillDecision(obj: ujson.Obj): Decision =
-    val raw = obj.value.get("decision").flatMap(_.strOpt).getOrElse("deny").trim.toLowerCase(Locale.ROOT)
-    raw match
-      case "allow_once" => Decision.AllowOnce
-      case "timed_out" => Decision.TimedOut
-      case "revise" =>
-        val text = obj.value.get("instructions").flatMap(_.strOpt).map(_.trim).getOrElse("")
-        if text.isEmpty then Decision.Deny else Decision.Revise(text)
+    parsePermissionDecision(obj, allowAlwaysPermitted = false) match
+      case decision @ (Decision.AllowOnce | Decision.TimedOut | Decision.Revise(_)) => decision
       case _ => Decision.Deny

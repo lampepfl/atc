@@ -88,11 +88,11 @@ export function buildWebviewHtml({ cspSource, nonce, scriptUri, styleUri }: Webv
       <section id="config-panel" class="overlay-sheet hidden" aria-label="ATC Configuration">
         <div class="sheet-header">
           <div class="sheet-tabs" role="tablist" aria-label="Configuration sections">
-            <button type="button" class="sheet-tab active" role="tab" data-config-tab="general"
+            <button type="button" class="sheet-tab active" role="tab" aria-selected="true" data-config-tab="general"
               data-tip="Session, project, and global ATC settings">General</button>
-            <button type="button" class="sheet-tab" role="tab" data-config-tab="providers"
+            <button type="button" class="sheet-tab" role="tab" aria-selected="false" data-config-tab="providers"
               data-tip="Add, authenticate, enable, and shortlist provider models">Providers</button>
-            <button type="button" class="sheet-tab" role="tab" data-config-tab="models"
+            <button type="button" class="sheet-tab" role="tab" aria-selected="false" data-config-tab="models"
               data-tip="Switch active model, default effort, and per-model options">Models</button>
           </div>
           <button type="button" class="sheet-close-btn" data-close-sheet aria-label="Close configuration"
@@ -185,7 +185,7 @@ export function buildWebviewHtml({ cspSource, nonce, scriptUri, styleUri }: Webv
       </section>
 
       <!-- Autocomplete Popup (/ commands & @ files) and + Quick Actions Menu -->
-      <div id="popup-menu" class="popup-menu hidden" role="listbox"></div>
+      <div id="popup-menu" class="popup-menu hidden" role="listbox" aria-label="Completions"></div>
       <div id="plus-menu" class="plus-menu hidden" role="menu"></div>
 
       <!-- Ephemeral Live Tray (only visible when working or tasks/background/grants/queue are active) -->
@@ -221,10 +221,13 @@ export function buildWebviewHtml({ cspSource, nonce, scriptUri, styleUri }: Webv
             rows="1"
             placeholder="Ask ATC… (/ commands, @ files, paste or drop images)"
             aria-label="Prompt ATC"
+            aria-autocomplete="list"
+            aria-controls="popup-menu"
+            aria-expanded="false"
           ></textarea>
           <button type="button" id="suggestion-tab-btn" class="tab-hint-btn hidden"
             data-tip="Accept suggested next prompt"
-            data-tip-sub="Press Tab or click to fill input">Tab</button>
+            data-tip-sub="Press Tab or → to fill the prompt">Tab</button>
         </div>
         <div class="composer-toolbar">
           <div class="composer-left">

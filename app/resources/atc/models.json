@@ -1,7 +1,7 @@
 [
-  { "match": { "name": "(?:.*/)?glm[^/]*" },
+  { "match": { "name": "glm[^/]*" },
     "metadata": { "contextWindow": 1000000, "efforts": ["low", "high", "max"] } },
-  { "match": { "name": "(?:.*/)?glm-5(?:-[0-9]{6,8})?" },
+  { "match": { "name": "glm-5(?:-[0-9]{6,8})?" },
     "metadata": { "contextWindow": 200000, "efforts": [], "thinking": true } },
   { "match": { "name": "GLM-5\\.2.*" },
     "metadata": { "contextWindow": 1000000, "efforts": ["high", "max"], "thinking": true } },

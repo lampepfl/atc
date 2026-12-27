@@ -21,29 +21,24 @@ export function estimateBase64Bytes(base64: string): number {
   return Math.max(0, Math.floor((trimmed.length * 3) / 4) - padding);
 }
 
-/** Attempt to downscale an oversized raster image blob via `<canvas>` to fit within byte limits. */
+/** Attempt to downscale an oversized raster image blob via `createImageBitmap` + `<canvas>` (works under strict CSP without `blob:`). */
 async function tryDownscaleImageBlob(
   blob: Blob,
   maxBytes: number
 ): Promise<{ mediaType: string; data: string } | undefined> {
-  if (typeof createImageBitmap !== 'function' && typeof Image !== 'function') {
+  if (typeof createImageBitmap !== 'function') {
     return undefined;
   }
-  const url = URL.createObjectURL(blob);
+  let bitmap: ImageBitmap | undefined;
   try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('Image decode failed'));
-      el.src = url;
-    });
-    const maxSide = Math.max(img.naturalWidth, img.naturalHeight);
+    bitmap = await createImageBitmap(blob);
+    const maxSide = Math.max(bitmap.width, bitmap.height);
     if (!maxSide) {
       return undefined;
     }
     const scale = Math.min(1, DOWNSCALE_MAX_DIM / maxSide);
-    const width = Math.max(1, Math.round(img.naturalWidth * scale));
-    const height = Math.max(1, Math.round(img.naturalHeight * scale));
+    const width = Math.max(1, Math.round(bitmap.width * scale));
+    const height = Math.max(1, Math.round(bitmap.height * scale));
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
@@ -51,7 +46,7 @@ async function tryDownscaleImageBlob(
     if (!ctx) {
       return undefined;
     }
-    ctx.drawImage(img, 0, 0, width, height);
+    ctx.drawImage(bitmap, 0, 0, width, height);
 
     for (const quality of [0.85, 0.7, 0.55]) {
       const dataUrl = canvas.toDataURL('image/jpeg', quality);
@@ -64,7 +59,7 @@ async function tryDownscaleImageBlob(
   } catch {
     return undefined;
   } finally {
-    URL.revokeObjectURL(url);
+    bitmap?.close();
   }
 }
 

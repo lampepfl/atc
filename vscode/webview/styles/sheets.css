@@ -87,6 +87,14 @@
   flex-shrink: 0;
 }
 
+.sheet-footer.is-single {
+  grid-template-columns: 1fr;
+}
+
+.sheet-footer > .model-refresh-status {
+  grid-column: 1 / -1;
+}
+
 /* Compact Configuration Sheet Rows */
 .config-scope-group {
   display: inline-flex;

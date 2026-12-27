@@ -5,7 +5,7 @@ import atc.agent.{AgentMessages, SessionSnapshot, SessionStore, StreamRate}
 import atc.commands.ConfigCommands
 import atc.config.{ModelConfig, ModelSpec, ProviderEdits}
 import atc.lib.{TaskNotes, Todo, TodoStatus}
-import atc.llm.{ImageInput, Images, LocalServer, Msg, ToolCall, ToolResult}
+import atc.llm.{ImageInput, Images, LocalServer, Msg, TokenUsage, ToolCall, ToolResult}
 import atc.perms.{Access, Decision, ExecRequest, FileRequest, MemoryRequest, NetRequest, Perm, PermissionRequest}
 import atc.protocol.Wire
 import atc.skills.{DiffLineKind, SkillDiffLine, SkillFileAction, SkillFilePreview, SkillWritePreview}
@@ -19,6 +19,27 @@ import scala.util.control.NonFatal
 /** Unit tests for [[ServerProtocol]] and end-to-end tests for [[AgentServer]] over in-memory JSONL streams. */
 class AgentServerSuite extends munit.FunSuite, ServerFixture:
   override val munitTimeout = scala.concurrent.duration.Duration(5, "min")
+
+  test("state usage totals include exactly the listed purposes, including cached input"):
+    val rows = List("turns" -> TokenUsage(100, 8, 40), "prediction" -> TokenUsage(12, 3, 5))
+    val usage = ServerProtocol.sessionUsage(rows, toolCalls = 2)
+    assertEquals(usage.byPurpose.map(_.purpose), rows.map(_._1))
+    assertEquals((usage.input, usage.output, usage.cacheRead), (112L, 11L, 45L))
+    assertEquals(usage.toolCalls, 2)
+    assertEquals(ServerProtocol.sessionUsage(Nil, 0).input, 0L)
+
+  test("image parsing stops at the first invalid attachment or cancellation"):
+    val invalid = ujson.Arr(0, ujson.Obj("data" -> ""))
+    var checks = 0
+    def cancelled(): Boolean =
+      checks += 1
+      checks > 1
+    val parsed = ServerProtocol.parseImagesValue(Some(invalid), cancelled)
+    assert(parsed.left.exists(_.contains("Each entry")))
+    assertEquals(checks, 1)
+    assertEquals(ServerProtocol.parseImagesValue(Some(invalid), () => true), Right(Nil))
+    val tooMany = ujson.Arr.from(List.fill(Images.MaxImagesPerMessage + 1)(ujson.Null))
+    assert(ServerProtocol.parseImagesValue(Some(tooMany)).left.exists(_.contains("Too many images")))
 
   test("IDE speed samples span reasoning and reply chunks but exclude searches and prior responses"):
     var now = 0L
@@ -123,8 +144,25 @@ class AgentServerSuite extends munit.FunSuite, ServerFixture:
     )
     assertEquals(ServerProtocol.parsePermissionDecision(ujson.Obj("decision" -> "bogus"), true), Decision.Deny)
     // Skill approval never permits session-wide grants.
-    assertEquals(ServerProtocol.parseSkillDecision(ujson.Obj("decision" -> "allow_session")), Decision.Deny)
+    for raw <- List("allow_session", "allow_always", "bogus") do
+      assertEquals(ServerProtocol.parseSkillDecision(ujson.Obj("decision" -> raw)), Decision.Deny)
+    val revise = ujson.Obj("decision" -> "revise", "instructions" -> "  fix typo  ")
+    assertEquals(ServerProtocol.parseSkillDecision(revise), Decision.Revise("fix typo"))
+    assertEquals(ServerProtocol.parseSkillDecision(ujson.Obj("decision" -> "revise")), Decision.Deny)
+    assertEquals(ServerProtocol.parseSkillDecision(ujson.Obj("decision" -> "timed_out")), Decision.TimedOut)
     assertEquals(ServerProtocol.parseSkillDecision(ujson.Obj("decision" -> "allow_once")), Decision.AllowOnce)
+
+  test("a new session reports a checkpoint it could not remove after clearing the timeline"):
+    val (project, globalDir) = setupEchoProject()
+    val harness = ServerHarness(Cli.Args(cwd = project, server = true), globalDir)
+    try
+      harness.collectUntil(_("type").str == "ready")
+      val file = SessionStore.autoSavePath(globalDir.getParent.nn, project)
+      Files.createDirectories(file.resolve("keep"))
+      harness.send(ujson.Obj("type" -> "new_session"))
+      harness.collectUntil(_("type").str == "session_cleared", 15)
+      harness.collectUntil(e => e("type").str == "warn" && e("message").str.contains("checkpoint"), 15)
+    finally harness.close()
 
   test("startup choices persist across IDE launches and never replay a saved turn"):
     val (project, globalDir) = setupEchoProject()
@@ -244,6 +282,8 @@ class AgentServerSuite extends munit.FunSuite, ServerFixture:
         )
       )
       val turn1 = harness.collectUntil(_("type").str == "turn_end")
+      assertEquals(turn1.last("toolCalls").num.toInt, 1)
+      assertEquals(turn1.last("usage")("input").num.toInt, 2)
       assert(turn1.exists(_("type").str == "tool_start"), s"Expected tool_start in $turn1")
       val fileChanged = turn1.find(_("type").str == "file_changed")
       assert(fileChanged.isDefined, s"Expected file_changed in $turn1")
@@ -269,6 +309,8 @@ class AgentServerSuite extends munit.FunSuite, ServerFixture:
       // 2. Direct /run reuses REPL state from turn 1 (`answer`).
       harness.send(ujson.Obj("type" -> "run_scala", "code" -> "answer + 2"))
       val runEvents = harness.collectUntil(_("type").str == "turn_end")
+      assertEquals(runEvents.last("toolCalls").num.toInt, 1)
+      assertEquals(runEvents.last("usage")("input").num.toInt, 0)
       val runEnd = runEvents.find(_("type").str == "tool_end").get
       assertEquals(runEnd("success").bool, true)
       assert(runEnd("output").str.contains("42"), s"Expected 42 in ${runEnd("output").str}")
@@ -508,6 +550,90 @@ class AgentServerSuite extends munit.FunSuite, ServerFixture:
         assertEquals(Files.readString(config).nn, before)
       finally harness.close()
     }
+
+  test("project model selection uses the enclosing config for both settings and model changes"):
+    val (project, globalDir) = setupEchoProject(""" "effort": "default" """)
+    val nested = Files.createDirectory(project.resolve("nested")).nn
+    val file = project.resolve(".atc/config.json").nn
+    val harness = ServerHarness(Cli.Args(cwd = nested, server = true), globalDir)
+    try
+      val state = harness.collectUntil(_("type").str == "ready").last("state")
+      assert(!state("projectConfigExists").bool)
+      assert(state("projectScopeAvailable").bool)
+      assert(state("parentProjectConfig").str.endsWith("config.json"))
+      harness.send(ujson.Obj("type" -> "command", "line" -> "/config apiReference full project"))
+      harness.collectUntil(e => e("type").str == "state" && e("settings")("apiReference").str == "full")
+      harness.send(ujson.Obj("type" -> "set_model", "model" -> "echo/echo", "scope" -> "project"))
+      val events = harness.collectUntil(e => Set("success", "error").contains(e("type").str))
+      assertEquals(events.last("type").str, "success")
+      val config = ujson.read(Files.readString(file).nn)
+      assertEquals(config("apiReference").str, "full")
+      assertEquals(config("model").str, "echo")
+      assert(!config.obj.contains("effort"))
+      assert(!Files.exists(nested.resolve(".atc/config.json")))
+    finally harness.close()
+
+  test("a keys-only parent does not advertise a nonexistent project settings file"):
+    val (_, globalDir) = setupEchoProject()
+    val project = TestEnv.tempDir("atc-keys-only")
+    Files.createDirectory(project.resolve(".atc"))
+    Files.createFile(project.resolve(".atc/keys.properties"))
+    val nested = Files.createDirectory(project.resolve("nested")).nn
+    val harness = ServerHarness(Cli.Args(cwd = nested, server = true), globalDir)
+    try
+      val state = harness.collectUntil(_("type").str == "ready").last("state")
+      assert(!state("projectScopeAvailable").bool)
+      assert(!state.obj.contains("parentProjectConfig"))
+    finally harness.close()
+
+  test("project model fallback leaves last-model unchanged across restarts, including in the home directory"):
+    val (_, globalDir) = setupEchoProject()
+    val global = globalDir.resolve("config.json").nn
+    val last = globalDir.resolve("last-model").nn
+    val original = """{"providers":{"echo":{"api":"echo","models":{"alpha":{},"beta":{}}}},"predictInput":false}"""
+    Files.writeString(global, original)
+    for cwd <- List(TestEnv.tempDir("atc-no-project"), globalDir.getParent.nn) do
+      Files.writeString(last, "echo/alpha\n")
+      val args = Cli.Args(cwd = cwd, server = true)
+      val harness = ServerHarness(args, globalDir)
+      try
+        val ready = harness.collectUntil(_("type").str == "ready").last("state")
+        assertEquals(ready("model")("ref").str, "echo/alpha")
+        harness.send(ujson.Obj("type" -> "set_model", "model" -> "echo/beta", "scope" -> "project"))
+        val events = harness.collectUntil(e => e("type").str == "state" && e("model")("ref").str == "echo/beta")
+        assert(events.exists(e => e("type").str == "warn" && e("message").str.contains("No project")))
+        assert(events.exists(e => e("type").str == "success" && e("message").str.contains("this session only")))
+        assertEquals(Files.readString(last).nn.trim, "echo/alpha")
+        assertEquals(Files.readString(global), original)
+        assert(!ready("projectScopeAvailable").bool)
+      finally harness.close()
+
+      val restarted = ServerHarness(args, globalDir)
+      try
+        val ready = restarted.collectUntil(_("type").str == "ready").last("state")
+        assertEquals(ready("model")("ref").str, "echo/alpha")
+        // An unscoped /model still remembers the selection as the next default.
+        restarted.send(ujson.Obj("type" -> "command", "line" -> "/model echo/beta"))
+        restarted.collectUntil(e => e("type").str == "state" && e("model")("ref").str == "echo/beta")
+        assertEquals(Files.readString(last).nn.trim, "echo/beta")
+      finally restarted.close()
+
+  test("first direct Scala run publishes its checkpoint in the first idle state after turn_end"):
+    val (project, globalDir) = setupEchoProject()
+    val harness = ServerHarness(Cli.Args(cwd = project, server = true), globalDir)
+    try
+      val ready = harness.collectUntil(_("type").str == "ready").last("state")
+      assert(!ready("hasAutoSave").bool)
+      harness.send(ujson.Obj("type" -> "run_scala", "code" -> "val x = 42", "requestId" -> "first-run"))
+      val events = harness.collectUntil(e => e("type").str == "request_done" && e("requestId").str == "first-run")
+      val turnStart = events.indexWhere(_("type").str == "turn_start")
+      val turnEnd = events.indexWhere(_("type").str == "turn_end")
+      val idle = events.indexWhere(e => e("type").str == "state" && !e("busy").bool, turnStart)
+      assert(turnStart >= 0 && turnEnd > turnStart && idle > turnEnd)
+      assert(events(idle)("hasAutoSave").bool)
+      val file = SessionStore.autoSavePath(globalDir.getParent.nn, project)
+      assert(SessionStore.read(file).pendingNotes.nonEmpty)
+    finally harness.close()
 
   test("in-session provider, model, key, and scoped effort configuration never leaks API keys"):
     val (project, globalDir) = setupEchoProject()
@@ -916,11 +1042,16 @@ class AgentServerSuite extends munit.FunSuite, ServerFixture:
       ).last
       assert(afterEnable("commands").arr.exists(_("name").str == "/bump"))
 
-      // 4. `/skills delete temp` asks confirmation via ask_request, then removes the file on "Delete".
-      harness.send(ujson.Obj("type" -> "command", "line" -> "/skills delete temp"))
-      val askEv = harness.collectUntil(_("type").str == "ask_request").last
-      assert(askEv("question").str.contains("/temp"), askEv("question").str)
-      harness.send(ujson.Obj("type" -> "ask_response", "id" -> askEv("id").str, "answer" -> "Delete"))
+      // 4. A cancelled deletion keeps the file. Only an explicit "Delete" removes it.
+      def answerDelete(answer: String): Unit =
+        harness.send(ujson.Obj("type" -> "command", "line" -> "/skills delete temp"))
+        val askEv = harness.collectUntil(_("type").str == "ask_request").last
+        assert(askEv("question").str.contains("/temp"), askEv("question").str)
+        harness.send(ujson.Obj("type" -> "ask_response", "id" -> askEv("id").str, "answer" -> answer))
+      answerDelete("Cancel")
+      harness.collectUntil(e => e("type").str == "info" && e("message").str == "Cancelled.")
+      assert(Files.exists(projSkills.resolve("temp.md")))
+      answerDelete("Delete")
       val afterAskDelete = harness.collectUntil(e =>
         e("type").str == "state" && !e("skills").arr.exists(_("name").str == "temp")
       ).last
@@ -985,6 +1116,7 @@ class AgentServerSuite extends munit.FunSuite, ServerFixture:
         )),
       ))
       val events2 = harness.collectUntil(_("type").str == "turn_end")
+      assertEquals(events2.last("usage")("input").num.toInt, 1, "Usage should only count the current turn")
       val deltaText2 = events2.filter(_("type").str == "delta").map(_("text").str).mkString
       assert(deltaText2.contains("[image: only.png, image/png, 10x12]"), deltaText2)
 
@@ -1235,6 +1367,30 @@ class AgentServerSuite extends munit.FunSuite, ServerFixture:
       assert(delSuccess.nonEmpty)
     finally harness.close()
 
+  test("interrupting a turn returns an image-only correction to the draft"):
+    val (project, globalDir) = setupEchoProject()
+    val harness = ServerHarness(Cli.Args(cwd = project, server = true), globalDir)
+    try
+      harness.collectUntil(_("type").str == "ready")
+      harness.send(ujson.Obj("type" -> "run_scala", "code" -> """ask("Wait?")"""))
+      harness.collectUntil(_("type").str == "ask_request")
+      val data = java.util.Base64.getEncoder.nn.encodeToString(TestImages.pngBytes(4, 3))
+      harness.send(ujson.Obj(
+        "type" -> "steer",
+        "text" -> "",
+        "images" -> ujson.Arr(ujson.Obj("mediaType" -> "image/png", "data" -> data, "label" -> "plot.png")),
+      ))
+      harness.collectUntil(e => e("type").str == "state" && e("queuedInputs").num == 1)
+      harness.send(ujson.Obj("type" -> "cancel"))
+      val events = harness.collectUntil(_("type").str == "turn_end")
+      assertEquals(events.last("outcome").str, "interrupted")
+      assertEquals(events.count(_("type").str == "input_returned"), 1)
+      val returned = events.find(_("type").str == "input_returned").get
+      assertEquals(returned("text").str, "")
+      assertEquals(returned("images")(0)("label").str, "plot.png")
+      assert(returned("images")(0)("dataUri").str.startsWith("data:image/png;base64,"))
+    finally harness.close()
+
   test(
     "cancel stays non-blocking during kill_process and image decoding, and BoundedLineReader handles chunks/overflow"
   ):
@@ -1245,6 +1401,12 @@ class AgentServerSuite extends munit.FunSuite, ServerFixture:
     assertEquals(reader.nextLine(), Left(7L))
     assertEquals(reader.nextLine(), Right(Some("tail")))
     assertEquals(reader.nextLine(), Right(None))
+
+    val chunks = BoundedLineReader(StringReader("a\rb\n" + "x" * 16384 + "\nnext\r\n"), maxChars = 4)
+    assertEquals(chunks.nextLine(), Right(Some("ab")))
+    assertEquals(chunks.nextLine(), Left(16384L))
+    assertEquals(chunks.nextLine(), Right(Some("next")))
+    assertEquals(chunks.nextLine(), Right(None))
 
     // 2. End-to-end non-blocking cancel during offloaded kill_process and mid-turn steer image decoding.
     val sleepPatternJson = ujson.write(ujson.Str(ProcessFixture.pattern("sleep")))

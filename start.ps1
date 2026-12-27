@@ -51,13 +51,16 @@ if (-not $needsBuild -and $env:ATC_SKIP_BUILD -ne '1') {
 }
 
 if ($needsBuild) {
-  Write-Host '[start.ps1] building distribution (Mill Windows launcher)...' -ForegroundColor DarkGray
+  [Console]::Error.WriteLine('[start.ps1] building distribution (Mill Windows launcher)...')
   Push-Location -LiteralPath $root
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
   try {
-    & (Join-Path $root 'mill.bat') dist
+    & (Join-Path $root 'mill.bat') dist | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Mill exited with code $LASTEXITCODE" }
     [IO.File]::WriteAllText($stamp, '')
   } finally {
+    $ErrorActionPreference = $prevEap
     Pop-Location
   }
 }

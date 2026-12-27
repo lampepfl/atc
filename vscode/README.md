@@ -54,6 +54,7 @@ This installs `atc` to `%USERPROFILE%\.atc\bin` and adds it to your user `Path`.
 | `atc.jvmMaxHeap` | `""` | JVM max heap size passed to the launcher (e.g. `4g`). |
 | `atc.extraArgs` | `[]` | Extra CLI arguments passed to ATC. |
 | `atc.autoStart` | `true` | Automatically start `atc --ide` when the ATC Chat view is opened. |
+| `atc.useCheckoutLauncher` | `false` | Opt in to launching a workspace ATC source checkout (`start.sh` / `start.ps1` / `atc`) ahead of an installed binary. |
 
 ## Building, Packaging & Installing
 

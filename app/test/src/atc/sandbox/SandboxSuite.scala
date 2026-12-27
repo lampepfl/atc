@@ -4,6 +4,7 @@ import atc.{ReplAssertions, TestEnv}
 import atc.perms.*
 
 import java.nio.file.Files
+import scala.util.Using
 
 /** The sandbox itself: that a session starts, that agent code reaches the real
   * host through it, that the class loader hides the application, and that the
@@ -354,3 +355,21 @@ class SandboxSuite extends munit.FunSuite, ReplAssertions:
       run("val h: Holder = new Holder { type E = RuntimeException }\ntry println(1) catch case _: h.E => ()"),
       "catch-type-param",
     )
+
+  test(
+    "sandbox policy blocks Formatter, System/Thread nested types, ZoneRulesProvider, static inherited members, and forbidden catch intersections"
+  ):
+    assertFails(run("""java.time.zone.ZoneRulesProvider.getAvailableZoneIds()"""), "sys-timezone")
+    assertFails(run("""val x: Option[java.lang.System.LoggerFinder] = None"""), "sys-system")
+    assertFails(run("""scala.util.Properties.toString"""), "sys-properties")
+    assertFails(run("""import scala.util.Properties.toString"""), "sys-properties")
+    assertFails(
+      run("""try println(1) catch case _: (Throwable & AnyRef) => ()"""),
+      "catch-fatal",
+    )
+    assertFails(
+      run("""try println(1) catch case _: (Error & AnyRef) => ()"""),
+      "catch-fatal",
+    )
+    Using.resource(TestEnv().newSession(safeMode = false)): permissive =>
+      assertFails(permissive.run("""new java.util.Formatter("out.txt")"""), "sandbox-disallowed")

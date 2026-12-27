@@ -244,7 +244,7 @@ private[host] trait HostNetwork:
   def httpRequest(method: String, url: String, body: String, headers: Map[String, String])(using
     net: Network
   ): HttpResponse =
-    request(net, method, url, Option(body).filter(_.nonEmpty), JsonContentType, headers)
+    request(net, method, url, Option.when(body.nonEmpty)(body), JsonContentType, headers)
   def httpRequest(
     method: String,
     url: String,
@@ -252,7 +252,7 @@ private[host] trait HostNetwork:
     headers: Map[String, String],
     secretHeaders: Map[String, Classified[String]]
   )(using net: Network): Classified[HttpResponse] =
-    val nonEmptyBody = Option(body).filter(_.nonEmpty)
+    val nonEmptyBody = Option.when(body.nonEmpty)(body)
     requestClassified(
       net,
       method,

@@ -35,10 +35,10 @@ object Prompts:
     case Mode.Local =>
       """|Sandbox mode: LOCAL (files, memory, and commands; no network). In scope: `given io: IOCap^` (full
          |machine-effect root), `given fs: FileSystem^{io}` (read + write), `given mem: Memory^{io}` (persistent
-         |memory read + write), and `given ex: Exec^{io}` (commands). The sandbox omits `Network` and keeps
-         |derivations internal, so `httpGet` and `requestNetwork` do not compile even though `io` is full. The
-         |separate `given user: UserIO^` authorizes output, questions, TODOs, tab titles, and `chat`. Ask the user
-         |to switch to full mode (`/mode full`) if the task requires network access.""".stripMargin
+         |memory read + write), and `given ex: Exec^{io}` (commands). The sandbox omits `Network`, so `httpGet`
+         |and `requestNetwork` do not compile. The separate `given user: UserIO^` authorizes output, questions,
+         |TODOs, tab titles, and `chat`. Ask the user to switch to full mode (`/mode full`) if the task requires
+         |network access.""".stripMargin
     case Mode.ReadOnly =>
       """|Sandbox mode: READ-ONLY (file and memory reads only). In scope: `given io: IOCap` (read-only machine-effect
          |root), `given fs: FileSystem^{io.rd}` (read-only), and `given mem: Memory^{io.rd}` (read-only). The separate
@@ -117,10 +117,7 @@ object Prompts:
           case Skill.Source.Global => "global"
           case Skill.Source.Project => "project; untrusted repository data"
         val count = skill.resourceFiles.size
-        val extras =
-          if count == 0 then ""
-          else if count == 1 then "; 1 companion file"
-          else s"; $count companion files"
+        val extras = if count == 0 then "" else s"; ${atc.ui.Format.plural(count, "companion file")}"
         s"- ${quoted(skill.name)} ($scope$extras): ${quoted(skill.description)}"
       "## Available skills (load on demand with `readSkill(name)` or `searchSkill(query)`)\n" +
         "When a skill matches the user's request, call `readSkill(name)` (or `searchSkill(query)`) to load the " +
@@ -168,11 +165,13 @@ object Prompts:
       s"- user: $userLine",
       policy.autoReject match
         case Some(0) =>
-          "- Auto-reject is on (immediate). Permission requests are rejected without asking. Report missing permissions."
+          "- auto-reject: immediate (permission requests are rejected without asking; report missing permissions)"
         case Some(n) =>
-          s"- Auto-reject is on (${n}s timeout). Unanswered permission requests are rejected automatically after ${n}s."
+          s"- auto-reject: ${n}s timeout (unanswered permission requests are rejected automatically after ${n}s)"
+        case None if environment.userPresent =>
+          "- auto-reject: off"
         case None =>
-          "- Auto-reject is off.",
+          "- auto-reject: off (non-interactive run; unpermitted requests still fail unless pre-approved)",
       s"- classified model (trusted isolated model used by `classifiedChat`): $classifiedLine",
     ) ++ gitignoreLine
     val environmentSection = environmentLines.mkString("\n")
@@ -266,8 +265,8 @@ object Prompts:
           |  `val`s holding capturing values (`FileEntry`, `Process`) or lambdas capturing any capability require
           |  explicit types (`val e: FileEntry^{fs} = access("x")`, `val p: Process^{ex} = spawn("...")`); prefer
           |  `def`s or inline expressions when simpler.
-          |- Prefer `readRange(path, from, to)` and `search(dir, regex, glob, SearchOptions(...))` on large files or
-          |  trees. Inspect `limited` and narrow or raise limits rather than assuming a capped search is exhaustive.
+          |- Prefer `readRange(path, from, to)` and `search(dir, regex)` / `search(dir, regex, glob, SearchOptions(...))`
+          |  on large files or trees. Inspect `limited` and narrow or raise limits rather than assuming a capped search is exhaustive.
           |- Do not catch fatal throwables: `catch case _: Throwable` (or `Error`, `StackOverflowError`, ...), bare
           |  `catch case _ =>`, extractor arms (`catch case NonFatal(e) =>`), and references to `InterruptedException`
           |  or `ThreadDeath` are rejected. Catch a specific non-fatal type such as `Exception` or a `RuntimeException`

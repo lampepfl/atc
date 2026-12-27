@@ -1,23 +1,21 @@
 package atc.server
 
 import atc.protocol.ServerEvent
-import atc.{ApiReference, Debug, Models, SandboxRepl, SessionCore}
-import atc.agent.{Agent, InputPredictor}
+import atc.{ApiReference, Debug, SessionCore}
 import atc.commands.{
   Commands,
   ConfigCommands,
   MemoryCommands,
-  MenuUi,
   ModelCommands,
   SessionCommands,
   SkillCommands,
   SlashCommand,
   StatusCommands,
 }
-import atc.config.{Config, ModelConfig}
-import atc.host.Host
+import atc.config.ModelConfig
+import atc.llm.ImageInput
 import atc.memory.{MemoryStore, StoredMemory}
-import atc.perms.{PermissionRequest, Policy, SessionGrant}
+import atc.perms.{PermissionRequest, SessionGrant}
 import atc.platform.PlatformPath
 import atc.skills.{Skill, SkillManager, Skills}
 import atc.ui.Format
@@ -29,42 +27,29 @@ import scala.util.control.NonFatal
 /** Slash-command dispatch and non-turn session command handlers (permissions, skills,
   * config, memory, processes, monitors) for [[ServerSession]]. */
 private[server] final class ServerCommands(
-  cwd: Path,
-  globalDir: Path,
-  globalPath: Path,
-  projectSkillsRoot: Path,
-  startupConfig: Config,
-  models: Models,
-  policy: Policy,
-  host: Host,
-  sandbox: SandboxRepl,
-  agent: Agent,
-  predictor: InputPredictor,
-  memoryStore: MemoryStore,
+  runtime: SessionCore.Runtime,
   transport: ServerTransport,
   state: StatePublisher,
   modelActions: ModelActions,
   onboarding: Onboarding,
   autoSaveFile: Path,
-  approveAll: Boolean,
-  terminal: Option[MenuUi],
   ops: ServerCommands.SessionOps,
 ):
+  import onboarding.{globalPath, terminal}
+  import runtime.{
+    agent, approveAll, cwd, globalDir, host, memoryStore, models, policy, predictor, projectSkillsRoot, refreshSkills,
+    startupConfig,
+  }
+
   /** Interactive menus for terminal clients when a command is invoked without arguments;
     * editor clients use `open_panel` instead. */
   private lazy val menus: Option[ServerMenus] = terminal.map: ui =>
     ServerMenus(
       ui = ui,
-      cwd = cwd,
-      globalPath = globalPath,
+      runtime = runtime,
       autoSaveFile = autoSaveFile,
-      models = models,
-      policy = policy,
-      agent = agent,
-      memoryStore = memoryStore,
       onboarding = onboarding,
       modelActions = modelActions,
-      loadAllSkills = () => ops.refreshSkills(),
       actions = new ServerMenus.Actions:
         def showConfig(): Unit = ServerCommands.this.showConfig()
         def applySetting(setting: ConfigCommands.Setting, value: String, scope: String): Unit =
@@ -92,12 +77,12 @@ private[server] final class ServerCommands(
     efforts = () => ModelCommands.effortChoices(agent.model),
     classifiedLabels = () => models.grantingCatalog.labels,
     scopes = () => ConfigCommands.availableScopes(models.configuration, cwd, globalPath).map(_.name),
-    skillNames = () => Skills.active(ops.refreshSkills()).map(_.slashName),
+    skillNames = () => Skills.active(refreshSkills()).map(_.slashName),
     grantTargets = () => "all" :: (1 to policy.sessionGrants.size).map(_.toString).toList,
     rejectedTargets = () => "all" :: (1 to policy.rejected.size).map(_.toString).toList,
     processIds = () => "all" :: host.runningProcessIds,
     monitorIds = () => "all" :: host.runningMonitorIds,
-    skillTargets = sub => SkillCommands.targetsFor(sub, ops.refreshSkills()),
+    skillTargets = sub => SkillCommands.targetsFor(sub, refreshSkills()),
     memoryTargets = MemoryCommands.targetsFor(memoryStore, _),
     providerNames = () => models.catalog.refreshable.map(_.provider),
   )
@@ -110,14 +95,14 @@ private[server] final class ServerCommands(
     if !SlashCommand.isCommandLine(line) then None
     else
       val (name, arg) = SlashCommand.splitFirst(line)
-      Skills.active(ops.refreshSkills()).find(_.slashName == name.toLowerCase(Locale.ROOT)).map(s => s -> s.expand(arg))
+      Skills.active(refreshSkills()).find(_.slashName == name.toLowerCase(Locale.ROOT)).map(s => s -> s.expand(arg))
 
   /** Returns `false` when `/quit` ends the session. */
   def runSlashCommand(line: String, generation: Long): Boolean =
     import SlashCommand as Cmd
     SlashCommand.parse(line) match
       case Left(typed) =>
-        val all = ops.refreshSkills()
+        val all = refreshSkills()
         Skills.active(all).find(_.slashName == typed) match
           case Some(skill) =>
             val (_, arg) = SlashCommand.splitFirst(line)
@@ -187,7 +172,7 @@ private[server] final class ServerCommands(
             case Cmd.Todos =>
               transport.emit(ServerProtocol.todos(host.currentTodos))
               if host.currentTodos.isEmpty then transport.emit(ServerEvent.Info("No TODO items tracked."))
-              else transport.emit(ServerEvent.Info(s"${host.currentTodos.size} TODO item(s) tracked."))
+              else transport.emit(ServerEvent.Info(s"${Format.plural(host.currentTodos.size, "TODO item")} tracked."))
             case Cmd.Title =>
               ops.setTitle(arg)
               transport.emit(ServerEvent.Info(s"title: ${ops.effectiveTitle}"))
@@ -286,7 +271,7 @@ private[server] final class ServerCommands(
 
   private def showHelp(): Unit =
     val sb = StringBuilder()
-    val skills = Skills.active(ops.cachedAllSkills).map(s => s.usage -> s.helpDescription)
+    val skills = Skills.active(refreshSkills()).map(s => s.usage -> s.helpDescription)
     val commands = if terminal.isDefined then SlashCommand.values.toList else SlashCommand.panelCommands
     SlashCommand.helpSections(skills, commands).filter(_._2.nonEmpty).foreach: (heading, rows) =>
       sb.append(s"### $heading\n")
@@ -362,41 +347,47 @@ private[server] final class ServerCommands(
           case None => listRejected()
       case sub :: target :: Nil if sub.equalsIgnoreCase("revoke") && target.equalsIgnoreCase("all") =>
         revokeGrant(None, None, None, None, all = true, asyncState = false)
-      case sub :: Nil if sub.equalsIgnoreCase("revoke") && menus.isDefined => menus.foreach(_.revokeGrant())
+      case sub :: Nil if sub.equalsIgnoreCase("revoke") =>
+        menus match
+          case Some(shown) => shown.revokeGrant()
+          case None =>
+            val grants = policy.sessionGrants
+            if grants.isEmpty then transport.emit(ServerEvent.Info("No session grants."))
+            else
+              val lines = grants.zipWithIndex.map((g, i) => s"  ${i + 1}. ${g.describe}")
+              transport.emit(ServerEvent.Info(("Session grants (/perms revoke <number|all>):" :: lines).mkString("\n")))
       case sub :: number :: Nil if sub.equalsIgnoreCase("revoke") =>
-        revokeGrant(None, None, None, number.toIntOption, all = false, asyncState = false)
+        number.toIntOption match
+          case Some(n) => revokeGrant(None, None, None, Some(n), all = false, asyncState = false)
+          case None =>
+            transport.emit(ServerEvent.Error("Unknown grant number. Run /perms to list session grants."))
       case _ =>
         transport.emit(ServerEvent.Error(s"Usage: ${SlashCommand.Perms.usage}"))
 
   private def runSkillsCommand(arg: String, generation: Long): Unit =
+    def usage(): Unit =
+      transport.emit(ServerEvent.Error("Usage: /skills [list | enable <name> | disable <name> | delete <name>]"))
+
+    def select(sub: String, targets: List[String])(action: Skill => Unit): Unit = targets match
+      case Nil =>
+        if menus.isEmpty then refreshSkills()
+        menuOrPanel("skills")(_.pickSkill(sub).foreach(action))
+      case target :: Nil =>
+        SkillManager.resolveTarget(refreshSkills(), target) match
+          case Left(err) => transport.emit(ServerEvent.Error(err))
+          case Right(skill) => action(skill)
+      case _ => usage()
+
     SlashCommand.words(arg) match
       case Nil =>
-        if menus.isEmpty then ops.refreshSkills()
+        if menus.isEmpty then refreshSkills()
         menuOrPanel("skills")(_.skills())
       case sub :: Nil if sub.equalsIgnoreCase("list") =>
-        val all = ops.refreshSkills()
-        transport.emit(ServerProtocol.outputBlock("Skills", SkillCommands.formatList(all, cwd)))
-      case sub :: Nil
-          if sub.equalsIgnoreCase("enable") || sub.equalsIgnoreCase("disable") || sub.equalsIgnoreCase("delete") =>
-        if menus.isEmpty then ops.refreshSkills()
-        menuOrPanel("skills"): shown =>
-          shown.pickSkill(sub).foreach: skill =>
-            if sub.equalsIgnoreCase("delete") then confirmAndDelete(skill, generation)
-            else setSkillEnabled(skill, enabled = sub.equalsIgnoreCase("enable"))
-      case sub :: target :: Nil if sub.equalsIgnoreCase("enable") =>
-        SkillManager.resolveTarget(ops.refreshSkills(), target) match
-          case Left(err) => transport.emit(ServerEvent.Error(err))
-          case Right(skill) => setSkillEnabled(skill, enabled = true)
-      case sub :: target :: Nil if sub.equalsIgnoreCase("disable") =>
-        SkillManager.resolveTarget(ops.refreshSkills(), target) match
-          case Left(err) => transport.emit(ServerEvent.Error(err))
-          case Right(skill) => setSkillEnabled(skill, enabled = false)
-      case sub :: target :: Nil if sub.equalsIgnoreCase("delete") =>
-        SkillManager.resolveTarget(ops.refreshSkills(), target) match
-          case Left(err) => transport.emit(ServerEvent.Error(err))
-          case Right(skill) => confirmAndDelete(skill, generation)
-      case _ =>
-        transport.emit(ServerEvent.Error("Usage: /skills [list | enable <name> | disable <name> | delete <name>]"))
+        transport.emit(ServerProtocol.outputBlock("Skills", SkillCommands.formatList(refreshSkills(), cwd)))
+      case sub :: rest if sub.equalsIgnoreCase("enable") => select(sub, rest)(setSkillEnabled(_, enabled = true))
+      case sub :: rest if sub.equalsIgnoreCase("disable") => select(sub, rest)(setSkillEnabled(_, enabled = false))
+      case sub :: rest if sub.equalsIgnoreCase("delete") => select(sub, rest)(confirmAndDelete(_, generation))
+      case _ => usage()
 
   private def confirmAndDelete(skill: Skill, generation: Long): Unit =
     if confirmWithUser(SkillCommands.deleteQuestion(skill, cwd), "Delete", generation) then deleteSkill(skill)
@@ -413,7 +404,7 @@ private[server] final class ServerCommands(
           .exists(_.trim.equalsIgnoreCase(confirmLabel))
 
   private def withExactSkill(name: String, rawSource: String)(op: Skill => Unit): Unit =
-    val all = ops.refreshSkills()
+    val all = refreshSkills()
     SkillManager.parseSource(rawSource) match
       case None => transport.emit(ServerEvent.Error(s"Unknown skill scope '$rawSource'."))
       case Some(source) =>
@@ -424,7 +415,7 @@ private[server] final class ServerCommands(
   private def setSkillEnabled(skill: Skill, enabled: Boolean): Unit =
     SkillCommands.setEnabled(skill, enabled, globalDir, projectSkillsRoot) match
       case Right((true, msg)) =>
-        ops.refreshSkills()
+        refreshSkills()
         transport.emit(ServerEvent.Success(msg))
         state.emitState()
       case Right((false, msg)) =>
@@ -435,7 +426,7 @@ private[server] final class ServerCommands(
   private def deleteSkill(skill: Skill): Unit =
     SkillCommands.delete(skill, globalDir, projectSkillsRoot, cwd) match
       case Right(msg) =>
-        ops.refreshSkills()
+        refreshSkills()
         transport.emit(ServerEvent.Success(msg))
         state.emitState()
       case Left(err) => transport.emit(ServerEvent.Error(err))
@@ -482,9 +473,14 @@ private[server] final class ServerCommands(
                 ServerEvent.Error(s"'$scopeName' is not a valid scope here (${scopes.map(_.name).mkString("|")})")
               )
             case Some(target) =>
-              ConfigCommands.applySetting(cwd, globalDir, models, setting, parsed, target.path)(next =>
-                SessionCore.applyRuntimeSettings(agent, predictor, next, canPredict = ops.canPredict)
-              ) match
+              ConfigCommands.applySetting(
+                cwd,
+                globalDir,
+                models,
+                setting,
+                parsed,
+                target.path
+              )(runtime.applySettings) match
                 case Right(msg) =>
                   transport.emit(ServerEvent.Success(msg))
                   state.emitState()
@@ -567,12 +563,9 @@ private[server] final class ServerCommands(
 
 private[server] object ServerCommands:
   trait SessionOps:
-    def cachedAllSkills: List[Skill]
-    def canPredict: Boolean
-    def refreshSkills(): List[Skill]
     def effectiveTitle: String
     def setTitle(title: String): Unit
-    def runSkillTurn(prompt: String, displayInput: String, generation: Long): Unit
+    def runSkillTurn(prompt: String, displayInput: String, generation: Long, images: List[ImageInput] = Nil): Unit
     def runUserScala(code: String, generation: Long): Unit
     def newSession(): Unit
     def resetRepl(): Unit

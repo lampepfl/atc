@@ -61,6 +61,7 @@ const testHelpersConfig = {
     'webview/prompts.ts',
     'webview/timeline.ts',
     'webview/sheets.ts',
+    'webview/settingsUi.ts',
     'webview/highlight.ts',
     'webview/settings/providerDetail.ts',
     'webview/settings/quickPickers.ts',
@@ -77,20 +78,11 @@ const testHelpersConfig = {
   logLevel: 'warning',
 };
 
+const configs = [extensionConfig, webviewConfig, stylesConfig, testHelpersConfig];
 if (watch) {
-  const contexts = await Promise.all([
-    esbuild.context(extensionConfig),
-    esbuild.context(webviewConfig),
-    esbuild.context(stylesConfig),
-    esbuild.context(testHelpersConfig),
-  ]);
+  const contexts = await Promise.all(configs.map((config) => esbuild.context(config)));
   await Promise.all(contexts.map((ctx) => ctx.watch()));
   console.log('[esbuild] watching extension, webview, styles, and test helpers...');
 } else {
-  await Promise.all([
-    esbuild.build(extensionConfig),
-    esbuild.build(webviewConfig),
-    esbuild.build(stylesConfig),
-    esbuild.build(testHelpersConfig),
-  ]);
+  await Promise.all(configs.map((config) => esbuild.build(config)));
 }

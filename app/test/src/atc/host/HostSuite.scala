@@ -432,6 +432,13 @@ class HostSuite extends munit.FunSuite:
     }))
     assertEquals(failure.getMessage, "task 2")
 
+  test("TODOs that would prevent a checkpoint are rejected before replacing the current list"):
+    val valid = List.fill(500)(Todo("x" * 2000))
+    setTodos(valid)
+    intercept[IllegalArgumentException](setTodos(Todo("extra") :: valid))
+    intercept[IllegalArgumentException](setTodos(List(Todo("x" * 2001))))
+    assertEquals(todos, valid)
+
   test("TODO updates from parallel tasks are not lost"):
     val items = (1 to Host.MaxParallel).map(i => s"item $i").toList
     for _ <- 1 to 50 do

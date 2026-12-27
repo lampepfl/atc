@@ -7,12 +7,22 @@ const MAX_BLOCKQUOTE_DEPTH = 16;
 
 const FENCE_OPEN_RE = /^(\s*)(`{3,}|~{3,})(.*)$/;
 const HR_RE = /^\s*(?:---+|___+|\*\*\*+)\s*$/;
-const HEADING_RE = /^(#{1,4})\s+(.+)$/;
+const HEADING_RE = /^(#{1,6})\s+(.+)$/;
 const BLOCKQUOTE_RE = /^\s*>\s?/;
 const UL_ITEM_RE = /^\s*[-*+]\s+/;
 const OL_ITEM_RE = /^\s*\d+\.\s+/;
 const PARA_BREAK_RE =
-  /^(\s*(`{3,}|~{3,})|#{1,4}\s|\s*[-*+]\s+|\s*\d+\.\s+|\s*>\s?|\s*(?:---+|___+|\*\*\*+)\s*$)/;
+  /^(\s*(`{3,}|~{3,})|#{1,6}\s|\s*[-*+]\s+|\s*\d+\.\s+|\s*>\s?|\s*(?:---+|___+|\*\*\*+)\s*$)/;
+
+function formatInlineEmphasis(escaped: string): string {
+  // Bold (require non-space boundaries)
+  let html = escaped.replace(/\*\*(?!\s)([^*\n]+?)(?<!\s)\*\*/g, '<strong>$1</strong>');
+  // Strikethrough
+  html = html.replace(/~~(?!\s)([^~\n]+?)(?<!\s)~~/g, '<del>$1</del>');
+  // Italic (avoid matching shell globs or multiplication like `a * b * c`)
+  html = html.replace(/(^|[^*\w])\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\w)/g, '$1<em>$2</em>');
+  return html;
+}
 
 function formatInline(raw: string): string {
   // Split out inline code spans first so markdown syntax inside code is untouched.
@@ -32,17 +42,18 @@ function formatInline(raw: string): string {
         return `<code class="inline-code">${escapeHtml(inner)}</code>`;
       }
 
+      const links: string[] = [];
       let html = escapeHtml(part);
-      // Links: only allow http:// and https:// URLs.
+      // Extract http:// and https:// links into placeholders so emphasis regexes cannot mangle URLs.
       html = html.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label: string, url: string) => {
-        return `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+        const idx = links.length;
+        links.push(`<a href="${url}" target="_blank" rel="noopener noreferrer">${formatInlineEmphasis(label)}</a>`);
+        return `\u0000LINK${idx}\u0000`;
       });
-      // Bold (require non-space boundaries)
-      html = html.replace(/\*\*(?!\s)([^*\n]+?)(?<!\s)\*\*/g, '<strong>$1</strong>');
-      // Strikethrough
-      html = html.replace(/~~(?!\s)([^~\n]+?)(?<!\s)~~/g, '<del>$1</del>');
-      // Italic (avoid matching shell globs or multiplication like `a * b * c`)
-      html = html.replace(/(^|[^*\w])\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\w)/g, '$1<em>$2</em>');
+      html = formatInlineEmphasis(html);
+      if (links.length > 0) {
+        html = html.replace(/\u0000LINK(\d+)\u0000/g, (_m, idxStr: string) => links[Number(idxStr)] ?? '');
+      }
       return html;
     })
     .join('');
@@ -135,7 +146,8 @@ function renderMarkdownInternal(source: string, options: MarkdownRenderOptions |
     const headingMatch = line.match(HEADING_RE);
     if (headingMatch) {
       const level = headingMatch[1]!.length;
-      out.push(`<h${level} class="md-h md-h${level}">${formatInline(headingMatch[2]!)}</h${level}>`);
+      const clsLevel = Math.min(level, 4);
+      out.push(`<h${level} class="md-h md-h${clsLevel}">${formatInline(headingMatch[2]!)}</h${level}>`);
       i++;
       continue;
     }

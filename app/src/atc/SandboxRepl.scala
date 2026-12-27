@@ -154,7 +154,7 @@ final class SandboxRepl(
         installed match
           case Left(stored) => stored
           case Right(Some(existing)) =>
-            closeQuietly(created)
+            if created ne existing then closeQuietly(created)
             existing
           case Right(None) =>
             closeQuietly(created)

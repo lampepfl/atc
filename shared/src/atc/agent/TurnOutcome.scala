@@ -7,3 +7,8 @@ enum TurnOutcome(val label: String, val exitCode: Int):
   case Blocked extends TurnOutcome("blocked", 1)
   case LimitReached extends TurnOutcome("limit reached", 1)
   case Failed extends TurnOutcome("failed", 1)
+
+  /** Stable JSON name shared by server events and scripted results. */
+  def wireName: String = this match
+    case LimitReached => "limitreached"
+    case Finished | Interrupted | Blocked | Failed => label

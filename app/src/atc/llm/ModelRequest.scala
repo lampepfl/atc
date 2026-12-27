@@ -158,11 +158,11 @@ private[atc] object ModelRequest:
     base.newBuilder().eventListenerFactory { _ =>
       scope.foreach(_.checkActive())
       new okhttp3.EventListener:
-        private var handle: Option[AutoCloseable] = None
+        private val handle = AtomicReference[AutoCloseable | Null](null)
 
         override def callStart(call: okhttp3.Call): Unit =
           val cancelable: AutoCloseable = () => call.cancel()
-          handle = Some(cancelable)
+          handle.set(cancelable)
           scope.foreach(_.attachTransport(cancelable))
 
         override def callEnd(call: okhttp3.Call): Unit = release()
@@ -170,8 +170,7 @@ private[atc] object ModelRequest:
         override def callFailed(call: okhttp3.Call, ioe: java.io.IOException): Unit = release()
 
         private def release(): Unit =
-          handle.foreach(h => scope.foreach(_.detachTransport(h)))
-          handle = None
+          Option(handle.getAndSet(null)).foreach(h => scope.foreach(_.detachTransport(h)))
     }.build()
 
   /** Bind cancellation to the Anthropic SDK's calls, including retries and calls still waiting for

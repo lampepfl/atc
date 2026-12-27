@@ -56,7 +56,7 @@ export class ComposerController {
   private popupIndex = 0;
   private fileSearchTimer: number | undefined;
   private lastFileSearchQuery: string | undefined;
-  private activeAtTokenRange: { start: number; end: number } | undefined;
+  private popupRange: { start: number; end: number } | undefined;
 
   constructor(
     private readonly dom: WebviewDom,
@@ -70,10 +70,6 @@ export class ComposerController {
     this.wireEvents();
     this.syncComposerButtons();
     this.syncPlaceholderAndSuggestion();
-  }
-
-  get busy(): boolean {
-    return this.isBusy;
   }
 
   get isPlusMenuOpen(): boolean {
@@ -119,17 +115,16 @@ export class ComposerController {
   }
 
   insertText(text: string, submit = false): void {
-    this.dom.promptInput.value = this.dom.promptInput.value ? `${this.dom.promptInput.value}\n${text}` : text;
-    this.autoResizeInput();
-    this.syncPlaceholderAndSuggestion();
-    this.syncComposerButtons();
-    this.dom.promptInput.focus();
+    const typed = this.dom.promptInput.value;
+    this.replaceInput(typed ? `${typed}\n${text}` : text);
     if (submit) {
       this.submitComposer();
     }
   }
 
   replaceInput(text: string): void {
+    this.hidePopup();
+    this.historyIndex = -1;
     this.dom.promptInput.value = text;
     this.autoResizeInput();
     this.syncPlaceholderAndSuggestion();
@@ -159,7 +154,9 @@ export class ComposerController {
     this.popupCandidates = [];
     this.popupIndex = 0;
     this.lastFileSearchQuery = undefined;
-    this.activeAtTokenRange = undefined;
+    this.popupRange = undefined;
+    this.dom.promptInput.removeAttribute('aria-activedescendant');
+    this.dom.promptInput.setAttribute('aria-expanded', 'false');
     if (this.fileSearchTimer !== undefined) {
       window.clearTimeout(this.fileSearchTimer);
       this.fileSearchTimer = undefined;
@@ -170,7 +167,11 @@ export class ComposerController {
 
   handleFileMatches(query: string, files: WorkspaceFileMatch[]): void {
     // Discard stale out-of-order responses for superseded `@` queries.
-    if (this.popupKind !== 'file' || query !== this.lastFileSearchQuery) {
+    if (
+      this.popupKind !== 'file' ||
+      query !== this.lastFileSearchQuery ||
+      this.dom.promptInput.selectionStart !== this.popupRange?.end
+    ) {
       return;
     }
     this.popupCandidates = files.map((f) => ({
@@ -227,9 +228,10 @@ export class ComposerController {
   }
 
   private renderPlusMenu(): void {
+    const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
     const items = [
-      { action: 'attach_image', label: 'Attach image…', key: 'Ctrl+V' },
-      { action: 'attach', label: 'Attach editor selection / file', key: '@' },
+      { action: 'attach_image', label: 'Attach image…', key: isMac ? 'Cmd+V' : 'Ctrl+V' },
+      { action: 'attach', label: 'Attach editor selection / file', key: '' },
       { action: 'files', label: 'Search workspace files', key: '@' },
       { action: 'slash', label: 'Slash commands & skills', key: '/' },
       {
@@ -246,7 +248,7 @@ export class ComposerController {
         (item) =>
           `<button type="button" class="plus-menu-item" role="menuitem" data-plus-action="${item.action}">
             <span>${escapeHtml(item.label)}</span>
-            <span class="plus-menu-key">${escapeHtml(item.key)}</span>
+            ${item.key ? `<span class="plus-menu-key">${escapeHtml(item.key)}</span>` : ''}
           </button>`
       )
       .join('');
@@ -276,30 +278,40 @@ export class ComposerController {
     this.dom.popupMenu.innerHTML = this.popupCandidates
       .map(
         (item, idx) =>
-          `<div class="popup-item${idx === this.popupIndex ? ' active' : ''}" role="option" data-idx="${idx}">
+          `<div class="popup-item" role="option" data-idx="${idx}" id="completion-${idx}" aria-selected="false">
             <span class="popup-item-name">${escapeHtml(item.label)}</span>
             <span class="popup-item-desc">${escapeHtml(item.description)}</span>
           </div>`
       )
       .join('');
     this.dom.popupMenu.classList.remove('hidden');
+    this.dom.promptInput.setAttribute('aria-expanded', 'true');
+    this.selectPopupItem(this.popupIndex);
+  }
 
-    const activeEl = this.dom.popupMenu.querySelector('.popup-item.active');
-    activeEl?.scrollIntoView({ block: 'nearest' });
+  private selectPopupItem(index: number): void {
+    const { popupMenu, promptInput } = this.dom;
+    const previous = popupMenu.children[this.popupIndex];
+    previous?.classList.remove('active');
+    previous?.setAttribute('aria-selected', 'false');
+    this.popupIndex = index;
+    const active = popupMenu.children[index];
+    active?.classList.add('active');
+    active?.setAttribute('aria-selected', 'true');
+    promptInput.setAttribute('aria-activedescendant', `completion-${index}`);
+    active?.scrollIntoView({ block: 'nearest' });
   }
 
   private acceptPopupCandidate(index: number): void {
     const item = this.popupCandidates[index];
-    if (!item) {
+    const range = this.popupRange;
+    if (!item || !range) {
       return;
     }
-    if (this.popupKind === 'slash') {
-      this.dom.promptInput.value = `${item.insert} `;
-    } else if (this.popupKind === 'file' && this.activeAtTokenRange) {
-      const before = this.dom.promptInput.value.slice(0, this.activeAtTokenRange.start);
-      const after = this.dom.promptInput.value.slice(this.activeAtTokenRange.end);
-      this.dom.promptInput.value = `${before}\`${item.insert}\` ${after}`;
-    }
+    const input = this.dom.promptInput;
+    const value = this.popupKind === 'file' ? `\`${item.insert}\`` : item.insert;
+    const space = /\s/.test(input.value.charAt(range.end)) ? '' : ' ';
+    input.setRangeText(value + space, range.start, range.end, 'end');
     this.hidePopup();
     this.autoResizeInput();
     this.syncPlaceholderAndSuggestion();
@@ -307,9 +319,9 @@ export class ComposerController {
     this.dom.promptInput.focus();
   }
 
-  private updateSlashPopup(): boolean {
-    const val = this.dom.promptInput.value;
-    if (!val.startsWith('/') || val.includes('\n') || val.includes(' ')) {
+  private updateSlashPopup(fromMenu = false): boolean {
+    const val = fromMenu ? '/' : this.dom.promptInput.value;
+    if (!val.startsWith('/') || /\s/.test(val)) {
       return false;
     }
     const commands: CommandEntry[] = this.host.getState()?.commands ?? [];
@@ -323,12 +335,16 @@ export class ComposerController {
       return false;
     }
     this.popupKind = 'slash';
-    this.popupCandidates = filtered.slice(0, 14).map((c) => ({
+    this.popupRange = { start: 0, end: fromMenu ? 0 : val.length };
+    this.popupCandidates = filtered.map((c) => ({
       label: c.usage,
       description: c.isSkill ? `[skill] ${c.help}` : c.help,
       insert: c.name,
     }));
-    this.popupIndex = 0;
+    // An exact name wins over a longer prefix match, e.g. /mode before /model.
+    this.popupIndex = Math.max(0, filtered.findIndex((c) =>
+      c.name.toLowerCase() === lower || c.aliases.some((a) => a.toLowerCase() === lower)
+    ));
     this.renderPopup();
     return true;
   }
@@ -342,12 +358,9 @@ export class ComposerController {
     }
     const query = match[2] ?? '';
     const start = cursor - query.length - 1;
-    this.activeAtTokenRange = { start, end: cursor };
+    this.popupRange = { start, end: cursor };
     this.popupKind = 'file';
     this.lastFileSearchQuery = query;
-    if (this.fileSearchTimer !== undefined) {
-      window.clearTimeout(this.fileSearchTimer);
-    }
     this.fileSearchTimer = window.setTimeout(() => {
       this.host.postHost({ type: 'search_files', query });
     }, 80);
@@ -369,6 +382,11 @@ export class ComposerController {
     const text = this.dom.promptInput.value.trim();
     const images = this.images.toInputs();
     if (!text && images.length === 0) {
+      return;
+    }
+    // The server only accepts slash commands between turns. Absolute paths are prompts.
+    if (this.isBusy && images.length === 0 && /^\/[^/\s]*(?:\s|$)/.test(text)) {
+      this.host.appendNotice('info', 'Commands run between turns. Wait for ATC to finish or press Esc to stop it.');
       return;
     }
 
@@ -484,14 +502,16 @@ export class ComposerController {
       }
     });
 
+    this.dom.promptInput.addEventListener('click', () => this.hidePopup());
     this.dom.promptInput.addEventListener('input', () => {
+      this.historyIndex = -1;
+      // Invalidate the previous choices immediately, including during the file search debounce.
+      this.hidePopup();
       this.autoResizeInput();
       this.syncPlaceholderAndSuggestion();
       this.syncComposerButtons();
 
-      if (!this.updateSlashPopup() && !this.updateAtFilePopup()) {
-        this.hidePopup();
-      }
+      if (!this.updateSlashPopup()) this.updateAtFilePopup();
     });
 
     this.dom.promptInput.addEventListener('keydown', (e) => {
@@ -499,27 +519,25 @@ export class ComposerController {
         return;
       }
 
+      if (this.popupKind && e.key === 'Escape') {
+        e.preventDefault();
+        this.hidePopup();
+        return;
+      }
+      if (this.popupKind && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
+        this.hidePopup();
+      }
       if (this.popupKind && this.popupCandidates.length > 0) {
-        if (e.key === 'ArrowDown') {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
           e.preventDefault();
-          this.popupIndex = (this.popupIndex + 1) % this.popupCandidates.length;
-          this.renderPopup();
-          return;
-        }
-        if (e.key === 'ArrowUp') {
-          e.preventDefault();
-          this.popupIndex = (this.popupIndex - 1 + this.popupCandidates.length) % this.popupCandidates.length;
-          this.renderPopup();
+          const count = this.popupCandidates.length;
+          const step = e.key === 'ArrowUp' ? -1 : 1;
+          this.selectPopupItem((this.popupIndex + step + count) % count);
           return;
         }
         if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
           e.preventDefault();
           this.acceptPopupCandidate(this.popupIndex);
-          return;
-        }
-        if (e.key === 'Escape') {
-          e.preventDefault();
-          this.hidePopup();
           return;
         }
       }
@@ -530,7 +548,10 @@ export class ComposerController {
         return;
       }
 
-      if (e.key === 'Tab' && !this.dom.promptInput.value && this.currentSuggestion && !this.isBusy) {
+      if (
+        (e.key === 'Tab' || e.key === 'ArrowRight') &&
+        !this.dom.promptInput.value && this.currentSuggestion && !this.isBusy
+      ) {
         e.preventDefault();
         this.acceptSuggestion();
         return;
@@ -622,21 +643,26 @@ export class ComposerController {
         case 'files': {
           const val = this.dom.promptInput.value;
           const prefix = val && !/\s$/.test(val) ? `${val} @` : `${val}@`;
-          this.dom.promptInput.value = prefix;
-          this.dom.promptInput.focus();
+          this.replaceInput(prefix);
           this.dom.promptInput.setSelectionRange(prefix.length, prefix.length);
-          this.autoResizeInput();
-          this.syncComposerButtons();
           this.updateAtFilePopup();
           break;
         }
-        case 'slash':
-          this.dom.promptInput.value = '/';
-          this.dom.promptInput.focus();
-          this.autoResizeInput();
-          this.syncComposerButtons();
-          this.updateSlashPopup();
+        case 'slash': {
+          const val = this.dom.promptInput.value;
+          const isSingleSlashToken = /^\/[^\s]*$/.test(val);
+          if (val.length === 0) {
+            this.replaceInput('/');
+            this.updateSlashPopup(false);
+          } else if (isSingleSlashToken) {
+            this.dom.promptInput.focus();
+            this.updateSlashPopup(false);
+          } else {
+            this.dom.promptInput.focus();
+            this.updateSlashPopup(true);
+          }
           break;
+        }
         case 'expand':
           this.host.toggleExpandedView();
           break;

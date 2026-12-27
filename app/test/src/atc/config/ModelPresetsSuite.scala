@@ -319,3 +319,18 @@ class ModelPresetsSuite extends munit.FunSuite:
     val dir = TestEnv.tempDir("atc-presets")
     Files.writeString(dir.resolve(ModelPresets.FileName), "{ not json")
     assertEquals(ModelPresets.load(dir)(spec(modelId = "glm-5.4")).settings.efforts, Some(List("low", "high", "max")))
+
+  test("specificity ranks concrete model patterns above broad alternations and wildcards"):
+    val dir = TestEnv.tempDir("atc-presets-spec")
+    Files.writeString(
+      dir.resolve(ModelPresets.FileName),
+      """[
+        |  {"match": {"name": "(?:deepseek-v4\\.1-flash|x)"}, "metadata": {"contextWindow": "64k"}},
+        |  {"match": {"name": "deepseek-v4\\.1-flash"}, "metadata": {"contextWindow": "256k"}},
+        |  {"match": {"name": "deepseek-.*"}, "metadata": {"contextWindow": "32k"}}
+        |]""".stripMargin,
+    )
+    assertEquals(
+      ModelPresets.load(dir)(spec(modelId = "deepseek-v4.1-flash")).settings.contextWindow.map(_.toInt),
+      Some(256000),
+    )

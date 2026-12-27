@@ -344,7 +344,7 @@
 }
 
 .network-edit-error {
-  color: var(--atc-danger, #f14c4c);
+  color: var(--atc-red);
   font-size: 11px;
 }
 

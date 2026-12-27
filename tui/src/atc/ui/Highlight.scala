@@ -7,14 +7,13 @@ object Highlight:
   import Ansi.Reset
 
   /** ANSI-highlighted lines of `code`. */
-  def scala(code: String): List[String] = splitCarrying(paint(code))
+  def scala(code: String): List[String] = splitCarrying(paintWithState(code)._1)
 
   /** Highlight the final line of `code` using preceding lines as context, also reporting
     * whether a block comment or triple-quoted string remains unclosed so callers retain
     * context for subsequent lines. */
   def scalaTail(code: String): (String, Boolean) =
-    val open = Continuation.unclosed(code).headOption.exists(c => c == "*/" || c == "\"\"\"")
-    val ansi = paint(code)
+    val (ansi, open) = paintWithState(code)
     var active = ""
     var prefix = ""
     var start = 0
@@ -87,9 +86,10 @@ object Highlight:
   /** Keywords the name they define follows. */
   private val Definitions = Set("val", "var", "def")
 
-  private def paint(code: String): String =
+  private def paintWithState(code: String): (String, Boolean) =
     val out = java.lang.StringBuilder(code.length * 2)
     val n = code.length
+    var unclosedMultiline = false
     def at(k: Int): Char = if k < n then code.charAt(k) else '\u0000'
     def isAsciiDigit(c: Char): Boolean = c >= '0' && c <= '9'
     def isHexDigit(c: Char): Boolean =
@@ -105,11 +105,14 @@ object Highlight:
         if code.startsWith("*/", k) then { depth -= 1; k += 2 }
         else if code.startsWith("/*", k) then { depth += 1; k += 2 }
         else k += 1
+      if depth > 0 then unclosedMultiline = true
       k.min(n)
     def endOfString(from: Int): Int =
       if code.startsWith("\"\"\"", from) then
         val close = code.indexOf("\"\"\"", from + 3)
-        if close < 0 then n
+        if close < 0 then
+          unclosedMultiline = true
+          n
         else
           var k = close + 3
           while at(k) == '"' do k += 1
@@ -166,9 +169,9 @@ object Highlight:
           if !c.isWhitespace then defines = false
           (i + 1, 0)
       if style == 0 then out.append(code, i, end)
-      else out.append(Ansi.sgr(style)).append(code, i, end).append(Reset)
+      else out.append(Ansi.Esc).append('[').append(style).append('m').append(code, i, end).append(Reset)
       i = end
-    out.toString
+    (out.toString, unclosedMultiline)
 
   /** Split ANSI text into lines, reopening any active SGR style on each line and
     * resetting it at line end. */

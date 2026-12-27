@@ -1,5 +1,6 @@
 package atc.ui
 
+import atc.TextFiles
 import atc.commands.SlashCommand
 import atc.protocol.ImageInfo
 
@@ -35,7 +36,7 @@ private[ui] final class PromptReader(
   @volatile var onPastedPaths: String => Option[Either[String, List[ImageInfo]]] = _ => None
   /** How many images one message may carry, and how many more this one can take. */
   @volatile var maxImages: Int = 10
-  @volatile var remainingImageSlots: () => Int = () => (maxImages - pastedImages.size).max(0)
+  @volatile var remainingImageSlots: () => Int = () => (maxImages - pastedImageCount).max(0)
   /** The predicted next message, drawn as ghost text after what is typed as long as that is
     * a prefix of it, at the main prompt only. */
   @volatile var suggestion: Option[String] = None
@@ -48,17 +49,16 @@ private[ui] final class PromptReader(
 
   private val popup = CommandPopup()
   /** The slash commands and skills offered under the prompt while typing a `/` command. */
-  def commandList: List[Tui.CommandEntry] = popup.commandList
-  def commandList_=(value: List[Tui.CommandEntry]): Unit = popup.commandList = value
+  export popup.{commandList, commandList_=}
 
   // ── the read in progress ──────────────────────────────────────────
 
   val history: PromptHistory = PromptHistory(historyFile)
-  private val buffer = LineBuffer()
+  private var buffer = LineBuffer()
   /** The long pastes of the current read, which the buffer shows as placeholders, and its images. */
   private val pasted = PastedText()
   private val pastedImages = PastedImages()
-  def pastedImageCount: Int = pastedImages.size
+  def pastedImageCount: Int = screen.withLock(if reading then pastedImages.spans(buffer.toString).size else 0)
 
   private var kind = Kind.Main
   private var promptText = ""
@@ -89,7 +89,12 @@ private[ui] final class PromptReader(
     answerOf(read(prompt, "", Kind.Answer, Some(stop)))
 
   /** Read a secret: echoed as `*` and kept out of the history. */
-  def readSecret(prompt: String): Option[String] = answerOf(read(prompt, "", Kind.Secret))
+  def readSecret(prompt: String): Option[String] =
+    // Isolate undo and Ctrl-Y as well as the visible text, including on cancellation.
+    val previous = buffer
+    screen.withLock { buffer = LineBuffer() }
+    try answerOf(read(prompt, "", Kind.Secret))
+    finally screen.withLock { buffer = previous }
 
   /** End the main prompt's read, or the one about to begin, with what is typed so far. */
   def wake(): Unit = wakeRequested = true
@@ -182,7 +187,7 @@ private[ui] final class PromptReader(
       case FocusOut => alerts.focusChanged(false); None
       case _ =>
         alerts.touch()
-        val searched = search.isDefined && searchKey(name)
+        val searched = search.exists(searchKey(_, name))
         if searched then None
         else
           if name != "\t" && name != ShiftTab then screen.withLock { completing = None }
@@ -208,7 +213,7 @@ private[ui] final class PromptReader(
     case "\u0016" | "\u001bv" => if mainPrompt then pasteImage(); None
     case "\u001b[200~" => paste(); None
     case "\u0012" =>
-      if kind.isRequest then screen.withLock { search = Some(Search("", history.entries.size, buffer.toString)) }
+      if kind.isRequest then screen.withLock { search = Some(Search("", buffer.toString)) }
       None
     case "\u001b[A" | "\u001bOA" | "\u0010" => arrow(-1, buffer.up())
     case "\u001b[B" | "\u001bOB" | "\u000e" => arrow(1, buffer.down())
@@ -228,6 +233,9 @@ private[ui] final class PromptReader(
     case "\u000b" => edit(buffer.killToEnd())
     case "\u0019" => edit(buffer.yank())
     case "\u001f" => screen.withLock(buffer.undo()); None
+    case Esc =>
+      screen.withLock(popup.markRecalled(buffer.toString, mainPrompt))
+      None
     case text if text.startsWith(Esc) || Character.isISOControl(text.head) => None
     case text => edit(buffer.insert(text))
 
@@ -291,41 +299,37 @@ private[ui] final class PromptReader(
           popup.markRecalled(buffer.toString, mainPrompt)
     None
 
-  /** Ctrl-R reverse history search: finds the latest entry before `from` containing `query`. */
-  private def searchKey(name: String): Boolean =
-    screen.withLock:
-      val Search(query, from, saved) = search.getOrElse(Search("", history.entries.size, buffer.toString))
-      def find(nextQuery: String, before: Int, keepPositionOnMiss: Boolean): Unit =
-        val at = if nextQuery.isEmpty then -1 else history.entries.lastIndexWhere(_.contains(nextQuery), before - 1)
-        if at >= 0 then
-          historyAt = at
-          buffer.set(history.entries(at))
-          popup.markRecalled(buffer.toString, mainPrompt)
-          search = Some(Search(nextQuery, at + 1, saved))
-        else if nextQuery.isEmpty then
-          buffer.set(saved)
-          search = Some(Search("", history.entries.size, saved))
-        else search = Some(Search(nextQuery, if keepPositionOnMiss then from else before, saved))
-      def leave(): Unit = search = None
-      name match
-        case "\u0012" =>
-          if from > 1 then find(query, from - 1, keepPositionOnMiss = true)
-          true
-        case "\u007f" | "\u0008" =>
-          val shorter =
-            if query.isEmpty then "" else query.substring(0, query.offsetByCodePoints(query.length, -1))
-          find(shorter, history.entries.size, keepPositionOnMiss = false)
-          true
-        case "\u0007" | Esc | "\u0003" | "\u001b\u0003" =>
-          leave()
-          buffer.set(saved)
-          true
-        case text if !Character.isISOControl(text.codePointAt(0)) =>
-          find(query + text, from, keepPositionOnMiss = false)
-          true
-        case _ =>
-          leave()
-          false
+  /** Preview matches without moving the history cursor until a match is accepted. */
+  private def searchKey(current: Search, name: String): Boolean = screen.withLock:
+    val entries = history.entries
+    def find(query: String, before: Int, keepOnMiss: Boolean = false): Unit =
+      val at = if query.isEmpty then -1 else entries.lastIndexWhere(_.contains(query), before - 1)
+      if at >= 0 || !keepOnMiss then
+        buffer.set(entries.lift(at).getOrElse(current.saved))
+        popup.markRecalled(buffer.toString, mainPrompt)
+        search = Some(current.copy(query = query, at = at))
+    name match
+      case "\u0012" =>
+        if current.at > 0 then find(current.query, current.at, keepOnMiss = true)
+        true
+      case "\u007f" | "\u0008" =>
+        val query = current.query
+        if query.nonEmpty then find(query.substring(0, query.offsetByCodePoints(query.length, -1)), entries.size)
+        true
+      case "\u0007" | Esc | "\u0003" | "\u001b\u0003" =>
+        search = None
+        buffer.set(current.saved)
+        true
+      case "\r" | "\n" if current.noMatch => true
+      case text if !Character.isISOControl(text.codePointAt(0)) =>
+        find(current.query + text, if current.at >= 0 then current.at + 1 else entries.size)
+        true
+      case _ =>
+        if current.at >= 0 then
+          if historyAt == entries.size then typedBefore = current.saved
+          historyAt = current.at
+        search = None
+        false
 
   // ── completion ────────────────────────────────────────────────────
 
@@ -370,7 +374,7 @@ private[ui] final class PromptReader(
             case "[201~" => pasting = false
             case _ => ()
         case c => text.appendCodePoint(c)
-    val rawChunk = Ansi.sanitize(text.toString.replace("\r\n", "\n").replace('\r', '\n'))
+    val rawChunk = Ansi.sanitize(TextFiles.normalizeLf(text.toString))
     val chunk = if kind == Kind.Secret then rawChunk.replace("\n", "") else rawChunk
     val images =
       if mainPrompt && !buffer.beforeCursor.trim.startsWith("/") then onPastedPaths(chunk) else None
@@ -407,7 +411,8 @@ private[ui] final class PromptReader(
         buffer.insert((if apart then " " else "") + chips)
 
   /** The images whose chips are left in a finished line, and the text to send with them. */
-  def extractPastedImages(line: String): (String, List[ImageInfo]) = pastedImages.extract(line)
+  def extractPastedImages(line: String, keepChips: Boolean = true): (String, List[ImageInfo]) =
+    pastedImages.extract(line, keepChips)
 
   // ── drawing ───────────────────────────────────────────────────────
 
@@ -432,6 +437,10 @@ private[ui] final class PromptReader(
       body
       screen.ensureNewline()
       draw()
+
+  /** Erase the prompt before Ctrl-Z suspension so resuming draws cleanly below shell output. */
+  def beforeSuspend(): Unit = screen.withLock:
+    if reading then erase()
 
   /** Draw the prompt again where something it shows changed (new ghost text), or all of it. */
   def redisplay(anew: Boolean = false): Unit = screen.withLock:
@@ -488,9 +497,10 @@ private[ui] final class PromptReader(
 
   /** Lay out the prompt, input text, ghost text, and popup rows, along with the cursor position. */
   private def layout(closing: Boolean): (List[String], Int, Int) =
-    val rawPrompt =
-      search.fold(promptText)(s => styled(s"history search: ${s.query} ", Cyan) + styled("> ", Cyan, Bold))
-    val prompt = if search.isDefined then screen.fit(rawPrompt, 2) else rawPrompt
+    val rawPrompt = search.fold(promptText): s =>
+      val label = if s.noMatch then "no match" else "history search"
+      styled(s"$label: ${s.query} ", if s.noMatch then Ansi.Yellow else Cyan) + styled("> ", Cyan, Bold)
+    val prompt = screen.fit(rawPrompt, 2)
     val promptWidth = Screen.displayWidth(prompt)
     val bar = " " * (promptWidth - 2).max(0) + styled("| ", Cyan, Bold)
     val text = buffer.toString
@@ -498,7 +508,7 @@ private[ui] final class PromptReader(
     val spans = pasted.spans(text) ++ pastedImages.spans(text)
     val rows = List.newBuilder[String]
     var rowCount = 0
-    val row = StringBuilder(prompt)
+    val row = java.lang.StringBuilder(prompt)
     var column = promptWidth
     var style = 0
     var cursorAt = (0, promptWidth)
@@ -511,23 +521,27 @@ private[ui] final class PromptReader(
       restyle(0)
       rows += row.toString
       rowCount += 1
-      row.clear()
+      row.setLength(0)
       row.append(start)
       column = startWidth
       restyle(open)
-    def put(cp: Int, code: Int): Unit =
-      if cp == '\n' then breakRow(bar, promptWidth)
+    def put(cp: Int, code: Int, atCursor: Boolean = false): Unit =
+      if cp == '\n' then
+        if atCursor then cursorAt = (rowCount, column)
+        breakRow(bar, promptWidth)
       else if !Character.isISOControl(cp) || cp == '\t' then
         restyle(code)
         if column > 0 && column + Screen.cellWidth(cp, column) > screen.width - 1 then breakRow("", 0)
+        if atCursor then cursorAt = (rowCount, column)
         column += Screen.cellWidth(cp, column)
-        row.append(String(Character.toChars(cp)))
+        row.appendCodePoint(cp)
+      else if atCursor then cursorAt = (rowCount, column)
     var i = 0
     while i < text.length do
-      if i == cursor then cursorAt = (rowCount, column)
       val cp = text.codePointAt(i)
-      if kind == Kind.Secret then put('*', 0)
-      else put(cp, if spans.exists((from, until) => i >= from && i < until) then Cyan else 0)
+      val atCursor = i == cursor
+      if kind == Kind.Secret then put('*', 0, atCursor)
+      else put(cp, if spans.exists((from, until) => i >= from && i < until) then Cyan else 0, atCursor)
       i += Character.charCount(cp)
     if cursor == text.length then cursorAt = (rowCount, column)
     if !closing && search.isEmpty then
@@ -575,7 +589,9 @@ private[ui] object PromptReader:
     def keepsHistory: Boolean = isRequest
     def collapsesPastes: Boolean = this == Main || this == Answer
 
-  private final case class Search(query: String, from: Int, saved: String)
+  private final case class Search(query: String, saved: String, at: Int = -1):
+    def noMatch: Boolean = query.nonEmpty && at < 0
+
   /** Tab goes through `candidates` for the word at `start`; `index` is -1 before the first. */
   private final case class Completing(start: Int, candidates: Vector[String], index: Int)
 

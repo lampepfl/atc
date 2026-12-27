@@ -69,11 +69,12 @@ static void leave_raw_atexit(void) { leave_raw_mode(TCSANOW); }
 // shut down cleanly; a second signal or the 3-second alarm forces immediate exit.
 static void on_end(int signal_number) {
   int saved_errno = errno;
-  if (signal_number == SIGALRM || ended_by != 0) {
+  int previous = __atomic_load_n(&ended_by, __ATOMIC_ACQUIRE);
+  if (signal_number == SIGALRM || previous != 0) {
     leave_raw_mode(TCSANOW);
-    _exit(128 + (ended_by != 0 ? ended_by : signal_number));
+    _exit(128 + (previous != 0 ? previous : signal_number));
   }
-  ended_by = signal_number;
+  __atomic_store_n(&ended_by, signal_number, __ATOMIC_RELEASE);
   alarm(3);
   leave_raw_mode(TCSANOW);
   errno = saved_errno;
@@ -119,7 +120,7 @@ int atc_terminal_open(const char *on, const char *off) {
 void atc_terminal_close(void) { leave_raw_mode(TCSADRAIN); }
 
 // Returns the signal number that requested shutdown, or 0.
-int atc_ended_by(void) { return ended_by; }
+int atc_ended_by(void) { return __atomic_load_n(&ended_by, __ATOMIC_ACQUIRE); }
 
 // Columns and rows packed as `(columns << 16) | rows`; 0 when unavailable.
 // SIGWINCH is intentionally left uncaught so background Scala Native threads do not see
@@ -139,17 +140,17 @@ int atc_terminal_size(void) {
 int atc_terminal_read(char *into, int capacity, int timeout) {
   if (capacity <= 0) return ATC_EXPIRED;
   if (timeout < 0) timeout = 0;
-  if (ended_by != 0) return ATC_EOF;
+  if (__atomic_load_n(&ended_by, __ATOMIC_ACQUIRE) != 0) return ATC_EOF;
   struct pollfd input = {STDIN_FILENO, POLLIN, 0};
   int events = poll(&input, 1, timeout);
-  if (ended_by != 0) return ATC_EOF;
+  if (__atomic_load_n(&ended_by, __ATOMIC_ACQUIRE) != 0) return ATC_EOF;
   if (events == 0 || (events < 0 && errno == EINTR)) return ATC_EXPIRED;
   if (events < 0) return ATC_EOF;
   if (!(input.revents & POLLIN) && (input.revents & (POLLHUP | POLLERR | POLLNVAL))) {
     return ATC_EOF;
   }
   ssize_t n = read(STDIN_FILENO, into, (size_t)capacity);
-  if (ended_by != 0) return ATC_EOF;
+  if (__atomic_load_n(&ended_by, __ATOMIC_ACQUIRE) != 0) return ATC_EOF;
   if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return ATC_EXPIRED;
   return n <= 0 ? ATC_EOF : (int)n;
 }
@@ -158,7 +159,7 @@ int atc_terminal_read(char *into, int capacity, int timeout) {
 void atc_suspend(void) {
   leave_raw_mode(TCSADRAIN);
   kill(0, SIGTSTP);
-  if (ended_by == 0) enter_raw();
+  if (__atomic_load_n(&ended_by, __ATOMIC_ACQUIRE) == 0) enter_raw();
 }
 
 static void ignore(int signal_number) { (void)signal_number; }

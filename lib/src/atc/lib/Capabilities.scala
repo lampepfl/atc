@@ -22,10 +22,12 @@ trait Cap extends caps.Stateful, caps.ExclusiveCapability:
 class IOCap private[atc] () extends Cap
 
 // @api UserIO
-// @short Capability for output, `ask`, TODOs/notes, tab title, and `chat` (`given user: UserIO^` in every mode).
-// @full Capability for `println`/`print`/`printf`, `ask`, TODO updates, and normal-model
-//   `chat`. `given user: UserIO^` is available in every mode, so you can always
-//   report results. Reading `todos` or `taskNotes` needs only its read-only view.
+// @short Capability for output, `ask`, TODOs/notes, tab title, `viewImage`, `request*`, `createSkill`, monitors, and `chat` (`given user: UserIO^` in every mode).
+// @full Capability for user-facing and control operations: `println`/`print`/`printf`,
+//   `ask`, TODO and task-note updates, `setTitle`, `viewImage`, `request*` prompts,
+//   `createSkill`, `addMonitor`/`stopMonitor`, and normal-model `chat`.
+//   `given user: UserIO^` is available in every mode, so you can always report results.
+//   Reading `todos`, `taskNotes`, or `monitors` needs only its read-only view.
 // @code class UserIO extends Cap
 @assumeSafe
 class UserIO private[atc] () extends Cap

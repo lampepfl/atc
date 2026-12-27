@@ -222,11 +222,17 @@ final class AnthropicModel private[llm] (
       val acc = MessageAccumulator.create()
       val streamed = StringBuilder()
       var newBlock = true
+      var partialUsage = TokenUsage()
       val stream = streamingClient.async().messages().createStreaming(params(system, history, tools))
       ModelRequest.awaitStream(() => stream.close()):
         val subscribed = stream.subscribe: ev =>
           if cancelled() then throw CancelledException()
           acc.accumulate(ev)
+          ev.messageStart().toScala.foreach: start =>
+            partialUsage = usageOf(start.message())
+          ev.messageDelta().toScala.foreach: delta =>
+            val out = delta.usage().outputTokens()
+            if out > partialUsage.output then partialUsage = partialUsage.copy(output = out)
           ev.contentBlockStart().toScala.foreach: start =>
             val block = start.contentBlock()
             if block.serverToolUse().isPresent then sink.note("web search")
@@ -246,7 +252,7 @@ final class AnthropicModel private[llm] (
         try Some(acc.message())
         catch case _: IllegalStateException => None
       message match
-        case None => Completion.incomplete(streamed.toString)
+        case None => Completion.incomplete(streamed.toString, partialUsage)
         case Some(m) =>
           Debug.log:
             val blocks = m.content().asScala.map(_.toString.takeWhile(_ != '{'))

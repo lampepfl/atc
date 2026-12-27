@@ -48,25 +48,12 @@ final class Tui(
         None
   private val prompt = PromptReader(screen, safeHistory, alerts, () => dismissed.get())
 
-  /** Notifies the user when a turn ends or a question waits (config `notifications`). */
-  def notifier: Notifier = alerts.notifier
-  def notifier_=(value: Notifier): Unit = alerts.notifier = value
-
-  /** Tab completion for slash commands (see [[PromptReader.completions]]). */
-  def completions: List[String] => List[String] = prompt.completions
-  def completions_=(value: List[String] => List[String]): Unit = prompt.completions = value
-
-  /** The commands listed under a prompt holding a partial command (see [[PromptReader.commandList]]). */
-  def commandList: List[Tui.CommandEntry] = prompt.commandList
-  def commandList_=(value: List[Tui.CommandEntry]): Unit = prompt.commandList = value
-
-  /** Ctrl-V at the main prompt: read an image from the OS clipboard. */
-  def onPasteImage: () => Either[String, ImageInfo] = prompt.onPasteImage
-  def onPasteImage_=(value: () => Either[String, ImageInfo]): Unit = prompt.onPasteImage = value
-
-  /** Bracketed paste at the main prompt: detect dragged/pasted local image file paths. */
-  def onPastedPaths: String => Option[Either[String, List[ImageInfo]]] = prompt.onPastedPaths
-  def onPastedPaths_=(value: String => Option[Either[String, List[ImageInfo]]]): Unit = prompt.onPastedPaths = value
+  export alerts.{notifier, notifier_=}
+  export prompt.{
+    completions, completions_=, commandList, commandList_=,
+    onPasteImage, onPasteImage_=, onPastedPaths, onPastedPaths_=,
+    wake, clearWake,
+  }
 
   /** Inline images currently attached in the active prompt read. */
   private[atc] def pastedImageCount: Int = prompt.pastedImageCount
@@ -178,12 +165,7 @@ final class Tui(
     statusLine.contextUsage = Option.when(tokens > 0)(tokens -> window)
     statusLine.refresh()
 
-  /** Whether atc names the terminal tab, and the tmux window (config `terminalTitle`). */
-  def terminalTitle: Boolean = statusLine.terminalTitle
-  def terminalTitle_=(on: Boolean): Unit = statusLine.terminalTitle = on
-
-  /** The session's title, which names the terminal tab. */
-  def nameTab(name: String): Unit = statusLine.nameTab(name)
+  export statusLine.{terminalTitle, terminalTitle_=, nameTab}
 
   def inputAccepted(text: String): Unit = frame:
     beginBlock()
@@ -215,19 +197,24 @@ final class Tui(
       redrawSized()
       prompt.redisplay(anew = true)
 
-  /** Release the scroll region before returning control to the shell on Ctrl-Z. */
+  /** Clear transient regions and release the scroll region before returning control to the shell on Ctrl-Z. */
   terminal.onBeforeSuspend = () =>
     frame:
+      prompt.beforeSuspend()
+      dialogs.beforeSuspend()
+      thinking.beforeSuspend()
+      tool.beforeSuspend()
       statusLine.suspend()
 
   /** Re-establish the footer and redraw after resuming from Ctrl-Z. */
   terminal.onResume = () =>
     frame:
+      screen.markNewline()
       screen.resized()
       statusLine.redraw()
       thinking.resize()
       tool.resize()
-      dialogs.resize()
+      dialogs.resume()
       prompt.redisplay(anew = true)
 
   /** Redraw what depends on the terminal's size. */
@@ -305,7 +292,7 @@ final class Tui(
   def showScala(code: String): Unit =
     val clean = Ansi.sanitize(code.stripTrailing)
     val lines = if screen.colors then Highlight.scala(clean) else clean.split("\n", -1).toList
-    renderedLine(lines.mkString("\n"))
+    printLines(if plain then lines else lines.flatMap(TextLayout.wrap(_, width - 1)))
 
   /** Draw the saved transcript without starting a turn, replaying tools or triggering notifications. */
   def showHistory(history: List[RestoredMessage], title: Option[String]): Unit = frame:
@@ -357,7 +344,7 @@ final class Tui(
   /** One dim line of context, set apart from what came before. */
   def preview(s: String): Unit =
     printLines(List(styled(screen.fit(Ansi.sanitize(s), 0), Dim)), apart = true)
-  def success(s: String): Unit = renderedLine(styled(Ansi.sanitize(s), Green) + "\n")
+  def success(s: String): Unit = renderedLine(styled(Ansi.sanitize(s), Green))
   def warn(s: String): Unit = renderedLine(styled(s"${g.warn} ${Ansi.sanitize(s)}", Yellow))
   def error(s: String): Unit =
     if busy then alerts.turnError(s)
@@ -370,15 +357,17 @@ final class Tui(
         println(s"$heading:")
         val fields =
           rows.map((command, description) => styled(Ansi.sanitize(command), Cyan) -> Ansi.sanitize(description))
-        TextLayout.fields(fields, width).foreach(renderedLine)
+        printLines(TextLayout.fields(fields, width))
     val rightKey = if g == Glyphs.ascii then "Right" else "→"
     val shortcuts = List(
-      "Shift-Tab" -> "Cycle sandbox mode (or move backward in completions)",
+      "Shift-Tab" -> "Cycle sandbox mode on an empty prompt (or move backward in completions)",
       "Shift-Enter / Alt-Enter / \\ + Enter" -> "Insert a newline without sending",
       s"Tab / $rightKey" -> "Complete a command or accept a suggestion",
       "1..9" -> "Pick a menu item directly (in short single-choice popups)",
+      "Ctrl-R" -> "Search prompt history",
       "Ctrl-O" -> "Toggle expanded tool output and reasoning",
-      "Ctrl-V" -> "Paste an image from the clipboard (or drag-and-drop image files)",
+      "Ctrl-V / Alt-V" -> "Paste an image from the clipboard (or drag-and-drop image files)",
+      "Ctrl-_" -> "Undo last prompt edit",
       "Ctrl-C" -> "Interrupt the current turn, or clear the prompt",
       "Ctrl-U / Ctrl-W / Esc" -> "Clear draft or delete a word while steering mid-turn",
       "Ctrl-L" -> "Clear the screen",
@@ -387,7 +376,7 @@ final class Tui(
     blankLine()
     println("Shortcuts:")
     val shortcutFields = shortcuts.map((keys, description) => styled(keys, Cyan) -> description)
-    TextLayout.fields(shortcutFields, width).foreach(renderedLine)
+    printLines(TextLayout.fields(shortcutFields, width))
 
   /** The startup banner: ATC tower emblem, title, aligned metadata rows and key hints. */
   def banner(
@@ -594,27 +583,22 @@ final class Tui(
   def dismissPopup(): Unit = dismissed.set(true)
   def clearDismissal(): Unit = dismissed.set(false)
 
+  private def menu[A](title: String, options: List[String])(choose: => Option[A]): Option[A] =
+    if plain || options.isEmpty then None else popupBlock("question", title)(choose)
+
   /** Choose one action, optionally ticking the checkbox below the actions. */
   def chooseWithToggle(title: String, options: List[String], toggle: String): Option[(Int, Boolean)] =
-    if plain || options.isEmpty then None
-    else popupBlock("question", title)(dialogs.menuWithToggle(title, options, toggle))
+    menu(title, options)(dialogs.menuWithToggle(title, options, toggle))
 
   /** Single-choice popup opening on `initial`; returns the chosen index, or `None` if dismissed
     * or when menus are unavailable. */
   def chooseIndex(title: String, options: List[String], initial: Int = 0, escape: String = "back"): Option[Int] =
-    if plain || options.isEmpty then None
-    else
-      popupBlock("question", title):
-        dialogs.menuIndex(title, options, escape = escape, initial)
+    menu(title, options)(dialogs.menuIndex(title, options, escape, initial))
 
   /** A multi-choice pop-up with the `checked` options ticked at first: the
     * indices ticked when confirmed, `None` when left with Esc or without menus. */
   def chooseMany(title: String, options: List[String], checked: Set[Int]): Option[Set[Int]] =
-    if plain || options.isEmpty then None
-    else
-      val ticked = popupBlock("question", title):
-        dialogs.checkboxIndices(title, options, checked, escape = "back")
-      ticked.map(_.toSet)
+    menu(title, options)(dialogs.checkboxIndices(title, options, checked, escape = "back")).map(_.toSet)
 
   // The operation is set inside the pop-up, under its lock: pop-ups that `parallel` tasks
   // open take turns, and each restores the operation it found when its turn came.
@@ -693,11 +677,6 @@ final class Tui(
   /** Ctrl-C at the main prompt, where it otherwise only clears the line. */
   @volatile var onPromptInterrupt: () => Unit = () => ()
 
-  /** Interrupt the active prompt read when a server turn or dialog needs the terminal. */
-  def wake(): Unit = prompt.wake()
-  /** Clear a pending [[wake]] that was not consumed by a prompt read. */
-  def clearWake(): Unit = prompt.clearWake()
-
   /** Queue `text` as the initial draft for the next prompt. */
   def draft(text: String): Unit =
     nextDraft.update(cur => List(cur, text).filter(_.nonEmpty).mkString("\n"))
@@ -714,7 +693,7 @@ final class Tui(
           val (text, images) = prompt.extractPastedImages(line)
           Some(Tui.Input.Sent(text, images))
         case Outcome.Woken(partial) =>
-          val (text, images) = prompt.extractPastedImages(partial)
+          val (text, images) = prompt.extractPastedImages(partial, keepChips = false)
           if !prompt.blockMode then keys.continueWith(text)
           Some(Tui.Input.Woken(images))
         case Outcome.Interrupted if prompt.blockMode => None

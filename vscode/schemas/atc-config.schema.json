@@ -330,7 +330,7 @@
         "reasoning": {
           "anyOf": [
             { "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", null] },
-            { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" }
+            { "type": "string", "pattern": "^(?![Dd][Ee][Ff][Aa][Uu][Ll][Tt]$)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" }
           ],
           "description": "Default reasoning effort (well-known level or provider-specific effort name)."
         },
@@ -339,7 +339,7 @@
           "items": {
             "anyOf": [
               { "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"] },
-              { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" }
+              { "type": "string", "pattern": "^(?![Dd][Ee][Ff][Aa][Uu][Ll][Tt]$)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" }
             ]
           },
           "description": "Allowed reasoning effort choices (`[]` means no effort setting)."

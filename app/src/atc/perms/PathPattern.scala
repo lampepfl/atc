@@ -57,7 +57,8 @@ final class PathPattern private (val raw: String, private val kind: PathPattern.
     else
       kind match
         case Kind.Exact(target) if target != p && PlatformPath.within(target, p) =>
-          Some(Descendant.Exact(target, PlatformPath.portable(p.relativize(target).nn)))
+          val label = PlatformPath.relativeTo(p, target).getOrElse(PlatformPath.portable(p.relativize(target).nn))
+          Some(Descendant.Exact(target, label))
         case Kind.Anchored(root, _) if PlatformPath.within(root, p) =>
           Some(Descendant.Anchored(root, raw))
         case Kind.Anchored(root, _) if isDirectory && PlatformPath.within(p, root) =>
@@ -110,13 +111,13 @@ object PathPattern:
       val root = if literal.isAbsolute then literal else base / literal
       if PlatformPath.isUnc(root) && !PlatformPath.sameRoot(root, base.toAbsolutePath.nn) then
         throw IllegalArgumentException(
-          s"invalid Windows path: network share '${root.getRoot}' is outside the base share"
+          s"Invalid Windows path: network share '${root.getRoot}' is outside the base share"
         )
       if rest.isEmpty then new PathPattern(pattern, Kind.Exact(PlatformPath.canonical(root)))
-      else new PathPattern(pattern, Kind.Anchored(PlatformPath.canonical(root), globOrDescendantMatchers(rest)))
+      else new PathPattern(pattern, Kind.Anchored(PlatformPath.canonical(root), PathGlob.subtreePatterns(rest)))
 
   private def requireValid(error: Option[String]): Unit =
-    error.foreach(reason => throw IllegalArgumentException(s"invalid Windows path: $reason"))
+    error.foreach(reason => throw IllegalArgumentException(s"Invalid Windows path: $reason"))
 
   /** Split a slash-normalized pattern before the first glob-bearing component.
     * The returned prefix contains no characters Windows rejects in a Path. */
@@ -127,10 +128,3 @@ object PathPattern:
         val boundary = value.lastIndexOf('/', firstGlob)
         if boundary < 0 then ("", value)
         else (value.substring(0, boundary + 1), value.substring(boundary + 1))
-
-  /** Matchers for the glob and for everything below what it matches. The syntax is slash-based on
-    * every platform; matching is case-insensitive where the file system is. */
-  private def globOrDescendantMatchers(glob: String): List[Pattern] =
-    val direct = PathGlob.pattern(glob)
-    if direct.matcher("").matches() then List(PathGlob.pattern("**"))
-    else List(direct, PathGlob.pattern(s"$glob/**"))

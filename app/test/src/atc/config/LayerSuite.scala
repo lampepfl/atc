@@ -1234,3 +1234,11 @@ class LayerSuite extends munit.FunSuite:
       World(global = """{ "autoReject": 0 }""", project = """{ "autoReject": -5 }""")
     )
     assert(badProject.getMessage.nn.contains("autoReject must be from 0 to 86400"), badProject.getMessage)
+
+  test("an untrusted project cannot clear a model's webSearch: false with null to inherit top-level webSearch: true"):
+    val w = World(
+      global = """{ "webSearch": true,
+                    "providers": { "p": { "api": "echo", "models": { "m": { "webSearch": false } } } } }""",
+      project = """{ "providers": { "p": { "models": { "m": { "webSearch": null } } } } }""",
+    )
+    assertEquals(w.configuration.catalog.find("m").settings.webSearch, Some(false))

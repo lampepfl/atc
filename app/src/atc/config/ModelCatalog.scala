@@ -159,7 +159,7 @@ final class ModelCatalog(
   /** Keep aliases and user settings. Only fill missing facts about a configured model. */
   private def enriched(spec: ModelSpec): ModelSpec =
     val metadata =
-      if configuredRefs.contains(spec.ref) then latest(spec.provider).flatMap(_.byId.get(spec.modelId))
+      if configuredRefs.contains(spec.ref) then latest(spec.provider).flatMap(_.byId.get(lower(spec.modelId)))
       else None
     presets(metadata.fold(spec)(m => spec.copy(settings = ModelPresets.fill(spec.settings, m))))
 
@@ -217,6 +217,11 @@ final class ModelCatalog(
   /** The labels of every model known without waiting for a list, for Tab completion.
     * Labels depend only on provider/alias identity, so preset enrichment is skipped. */
   def labels: List[String] = rawAvailable.map(label)
+
+  /** The shortest label for `reference` without preset enrichment, or `None` when unknown. */
+  private[atc] def labelFor(reference: String): Option[String] =
+    try Some(label(found(reference)))
+    catch case _: IllegalArgumentException => None
 
   /** The model a reference names, without waiting for a list. Throws `IllegalArgumentException`
     * naming the configured models when it matches none, or both candidates when a name is
@@ -291,8 +296,9 @@ object ModelCatalog:
   private val ListingExecutor = Threads.virtualExecutor("atc-model-list")
 
   private final case class Listing(models: List[ModelSpec]):
-    lazy val byId: Map[String, ModelConfig] = models.iterator.map(m => m.modelId -> m.settings).toMap
-    lazy val ids: Set[String] = byId.keysIterator.map(_.toLowerCase(Locale.ROOT)).toSet
+    lazy val byId: Map[String, ModelConfig] =
+      models.iterator.map(m => m.modelId.toLowerCase(Locale.ROOT) -> m.settings).toMap
+    lazy val ids: Set[String] = byId.keySet
 
   private[ModelCatalog] final case class ListingState(
     version: Long = 0L,

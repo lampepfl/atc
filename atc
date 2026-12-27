@@ -221,13 +221,14 @@ release_json() {
   require_command curl
   if [[ -n "${GITHUB_TOKEN:-}" ]]; then
     validate_github_token "$GITHUB_TOKEN"
-    # Through an anonymous-pipe config file, not the command line: a -H
-    # argument would show the token in the process list.
-    curl_args+=(--config <(printf 'header = "Authorization: Bearer %s"\n' "${GITHUB_TOKEN}"))
+    # Pass the auth header through stdin config so the token never appears in the process list.
+    response="$(printf 'header = "Authorization: Bearer %s"\n' "${GITHUB_TOKEN}" \
+      | curl "${curl_args[@]}" --config - -w $'\n%{http_code}' "$api_url")" \
+      || fail "failed to query the GitHub API at ${api_url}."
+  else
+    response="$(curl "${curl_args[@]}" -w $'\n%{http_code}' "$api_url")" \
+      || fail "failed to query the GitHub API at ${api_url}."
   fi
-
-  response="$(curl "${curl_args[@]}" -w $'\n%{http_code}' "$api_url")" \
-    || fail "failed to query the GitHub API at ${api_url}."
   http_code="${response##*$'\n'}"
   body="${response%$'\n'*}"
 
@@ -1308,14 +1309,33 @@ install_native_tui() {
   mv "$file" "$target" || fail "cannot install ${TUI_NAME}."
 }
 
+# Local and downloaded builds use the same commit order. A partial install must
+# never look like a usable release, even if the previous marker was valid.
+install_staged_release() {
+  local stage="$1" key="$2"
+  # Write each marker in the private temp directory first, then rename it: a
+  # pre-existing release.txt symlink must never redirect this write.
+  printf '%s\n' "$INCOMPLETE_MARKER" > "${stage}/release.txt" || fail "cannot write the release marker."
+  mv "${stage}/release.txt" "$RELEASE_MARKER" || fail "cannot install the release marker."
+  mv "${stage}/${APP_JAR_NAME}" "$APP_JAR" || fail "cannot install ${APP_JAR_NAME}."
+  mv "${stage}/${LIB_JAR_NAME}" "$LIB_JAR" || fail "cannot install ${LIB_JAR_NAME}."
+  install_native_tui "${TUI_NAME:+${stage}/${TUI_NAME}}"
+  printf '%s\n' "$key" > "${stage}/release.txt" || fail "cannot write the release marker."
+  mv "${stage}/release.txt" "$RELEASE_MARKER" || fail "cannot install the release marker."
+}
+
 download_latest_release() (
   local json release_key assets_info tmp_dir name url _digest digest tag sizes total size done_bytes=0 started=""
 
   require_not_distro_managed "atc update"
   # Setup has its tower up already; an update (or the startup offer) raises its own.
+  # When the parent owns the tower, drop the inherited interrupt trap so Ctrl-C does not
+  # run `tower_interrupt` in both the subshell and the parent.
   if [[ -z "$TOWER_PID" ]]; then
     tower_start update
     started=1
+  else
+    trap - INT TERM HUP
   fi
   TOWER_STAGE=release
   mkdir -p "$CACHE_DIR" || fail "cannot create the cache directory ${CACHE_DIR}."
@@ -1333,32 +1353,23 @@ download_latest_release() (
   tower_set tag "$tag" total "$total"
 
   if cached_release_matches "$release_key"; then
-    local verify_status
+    local verify_status=0
     tower_set have 1 verify 1
-    if cached_jars_match_digests "$assets_info"; then
-      verify_status=0
-    else
-      verify_status=$?
-    fi
-    if [[ $verify_status -eq 0 ]]; then
+    cached_jars_match_digests "$assets_info" || verify_status=$?
+    if [[ $verify_status -eq 0 || $verify_status -eq 2 ]]; then
       if [[ -n "$TUI_NAME" ]] && ! printf '%s\n' "$assets_info" | grep -qF "${TUI_NAME}"$'\t'; then
         rm -f -- "${CACHE_DIR}/${TUI_NAME}"
       fi
-      info "ATC ${tag} is already up to date in ${CACHE_DIR}."
-      tower_set verify_done 1 ready 1
-      [[ -z "$started" ]] || tower_finish
-      return 0
-    elif [[ $verify_status -eq 2 ]]; then
-      if [[ -n "$TUI_NAME" ]] && ! printf '%s\n' "$assets_info" | grep -qF "${TUI_NAME}"$'\t'; then
-        rm -f -- "${CACHE_DIR}/${TUI_NAME}"
+      if [[ $verify_status -eq 0 ]]; then
+        info "ATC ${tag} is already up to date in ${CACHE_DIR}."
+        tower_set verify_done 1 ready 1
+      else
+        # A re-download would fail the same verification. Keep the matching install.
+        warn "Cannot re-verify the cached ATC jars (no sha256 tool, or a digest is missing);"
+        warn "keeping the existing install in ${CACHE_DIR}. Install coreutils (sha256sum) or"
+        warn "macOS shasum to enable verification."
+        tower_set verify_done skip ready 1
       fi
-      # Cannot re-verify (no sha256 tool, or a digest is missing). The cached jars
-      # already match this release; keep them rather than deleting a working install
-      # only to fail the re-download's own verification for the same reason.
-      warn "Cannot re-verify the cached ATC jars (no sha256 tool, or a digest is missing);"
-      warn "keeping the existing install in ${CACHE_DIR}. Install coreutils (sha256sum) or"
-      warn "macOS shasum to enable verification."
-      tower_set verify_done skip ready 1
       [[ -z "$started" ]] || tower_finish
       return 0
     fi
@@ -1395,12 +1406,10 @@ download_latest_release() (
         [[ ! -s "${TOWER_DIR}/curl.err" ]] || warn "$(cat "${TOWER_DIR}/curl.err")"
         fail "failed to download ${name} from ${url}."
       }
-    elif [[ -t 2 ]]; then
-      curl -fL --proto =https --proto-redir =https "$url" -o "${tmp_dir}/${name}" \
-        || fail "failed to download ${name} from ${url}."
     else
-      # A log gets no progress meter.
-      curl -fsSL --proto =https --proto-redir =https "$url" -o "${tmp_dir}/${name}" \
+      local curl_flags=-fsSL
+      [[ ! -t 2 ]] || curl_flags=-fL
+      curl "$curl_flags" --proto =https --proto-redir =https "$url" -o "${tmp_dir}/${name}" \
         || fail "failed to download ${name} from ${url}."
     fi
     done_bytes=$(( done_bytes + $(file_size "${tmp_dir}/${name}") ))
@@ -1418,15 +1427,7 @@ download_latest_release() (
   done <<< "$assets_info"
   tower_set verify_done 1 fail_label "could not install atc ${tag}"
 
-  # Write each marker in the private temp directory first, then rename it: a
-  # pre-existing release.txt symlink must never redirect this write.
-  printf '%s\n' "$INCOMPLETE_MARKER" > "${tmp_dir}/release.txt" || fail "cannot write the release marker."
-  mv "${tmp_dir}/release.txt" "$RELEASE_MARKER" || fail "cannot install the release marker."
-  mv "${tmp_dir}/${APP_JAR_NAME}" "$APP_JAR" || fail "cannot install ${APP_JAR_NAME}."
-  mv "${tmp_dir}/${LIB_JAR_NAME}" "$LIB_JAR" || fail "cannot install ${LIB_JAR_NAME}."
-  install_native_tui "${TUI_NAME:+${tmp_dir}/${TUI_NAME}}"
-  printf '%s\n' "$release_key" > "${tmp_dir}/release.txt" || fail "cannot write the release marker."
-  mv "${tmp_dir}/release.txt" "$RELEASE_MARKER" || fail "cannot install the release marker."
+  install_staged_release "$tmp_dir" "$release_key"
 
   # Success: clean up directly and drop this subshell's cleanup trap. The
   # caller's EXIT trap is outside the subshell and remains untouched.
@@ -1713,9 +1714,11 @@ download_latest_self() { # $1 = output path, then extra curl arguments
   if [[ -n "${GITHUB_TOKEN:-}" ]]; then
     validate_github_token "$GITHUB_TOKEN"
     # See release_json: keep the token out of the process list.
-    curl_args+=(--config <(printf 'header = "Authorization: Bearer %s"\n' "${GITHUB_TOKEN}"))
+    printf 'header = "Authorization: Bearer %s"\n' "${GITHUB_TOKEN}" \
+      | curl "${curl_args[@]}" --config - -o "$output_path" "$SCRIPT_SOURCE_URL"
+  else
+    curl "${curl_args[@]}" -o "$output_path" "$SCRIPT_SOURCE_URL"
   fi
-  curl "${curl_args[@]}" -o "$output_path" "$SCRIPT_SOURCE_URL"
 }
 
 require_cached_jars() {
@@ -1802,13 +1805,7 @@ install_dev_build() (
   if [[ -n "$tui_src" ]]; then
     cp "$tui_src" "${tmp_dir}/${TUI_NAME}" || fail "failed to copy ${TUI_NAME}."
   fi
-  printf '%s\n' "$INCOMPLETE_MARKER" > "${tmp_dir}/release.txt"
-  mv "${tmp_dir}/release.txt" "$RELEASE_MARKER"
-  mv "${tmp_dir}/${APP_JAR_NAME}" "$APP_JAR"
-  mv "${tmp_dir}/${LIB_JAR_NAME}" "$LIB_JAR"
-  install_native_tui "${TUI_NAME:+${tmp_dir}/${TUI_NAME}}"
-  printf '%s%s\n' "$DEV_MARKER_PREFIX" "$dir" > "${tmp_dir}/release.txt"
-  mv "${tmp_dir}/release.txt" "$RELEASE_MARKER"
+  install_staged_release "$tmp_dir" "${DEV_MARKER_PREFIX}${dir}"
   rmdir "$tmp_dir"
   tmp_dir=""
 
@@ -2080,12 +2077,24 @@ startup_cache_current() {
   [[ -z "$(find "$APP_JAR" "$LIB_JAR" -newer "$STARTUP_CACHE_KEY" 2>/dev/null)" ]]
 }
 
+# Build the argument array for both cache training and launch. Later heap flags win.
+# Split JVM options into words without expanding wildcards like -Xlog:gc*.
+prepare_java_command() {
+  local cache_flag="$1" training_home="${2:-}"
+  set -f
+  # shellcheck disable=SC2086
+  java_command=(java ${DEFAULT_JVM_OPTS} ${VERSIONED_JVM_OPTS[@]+"${VERSIONED_JVM_OPTS[@]}"} \
+    ${cache_flag:+"$cache_flag"} ${ATC_JAVA_OPTS:-} ${JVM_OPTS[@]+"${JVM_OPTS[@]}"} \
+    -Dfile.encoding=UTF-8 ${training_home:+"-Duser.home=$training_home"} -Datc.lib.classpath="$LIB_JAR" -jar "$APP_JAR")
+  set +f
+}
+
 # One echo-model turn with the cache-creating flag and the run's JVM options; output is
 # discarded and a failure leaves no cache file. The key is written either way, so a JDK that
 # cannot build the cache does not pay for another attempt on every run, and it is dated like a
 # jar that is newer than it, so a future-dated jar cannot force a rebuild on every run.
 build_startup_cache() {
-  local tmp jar
+  local tmp jar java_command
   ! is_distro_managed || return 1
   echo "atc: preparing the JVM startup cache (once per release and JDK, a few seconds)..." >&2
   rm -f -- "$STARTUP_CACHE_FILE"
@@ -2093,14 +2102,8 @@ build_startup_cache() {
   # Removes the throwaway directory when the training run is interrupted.
   trap 'rm -rf -- "$tmp"; exit 130' INT TERM HUP
   printf '%s\n' '{"providers":{"echo":{"api":"echo","models":{"echo":{}}}},"model":"echo"}' > "${tmp}/train.json"
-  # The options are split into words, not matched against file names: `-Xlog:gc*` must not
-  # pick up files of the directory atc was started in.
-  set -f
-  # shellcheck disable=SC2086
-  java ${DEFAULT_JVM_OPTS} ${VERSIONED_JVM_OPTS[@]+"${VERSIONED_JVM_OPTS[@]}"} "$STARTUP_CACHE_CREATE" \
-    ${ATC_JAVA_OPTS:-} ${JVM_OPTS[@]+"${JVM_OPTS[@]}"} -Dfile.encoding=UTF-8 -Duser.home="$tmp" -Datc.lib.classpath="$LIB_JAR" \
-    -jar "$APP_JAR" -c "${tmp}/train.json" -C "$tmp" -p 'run: 1 + 1' </dev/null >/dev/null 2>&1 || true
-  set +f
+  prepare_java_command "$STARTUP_CACHE_CREATE" "$tmp"
+  "${java_command[@]}" -c "${tmp}/train.json" -C "$tmp" -p 'run: 1 + 1' </dev/null >/dev/null 2>&1 || true
   rm -rf -- "$tmp"
   trap - INT TERM HUP
   # Readable by the owner only: the key records the JVM options, and a proxy password or a
@@ -2112,23 +2115,25 @@ build_startup_cache() {
   done
   if [[ ! -s "$STARTUP_CACHE_FILE" ]]; then
     rm -f -- "$STARTUP_CACHE_FILE"
-    echo "atc: could not build the startup cache; running without it." >&2
+    return 1
   fi
 }
 
-# Sets STARTUP_CACHE_OPTS to the flag that uses the cache, or leaves it empty. The cache is an
+# Sets STARTUP_CACHE_OPT to the flag that uses the cache, or leaves it empty. The cache is an
 # optimisation: ATC runs without it when its directory cannot be created or written, and a
 # failure while building it, such as a full disk, does not stop the start.
 prepare_startup_cache() {
-  STARTUP_CACHE_OPTS=()
+  STARTUP_CACHE_OPT=""
   [[ "${ATC_STARTUP_CACHE:-1}" != "0" ]] || return 0
   startup_cache_flags || return 0
   if ! startup_cache_current; then
     ! is_distro_managed || return 0
     { mkdir -p "$STARTUP_CACHE_DIR" && [[ -w "$STARTUP_CACHE_DIR" ]]; } 2>/dev/null || return 0
-    build_startup_cache || true
+    if ! build_startup_cache; then
+      echo "atc: could not build the startup cache; running without it." >&2
+    fi
   fi
-  [[ -s "$STARTUP_CACHE_FILE" ]] && STARTUP_CACHE_OPTS=("$STARTUP_CACHE_USE")
+  [[ -s "$STARTUP_CACHE_FILE" ]] && STARTUP_CACHE_OPT="$STARTUP_CACHE_USE"
   return 0
 }
 
@@ -2142,8 +2147,7 @@ cmd_rebuild_cache() {
   startup_cache_flags || fail "JVM startup cache is not supported on Java ${JAVA_MAJOR}."
   mkdir -p "$STARTUP_CACHE_DIR" || fail "cannot create the startup cache directory ${STARTUP_CACHE_DIR}."
   [[ -w "$STARTUP_CACHE_DIR" ]] || fail "startup cache directory ${STARTUP_CACHE_DIR} is not writable."
-  build_startup_cache || fail "could not build the JVM startup cache."
-  if [[ ! -s "$STARTUP_CACHE_FILE" ]]; then
+  if ! build_startup_cache || [[ ! -s "$STARTUP_CACHE_FILE" ]]; then
     rm -f -- "$STARTUP_CACHE_KEY"
     fail "could not build the JVM startup cache."
   fi
@@ -2159,11 +2163,7 @@ cmd_run() {
   dev_dir="$(dev_source)"
   [[ -z "$dev_dir" ]] || echo "atc: running the local build from ${dev_dir} ('atc update' restores the release)" >&2
   prepare_startup_cache
-  # Later flags win: the defaults, then ATC_JAVA_OPTS, then -Xmx/-Xms from the command line.
-  # They are split into words, not matched against file names (see build_startup_cache).
-  set -f
-  # shellcheck disable=SC2086
-  java_command=(java ${DEFAULT_JVM_OPTS} ${VERSIONED_JVM_OPTS[@]+"${VERSIONED_JVM_OPTS[@]}"} ${STARTUP_CACHE_OPTS[@]+"${STARTUP_CACHE_OPTS[@]}"} ${ATC_JAVA_OPTS:-} ${JVM_OPTS[@]+"${JVM_OPTS[@]}"} -Dfile.encoding=UTF-8 -Datc.lib.classpath="$LIB_JAR" -jar "$APP_JAR")
+  prepare_java_command "$STARTUP_CACHE_OPT"
   # The native terminal binary spawns the server with `java_command`, and directly execs
   # `java_command` for flags that need no terminal UI (such as --help or --server).
   tui="${ATC_TUI:-${TUI_NAME:+${CACHE_DIR}/${TUI_NAME}}}"

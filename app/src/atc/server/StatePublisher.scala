@@ -1,13 +1,10 @@
 package atc.server
 
-import atc.{Debug, Main, Models, SessionCore, Threads}
-import atc.agent.Agent
+import atc.{Debug, Main, SessionCore, Threads}
 import atc.commands.{ConfigCommands, ModelCommands, SlashCommand}
 import atc.concurrent.Locks.withLock
 import atc.config.{Config, Configuration, ModelCatalog}
-import atc.host.Host
 import atc.llm.ChatModel
-import atc.perms.Policy
 import atc.platform.PlatformPath
 import atc.protocol.{
   ClassifiedModelInfo,
@@ -18,7 +15,7 @@ import atc.protocol.{
   SandboxInfo,
   ServerEvent,
 }
-import atc.skills.{Skill, Skills}
+import atc.skills.Skills
 
 import ox.channels.{Channel, ChannelClosed}
 
@@ -34,24 +31,21 @@ import scala.util.control.NonFatal
   * Every `state` emission increments a strictly monotonic `revision` under `publishLock`,
   * ensuring background updates can never overtake a newer `turn_end` snapshot. */
 private[server] final class StatePublisher(
-  cwd: Path,
-  globalPath: Path,
+  runtime: SessionCore.Runtime,
   autoSaveFile: Path,
-  approveAll: Boolean,
-  startupConfig: Config,
-  conventions: List[(String, String)],
-  models: Models,
-  policy: Policy,
-  host: Host,
-  agent: Agent,
   transport: ServerTransport,
   onboarding: Onboarding,
-  allSkills: () => List[Skill],
   monitorsHeld: () => Boolean,
   effectiveTitle: () => String,
 ):
   import StatePublisher.{CachedStaticState, StaticStateKey}
 
+  import onboarding.globalPath
+  import runtime.{agent, approveAll, conventions, cwd, host, models, policy, startupConfig}
+
+  private val canonicalCwd: Path = PlatformPath.canonical(cwd)
+  private val projectConfigAtCwd: Path = Config.projectPath(cwd)
+  private val cwdConfigIsGlobal: Boolean = Config.samePath(projectConfigAtCwd, globalPath)
   private val publishLock = ReentrantLock()
   private val staticCacheLock = ReentrantLock()
   private val listVersion = AtomicLong(0L)
@@ -74,14 +68,15 @@ private[server] final class StatePublisher(
 
   def setModelRefresh(status: Option[ModelRefreshInfo]): Unit = modelRefresh = status
 
+  def onCatalogUpdate(): Unit =
+    bumpListVersion()
+    scheduleEmit()
+
   def refreshCatalogsAsync(): Unit =
-    def onUpdate(): Unit =
-      listVersion.incrementAndGet()
-      scheduleEmit()
     val cat = models.catalog
     val granting = models.grantingCatalog
-    cat.refreshAsync(onUpdate)
-    if granting ne cat then granting.refreshAsync(onUpdate)
+    cat.refreshAsync(onCatalogUpdate)
+    if granting ne cat then granting.refreshAsync(onCatalogUpdate)
 
   def scheduleEmit(): Unit =
     if !transport.isClosing && stateEmitPending.compareAndSet(false, true) then
@@ -140,8 +135,7 @@ private[server] final class StatePublisher(
     val catalog = models.catalog
     val granting = models.grantingCatalog
     val globalExists = Files.isRegularFile(globalPath)
-    val projectExists = onboarding.projectConfigExistsAtCwd
-    val parentProject = onboarding.parentProjectConfigDisplay
+    val projectExists = cwdConfigIsGlobal || Files.exists(projectConfigAtCwd, java.nio.file.LinkOption.NOFOLLOW_LINKS)
     val email = onboarding.chatGptEmailOpt
     val modelRef = activeModel.ref
     val modelId = activeModel.modelId
@@ -159,7 +153,6 @@ private[server] final class StatePublisher(
       classifiedRef = classifiedRef,
       globalExists = globalExists,
       projectExists = projectExists,
-      parentProjectConfig = parentProject,
       chatGptEmail = email,
     )
 
@@ -169,6 +162,8 @@ private[server] final class StatePublisher(
     cachedStatic match
       case Some((cachedKey, state)) if cachedKey == initialKey => state
       case _ =>
+        val project = ConfigCommands.projectSettingsPath(cfg, cwd, globalPath)
+        val parentProject = project.filterNot(Config.samePath(_, projectConfigAtCwd)).map(PlatformPath.display)
         val inUseProviders = SessionCore.modelsInUse(models, agent).map(_._1.provider).toSet
         // Retry if a background provider listing updates mid-build so `model`, `models`,
         // `classifiedModels`, and `providers` always reflect the same listing version.
@@ -180,6 +175,7 @@ private[server] final class StatePublisher(
           val candidate = CachedStaticState(
             globalConfigExists = globalExists,
             projectConfigExists = projectExists,
+            projectScopeAvailable = project.isDefined,
             parentProjectConfig = parentProject,
             providers = onboarding.providerInfos(cfg, models.lists, inUseProviders, email, Some(catalog)),
             presets = onboarding.presetInfos(cfg.keys, cfg.settings.providers.keySet, email),
@@ -198,10 +194,10 @@ private[server] final class StatePublisher(
             beforeCat = afterCat
             beforeGrant = afterGrant
             attempts += 1
-        built.nn
+        built
 
   private def buildState(revision: Long): ServerEvent.State =
-    val skills = allSkills()
+    val skills = runtime.allSkills
     val activeModel = agent.model
     val settings = models.configuration.settings
     val static = staticStateSnapshot(activeModel)
@@ -225,7 +221,7 @@ private[server] final class StatePublisher(
       providerPresets = static.presets,
       globalConfigExists = static.globalConfigExists,
       context = ServerProtocol.contextInfo(agent.contextBreakdown),
-      usage = ServerProtocol.sessionUsage(agent.usage, agent.toolCalls, agent.usageByPurpose),
+      usage = ServerProtocol.sessionUsage(agent.usageByPurpose, agent.toolCalls),
       todos = ServerProtocol.todoItems(host.currentTodos),
       task = ServerProtocol.taskInfo(host.currentTaskNotes),
       sessionGrants = ServerProtocol.grantInfos(policy.sessionGrants),
@@ -252,8 +248,9 @@ private[server] final class StatePublisher(
         if onboarding.terminal.isDefined then SlashCommand.values.toList else SlashCommand.panelCommands,
       ),
       conventions = conventions.map(_._1),
-      cwdReadable = SessionCore.cwdReadable(policy, cwd),
+      cwdReadable = policy.effective(atc.perms.ScopeId.Base, canonicalCwd).canRead,
       projectConfigExists = static.projectConfigExists,
+      projectScopeAvailable = Some(static.projectScopeAvailable),
       hasAutoSave = Files.exists(autoSaveFile),
       busy = transport.isBusy,
       title = effectiveTitle(),
@@ -281,13 +278,13 @@ private[server] object StatePublisher:
     classifiedRef: Option[String],
     globalExists: Boolean,
     projectExists: Boolean,
-    parentProjectConfig: Option[String],
     chatGptEmail: Option[String],
   )
 
   private final case class CachedStaticState(
     globalConfigExists: Boolean,
     projectConfigExists: Boolean,
+    projectScopeAvailable: Boolean,
     parentProjectConfig: Option[String],
     providers: List[ProviderInfo],
     presets: List[ProviderPresetInfo],

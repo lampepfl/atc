@@ -45,7 +45,7 @@ trait MonitorsApi:
   //   new turn when you are idle. Send only what needs your attention, since each message
   //   costs a turn, and stop a monitor whose job is done with `stopMonitor`.
   //
-  //   `create` may capture only `io` and what derives from it (`fs`, `ex`, `net`), so neither
+  //   `create` may capture only `io` and what derives from it (`fs`, `mem`, `ex`, `net`), so neither
   //   it nor the monitor can print, ask, request permissions or use a capability from a
   //   `request*` block. What a monitor keeps across runs (a `var`, an array, a spawned
   //   process) is made inside `create`, and the monitor holds it; a `var` from outside cannot

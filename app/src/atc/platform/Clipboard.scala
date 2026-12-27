@@ -111,34 +111,44 @@ private[atc] object Clipboard:
       try Files.deleteIfExists(tmp)
       catch case NonFatal(_) => ()
 
+  private final case class ToolFailure(message: String, unavailable: Boolean = false)
+
   private def readLinux(env: String => Option[String]): Either[String, ClipData] =
     val isWayland = env("WAYLAND_DISPLAY").exists(_.nonEmpty)
     val isX11 = env("DISPLAY").exists(_.nonEmpty)
     if !isWayland && !isX11 then
       Left("No graphical clipboard available (no DISPLAY or WAYLAND_DISPLAY); attach a file with /image <path>.")
     else if isWayland then
-      readWayland().orElse(if isX11 then readX11()
-      else Left("Install wl-paste to paste clipboard images, or use /image <path>."))
-    else readX11()
+      readWayland() match
+        case Right(data) => Right(data)
+        case Left(fail) if fail.unavailable =>
+          if isX11 then readX11().left.map(_.message)
+          else Left("Install wl-paste to paste clipboard images, or use /image <path>.")
+        case Left(fail) => Left(fail.message)
+    else readX11().left.map(_.message)
 
-  private def readWayland(): Either[String, ClipData] =
+  private def readWayland(): Either[ToolFailure, ClipData] =
     readLinuxTool(List("wl-paste", "--list-types"), t => List("wl-paste", "--no-newline", "--type", t))
 
-  private def readX11(): Either[String, ClipData] =
+  private def readX11(): Either[ToolFailure, ClipData] =
     readLinuxTool(
       List("xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"),
       t => List("xclip", "-selection", "clipboard", "-t", t, "-o"),
     )
 
-  private def readLinuxTool(listCmd: List[String], readTypeCmd: String => List[String]): Either[String, ClipData] =
-    runCommand(listCmd).flatMap: out =>
+  private def readLinuxTool(
+    listCmd: List[String],
+    readTypeCmd: String => List[String],
+  ): Either[ToolFailure, ClipData] =
+    runCommandResult(listCmd).flatMap: out =>
       val types = String(out, UTF_8).linesIterator.map(_.trim.toLowerCase(Locale.ROOT)).filter(_.nonEmpty).toSet
       PreferredLinuxMimes.find(types.contains) match
         case Some(mime) =>
-          runCommand(readTypeCmd(mime)).flatMap(validateBytes(_, s"clipboard.${mime.stripPrefix("image/")}"))
+          runCommandResult(readTypeCmd(mime))
+            .flatMap(validateBytes(_, s"clipboard.${mime.stripPrefix("image/")}").left.map(ToolFailure(_)))
         case None if types.contains("text/uri-list") =>
-          runCommand(readTypeCmd("text/uri-list")).flatMap(parseUriList)
-        case None => Left("No image in clipboard.")
+          runCommandResult(readTypeCmd("text/uri-list")).flatMap(parseUriList(_).left.map(ToolFailure(_)))
+        case None => Left(ToolFailure("No image in clipboard."))
 
   private def validateBytes(bytes: Array[Byte], label: String): Either[String, ClipData] =
     if bytes.isEmpty then Left("No image in clipboard.")
@@ -159,6 +169,13 @@ private[atc] object Clipboard:
     timeoutMillis: Long = TimeoutMillis,
     maxBytes: Int = Images.MaxRawInputBytes,
   ): Either[String, Array[Byte]] =
+    runCommandResult(command, timeoutMillis, maxBytes).left.map(_.message)
+
+  private def runCommandResult(
+    command: List[String],
+    timeoutMillis: Long = TimeoutMillis,
+    maxBytes: Int = Images.MaxRawInputBytes,
+  ): Either[ToolFailure, Array[Byte]] =
     var proc: Process | Null = null
     try
       val home = PlatformPath.userHome
@@ -174,18 +191,18 @@ private[atc] object Clipboard:
         Using.resource(started.getInputStream.nn)(_.readNBytes(maxBytes + 1).nn)
       )
       Threads.startVirtual("atc-clipboard-read")(readTask)
-      val readOutcome: Either[String, Array[Byte]] =
+      val readOutcome: Either[ToolFailure, Array[Byte]] =
         try Right(readTask.get(timeoutMillis, TimeUnit.MILLISECONDS).nn)
         catch
           case _: TimeoutException =>
             started.destroyForcibly()
             readTask.cancel(true)
-            Left("Reading the clipboard timed out.")
+            Left(ToolFailure("Reading the clipboard timed out."))
           case _: InterruptedException =>
             started.destroyForcibly()
             readTask.cancel(true)
             Thread.currentThread().interrupt()
-            Left("Reading the clipboard timed out.")
+            Left(ToolFailure("Reading the clipboard was interrupted."))
           case e: ExecutionException =>
             started.destroyForcibly()
             throw Option(e.getCause).getOrElse(e)
@@ -194,22 +211,25 @@ private[atc] object Clipboard:
         // `maxBytes + 1` bytes can cause the writer to exit with SIGPIPE (non-zero).
         if bytes.length > maxBytes then
           started.destroyForcibly()
-          Left(sizeLimitError(maxBytes))
+          Left(ToolFailure(sizeLimitError(maxBytes)))
         else
           val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()).max(0L)
           if !started.waitFor(remainingMs, TimeUnit.MILLISECONDS) then
             started.destroyForcibly()
-            Left("Reading the clipboard timed out.")
-          else if started.exitValue() != 0 then Left("No image in clipboard.")
+            Left(ToolFailure("Reading the clipboard timed out."))
+          else if started.exitValue() != 0 then Left(ToolFailure("No image in clipboard."))
           else Right(bytes)
     catch
       case _: InterruptedException =>
         val p = proc
         if p != null then p.destroyForcibly()
         Thread.currentThread().interrupt()
-        Left("Reading the clipboard timed out.")
+        Left(ToolFailure("Reading the clipboard was interrupted."))
       case NonFatal(e) =>
         val p = proc
         if p != null then p.destroyForcibly()
         Debug.log(s"clipboard command ${command.head} failed: ${Debug.message(e)}")
-        Left(s"Could not read clipboard (${command.head} unavailable); attach a file with /image <path>.")
+        Left(ToolFailure(
+          s"Could not read clipboard (${command.head} unavailable); attach a file with /image <path>.",
+          unavailable = true,
+        ))

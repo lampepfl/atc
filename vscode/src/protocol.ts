@@ -266,6 +266,8 @@ export interface StateEvent {
   cwdReadable: boolean;
   projectConfigExists: boolean;
   parentProjectConfig?: string;
+  /** Includes an enclosing project config. Older servers only report the two fields above. */
+  projectScopeAvailable?: boolean;
   /** Whether ATC is allowed to update the terminal tab title (defaults to true when omitted). */
   terminalTitle?: boolean;
   /** Auto-reject timeout in seconds (0 = immediate, > 0 = countdown, null/omitted = off). */
@@ -490,6 +492,10 @@ export interface RestoredMessage {
   results?: Array<{ callId: string; output: string; isError: boolean }>;
 }
 
+/** Server questions have a string id used for replies and prompt_cancelled. */
+export type QuestionEvent = Extract<ServerEvent, { type: `${string}_request` }>;
+export type BlockingPromptEvent = Exclude<QuestionEvent, TerminalEvent>;
+
 /** Events not used by the VS Code extension: responses to terminal-only requests and
  * interactive prompts sent to terminal clients (`--client menus` / `plain`). */
 export type TerminalEvent =
@@ -556,7 +562,7 @@ export type ServerEvent =
     }
   | { type: 'input_accepted'; text: string; images?: ImageAttachmentInfo[] }
   /** Unconsumed steering input from an interrupted turn, returned to the draft buffer. */
-  | { type: 'input_returned'; text: string }
+  | { type: 'input_returned'; text: string; images?: ImageAttachmentInfo[] }
   | { type: 'monitor_message'; text: string }
   | { type: 'process_event'; text: string }
   | { type: 'todos'; items: TodoItem[] }

@@ -339,7 +339,7 @@ object Configuration:
       (alias, grantedModel) <- grantedModels
       if grantedModel.objOpt.flatMap(_.get("webSearch")).contains(ujson.False)
       mergedModel <- allModels.get(alias).flatMap(_.objOpt)
-      if !mergedModel.contains("webSearch")
+      if mergedModel.get("webSearch").forall(_.isNull)
     do mergedModel("webSearch") = ujson.False
 
   /** Apply one narrowing layer to the settings it defines. Every field moves

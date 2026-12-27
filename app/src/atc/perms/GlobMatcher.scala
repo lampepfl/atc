@@ -4,6 +4,7 @@ import atc.platform.Platform
 
 import java.net.{InetAddress, UnknownHostException}
 import java.util.Locale
+import scala.annotation.tailrec
 import scala.util.Try
 
 /** Glob matching for command lines and host names: `*` matches any sequence of characters,
@@ -60,6 +61,7 @@ object GlobMatcher:
     primary: String,
     withSuffix: Option[String],
     startsWithAssignment: Boolean,
+    isPattern: Boolean = false,
   )
 
   private[perms] def compileCommandPattern(pattern: String): CompiledCommandPattern =
@@ -70,15 +72,15 @@ object GlobMatcher:
       startsWithAssignment = assignmentEnd(trimmed, allowWildcardName = true).isDefined,
     )
 
-  private[perms] def normalizeCommandLine(commandLine: String): NormalizedCommand =
+  private[perms] def normalizeCommandLine(commandLine: String, isPattern: Boolean = false): NormalizedCommand =
     val trimmed = commandLine.trim
-    val primary = normalizeCommand(trimmed, isPattern = false)
+    val primary = normalizeCommand(trimmed, isPattern = isPattern)
     val withSuffix =
       if Platform.isWindows then
-        val alt = normalizeCommand(trimmed, isPattern = false, stripSuffix = false)
+        val alt = normalizeCommand(trimmed, isPattern = isPattern, stripSuffix = false)
         Option.when(alt != primary)(alt)
       else None
-    NormalizedCommand(primary, withSuffix, assignmentEnd(trimmed, allowWildcardName = true).isDefined)
+    NormalizedCommand(primary, withSuffix, assignmentEnd(trimmed, allowWildcardName = true).isDefined, isPattern)
 
   private[perms] def matchesCompiledCommand(cmd: NormalizedCommand, pattern: CompiledCommandPattern): Boolean =
     matchesWhole(cmd.primary, pattern.normalized) ||
@@ -86,8 +88,8 @@ object GlobMatcher:
 
   private[perms] def permitsCompiledCommand(cmd: NormalizedCommand, pattern: CompiledCommandPattern): Boolean =
     cmd.startsWithAssignment == pattern.startsWithAssignment &&
-      (permitsNormalized(cmd.primary, pattern.normalized) ||
-        cmd.withSuffix.exists(permitsNormalized(_, pattern.normalized)))
+      (permitsNormalized(cmd.primary, pattern.normalized, cmd.isPattern) ||
+        cmd.withSuffix.exists(permitsNormalized(_, pattern.normalized, cmd.isPattern)))
 
   /** Command-line matching. A pattern containing `*` matches as a glob. One without `*` matches
     * the command line it equals and any command line it is a word prefix of: `"ls"` permits
@@ -108,19 +110,22 @@ object GlobMatcher:
     permitsNormalized(cmd.primary, normPattern) ||
     cmd.withSuffix.exists(permitsNormalized(_, normPattern))
 
-  private def permitsNormalized(command: String, p: String): Boolean =
+  private def permitsNormalized(command: String, p: String, allowWildcardInCommand: Boolean = false): Boolean =
     def matchesPart(value: String, pat: String): Boolean =
       if pat.contains('*') then matches(value, pat) else value == pat
     def splitAssign(s: String, end: Int): (String, String) =
       val eq = s.indexOf('=')
       (s.substring(0, eq), s.substring(eq + 1, end))
-    (assignmentEnd(command, allowWildcardName = false), assignmentEnd(p, allowWildcardName = true)) match
+    (
+      assignmentEnd(command, allowWildcardName = allowWildcardInCommand),
+      assignmentEnd(p, allowWildcardName = true)
+    ) match
       case (Some(commandEnd), Some(patternEnd)) =>
         val (cmdName, cmdVal) = splitAssign(command, commandEnd)
         val (patName, patVal) = splitAssign(p, patternEnd)
         val rest = p.substring(patternEnd).trim
         matchesPart(cmdName, patName) && matchesPart(cmdVal, patVal) &&
-        (rest.isEmpty || permitsNormalized(command.substring(commandEnd).trim, rest))
+        (rest.isEmpty || permitsNormalized(command.substring(commandEnd).trim, rest, allowWildcardInCommand))
       case (None, None) => matchesWhole(command, p)
       case _ => false
 
@@ -181,23 +186,31 @@ object GlobMatcher:
   def startsWithAssignment(value: String): Boolean =
     assignmentEnd(value.trim, allowWildcardName = true).isDefined
 
-  private[atc] def leadingAssignment(value: String): Option[String] =
-    val trimmed = value.trim
-    assignmentEnd(trimmed, allowWildcardName = true).map(trimmed.substring(0, _))
+  private[atc] def leadingAssignments(value: String): List[String] =
+    @tailrec
+    def loop(current: String, acc: List[String]): List[String] =
+      assignmentEnd(current, allowWildcardName = true) match
+        case Some(end) =>
+          val item = current.substring(0, end)
+          val restStart = skipSpaces(current, end)
+          val next = if restStart >= current.length then "" else current.substring(restStart)
+          loop(next, item :: acc)
+        case None => acc.reverse
+    loop(value.trim, Nil)
 
-  private[atc] def leadingAssignmentName(value: String): Option[String] =
-    val trimmed = value.trim
-    assignmentEnd(trimmed, allowWildcardName = true).map(_ => trimmed.substring(0, trimmed.indexOf('=')))
+  private[atc] def leadingAssignmentNames(value: String): List[String] =
+    leadingAssignments(value).map(a => a.substring(0, a.indexOf('=')))
 
   /** Strip any leading `NAME=value ` assignments from a command pattern, returning the command part. */
   private[atc] def stripLeadingAssignments(value: String): String =
-    var current = value.trim
-    var next = assignmentEnd(current, allowWildcardName = true)
-    while next.isDefined do
-      val restStart = skipSpaces(current, next.get)
-      current = if restStart >= current.length then "" else current.substring(restStart)
-      next = assignmentEnd(current, allowWildcardName = true)
-    current
+    @tailrec
+    def loop(current: String): String =
+      assignmentEnd(current, allowWildcardName = true) match
+        case Some(end) =>
+          val restStart = skipSpaces(current, end)
+          if restStart >= current.length then "" else loop(current.substring(restStart))
+        case None => current
+    loop(value.trim)
 
   /** Where a leading `NAME=value` word ends (at the space after it, or the end): the
     * value as `CommandLine.assignment` renders it, plain or in `"..."` with `\` escapes.

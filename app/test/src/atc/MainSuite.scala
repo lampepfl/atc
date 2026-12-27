@@ -1,6 +1,6 @@
 package atc
 
-import atc.perms.{Decision, ExecRequest, Mode, PermissionRequest}
+import atc.perms.{Decision, ExecRequest, Mode, NetRequest, NetworkPattern, PermissionAnswer, PermissionRequest}
 import atc.platform.Platform
 
 import java.nio.file.{Files, Paths}
@@ -121,17 +121,19 @@ class MainSuite extends munit.FunSuite:
   test("scripted runs deny permission requests without prompting unless approve-all is explicit"):
     val request = ExecRequest(List("git status"), "test")
     var asked = 0
-    val interactive: PermissionRequest => Decision = _ => { asked += 1; Decision.AllowOnce }
-    val scripted = SessionCore.permissionPrompter(Cli.Args(prompt = Some("work")), interactive)
+    def interactive(request: PermissionRequest, timeout: Option[scala.concurrent.duration.FiniteDuration]) =
+      asked += 1
+      PermissionAnswer(Decision.AllowOnce)
+    val scripted = SessionCore.SessionPrompter(Cli.Args(prompt = Some("work")), interactive)
     val denied = intercept[SecurityException](scripted.ask(request))
     assert(denied.getMessage.nn.contains("non-interactive run cannot ask"), denied.getMessage)
     // The refusal names what was asked for: a script's log holds nothing else of it.
     assert(denied.getMessage.nn.contains("Run commands; reason: test; command 1: git status"), denied.getMessage)
     assertEquals(asked, 0)
-    val approved = SessionCore.permissionPrompter(Cli.Args(prompt = Some("work"), approveAll = true), interactive)
+    val approved = SessionCore.SessionPrompter(Cli.Args(prompt = Some("work"), approveAll = true), interactive)
     assertEquals(approved.ask(request), Decision.AllowSession)
     assertEquals(asked, 0)
-    val normal = SessionCore.permissionPrompter(Cli.Args(), interactive)
+    val normal = SessionCore.SessionPrompter(Cli.Args(), interactive)
     assertEquals(normal.ask(request), Decision.AllowOnce)
     assertEquals(asked, 1)
 
@@ -145,13 +147,14 @@ class MainSuite extends munit.FunSuite:
       _ => Some(".atc/config.json"),
       (_, target) =>
         assertEquals(target, Some(".atc/config.json"))
-        Decision.AllowAlways
+        PermissionAnswer(Decision.AllowAlways)
       ,
+      Nil,
       _ => "saved to .atc/config.json",
       infos += _,
       errors += _,
     )
-    assertEquals(saved, Decision.AllowAlways)
+    assertEquals(saved.decision, Decision.AllowAlways)
     assertEquals(infos.toList, List("saved to .atc/config.json"))
     assertEquals(errors.toList, Nil)
 
@@ -159,14 +162,36 @@ class MainSuite extends munit.FunSuite:
     val failed = SessionCore.askAndPersist(
       request,
       _ => Some(".atc/config.json"),
-      (_, _) => Decision.AllowAlways,
+      (_, _) => PermissionAnswer(Decision.AllowAlways),
+      Nil,
       _ => throw IllegalArgumentException("disk full"),
       infos += _,
       errors += _,
     )
-    assertEquals(failed, Decision.AllowSession)
+    assertEquals(failed.decision, Decision.AllowSession)
     assertEquals(infos.toList, Nil)
     assert(errors.exists(_.contains("could not be saved: disk full")), errors.toString)
+
+  test("only validated, canonical network edits reach the project config"):
+    val saved = scala.collection.mutable.ListBuffer.empty[PermissionRequest]
+    def approve(hosts: List[String]) = SessionCore.askAndPersist(
+      NetRequest(List("example.com"), "read docs"),
+      _ => Some(".atc/config.json"),
+      (_, _) => PermissionAnswer(Decision.AllowAlways, Some(hosts)),
+      List(NetworkPattern.parse("blocked.example.com")),
+      req => { saved += req; "saved" },
+      _ => (),
+      _ => (),
+    )
+    for targets <- List(Nil, List("blocked.example.com"), List("ftp://example.com")) do
+      assertEquals(approve(targets), PermissionAnswer(Decision.Deny))
+    assertEquals(saved.toList, Nil)
+    val canonical = List("https://example.com/docs")
+    assertEquals(
+      approve(List("https://example.com/docs/", "https://example.com/docs")),
+      PermissionAnswer(Decision.AllowAlways, Some(canonical)),
+    )
+    assertEquals(saved.toList, List(NetRequest(canonical, "read docs")))
 
   test("supports --flag=value syntax and validates --output json"):
     val parsed = parse("--model=gpt", "--mode=readonly", "--output=json", "--prompt=a=b")

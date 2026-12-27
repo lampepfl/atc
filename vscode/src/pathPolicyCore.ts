@@ -1,13 +1,7 @@
 import * as path from 'node:path';
 import { canonicalizePath, isLikelySensitiveFile, isWithinDirectory, sanitizeUiText } from './hostSecurity';
-import { ClientMessage, PathPolicyEvent, ServerEvent } from './protocol';
-
-export interface PathPolicyClient {
-  readonly isRunning: boolean;
-  on(event: 'event', listener: (ev: ServerEvent) => void): unknown;
-  off(event: 'event', listener: (ev: ServerEvent) => void): unknown;
-  send(message: ClientMessage): boolean;
-}
+import { PathPolicyEvent } from './protocol';
+import { requestReply, RequestClient } from './serverRequest';
 
 export interface EditorUriLike {
   readonly scheme: string;
@@ -19,7 +13,7 @@ export type ConfirmAccessCallback = (title: string, detail: string) => Promise<b
 let policyQuerySeq = 0;
 
 export function queryBackendPathPolicy(
-  client: PathPolicyClient,
+  client: RequestClient,
   targetPath: string,
   timeoutMs = 1500
 ): Promise<PathPolicyEvent | undefined> {
@@ -27,34 +21,16 @@ export function queryBackendPathPolicy(
     return Promise.resolve(undefined);
   }
   const requestId = `pp-${++policyQuerySeq}-${Date.now()}`;
-  return new Promise<PathPolicyEvent | undefined>((resolve) => {
-    const timer = setTimeout(() => {
-      client.off('event', onEvent);
-      resolve(undefined);
-    }, timeoutMs);
-
-    const onEvent = (ev: ServerEvent) => {
-      if (ev.type === 'path_policy' && ev.requestId === requestId) {
-        clearTimeout(timer);
-        client.off('event', onEvent);
-        resolve(ev);
-      }
-    };
-
-    client.on('event', onEvent);
-    if (!client.send({ type: 'check_path_policy', requestId, path: targetPath })) {
-      clearTimeout(timer);
-      client.off('event', onEvent);
-      resolve(undefined);
-    }
-  });
+  return requestReply(client, { type: 'check_path_policy', requestId, path: targetPath }, timeoutMs, (event) =>
+    event.type === 'path_policy' && event.requestId === requestId ? event : undefined
+  );
 }
 
 /**
  * Pure policy evaluation & confirmation flow (free of direct `vscode` imports for unit testing).
  */
 export async function checkEditorContentAccess(params: {
-  client: PathPolicyClient;
+  client: RequestClient;
   workspaceRoot: string | undefined;
   documentUri: EditorUriLike;
   actionLabel: string;

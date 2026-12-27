@@ -1,16 +1,14 @@
 package atc.server
 
 import atc.protocol.{ModelRefreshInfo, ServerEvent}
-import atc.{Debug, Models, SandboxRepl, SessionCore}
-import atc.agent.{Agent, InputPredictor}
-import atc.commands.{ModelCommands, SessionCommands}
-import atc.config.{Config, ModelCatalog, ModelConfig, ModelSpec, ProviderConfig, ProviderEdits}
+import atc.{Debug, SessionCore}
+import atc.commands.{ConfigCommands, ModelCommands, SessionCommands}
+import atc.config.{Config, ConfigEdits, ModelCatalog, ModelConfig, ModelSpec, ObjectText, ProviderConfig, ProviderEdits}
 import atc.server.ProviderChanges.modelEdit
-import atc.perms.Policy
 import atc.platform.PlatformPath
 import atc.ui.Format
 
-import java.nio.file.{Files, Path}
+import java.nio.file.Path
 import java.util.Locale
 import java.util.concurrent.{TimeUnit, TimeoutException}
 import scala.util.Try
@@ -19,22 +17,17 @@ import scala.util.control.NonFatal
 /** Model, mode, reasoning-effort, catalog-refresh, and in-session provider configuration
   * actions executed on behalf of [[ServerSession]]. */
 private[server] final class ModelActions(
-  cwd: Path,
-  globalDir: Path,
-  globalPath: Path,
-  models: Models,
-  policy: Policy,
-  sandbox: SandboxRepl,
-  agent: Agent,
-  predictor: InputPredictor,
+  runtime: SessionCore.Runtime,
   transport: ServerTransport,
   onboarding: Onboarding,
   state: StatePublisher,
-  refreshSkills: () => Unit,
 ):
+  import onboarding.globalPath
+  import runtime.{agent, cwd, globalDir, models, predictor}
+
   def reloadModels(): Unit =
     SessionCore.reloadModels(models, agent)
-    refreshSkills()
+    runtime.refreshSkills()
     state.refreshCatalogsAsync()
 
   /** Emit a fresh state snapshot, optionally bumping the cached catalog list version first. */
@@ -45,16 +38,21 @@ private[server] final class ModelActions(
   /** Run discovery off the session loop, or wait up to [[ModelCatalog.ListWait]] for terminal
     * clients so `/providers` menus and `/providers refresh` show fresh results immediately. */
   def refreshModels(name: String, waitForResult: Boolean = false): Unit =
+    def failed(reason: String): Unit =
+      state.setModelRefresh(Some(ModelRefreshInfo(running = false, reason, warning = true)))
+      transport.emit(ServerEvent.Warn(reason))
+      state.emitState()
+
     val catalog = models.catalog
     if state.modelRefreshStatus.exists(_.running) then
       transport.emit(ServerEvent.Info("Model refresh already in progress."))
     else
       catalog.refetch(name) match
-        case Left(reason) =>
-          state.setModelRefresh(Some(ModelRefreshInfo(running = false, reason, warning = true)))
-          transport.emit(ServerEvent.Warn(reason))
-          state.emitState()
+        case Left(reason) => failed(reason)
         case Right(pending) =>
+          def finishAsync(): Unit =
+            val _ = pending.thenAccept(result => transport.offerAction(ServerAction.ModelsRefreshed(catalog, result)))
+
           val message = if name.isEmpty then "Refreshing all provider models…" else s"Refreshing models for $name…"
           state.setModelRefresh(Some(ModelRefreshInfo(running = true, message, warning = false)))
           if waitForResult then transport.emit(ServerEvent.Info(message))
@@ -66,19 +64,10 @@ private[server] final class ModelActions(
             catch
               case _: TimeoutException =>
                 transport.emit(ServerEvent.Info("Some model lists are still refreshing in the background."))
-                val _ =
-                  pending.thenAccept(result => transport.offerAction(ServerAction.ModelsRefreshed(catalog, result)))
-              case _: InterruptedException =>
-                Thread.interrupted()
-                val _ =
-                  pending.thenAccept(result => transport.offerAction(ServerAction.ModelsRefreshed(catalog, result)))
-              case NonFatal(e) =>
-                val err = Debug.message(e)
-                state.setModelRefresh(Some(ModelRefreshInfo(running = false, err, warning = true)))
-                transport.emit(ServerEvent.Warn(err))
-                state.emitState()
-          else
-            val _ = pending.thenAccept(result => transport.offerAction(ServerAction.ModelsRefreshed(catalog, result)))
+                finishAsync()
+              case _: InterruptedException => finishAsync()
+              case NonFatal(e) => failed(Debug.message(e))
+          else finishAsync()
 
   def finishModelRefresh(catalog: ModelCatalog, result: ModelCatalog.RefreshResult): Unit =
     val status =
@@ -93,7 +82,7 @@ private[server] final class ModelActions(
     state.emitState()
 
   def switchMode(arg: String): Unit =
-    SessionCommands.switchMode(policy, sandbox, agent, predictor, models, arg) match
+    SessionCommands.switchMode(runtime, arg) match
       case SessionCommands.ModeResult.Invalid(err) => transport.emit(ServerEvent.Error(err))
       case SessionCommands.ModeResult.Unchanged(msg) => transport.emit(ServerEvent.Info(msg))
       case SessionCommands.ModeResult.Changed(_, msg) =>
@@ -104,13 +93,13 @@ private[server] final class ModelActions(
   def switchModel(arg: String, scope: String): Unit =
     try
       val spec = models.catalog.find(arg)
-      val rememberLast = !scope.trim.equalsIgnoreCase("session")
-      val model = ModelCommands.applyModel(models, agent, spec, rememberLast)
+      val target = saveTarget(scope)
+      val model = ModelCommands.applyModel(models, agent, spec, target.rememberLast)
       predictor.start()
-      val saved = persistScopedTopLevel(
+      val saved = saveModelSettings(
         List("model" -> Some(ujson.Str(models.catalog.label(spec))), "effort" -> None),
         "model",
-        scope,
+        target,
       )
       transport.emit(ServerEvent.Success(s"model -> ${models.describe(model)}$saved"))
       state.emitState()
@@ -124,7 +113,7 @@ private[server] final class ModelActions(
       ModelCommands.applyEffort(model, arg) match
         case Left(err) => transport.emit(ServerEvent.Error(err))
         case Right(level) =>
-          val saved = persistScopedTopLevel(List("effort" -> Some(ujson.Str(level))), "effort", scope)
+          val saved = saveModelSettings(List("effort" -> Some(ujson.Str(level))), "effort", saveTarget(scope))
           transport.emit(ServerEvent.Success(s"effort -> $level$saved"))
           state.emitState()
 
@@ -133,7 +122,7 @@ private[server] final class ModelActions(
       models,
       agent,
       arg,
-      value => rememberProjectSettings(List("classifiedModel" -> value), "classifiedModel"),
+      value => saveModelSettings(List("classifiedModel" -> value), "classifiedModel"),
     ) match
       case Right(msg) =>
         transport.emit(ServerEvent.Success(msg))
@@ -252,48 +241,56 @@ private[server] final class ModelActions(
                 case Right(edit) => applyProviderEdit(List(edit), s"Saved model $providerName/$alias")
                 case Left(err) => transport.emit(ServerEvent.Error(err))
 
-  private def persistScopedTopLevel(
-    updates: List[(String, Option[ujson.Value])],
-    reportKey: String,
-    scope: String,
-  ): String =
+  /** The config edit and last-model must agree on whether this selection persists. */
+  private enum SaveTarget:
+    case Session, MissingProject, Default
+    case File(path: Path)
+
+    def rememberLast: Boolean = this match
+      case Session | MissingProject => false
+      case Default | File(_) => true
+
+  private def saveTarget(scope: String): SaveTarget =
     scope.trim.toLowerCase(Locale.ROOT) match
-      case "session" => " (this session only)"
-      case "global" => persistTopLevelTo(globalPath, updates, reportKey)
-      case "project" =>
-        val path = Config.projectPath(cwd)
-        if !Files.isRegularFile(path) || Config.samePath(path, globalPath) then
-          transport.emit(ServerEvent.Warn("No project .atc/config.json exists here; applied for this session only."))
-          " (this session only)"
-        else persistTopLevelTo(path, updates, reportKey)
-      case _ => rememberProjectSettings(updates, reportKey)
+      case "session" => SaveTarget.Session
+      case "global" => SaveTarget.File(globalPath)
+      case requested =>
+        ConfigCommands.projectSettingsPath(models.configuration, cwd, globalPath) match
+          case Some(path) => SaveTarget.File(path)
+          case None if requested == "project" => SaveTarget.MissingProject
+          case None => SaveTarget.Default // Bare /model still remembers the last selection.
 
-  private def persistTopLevelTo(
-    path: Path,
+  private def saveModelSettings(
     updates: List[(String, Option[ujson.Value])],
     reportKey: String,
+    target: SaveTarget = saveTarget(""),
   ): String =
-    SessionCore.persistTopLevel(
-      cwd = cwd,
-      globalDir = globalDir,
-      path = path,
-      updates = updates,
-      reportKey = reportKey,
-      onReload = () => reloadModels(),
-      configuration = () => models.configuration,
-      onError = msg => transport.emit(ServerEvent.Error(msg)),
-    )
+    def write(path: Path): Unit =
+      Config.editFile(path): text =>
+        updates.foldLeft(text):
+          case (current, (key, Some(v))) =>
+            ObjectText.withTopLevel(current, key, v, after = List("model"), where = path.toString)
+          case (current, (key, None)) =>
+            ObjectText.withMember(current, List(key), None, path.toString)
 
-  private def rememberProjectSettings(updates: List[(String, Option[ujson.Value])], reportKey: String): String =
-    SessionCore.rememberProjectSettings(
-      cwd = cwd,
-      globalDir = globalDir,
-      updates = updates,
-      reportKey = reportKey,
-      onReload = () => reloadModels(),
-      configuration = () => models.configuration,
-      onError = msg => transport.emit(ServerEvent.Error(msg)),
-    )
+    def save(path: Path): String =
+      try
+        ConfigEdits.editConfigs(cwd, globalDir, List(path))(write(path)):
+          reloadModels()
+          ConfigEdits.saved(models.configuration, cwd, reportKey, path)
+      catch
+        case NonFatal(e) =>
+          val where = ConfigEdits.display(cwd, path)
+          transport.emit(ServerEvent.Error(s"could not save the choice to $where: ${Debug.message(e)}"))
+          ""
+
+    target match
+      case SaveTarget.Session => " (this session only)"
+      case SaveTarget.File(path) => save(path)
+      case SaveTarget.MissingProject =>
+        transport.emit(ServerEvent.Warn("No project .atc/config.json exists here; applied for this session only."))
+        " (this session only)"
+      case SaveTarget.Default => ""
 
   /** Write `edits` to their owning config files (or `into`) and reload models; returns true on success. */
   def applyProviderEdit(

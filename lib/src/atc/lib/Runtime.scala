@@ -50,7 +50,7 @@ object Runtime:
   /** The root-capability labels. They carry no authority of their own: every check
     * is made per call against the policy, so one shared instance of each serves
     * every sandbox and what they grant is decided by their types. `rootIO` groups
-    * the mode-selected file-system, command and network leaves; `rootUser` talks
+    * the mode-selected file-system, memory, command and network leaves; `rootUser` talks
     * to the user. */
   @caps.unsafe.untrackedCaptures
   val rootIO: IOCap^ = new IOCap

@@ -104,6 +104,7 @@ private[host] trait HostInteraction:
     ui.askUser(question, options, multiple)
 
   def setTodos(items: List[Todo])(using UserIO): Unit =
+    HostInteraction.validateTodos(items)
     taskStateRef.update(_.copy(todos = items))
     publishTodos()
 
@@ -135,6 +136,16 @@ private[atc] object HostInteraction:
 
   /** The most characters task notes may hold, counted over all their entries. */
   val MaxTaskNotesChars = 16000
+  private val MaxTodos = 500
+  private val MaxTodoChars = 2000
 
-  def length(notes: TaskNotes): Int =
-    (notes.goal :: (notes.constraints ++ notes.completed ++ notes.remaining)).mkString("\n").length
+  /** Live updates and saved sessions must accept the same TODO lists. */
+  def validateTodos(items: List[Todo]): Unit =
+    if items.lengthIs > MaxTodos then throw IllegalArgumentException(s"A TODO list can have at most $MaxTodos items.")
+    if items.exists(_.text.length > MaxTodoChars) then
+      throw IllegalArgumentException(s"Each TODO item can have at most $MaxTodoChars characters.")
+
+  /** Count one newline before each entry following the goal. */
+  def length(notes: TaskNotes): Long =
+    val entries = notes.constraints.iterator ++ notes.completed ++ notes.remaining
+    notes.goal.length.toLong + entries.map(_.length + 1L).sum

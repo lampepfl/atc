@@ -47,6 +47,7 @@ final class AntigravityModel(
     val text = StringBuilder()
     var thought = 0
     var inText = false
+    var webSearched = false
 
     def done(
       calls: List[ToolCall],
@@ -79,6 +80,7 @@ final class AntigravityModel(
                 sink.text(t)
             case Some("tool_call")
                 if update.strField("name").contains(AntigravityCli.WebSearchTool) =>
+              webSearched = true
               inText = false
               sink.note("web search")
             case _ => ()
@@ -86,8 +88,8 @@ final class AntigravityModel(
         case AntigravityCli.Event.ToolCallEvent(call) =>
           done(List(call), TokenUsage(), "tool_use", CompletionStop.Complete)
         case AntigravityCli.Event.TurnFinished(stop, usage) =>
-          // After tool calls, ACP reports cumulative turn input tokens rather than a single request's context size.
-          done(Nil, usage, stop, stopOf(stop), calibrateContext = !fromToolResults)
+          // After tool calls or internal web search rounds, ACP reports cumulative turn input tokens.
+          done(Nil, usage, stop, stopOf(stop), calibrateContext = !fromToolResults && !webSearched)
         case AntigravityCli.Event.TurnError(code, message) =>
           if AntigravityCli.isAuthError(code, message) then throw IOException(AntigravityCli.AuthErrorMessage)
           else throw IOException(s"Antigravity: $message")

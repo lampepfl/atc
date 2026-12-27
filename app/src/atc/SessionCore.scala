@@ -1,6 +1,6 @@
 package atc
 
-import atc.agent.{Agent, AgentEnvironment, AgentUI, InputPredictor}
+import atc.agent.{Agent, AgentEnvironment, AgentUI, InputPredictor, TurnOutcome}
 import atc.commands.SlashCommand
 import atc.concurrent.Locks.withLock
 import atc.config.{
@@ -13,17 +13,19 @@ import atc.config.{
   ModelSpec,
   ObjectText,
   ProjectConventions,
+  ProjectRules,
   ProviderEdits,
 }
 import atc.host.{FileChange, Host, HostLlm, HostOutput, HostUi}
 import atc.lib.Todo
-import atc.llm.{ChatModel, ImageInput, Images}
+import atc.llm.{CancelledException, ChatModel, ImageInput, Images}
 import atc.memory.MemoryStore
 import atc.perms.{
   Decision,
   GitIgnore,
   Mode,
   NetRequest,
+  NetworkPattern,
   PermissionAnswer,
   PermissionPrompter,
   PermissionRequest,
@@ -32,7 +34,7 @@ import atc.perms.{
 }
 import atc.platform.{OwnerOnlyFiles, PlatformPath}
 import atc.platform.PlatformPath./
-import atc.skills.{Skill, SkillWritePreview}
+import atc.skills.{Skill, Skills, SkillWritePreview}
 
 import java.nio.file.{Files, Path}
 import java.util.concurrent.locks.ReentrantLock
@@ -52,46 +54,25 @@ private[atc] object SessionCore:
 
   /** A scripted turn has nobody to answer permission pop-ups. Fail closed
     * without reading stdin unless the caller explicitly chose `--approve-all`. */
-  def permissionPrompter(
+  final class SessionPrompter(
     args: Cli.Args,
-    interactive: PermissionRequest => Decision,
-  ): PermissionPrompter =
-    permissionPrompter(args, (req, _) => interactive(req))
+    interactive: (PermissionRequest, Option[FiniteDuration]) => PermissionAnswer,
+  ) extends PermissionPrompter:
+    def ask(request: PermissionRequest): Decision = ask(request, None)
 
-  /** As [[permissionPrompter]], forwarding the policy's active auto-reject timeout to
-    * interactive prompts. */
-  def permissionPrompter(
-    args: Cli.Args,
-    interactive: (PermissionRequest, Option[FiniteDuration]) => Decision,
-  ): PermissionPrompter =
-    if args.approveAll then _ => Decision.AllowSession
-    else if args.prompt.isDefined then
-      request =>
-        // The message is all a script's log holds of the refusal: it names what was asked for.
+    override def ask(request: PermissionRequest, timeout: Option[FiniteDuration]): Decision =
+      askAnswer(request, timeout).decision
+
+    override def askAnswer(request: PermissionRequest, timeout: Option[FiniteDuration]): PermissionAnswer =
+      if args.approveAll then PermissionAnswer(Decision.AllowSession)
+      else if args.prompt.isDefined then
+        // A script's log needs to identify the request that failed.
         val asked = (request.title :: request.rows.map((k, v) => s"$k: $v")).mkString("; ")
         throw SecurityException(
           s"non-interactive run cannot ask for permission ($asked); configure a standing grant or use --approve-all in a trusted setup"
         )
-    else
-      new PermissionPrompter:
-        def ask(request: PermissionRequest): Decision = interactive(request, None)
-        override def ask(request: PermissionRequest, timeout: Option[FiniteDuration]): Decision =
-          interactive(request, timeout)
+      else interactive(request, timeout)
 
-  /** As [[permissionPrompter]], returning a [[PermissionAnswer]] so interactive clients may
-    * narrow/edit network URL patterns before approving. */
-  def permissionPrompterAnswer(
-    args: Cli.Args,
-    interactive: (PermissionRequest, Option[FiniteDuration]) => PermissionAnswer,
-  ): PermissionPrompter =
-    if args.approveAll || args.prompt.isDefined then permissionPrompter(args, (_, _) => Decision.Deny)
-    else
-      new PermissionPrompter:
-        def ask(request: PermissionRequest): Decision = interactive(request, None).decision
-        override def ask(request: PermissionRequest, timeout: Option[FiniteDuration]): Decision =
-          interactive(request, timeout).decision
-        override def askAnswer(request: PermissionRequest, timeout: Option[FiniteDuration]): PermissionAnswer =
-          interactive(request, timeout)
   /** Load `-i` images for a scripted (`-p`) run; classified files require `--approve-all`. */
   def scriptedImages(args: Cli.Args, policy: Policy): List[ImageInput] =
     args.images.map: path =>
@@ -107,54 +88,28 @@ private[atc] object SessionCore:
   val UnreadableCwdAdvice: String =
     "Run `atc --init` to give this project a config, or add a rule to ~/.atc/config.json."
 
-  /** Notice naming the auto-selected model in a scripted run when no model was configured. */
-  def unnamedModelNote(models: Models, agent: Agent): String =
-    s"Using ${models.describe(agent.model)}: no model was named with -m or in a config."
-
   /** Prompt interactively, offering to save to the project config when `planTarget` finds a
     * writable target. If persisting fails after the user selects `AllowAlways`, report the
     * error and downgrade to `AllowSession` so the model is not told the grant was saved. */
   def askAndPersist(
     request: PermissionRequest,
     planTarget: PermissionRequest => Option[String],
-    ask: (PermissionRequest, Option[String]) => Decision,
-    save: PermissionRequest => String,
-    info: String => Unit,
-    error: String => Unit,
-  ): Decision =
-    askAndPersistAnswer(
-      request,
-      planTarget,
-      (req, target) => PermissionAnswer(ask(req, target)),
-      Right(_),
-      save,
-      info,
-      error,
-    ).decision
-
-  /** As [[askAndPersist]], validating user-edited network URL patterns before saving or returning. */
-  def askAndPersistAnswer(
-    request: PermissionRequest,
-    planTarget: PermissionRequest => Option[String],
     ask: (PermissionRequest, Option[String]) => PermissionAnswer,
-    validateEditedHosts: List[String] => Either[String, List[String]],
+    denyHosts: List[NetworkPattern],
     save: PermissionRequest => String,
     info: String => Unit,
     error: String => Unit,
   ): PermissionAnswer =
     val target = planTarget(request)
     val answer = ask(request, target)
-    val isAllow =
-      answer.decision == Decision.AllowOnce ||
-        answer.decision == Decision.AllowSession ||
-        answer.decision == Decision.AllowAlways
     val (effectiveRequest, validatedAnswer) = (request, answer.hosts) match
-      case (net: NetRequest, Some(edited)) if isAllow =>
-        validateEditedHosts(edited) match
+      case (net: NetRequest, Some(edited)) if answer.decision.allows =>
+        NetworkPattern.validateGrant(edited, denyHosts) match
           case Left(reason) =>
             error(s"Edited network pattern was rejected: $reason")
             (request, PermissionAnswer(Decision.Deny))
-          case Right(canonical) =>
+          case Right(patterns) =>
+            val canonical = patterns.map(_.canonical)
             (NetRequest(canonical, net.reason), answer.copy(hosts = Some(canonical)))
       case _ => (request, answer.copy(hosts = None))
     if validatedAnswer.decision == Decision.AllowAlways then
@@ -189,17 +144,18 @@ private[atc] object SessionCore:
     * `sandbox.withClockPaused` by [[Runtime]]. */
   trait Frontend:
     // Blocking prompts & execution control
-    def askPermission(request: PermissionRequest, timeout: Option[FiniteDuration] = None): Decision
-    def askPermissionAnswer(request: PermissionRequest, timeout: Option[FiniteDuration] = None): PermissionAnswer =
-      PermissionAnswer(askPermission(request, timeout))
-    def confirmSkill(preview: SkillWritePreview, timeout: Option[FiniteDuration] = None): Decision
-    def askUser(question: String, options: List[String], multiple: Boolean): Option[String]
-    def isInterrupted: Boolean
-    def skills(): List[Skill]
+    def askPermission(
+      request: PermissionRequest,
+      target: Option[String],
+      timeout: Option[FiniteDuration],
+    ): PermissionAnswer = PermissionAnswer(Decision.Deny)
+    def confirmSkill(preview: SkillWritePreview, timeout: Option[FiniteDuration]): Decision = Decision.Deny
+    def askUser(question: String, options: List[String], multiple: Boolean): Option[String] = None
+    def isInterrupted: Boolean = false
+
+    def onError(message: String): Unit
 
     // Optional UI & lifecycle notifications
-    def onSandboxStatus(text: String): Unit = ()
-    def onSandboxError(message: String): Unit = ()
     def onTodosChanged(items: List[Todo]): Unit = ()
     def onTitleChanged(title: String): Unit = ()
     def onFileChanged(change: FileChange): Unit = ()
@@ -215,54 +171,103 @@ private[atc] object SessionCore:
     def onSkillsChanged(): Unit = ()
     def onSuggestion(text: Option[String]): Unit = ()
 
-  /** Shared runtime bundle (`policy`, `host`, `sandbox`, `agent`, `predictor`) wired once for
-    * [[atc.server.AgentServer]] and [[HeadlessRun]]. */
-  final class Runtime(
+  /** A failure in one shutdown step must not skip the remaining resources. */
+  def cleanup(action: => Unit): Unit =
+    try action
+    catch case NonFatal(e) => Debug.trace(e)
+
+  object Runtime:
+    def open(
+      args: Cli.Args,
+      globalDir: Path,
+      configuration: Configuration,
+      agentUi: AgentUI,
+      frontend: Frontend,
+      warn: String => Unit,
+    ): Runtime =
+      val models = Models(args, configuration, globalDir)
+      try Runtime(args, globalDir, models, agentUi, frontend, warn)
+      catch
+        case NonFatal(e) =>
+          cleanup(models.close())
+          throw e
+
+  /** Session resources shared by the server and JSON runner. The sandbox keeps the
+    * startup configuration even when provider or model settings are reloaded. */
+  final class Runtime private (
     args: Cli.Args,
-    cwd: Path,
-    globalDir: Path,
-    configuration: Configuration,
-    models: Models,
-    initialModel: ChatModel,
-    initialClassified: Option[ChatModel],
+    val globalDir: Path,
+    val models: Models,
     agentUi: AgentUI,
-    userPresent: Boolean,
-    canPredict: Boolean,
-    projectSkillsRoot: Path,
-    memoryStore: MemoryStore,
     frontend: Frontend,
-  ):
-    private val config: Config = configuration.settings
+    warn: String => Unit,
+  ) extends AutoCloseable:
+    val cwd: Path = args.cwd
+    val scripted: Boolean = args.prompt.isDefined
+    /** Only interactive sessions resume, checkpoint, and predict the next input. */
+    val attended: Boolean = !scripted && args.client != Cli.Client.Plain
+    val approveAll: Boolean = args.approveAll
+    private val configuration = models.configuration
+    val startupConfig: Config = configuration.settings
+
+    private val (initialModel, modelNamed) = models.initialWithSource(warn)
+    private val initialClassified = models.classified: message =>
+      warn(s"$message. Classified data is not sent to any model until /classifiedmodel chooses one.")
+
+    val projectSkillsRoot: Path = Skills.projectRoot(cwd, globalDir)
+    val memoryStore: MemoryStore = MemoryStore(globalDir, projectSkillsRoot)
+    private def loadSkills(): List[Skill] =
+      Skills.loadAll(globalDir, Some(projectSkillsRoot), SlashCommand.reservedNames)
+    @volatile private var cachedSkills = loadSkills()
+    def allSkills: List[Skill] = cachedSkills
+    def refreshSkills(): List[Skill] =
+      val all = loadSkills()
+      cachedSkills = all
+      all
+
     private val printLock = ReentrantLock()
 
     val sandbox: SandboxRepl = SandboxRepl(
-      config,
+      startupConfig,
       policy,
       host,
-      frontend.onSandboxStatus,
+      agentUi.status,
       () => frontend.isInterrupted,
-      frontend.onSandboxError,
+      frontend.onError,
     )
 
     private def withClockPaused[T](body: => T): T = sandbox.withClockPaused(body)
 
-    val policy: Policy =
+    private def askPermission(request: PermissionRequest, timeout: Option[FiniteDuration]): PermissionAnswer =
+      withClockPaused:
+        askAndPersist(
+          request,
+          req => ProjectRules.plan(cwd, req, globalDir).map(plan => ProjectRules.displayTarget(cwd, plan.config)),
+          (req, target) => frontend.askPermission(req, target, timeout),
+          policy.compiledDenyHosts,
+          req => ProjectRules.save(cwd, req, globalDir),
+          agentUi.info,
+          frontend.onError,
+        )
+
+    // The permission callback reads this policy's compiled deny list when a prompt is answered.
+    lazy val policy: Policy =
       val p = Policy(
         configuration.fileRules(cwd),
-        config.commands,
-        config.hosts,
-        permissionPrompterAnswer(args, (req, timeout) => withClockPaused(frontend.askPermissionAnswer(req, timeout))),
-        config.denyCommands,
-        config.denyHosts,
+        startupConfig.commands,
+        startupConfig.hosts,
+        SessionPrompter(args, askPermission),
+        startupConfig.denyCommands,
+        startupConfig.denyHosts,
         configuration.environmentRules,
-        config.denyEnv,
+        startupConfig.denyEnv,
         configuration.memoryRules,
       )
-      p.mode = args.mode.orElse(config.mode.map(Mode.parse)).getOrElse(Mode.Full)
+      p.mode = args.mode.orElse(startupConfig.mode.map(Mode.parse)).getOrElse(Mode.Full)
       val isPanels = args.server && args.client == Cli.Client.Panels
       if isPanels && args.autoReject.isDefined then
         throw IllegalArgumentException("Use the terminal for --auto-reject and /perms grant.")
-      p.autoReject = if isPanels then None else args.autoReject.orElse(config.autoReject)
+      p.autoReject = if isPanels then None else args.autoReject.orElse(startupConfig.autoReject)
       if args.approveAll && p.autoReject.isDefined then
         throw IllegalArgumentException("--approve-all conflicts with autoReject in configuration; pick one")
       models.useMode(p.mode)
@@ -285,7 +290,10 @@ private[atc] object SessionCore:
       override def monitorEvent(id: Int, text: String): Unit = frontend.onMonitorEvent(id, text)
       override def backgroundChanged(processes: Int, monitors: Int): Unit =
         frontend.onBackgroundChanged(processes, monitors)
-      override def skillsChanged(): Unit = frontend.onSkillsChanged()
+      override def skillsChanged(): Unit =
+        // JSON runs keep the skills loaded at startup for their single turn.
+        if args.server then refreshSkills()
+        frontend.onSkillsChanged()
 
     private val llm: HostLlm = new HostLlm:
       def chat(message: String): String =
@@ -308,12 +316,13 @@ private[atc] object SessionCore:
     private val hostUi: HostUi = new HostUi:
       // A `-p` run has nobody to ask, and its stdin may be a pipe whose data is not an answer.
       def askUser(question: String, options: List[String], multiple: Boolean): Option[String] =
-        if !userPresent then None else withClockPaused(frontend.askUser(question, options, multiple))
+        if scripted then None else withClockPaused(frontend.askUser(question, options, multiple))
       def showTodos(items: List[Todo]): Unit = frontend.onTodosChanged(items)
       def setTitle(title: String): Unit = frontend.onTitleChanged(title)
       override def confirmSkill(preview: SkillWritePreview): Decision = confirmSkillProposal(preview)
 
-    private val gitIgnore: GitIgnore = if config.respectGitignore then GitIgnore(cwd, policy) else GitIgnore.Disabled
+    private val gitIgnore: GitIgnore =
+      if startupConfig.respectGitignore then GitIgnore(cwd, policy) else GitIgnore.Disabled
 
     val host: Host = Host(
       policy,
@@ -323,7 +332,7 @@ private[atc] object SessionCore:
       hostUi,
       gitIgnore,
       () => models.configuration.hiddenEnvironmentVariables,
-      () => frontend.skills(),
+      () => Skills.active(allSkills),
       () => Some(projectSkillsRoot),
       globalDir,
       SlashCommand.reservedNames,
@@ -333,16 +342,16 @@ private[atc] object SessionCore:
     val conventions: List[(String, String)] = ProjectConventions.load(cwd, policy)
 
     val agent: Agent = Agent(
-      config,
-      AgentEnvironment.current(cwd, userPresent = userPresent),
+      startupConfig,
+      AgentEnvironment.current(cwd, userPresent = !scripted),
       policy,
       agentUi,
       initialModel,
       initialClassified,
-      config.instructions,
+      startupConfig.instructions,
       () => host.currentTaskState,
       projectConventions = conventions,
-      skills = () => frontend.skills(),
+      skills = () => Skills.active(allSkills),
       memories = () => memoryStore.promptIndex(policy),
     )
 
@@ -351,20 +360,64 @@ private[atc] object SessionCore:
       () => agent.history,
       frontend.onSuggestion,
       agent.recordUsage(Agent.Prediction, _),
-      enabled = config.predictInput && canPredict,
+      enabled = startupConfig.predictInput && attended,
     )
 
-  /** Apply live non-sandbox `/config` setting changes to `agent` and `predictor`. */
-  def applyRuntimeSettings(agent: Agent, predictor: InputPredictor, settings: Config, canPredict: Boolean): Unit =
-    agent.config = agent.config.copy(
-      autoCompactThreshold = settings.autoCompactThreshold,
-      compactKeepRatio = settings.compactKeepRatio,
-      apiReference = settings.apiReference,
-    )
-    predictor.enabled = settings.predictInput && canPredict
-    if !predictor.enabled then predictor.invalidate()
+    /** Scripted runs announce the auto-selected model after their start event. */
+    def announceModel(): Unit =
+      if !modelNamed then
+        agentUi.info(s"Using ${models.describe(agent.model)}: no model was named with -m or in a config.")
 
-  // ── directory readability & session lifecycle ─────────────────────
+    /** Turn failures are reported through the active frontend. Consume an interrupt
+      * before returning to the session loop so it cannot cancel the next action. */
+    def turnOutcome(body: => TurnOutcome, onInterrupted: => Unit = ()): TurnOutcome =
+      try body
+      catch
+        case _: CancelledException | _: InterruptedException =>
+          Thread.interrupted()
+          onInterrupted
+          TurnOutcome.Interrupted
+        case NonFatal(e) =>
+          frontend.onError(Debug.describe(e))
+          Debug.trace(e)
+          TurnOutcome.Failed
+
+    /** Apply live non-sandbox settings from `/config`. */
+    def applySettings(settings: Config): Unit =
+      agent.config = agent.config.copy(
+        autoCompactThreshold = settings.autoCompactThreshold,
+        compactKeepRatio = settings.compactKeepRatio,
+        apiReference = settings.apiReference,
+      )
+      predictor.enabled = settings.predictInput && attended
+      if !predictor.enabled then predictor.invalidate()
+
+    /** Clear history and grants only after replacing the REPL successfully. */
+    def startOver(): Boolean =
+      predictor.invalidate()
+      val replaced = sandbox.replace("could not clear the sandbox")
+      if replaced then
+        agent.clear()
+        host.clearTodos()
+        policy.resetSession()
+      replaced
+
+    /** Replace the REPL while preserving conversation history (`/reset` and `/mode`). */
+    def restartRepl(reason: String): Boolean =
+      val ok = sandbox.replace("could not restart the sandbox")
+      if ok then
+        agent.noteSandboxRestarted(reason)
+        predictor.invalidate()
+      ok
+
+    def close(): Unit =
+      cleanup(predictor.invalidate())
+      cleanup(sandbox.close())
+      cleanup(host.killProcesses())
+      cleanup(host.stopMonitors())
+      cleanup(models.close())
+
+  // ── directory readability ────────────────────────────────────────
 
   /** Whether `policy` currently grants read access to `cwd`. */
   def cwdReadable(policy: Policy, cwd: Path): Boolean =
@@ -381,37 +434,6 @@ private[atc] object SessionCore:
       emitInfo(
         s"No configuration grants access to ${PlatformPath.display(cwd)}, so the agent has to ask for every file. $hint"
       )
-
-  /** Clear conversation, task notes/TODOs, session grants, and REPL state (`/new` and `/resume`). */
-  def startOver(
-    predictor: InputPredictor,
-    sandbox: SandboxRepl,
-    agent: Agent,
-    host: Host,
-    policy: Policy,
-    afterReset: () => Unit = () => (),
-  ): Boolean =
-    predictor.invalidate()
-    val replaced = sandbox.replace("could not clear the sandbox")
-    if replaced then
-      agent.clear()
-      host.clearTodos()
-      policy.resetSession()
-      afterReset()
-    replaced
-
-  /** Replace the REPL while preserving conversation history (`/reset` and `/mode`). */
-  def restartRepl(
-    sandbox: SandboxRepl,
-    agent: Agent,
-    predictor: InputPredictor,
-    reason: String,
-  ): Boolean =
-    val ok = sandbox.replace("could not restart the sandbox")
-    if ok then
-      agent.noteSandboxRestarted(reason)
-      predictor.invalidate()
-    ok
 
   // ── model service & config persistence ────────────────────────────
 
@@ -442,69 +464,21 @@ private[atc] object SessionCore:
   /** Reload `models` from disk and update `agent.model` and `agent.classifiedModel` when
     * a model's transport changed or its alias was renamed. */
   def reloadModels(models: Models, agent: Agent): Unit =
-    models.reload()
+    models.reload(keepAlive = agent.model :: agent.classifiedModel.toList)
     def moved(m: ChatModel, catalog: ModelCatalog): ChatModel =
-      Try(catalog.find(m.ref)).toOption match
-        case Some(spec) =>
-          val fresh = models.client(spec)
-          if fresh ne m then
-            fresh.effort = m.effort.filter(fresh.efforts.contains).orElse(fresh.effort)
-          fresh
-        case None =>
-          val provider = m.ref.takeWhile(_ != '/')
-          catalog.configured.find(s => s.provider == provider && s.modelId == m.modelId).fold(m): spec =>
-            val renamed = models.client(spec)
-            renamed.effort = m.effort.filter(renamed.efforts.contains).orElse(renamed.effort)
-            renamed
+      val target = Try(catalog.find(m.ref)).toOption.orElse:
+        val provider = m.ref.takeWhile(_ != '/')
+        catalog.configured.find(s => s.provider == provider && s.modelId == m.modelId)
+      target.fold(m): spec =>
+        val fresh = models.client(spec)
+        if fresh ne m then m.effort.filter(fresh.efforts.contains).foreach(level => fresh.effort = Some(level))
+        fresh
     val nextAgent = moved(agent.model, models.catalog)
     if nextAgent ne agent.model then
       agent.model = nextAgent
       models.rememberLast(nextAgent.ref)
     agent.classifiedModel = agent.classifiedModel.map(moved(_, models.grantingCatalog))
-
-  /** Atomically apply top-level JSON updates to `path`, invoke `onReload` so callers refresh
-    * every dependent catalog/cache, and return the override-aware saved note. */
-  def persistTopLevel(
-    cwd: Path,
-    globalDir: Path,
-    path: Path,
-    updates: List[(String, Option[ujson.Value])],
-    reportKey: String,
-    onReload: () => Unit,
-    configuration: () => Configuration,
-    onError: String => Unit,
-  ): String =
-    def write(): Unit =
-      Config.editFile(path): text =>
-        updates.foldLeft(text):
-          case (current, (key, Some(v))) =>
-            ObjectText.withTopLevel(current, key, v, after = List("model"), where = path.toString)
-          case (current, (key, None)) =>
-            ObjectText.withMember(current, List(key), None, path.toString)
-    try
-      ConfigEdits.editConfigs(cwd, globalDir, List(path))(write()):
-        onReload()
-        ConfigEdits.saved(configuration(), cwd, reportKey, path)
-    catch
-      case NonFatal(e) =>
-        onError(s"could not save the choice to ${ConfigEdits.display(cwd, path)}: ${Debug.message(e)}")
-        ""
-
-  /** Persist top-level model/effort settings to `cwd/.atc/config.json` when present and distinct
-    * from the global config in `globalDir`. Always invokes `onReload` so caches stay consistent. */
-  def rememberProjectSettings(
-    cwd: Path,
-    globalDir: Path,
-    updates: List[(String, Option[ujson.Value])],
-    reportKey: String,
-    onReload: () => Unit,
-    configuration: () => Configuration,
-    onError: String => Unit,
-  ): String =
-    val path = Config.projectPath(cwd)
-    val globalPath = globalDir / "config.json"
-    if !Files.isRegularFile(path) || Config.samePath(path, globalPath) then ""
-    else persistTopLevel(cwd, globalDir, path, updates, reportKey, onReload, configuration, onError)
+    models.pruneRetired(agent.model :: agent.classifiedModel.toList)
 
   /** Group provider `edits` by target config file (`into` when specified, else [[ProviderEdits.files]]). */
   def providerEditFiles(

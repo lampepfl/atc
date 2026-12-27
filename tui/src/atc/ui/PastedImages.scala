@@ -9,26 +9,32 @@ import atc.protocol.ImageInfo
 private[ui] final class PastedImages:
   private val held = Placeholders[ImageInfo]()
 
-  /** Forget the images: a new read begins. */
-  def clear(): Unit = held.clear()
-  def size: Int = held.size
+  export held.{clear, endingWith, size, spans}
 
   /** Record `image` and return its chip for the buffer. */
   def add(image: ImageInfo): String = held.add(image)(PastedImages.placeholder(_, image))
 
-  def endingWith(prefix: String): Option[String] = held.endingWith(prefix)
-
-  /** Where chips are in `line`, to highlight them. */
-  def spans(line: String): List[(Int, Int)] = held.in(line).map((from, until, _) => (from, until))
-
-  /** The images whose chips are left in `line`, in order, and the text to send with them:
-    * `line` with its chips as references, or nothing when it holds only chips. */
-  def extract(line: String): (String, List[ImageInfo]) =
+  /** The images whose chips are left in `line`, in order, and the text to send with them.
+    * When `keepChips` is true (normal submission), chips stay in `line` as references unless
+    * `line` holds only chips; when false (interrupted/woken draft), chips are stripped so
+    * carried-over text does not retain dead literal placeholders. */
+  def extract(line: String, keepChips: Boolean = true): (String, List[ImageInfo]) =
     val found = held.in(line)
     if found.isEmpty then (line, Nil)
     else
-      val rest = found.foldRight(line) { case ((from, until, _), text) => text.patch(from, "", until - from) }
-      (if rest.trim.isEmpty then "" else line, found.map(_._3))
+      val rest = found.foldRight(line):
+        case ((from, until, _), text) =>
+          val dropFrom =
+            if !keepChips && from > 0 && text.charAt(from - 1) == ' ' && until < text.length &&
+              text.charAt(until) == ' '
+            then from - 1
+            else from
+          text.patch(dropFrom, "", until - dropFrom)
+      val text =
+        if rest.trim.isEmpty then ""
+        else if keepChips then line
+        else rest.trim
+      (text, found.map(_._3))
 
 private[ui] object PastedImages:
   /** Build a concise chip such as `[Image #1: shot.png 1280x720]` or `[Image #2: clipboard]`. */
