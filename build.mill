@@ -319,6 +319,19 @@ object app extends AtcScalaModule:
     // Avoid Windows' command-line length limit for the forked test JVM.
     def testUseArgsFile = scala.util.Properties.isWin
 
+  /** The `test` suites run against the packaged `atc.jar` and `atc-lib.jar`. `test` itself uses the
+    * full dependencies, so it cannot notice a class that ProGuard or an assembly rule wrongly drops. */
+  object jarTest extends AtcTests:
+    def testClasspath = Task { test.testClasspath() }
+    def runClasspath = Task {
+      val packaged = app.runClasspath().map(_.path).toSet
+      // Not a bare `assembly()`, which is this module's own and holds the full SDKs.
+      app.assembly() +: test.runClasspath().filterNot(ref => packaged(ref.path))
+    }
+    def forkArgs = Task {
+      Seq(s"-Datc.lib.classpath=${lib.assembly().path}", "-Dfile.encoding=UTF-8", "-Djava.awt.headless=true")
+    }
+
 /** Build the release jars under `out/dist.dest/`; the `atc` and `atc.ps1` wrappers run them. */
 def dist = Task {
   val libJar = lib.assembly().path

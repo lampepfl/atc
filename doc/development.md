@@ -25,6 +25,7 @@ compiler upgrades must pass the capability and sandbox suites.
 ./mill app.test.testOnly atc.sandbox.ReplInterruptionSuite
 ./mill app.test.testOnly atc.sandbox.ReplSessionSuite
 ./mill app.test.testOnly atc.sandbox.ReplSessionSuite -- '*timeout*'
+./mill app.jarTest.testOnly 'atc.llm.*'       # provider suites against the packaged jars
 ./mill __.checkFormat
 ./mill __.reformat
 ./mill shared.jvm.test + tui.jvm.test          # protocol and terminal client on the JVM
@@ -55,6 +56,8 @@ of reachable SDK models) over the SDK JARs (`app.shrunkSdkJar`); `atc-lib.jar` k
 `.tasty` files intact for REPL compilation, and provider adapters construct the specific SDK
 service implementations (`ResponseServiceImpl`, `ChatCompletionServiceImpl`, `MessageServiceImpl`,
 `ModelServiceImpl`) directly from `ClientOptions` so unused endpoint trees stay unreachable.
+`app.test` runs on the full SDKs, so `app.jarTest` runs the same suites on the packaged JARs; run
+its provider suites after changing an SDK version, the ProGuard rules or the assembly exclusions.
 
 `distTui` links the terminal client with Scala Native as `out/distTui.dest/atc-tui-<os>-<arch>`
 for the host platform. It requires [clang](https://scala-native.org/en/stable/user/setup.html)

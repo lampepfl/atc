@@ -80,6 +80,11 @@ jobs:
       if: ${{ !cancelled() && runner.os != 'Windows' }}
       shell: bash
       run: ./mill app.test + shared.jvm.test + shared.native.test + tui.jvm.test + tui.native.test
+    # `app.test` uses the full provider SDKs; only the packaged jar shows whether shrinking them broke a provider.
+    - name: Run provider tests against the packaged jar
+      if: ${{ !cancelled() && runner.os == 'Linux' }}
+      shell: bash
+      run: ./mill app.jarTest.testOnly 'atc.llm.*'
     - name: Run REPL interruption suite in isolation
       if: ${{ !cancelled() && runner.os != 'Windows' }}
       shell: bash
