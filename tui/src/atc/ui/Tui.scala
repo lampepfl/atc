@@ -619,11 +619,14 @@ final class Tui(
   // The operation is set inside the pop-up, under its lock: pop-ups that `parallel` tasks
   // open take turns, and each restores the operation it found when its turn came.
   def askPermission(req: PermissionRequest): Decision =
+    askPermissionAnswer(req).decision
+
+  def askPermissionAnswer(req: PermissionRequest): PermissionDecision =
     val summary = s"${req.title} (${req.details.mkString(", ")})"
     popupBlock("permission", summary):
       alerts.alert(s"Permission needed: $summary")
       val countdown = req.timeoutSeconds.filter(_ > 0).map(s => Countdown(s.seconds))
-      statusLine.withOperation("waiting for permission")(dialogs.permission(req, countdown))
+      statusLine.withOperation("waiting for permission")(dialogs.permissionAnswer(req, countdown))
 
   /** Ask the user to approve creating or updating a project skill, with full content/diff preview. */
   def confirmSkill(preview: SkillRequest): Decision =

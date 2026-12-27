@@ -7,9 +7,16 @@ import java.util.regex.{Pattern, PatternSyntaxException}
   * are alternatives. Matching is case-insensitive where file names are (Windows and macOS). */
 private[atc] object PathGlob:
   def pattern(glob: String): Pattern =
+    pattern(glob, caseSensitive = !Platform.caseInsensitivePaths)
+
+  /** Compile `glob` with explicit case sensitivity (for platform-independent domains such as URLs). */
+  def pattern(glob: String, caseSensitive: Boolean): Pattern =
     // A malformed class or brace group surfaces as an error about the glob, not the regex.
-    // DOTALL: a file name may hold a line terminator, which `**` must span like any character.
-    try Pattern.compile(source(glob), Platform.pathRegexFlags | Pattern.DOTALL)
+    // DOTALL: a path segment may hold a line terminator, which `**` must span like any character.
+    val flags =
+      if caseSensitive then Pattern.DOTALL
+      else Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE | Pattern.DOTALL
+    try Pattern.compile(source(glob), flags)
     catch
       case e: PatternSyntaxException =>
         throw IllegalArgumentException(s"bad glob '$glob': ${e.getDescription}")

@@ -3,6 +3,7 @@ package atc.perms
 import atc.concurrent.StateRef
 import atc.platform.PlatformPath
 
+import java.net.URI
 import java.nio.file.{Files, LinkOption, Path}
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -82,7 +83,8 @@ enum SessionGrant:
     case File(path, access) => s"${access.label} on ${PlatformPath.portable(path)}"
     case Memory(namespace, access) => s"memory ${access.label} on $namespace"
     case Command(pattern) => s"commands: $pattern"
-    case Host(pattern) => s"hosts: $pattern"
+    case Host(pattern) =>
+      if NetworkPattern.isUrlPattern(pattern) then s"url: $pattern" else s"hosts: $pattern"
 
 /** Immutable bundle of grants attached to a [[Scope]]. Replacing the whole bundle
   * atomically avoids torn reads across grant categories while preserving reference
@@ -91,7 +93,7 @@ private[perms] final case class ScopeGrants(
   files: List[(Path, Access)] = Nil,
   memory: List[(String, Access)] = Nil,
   commands: List[String] = Nil,
-  hosts: List[String] = Nil,
+  hosts: List[NetworkPattern] = Nil,
 )
 
 /** A permission scope opened by a `request*` call. Its grants add to those
@@ -181,10 +183,10 @@ final class Policy(
     baseCommands.map(GlobMatcher.compileCommandPattern)
   private val compiledDenyCommands: List[GlobMatcher.CompiledCommandPattern] =
     denyCommands.map(GlobMatcher.compileCommandPattern)
-  private val compiledBaseHosts: List[(String, String)] =
-    baseHosts.map(p => p -> GlobMatcher.normalizeHost(p))
-  private val compiledDenyHosts: List[(String, String)] =
-    denyHosts.map(p => p -> GlobMatcher.normalizeHost(p))
+  private val compiledBaseHosts: List[NetworkPattern] =
+    baseHosts.map(NetworkPattern.parse)
+  private val compiledDenyHosts: List[NetworkPattern] =
+    denyHosts.map(NetworkPattern.parse)
 
   // ── shared hierarchical evaluation (files & memory) ───────────────
 
@@ -485,38 +487,100 @@ final class Policy(
 
   // ── network ───────────────────────────────────────────────────────
 
-  /** The `denyHosts` pattern refusing `host`, if any. */
+  /** The `denyHosts` pattern refusing `target`, if any. */
+  def urlDenied(target: NetworkTarget): Option[String] =
+    compiledDenyHosts.find(_.matchesDeny(target)).map(_.raw)
+
+  /** The `denyHosts` pattern refusing `url`, if any. */
+  def urlDenied(url: String): Option[String] =
+    urlDenied(NetworkPattern.parseTarget(URI(url), url))
+
+  /** Whether `scopeId` may reach `target` (respecting mode, `denyHosts`, configured rules, and grants). */
+  def urlAllowed(scopeId: ScopeId, target: NetworkTarget): Boolean =
+    if !mode.allowsNetwork then false
+    else urlDenied(target).isEmpty && urlPermitted(scope(scopeId), target)
+
+  /** Whether `scopeId` may reach `url`. */
+  def urlAllowed(scopeId: ScopeId, url: String): Boolean =
+    urlAllowed(scopeId, NetworkPattern.parseTarget(URI(url), url))
+
+  private def urlPermitted(s: Scope, target: NetworkTarget): Boolean =
+    compiledBaseHosts.exists(_.matchesAllow(target)) ||
+      s.chain.exists(_.grants.hosts.exists(_.matchesAllow(target)))
+
+  /** The bare-host `denyHosts` pattern refusing `host`, if any. */
   def hostDenied(host: String): Option[String] =
-    hostDenied(host, GlobMatcher.normalizeHost(host))
+    val normHost = GlobMatcher.normalizeHost(host)
+    compiledDenyHosts.find(_.matchesBareHost(host, normHost)).map(_.raw)
 
-  private def hostDenied(rawHost: String, normHost: String): Option[String] =
-    compiledDenyHosts.find((_, normPat) => GlobMatcher.matchesNormalizedHost(rawHost, normHost, normPat)).map(_._1)
-
+  /** Whether `scopeId` holds a bare-host grant covering `host` (with no bare-host deny). */
   def hostAllowed(scopeId: ScopeId, host: String): Boolean =
     if !mode.allowsNetwork then false
     else
       val normHost = GlobMatcher.normalizeHost(host)
-      hostDenied(host, normHost).isEmpty && hostPermitted(scope(scopeId), host, normHost)
+      compiledDenyHosts.forall(!_.matchesBareHost(host, normHost)) &&
+      (compiledBaseHosts.exists(_.matchesBareHost(host, normHost)) ||
+        scope(scopeId).chain.exists(_.grants.hosts.exists(_.matchesBareHost(host, normHost))))
 
-  private def hostPermitted(s: Scope, rawHost: String, normHost: String): Boolean =
-    compiledBaseHosts.exists((_, normPat) => GlobMatcher.matchesNormalizedHost(rawHost, normHost, normPat)) ||
-      s.chain.exists(_.grants.hosts.exists(p =>
-        GlobMatcher.matchesNormalizedHost(rawHost, normHost, GlobMatcher.normalizeHost(p))
-      ))
+  private def patternCovered(s: Scope, requested: NetworkPattern): Boolean =
+    compiledBaseHosts.exists(NetworkPattern.covers(_, requested)) ||
+      s.chain.exists(_.grants.hosts.exists(NetworkPattern.covers(_, requested)))
+
+  private def networkPhrase(patterns: List[NetworkPattern]): String =
+    val shown = patterns.map(_.canonical).mkString(", ")
+    if patterns.forall(_.isUrl) then s"URLs $shown"
+    else if patterns.exists(_.isUrl) then s"network $shown"
+    else s"hosts $shown"
+
+  private def denyOverlapHits(requested: List[NetworkPattern]): List[String] =
+    (for
+      req <- requested
+      denied <- compiledDenyHosts
+      if NetworkPattern.overlapsDeny(req, denied)
+    yield s"'${req.canonical}' (deny pattern '${denied.raw}')").distinct
+
+  /** Parse, canonicalize, and check `rawPatterns` against `denyHosts`. Used both before saving
+    * user-edited prompt grants and as defense-in-depth inside [[requestNet]]. */
+  private[atc] def validateNetworkGrant(rawPatterns: List[String]): Either[String, List[NetworkPattern]] =
+    val trimmed = rawPatterns.map(_.trim).filter(_.nonEmpty)
+    if trimmed.isEmpty then Left("at least one host or URL pattern is required")
+    else
+      try
+        val parsed = trimmed.map(NetworkPattern.parse).distinctBy(_.canonical).sortBy(_.canonical)
+        val hits = denyOverlapHits(parsed)
+        if hits.nonEmpty then
+          Left(s"denied by configuration: ${hits.mkString(", ")}")
+        else Right(parsed)
+      catch
+        case e: IllegalArgumentException => Left(Option(e.getMessage).filter(_.nonEmpty).getOrElse("invalid pattern"))
 
   def requestNet(parentId: ScopeId, requested: List[String], reason: String): ScopeId =
-    val hosts = normalized(requested)
     val parent = scope(parentId)
     if !mode.allowsNetwork then
       throw SecurityException(s"Access denied: the sandbox is in ${mode.label} mode; the network is not reachable")
-    refuseDenied("host", hosts, denyHosts, GlobMatcher.matchesHost)
-    // Coverage is by glob/canonical-host matching, not textual equality. In
-    // particular, a standing `*` grant needs no prompt for a concrete host and
-    // an exact `::1` grant covers the equivalent expanded IPv6 spelling.
-    val missing = hosts.filterNot(host => hostPermitted(parent, host, GlobMatcher.normalizeHost(host)))
-    if missing.nonEmpty then
-      decide(NetRequest(missing, reason), s"hosts ${missing.mkString(", ")}")
-    openScope(parent, hosts = missing)
+    val patterns = requested
+      .map(_.trim)
+      .filter(_.nonEmpty)
+      .map(NetworkPattern.parse)
+      .distinctBy(_.canonical)
+      .sortBy(_.canonical)
+    refuseDeniedNetwork(patterns)
+    // Coverage is directional: a standing grant covers a requested pattern only
+    // when every concrete URL permitted by the request is already permitted.
+    val missing = patterns.filterNot(patternCovered(parent, _))
+    val granted =
+      if missing.isEmpty then Nil
+      else decideNet(NetRequest(missing.map(_.canonical), reason), missing)
+    openScope(parent, hosts = granted)
+
+  private def refuseDeniedNetwork(requested: List[NetworkPattern]): Unit =
+    val hits = denyOverlapHits(requested)
+    if hits.nonEmpty then
+      throw SecurityException(
+        s"Access denied by the configuration: the network ${if hits.size == 1 then "pattern" else "patterns"} " +
+          s"${hits.mkString(", ")} may not be granted, so the user is not asked. " +
+          "Do not retry: report this to the user instead."
+      )
 
   /** Requested patterns trimmed, without blanks or duplicates, and sorted, so that the
     * prompt and the decision notes list them in the same order. */
@@ -575,13 +639,57 @@ final class Policy(
       case Decision.AllowOnce => ()
       case Decision.AllowSession | Decision.AllowAlways => remember(request)
 
+  /** Network-specific variant of [[decide]] that supports user-edited (e.g. URL-narrowed)
+    * patterns returned in [[PermissionAnswer.hosts]], validating them against `denyHosts` before
+    * recording the decision, remembering session grants, or opening the scope. */
+  private def decideNet(request: NetRequest, requestedPatterns: List[NetworkPattern]): List[NetworkPattern] =
+    val initialWhat = networkPhrase(requestedPatterns)
+    if autoReject.contains(0) then
+      recordRejection(request, initialWhat)
+      throw SecurityException(
+        s"Access denied: auto-reject is on, so permission requests are rejected without asking the user: $initialWhat. " +
+          "Do not retry it; work within the current permissions and say what you need."
+      )
+    val answer = prompter.askAnswer(request, autoRejectTimeout)
+    val isAllow =
+      answer.decision == Decision.AllowOnce ||
+        answer.decision == Decision.AllowSession ||
+        answer.decision == Decision.AllowAlways
+    val (effectiveRequest, effectivePatterns, effectiveWhat) = answer.hosts match
+      case Some(edited) if isAllow =>
+        validateNetworkGrant(edited) match
+          case Right(pats) =>
+            val canon = pats.map(_.canonical)
+            (NetRequest(canon, request.reason), pats, networkPhrase(pats))
+          case Left(err) =>
+            recordDecision(Decision.Deny, initialWhat)
+            throw SecurityException(s"Access denied: edited network grant rejected ($err)")
+      case _ => (request, requestedPatterns, initialWhat)
+    recordDecision(answer.decision, effectiveWhat)
+    answer.decision match
+      case Decision.Deny => throw SecurityException(s"Access denied by the user: $effectiveWhat")
+      case Decision.TimedOut =>
+        recordRejection(request, initialWhat)
+        throw SecurityException(
+          s"Access denied: nobody answered the permission request for $initialWhat in time, so it was auto-rejected"
+        )
+      case Decision.Revise(_) =>
+        throw SecurityException(
+          s"Permission request not approved: $initialWhat. The user supplied instructions to revise it."
+        )
+      case Decision.AllowOnce => effectivePatterns
+      case Decision.AllowSession | Decision.AllowAlways =>
+        remember(effectiveRequest)
+        effectivePatterns
+
   /** Record `request`'s grant on the base scope, for the rest of the session. */
   private def remember(request: PermissionRequest): Unit = base.updateGrants: g =>
     request match
       case r: FileRequest => g.copy(files = ((r.path -> r.access) :: g.files).distinct)
       case r: MemoryRequest => g.copy(memory = ((r.namespace -> r.access) :: g.memory).distinct)
       case r: ExecRequest => g.copy(commands = (g.commands ++ r.commands).distinct)
-      case r: NetRequest => g.copy(hosts = (g.hosts ++ r.hosts).distinct)
+      case r: NetRequest =>
+        g.copy(hosts = (g.hosts ++ r.hosts.map(NetworkPattern.parse)).distinctBy(_.canonical))
 
   private final case class RejectionLog(
     nextSeq: Int = 0,
@@ -646,7 +754,7 @@ final class Policy(
     fileGrants: List[(Path, Access)] = Nil,
     memoryGrants: List[(String, Access)] = Nil,
     commands: List[String] = Nil,
-    hosts: List[String] = Nil
+    hosts: List[NetworkPattern] = Nil
   ): ScopeId =
     val s =
       Scope(ScopeId(nextId.getAndIncrement()), Some(parent), ScopeGrants(fileGrants, memoryGrants, commands, hosts))
@@ -693,7 +801,8 @@ final class Policy(
     val g = base.grants
     g.files.reverse.distinct.map((path, access) => SessionGrant.File(path, access)) ++
       g.memory.reverse.distinct.map((ns, access) => SessionGrant.Memory(ns, access)) ++
-      g.commands.distinct.map(SessionGrant.Command(_)) ++ g.hosts.distinct.map(SessionGrant.Host(_))
+      g.commands.distinct.map(SessionGrant.Command(_)) ++
+      g.hosts.map(_.canonical).distinct.map(SessionGrant.Host(_))
 
   /** The session file grants. Every change replaces the list, so a caller can
     * tell by reference whether they changed. */
@@ -705,7 +814,8 @@ final class Policy(
       case SessionGrant.File(path, access) => g.copy(files = g.files.filterNot(_ == (path -> access)))
       case SessionGrant.Memory(ns, access) => g.copy(memory = g.memory.filterNot(_ == (ns -> access)))
       case SessionGrant.Command(pattern) => g.copy(commands = g.commands.filterNot(_ == pattern))
-      case SessionGrant.Host(pattern) => g.copy(hosts = g.hosts.filterNot(_ == pattern))
+      case SessionGrant.Host(pattern) =>
+        g.copy(hosts = g.hosts.filterNot(p => p.raw == pattern || p.canonical == pattern))
 
   /** Number of canonical paths currently memoized (tests and diagnostics). */
   private[atc] def matchingRulesCacheSize: Int = matchingRulesCache.size
@@ -754,7 +864,7 @@ final class Policy(
     lines += s"Commands: ${listOf(baseCommands)}${session(g.commands)}"
     if denyCommands.nonEmpty then
       lines += s"  always refused: ${denyCommands.mkString(", ")}"
-    lines += s"Hosts:    ${listOf(baseHosts)}${session(g.hosts)}"
+    lines += s"Hosts:    ${listOf(baseHosts)}${session(g.hosts.map(_.canonical))}"
     if denyHosts.nonEmpty then
       lines += s"  always refused: ${denyHosts.mkString(", ")}"
     if environmentRules.nonEmpty || denyEnv.nonEmpty then

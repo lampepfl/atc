@@ -42,11 +42,13 @@ object ClientMessage:
     literal: Boolean = false,
   ) extends ClientMessage
 
-  /** `decision`: `allow_once`, `allow_session`, `allow_always`, `deny`, `revise`, or `timed_out`. */
+  /** `decision`: `allow_once`, `allow_session`, `allow_always`, `deny`, `revise`, or `timed_out`.
+    * For network permission requests, `hosts` may supply user-edited/narrowed URL or host patterns. */
   @key("permission_response") final case class PermissionResponse(
     id: String,
     decision: String,
     instructions: Option[String] = None,
+    hosts: Option[List[String]] = None,
   ) extends ClientMessage
   @key("skill_response") final case class SkillResponse(
     id: String,

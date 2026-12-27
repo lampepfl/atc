@@ -9,7 +9,7 @@ import atc.host.{FileChange, Host}
 import atc.lib.Todo
 import atc.llm.{CancelledException, ChatModel, ImageInput, TokenUsage}
 import atc.memory.MemoryStore
-import atc.perms.{Decision, PermissionRequest, Policy, ScopeId}
+import atc.perms.{Decision, PermissionAnswer, PermissionRequest, Policy, ScopeId}
 import atc.platform.PlatformPath
 import atc.skills.{Skill, Skills, SkillWritePreview}
 import atc.ui.Ansi
@@ -81,25 +81,28 @@ private[server] final class ServerSession(
     val dir = Option(cwd.getFileName).fold(PlatformPath.display(cwd))(_.toString)
     customTitle.getOrElse(s"atc · $dir")
 
-  private def askPermission(request: PermissionRequest, timeout: Option[FiniteDuration]): Decision =
+  private def askPermissionAnswer(request: PermissionRequest, timeout: Option[FiniteDuration]): PermissionAnswer =
     val timeoutSeconds = timeout.map(_.toSeconds.toInt)
-    SessionCore.askAndPersist(
+    SessionCore.askAndPersistAnswer(
       request,
-      req => ProjectRules.plan(cwd, req).map(plan => ProjectRules.displayTarget(cwd, plan.config)),
+      req => ProjectRules.plan(cwd, req, globalDir).map(plan => ProjectRules.displayTarget(cwd, plan.config)),
       (req, target) =>
         transport.requestPopup("permission_response", Some(transport.activeGeneration))(id =>
           ServerProtocol.permissionRequest(id, req, target, timeoutSeconds)
         )
-          .map(ServerProtocol.parsePermissionDecision(_, allowAlwaysPermitted = target.isDefined))
-          .getOrElse(Decision.Deny),
-      req => ProjectRules.save(cwd, req),
+          .map(ServerProtocol.parsePermissionAnswer(_, allowAlwaysPermitted = target.isDefined))
+          .getOrElse(PermissionAnswer(Decision.Deny)),
+      edited => runtime.policy.validateNetworkGrant(edited).map(_.map(_.canonical)),
+      req => ProjectRules.save(cwd, req, globalDir),
       msg => transport.emit(ServerEvent.Info(msg)),
       msg => transport.emit(ServerEvent.Error(msg)),
     )
 
   private val frontend: SessionCore.Frontend = new SessionCore.Frontend:
     def askPermission(request: PermissionRequest, timeout: Option[FiniteDuration]): Decision =
-      ServerSession.this.askPermission(request, timeout)
+      ServerSession.this.askPermissionAnswer(request, timeout).decision
+    override def askPermissionAnswer(request: PermissionRequest, timeout: Option[FiniteDuration]): PermissionAnswer =
+      ServerSession.this.askPermissionAnswer(request, timeout)
     def confirmSkill(preview: SkillWritePreview, timeout: Option[FiniteDuration]): Decision =
       val timeoutSeconds = timeout.map(_.toSeconds.toInt)
       transport.requestPopup("skill_response", Some(transport.activeGeneration))(id =>

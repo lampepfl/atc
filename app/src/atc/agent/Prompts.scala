@@ -218,7 +218,10 @@ object Prompts:
          |   expression, end snippets with `println` or `()` rather than a large value already printed.
          |6. Request missing permissions narrowly. When an operation throws `SecurityException: Access denied ...`,
          |   the message names the `request*` block to use; wrap only the operations requiring it with a concise
-         |   `reason`. Every user decision is appended to the tool result: *Allow once* covers only that block (so
+         |   `reason`. For `requestNetwork` on multi-tenant hosts (GitHub, GitLab, Hugging Face, cloud storage, etc.),
+         |   prefer specific URL prefixes (`"https://github.com/owner/repo"`, `"https://raw.githubusercontent.com/owner/repo"`)
+         |   over whole domains so unrelated repositories or buckets stay blocked. Every user decision is appended to
+         |   the tool result: *Allow once* covers only that block (so
          |   later calls need their own `request*` block), whereas *Allow for this session* persists. Never repeat a
          |   denied request unchanged or in a loop; if the user supplies revision feedback, issue a narrower request
          |   excluding what they rejected, or ask a focused question if the intended scope is unclear.

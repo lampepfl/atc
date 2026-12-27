@@ -13,11 +13,14 @@ import {
   appendPromptAnswerBox,
   applyPromptOutcome,
   createReviseSection,
+  networkPrefixSuggestions,
   OpenPromptEntry,
   parseDetailRow,
   PromptCardContext,
   PromptOutcome,
+  validateNetworkDraft,
 } from './prompts/cardHelpers';
+export { networkPrefixSuggestions, validateNetworkDraft };
 import { renderContinueCardView, renderSkillCardView, renderTrustCardView } from './prompts/skillTrustCards';
 
 export interface PromptCardsHost {
@@ -128,6 +131,29 @@ export class PromptCardsController {
     const controls = document.createElement('div');
     controls.className = 'prompt-controls';
 
+    const originalHosts = ev.kind === 'network' && ev.hosts && ev.hosts.length > 0 ? [...ev.hosts] : null;
+    let networkInputs: HTMLInputElement[] = [];
+    let networkErrorEl: HTMLDivElement | null = null;
+    let networkEditBox: HTMLDivElement | null = null;
+
+    const getEditedHosts = (): { hosts?: string[]; error?: string } => {
+      if (!originalHosts || !networkEditBox || networkEditBox.classList.contains('hidden')) {
+        return {};
+      }
+      const rawValues = networkInputs.map((inp) => inp.value.trim());
+      const nonEmpty = rawValues.filter((v) => v.length > 0);
+      const unchanged =
+        nonEmpty.length === originalHosts.length && nonEmpty.every((v, i) => v === originalHosts[i]);
+      if (unchanged) {
+        return {};
+      }
+      const err = validateNetworkDraft(nonEmpty);
+      if (err) {
+        return { error: err };
+      }
+      return { hosts: nonEmpty };
+    };
+
     const primaryRow = document.createElement('div');
     primaryRow.className = 'action-grid';
 
@@ -140,7 +166,8 @@ export class PromptCardsController {
       outcome: PromptOutcome,
       icon: string,
       noteText?: string,
-      expired = false
+      expired = false,
+      noteLabel = 'Instructions'
     ) => {
       if (settled) {
         return;
@@ -153,7 +180,7 @@ export class PromptCardsController {
       controls.remove();
       applyPromptOutcome(card, header, label, outcome, icon);
       if (noteText && noteText.trim().length > 0) {
-        appendPromptAnswerBox(body, 'Instructions', noteText);
+        appendPromptAnswerBox(body, noteLabel, noteText);
       }
       this.finishPromptOverlayCard(card);
     };
@@ -168,9 +195,160 @@ export class PromptCardsController {
       if (settled || this.host.getConnectionStatus() !== 'ready') {
         return;
       }
-      this.host.sendAtc({ type: 'permission_response', id: ev.id, decision, instructions });
-      finalizeCard(label, outcome, icon, instructions);
+      const isAllow = decision === 'allow_once' || decision === 'allow_session' || decision === 'allow_always';
+      let approvedHosts: string[] | undefined;
+      if (isAllow) {
+        const edited = getEditedHosts();
+        if (edited.error) {
+          if (networkErrorEl) {
+            networkErrorEl.textContent = edited.error;
+            networkErrorEl.classList.remove('hidden');
+          }
+          networkInputs[0]?.focus();
+          return;
+        }
+        approvedHosts = edited.hosts;
+      }
+      this.host.sendAtc({
+        type: 'permission_response',
+        id: ev.id,
+        decision,
+        instructions,
+        ...(approvedHosts ? { hosts: approvedHosts } : {}),
+      });
+      if (approvedHosts) {
+        finalizeCard(label, outcome, icon, approvedHosts.join('\n'), false, 'Approved targets');
+      } else {
+        finalizeCard(label, outcome, icon, instructions);
+      }
     };
+
+    if (originalHosts) {
+      const editToggleRow = document.createElement('div');
+      editToggleRow.className = 'action-link-row network-edit-toggle-row';
+      const editToggle = document.createElement('button');
+      editToggle.type = 'button';
+      editToggle.className = 'text-link-btn';
+      editToggle.textContent = 'Edit URLs / narrow scope…';
+
+      networkEditBox = document.createElement('div');
+      networkEditBox.className = 'network-edit-box hidden';
+
+      const rowsContainer = document.createElement('div');
+      rowsContainer.className = 'network-edit-rows';
+
+      networkErrorEl = document.createElement('div');
+      networkErrorEl.className = 'network-edit-error hidden';
+
+      const clearError = () => {
+        if (networkErrorEl) {
+          networkErrorEl.textContent = '';
+          networkErrorEl.classList.add('hidden');
+        }
+      };
+
+      const syncRemoveButtons = () => {
+        const removeBtns = rowsContainer.querySelectorAll<HTMLButtonElement>('.network-edit-remove');
+        removeBtns.forEach((btn) => {
+          btn.disabled = networkInputs.length <= 1;
+        });
+      };
+
+      const addHostRow = (initialValue: string) => {
+        const rowWrap = document.createElement('div');
+        rowWrap.className = 'network-edit-entry';
+
+        const inputRow = document.createElement('div');
+        inputRow.className = 'network-edit-input-row';
+
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'revise-input network-edit-input';
+        input.value = initialValue;
+        input.placeholder = 'https://github.com/owner/repo';
+        input.addEventListener('input', clearError);
+
+        const removeBtn = document.createElement('button');
+        removeBtn.type = 'button';
+        removeBtn.className = 'btn btn-secondary btn-sm network-edit-remove';
+        removeBtn.textContent = '×';
+        removeBtn.title = 'Remove target';
+        removeBtn.addEventListener('click', () => {
+          if (networkInputs.length <= 1) {
+            return;
+          }
+          networkInputs = networkInputs.filter((x) => x !== input);
+          rowWrap.remove();
+          syncRemoveButtons();
+          clearError();
+        });
+
+        inputRow.appendChild(input);
+        inputRow.appendChild(removeBtn);
+        rowWrap.appendChild(inputRow);
+
+        const suggestions = networkPrefixSuggestions(initialValue);
+        if (suggestions.length > 0) {
+          const chips = document.createElement('div');
+          chips.className = 'network-edit-chips';
+          for (const suggestion of suggestions) {
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = 'network-edit-chip';
+            chip.textContent = suggestion.label;
+            chip.title = suggestion.value;
+            chip.addEventListener('click', () => {
+              input.value = suggestion.value;
+              clearError();
+              input.focus();
+              if (suggestion.focusEnd) {
+                input.setSelectionRange(input.value.length, input.value.length);
+              }
+            });
+            chips.appendChild(chip);
+          }
+          rowWrap.appendChild(chips);
+        }
+
+        networkInputs.push(input);
+        rowsContainer.appendChild(rowWrap);
+        syncRemoveButtons();
+      };
+
+      for (const h of originalHosts) {
+        addHostRow(h);
+      }
+
+      const footer = document.createElement('div');
+      footer.className = 'network-edit-footer';
+      const addBtn = document.createElement('button');
+      addBtn.type = 'button';
+      addBtn.className = 'text-link-btn';
+      addBtn.textContent = '+ Add URL';
+      addBtn.addEventListener('click', () => {
+        addHostRow('');
+        networkInputs[networkInputs.length - 1]?.focus();
+      });
+      footer.appendChild(addBtn);
+
+      networkEditBox.appendChild(rowsContainer);
+      networkEditBox.appendChild(footer);
+      networkEditBox.appendChild(networkErrorEl);
+
+      editToggle.addEventListener('click', () => {
+        if (!networkEditBox) {
+          return;
+        }
+        networkEditBox.classList.toggle('hidden');
+        if (!networkEditBox.classList.contains('hidden')) {
+          networkInputs[0]?.focus();
+        }
+      });
+
+      editToggleRow.appendChild(editToggle);
+      controls.appendChild(editToggleRow);
+      controls.appendChild(networkEditBox);
+    }
 
     this.openPromptCards.set(ev.id, {
       kind: 'turn',

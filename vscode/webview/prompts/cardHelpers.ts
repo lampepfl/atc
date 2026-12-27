@@ -130,3 +130,96 @@ export function createReviseSection(
 
   return { linkRow, reviseBox };
 }
+
+export interface NetworkPrefixSuggestion {
+  label: string;
+  value: string;
+  focusEnd?: boolean;
+}
+
+/** Suggest useful URL scope adjustments for a requested host or URL entry. */
+export function networkPrefixSuggestions(raw: string): NetworkPrefixSuggestion[] {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return [];
+  }
+  const schemeIdx = trimmed.indexOf('://');
+  if (schemeIdx < 0 && !trimmed.includes('/')) {
+    if (trimmed.includes('*') || trimmed.includes(':')) {
+      return [];
+    }
+    return [{ label: `https://${trimmed}/…`, value: `https://${trimmed}/`, focusEnd: true }];
+  }
+  const prefix = schemeIdx >= 0 ? trimmed.slice(0, schemeIdx + 3) : '';
+  const rest = schemeIdx >= 0 ? trimmed.slice(schemeIdx + 3) : trimmed;
+  const slash = rest.indexOf('/');
+  if (slash < 0) {
+    return [];
+  }
+  const authority = rest.slice(0, slash);
+  const pathPart = rest.slice(slash + 1).replace(/\/+$/, '');
+  const segments = pathPart.split('/').filter((s) => s.length > 0);
+  if (segments.length <= 1) {
+    return [];
+  }
+  const out: NetworkPrefixSuggestion[] = [];
+  const depths = Array.from(new Set([2, 1, 0].filter((d) => d < segments.length)));
+  for (const depth of depths) {
+    const value =
+      depth === 0 ? `${prefix}${authority}` : `${prefix}${authority}/${segments.slice(0, depth).join('/')}`;
+    const label = depth === 0 ? authority : `/${segments.slice(0, depth).join('/')}`;
+    out.push({ label, value });
+  }
+  return out;
+}
+
+/** Lightweight client-side syntax check before sending user-edited network patterns (server also validates). */
+export function validateNetworkDraft(values: string[]): string | null {
+  const cleaned = values.map((v) => v.trim()).filter((v) => v.length > 0);
+  if (cleaned.length === 0) {
+    return 'Enter at least one host or URL pattern.';
+  }
+  for (const item of cleaned) {
+    if (/\s/.test(item)) {
+      return `Whitespace is not allowed: "${item}"`;
+    }
+    if (item.includes('\\') || item.includes('?') || item.includes('#')) {
+      return `Query strings, fragments, and backslashes are not allowed: "${item}"`;
+    }
+    const schemeIdx = item.indexOf('://');
+    if (schemeIdx >= 0) {
+      const scheme = item.slice(0, schemeIdx).toLowerCase();
+      if (scheme !== 'http' && scheme !== 'https') {
+        return `Only http:// and https:// URLs are supported: "${item}"`;
+      }
+      const after = item.slice(schemeIdx + 3);
+      const slash = after.indexOf('/');
+      const authority = slash < 0 ? after : after.slice(0, slash);
+      if (!authority) {
+        return `Missing host in "${item}"`;
+      }
+      if (authority.includes('@')) {
+        return `Credentials ('@') are not allowed: "${item}"`;
+      }
+      if (slash >= 0) {
+        const path = after.slice(slash);
+        if (path.includes('//') || path.split('/').some((s) => s === '.' || s === '..')) {
+          return `Invalid path segment in "${item}"`;
+        }
+      }
+    } else if (item.includes('@')) {
+      return `Credentials ('@') are not allowed: "${item}"`;
+    } else if (item.includes('/')) {
+      const slash = item.indexOf('/');
+      const authority = item.slice(0, slash);
+      const path = item.slice(slash);
+      if (!authority) {
+        return `Missing host before '/' in "${item}"`;
+      }
+      if (path.includes('//') || path.split('/').some((s) => s === '.' || s === '..')) {
+        return `Invalid path segment in "${item}"`;
+      }
+    }
+  }
+  return null;
+}

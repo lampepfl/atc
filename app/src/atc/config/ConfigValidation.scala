@@ -1,7 +1,7 @@
 package atc.config
 
 import atc.Debug
-import atc.perms.{Access, MemoryPattern, Mode, PathPattern, PermissionRequest}
+import atc.perms.{Access, MemoryPattern, Mode, NetworkPattern, PathPattern, PermissionRequest}
 
 import java.nio.file.Paths
 import java.util.Locale
@@ -177,6 +177,11 @@ object ConfigValidation:
     r.rule.access.foreach: a =>
       try Access.parse(a)
       catch case e: IllegalArgumentException => throw invalid(Debug.message(e))
+
+  /** Validate one `hosts` or `denyHosts` entry before startup or after editing a project config. */
+  private[config] def validateNetworkPattern(pattern: String, where: String): Unit =
+    try NetworkPattern.parse(pattern)
+    catch case NonFatal(e) => throw IllegalArgumentException(s"$where: ${Debug.message(e)}")
 
   private def validateName(kind: String, value: String, blankMessage: String): Unit =
     requireValid(value.trim.nonEmpty, blankMessage)

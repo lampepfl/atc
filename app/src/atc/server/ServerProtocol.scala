@@ -7,7 +7,7 @@ import atc.config.{ModelConfig, ProjectTrust}
 import atc.host.FileChange
 import atc.lib.Todo
 import atc.llm.{ImageInput, Images, Msg, TokenUsage}
-import atc.perms.{Decision, ExecRequest, FileRequest, MemoryRequest, NetRequest, PermissionRequest}
+import atc.perms.{Decision, ExecRequest, FileRequest, MemoryRequest, NetRequest, PermissionAnswer, PermissionRequest}
 import atc.platform.PlatformPath
 import atc.protocol.*
 import atc.sandbox.ExecutionResult
@@ -321,6 +321,20 @@ private[atc] object ServerProtocol extends StateEncoding:
         val text = obj.value.get("instructions").flatMap(_.strOpt).map(_.trim).getOrElse("")
         if text.isEmpty then Decision.Deny else Decision.Revise(text)
       case _ => Decision.Deny
+
+  /** Decode a permission response including optional user-edited `hosts` URL patterns. */
+  def parsePermissionAnswer(obj: ujson.Obj, allowAlwaysPermitted: Boolean): PermissionAnswer =
+    val decision = parsePermissionDecision(obj, allowAlwaysPermitted)
+    val isAllow =
+      decision == Decision.AllowOnce || decision == Decision.AllowSession || decision == Decision.AllowAlways
+    val hosts =
+      if !isAllow then None
+      else
+        obj.value.get("hosts").filterNot(_.isNull).map: value =>
+          value.arrOpt match
+            case Some(items) if items.forall(_.strOpt.isDefined) => items.toList.flatMap(_.strOpt)
+            case _ => Nil
+    PermissionAnswer(decision, hosts)
 
   /** Decode a skill approval response; skill creation never permits session-wide approval. */
   def parseSkillDecision(obj: ujson.Obj): Decision =

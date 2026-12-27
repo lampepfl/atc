@@ -598,6 +598,7 @@ export type ClientMessage =
       id: string;
       decision: 'allow_once' | 'allow_session' | 'allow_always' | 'deny' | 'revise' | 'timed_out';
       instructions?: string;
+      hosts?: string[];
     }
   | { type: 'ask_response'; id: string; answer: string | null; remember?: boolean }
   | {

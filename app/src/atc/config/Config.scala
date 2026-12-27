@@ -239,13 +239,14 @@ final case class Config(
   /** Command-line patterns the agent may run without asking (`*` wildcard;
     * a pattern without `*` also matches by word prefix). */
   commands: List[String] = Nil,
-  /** Host patterns the agent may reach without asking. */
+  /** Host or URL prefix patterns the agent may reach without asking
+    * (e.g. `"docs.scala-lang.org"`, `"https://github.com/owner/repo"`). */
   hosts: List[String] = Nil,
   /** Command-line patterns that are always refused (same syntax as `commands`).
     * A matching command fails, and a `requestExec` that would permit one is
     * rejected without asking the user. Deny wins over every allow rule. */
   denyCommands: List[String] = Nil,
-  /** Host patterns that are always refused, like `denyCommands` for `hosts`. */
+  /** Host or URL patterns that are always refused, like `denyCommands` for `hosts`. */
   denyHosts: List[String] = Nil,
   /** Child-process environment override patterns pre-approved across commands,
     * keyed by variable-name glob (`*` wildcard). Each value is a single value-glob

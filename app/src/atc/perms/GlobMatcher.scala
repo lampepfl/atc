@@ -290,7 +290,7 @@ object GlobMatcher:
     else None
 
   /** RFC 5952 compressed form of an uncompressed 8-group IPv6 literal (`fe80:0:0:0:0:0:0:1` -> `fe80::1`). */
-  private def compressIpv6(expanded: String): String =
+  private[perms] def compressIpv6(expanded: String): String =
     val groups = expanded.split(":", -1)
     if groups.length != 8 then expanded
     else

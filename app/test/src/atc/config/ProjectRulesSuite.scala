@@ -256,3 +256,33 @@ class ProjectRulesSuite extends munit.FunSuite:
     // Saving a project memory rule does not trigger ProjectTrust (stays project-scoped).
     assertEquals(ProjectTrust.pending(project, global), None)
     assertEquals(ProjectRules.plan(project, projReq, global), None)
+
+  test("NetRequest saves canonical URL prefixes to hosts, deduplicates equivalents, and reloads into Policy"):
+    val (project, global) = dirs()
+    val urlReq = NetRequest(
+      List("HTTPS://GitHub.COM:443/lampepfl/atc/", "https://raw.githubusercontent.com/lampepfl/atc/"),
+      "read ATC repo",
+    )
+    val note = ProjectRules.save(project, urlReq, global)
+    assert(note.contains("saved to "), note)
+    assertEquals(
+      json(project)("hosts").arr.map(_.str).toList,
+      List("https://github.com/lampepfl/atc", "https://raw.githubusercontent.com/lampepfl/atc"),
+    )
+    assertEquals(ProjectTrust.pending(project, global), None)
+    // Canonical equivalent is recognized as already present.
+    assertEquals(
+      ProjectRules.plan(project, NetRequest(List("https://github.com/lampepfl/atc/**"), "again"), global),
+      None,
+    )
+    // Reloading via Config.load enforces the saved URL prefixes (and blocks other GitHub repos).
+    val loaded = Config.load(project, None, global.resolve("config.json").nn, bundledGlobal = true)
+    val policy = Policy(Nil, Nil, loaded.settings.hosts, _ => Decision.Deny)
+    assert(policy.urlAllowed(ScopeId.Base, "https://github.com/lampepfl/atc/issues/63"))
+    assert(policy.urlAllowed(ScopeId.Base, "https://raw.githubusercontent.com/lampepfl/atc/main/README.md"))
+    assert(!policy.urlAllowed(ScopeId.Base, "https://github.com/other/repo"))
+    assert(!policy.urlAllowed(ScopeId.Base, "https://raw.githubusercontent.com/other/repo/main/README.md"))
+    // Invalid network patterns are not offered and fail to save.
+    val badReq = NetRequest(List("https://github.com/lampepfl/../evil"), "bad")
+    assertEquals(ProjectRules.plan(project, badReq, global), None)
+    intercept[IllegalStateException](ProjectRules.save(project, badReq, global))

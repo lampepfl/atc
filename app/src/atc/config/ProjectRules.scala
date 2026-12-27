@@ -3,7 +3,8 @@ package atc.config
 import atc.TextFiles
 import atc.concurrent.Locks.withLock
 import atc.perms.{
-  ExecRequest, FileRequest, MemoryKey, MemoryPattern, MemoryRequest, NetRequest, PathPattern, PermissionRequest
+  ExecRequest, FileRequest, MemoryKey, MemoryPattern, MemoryRequest, NetRequest, NetworkPattern, PathPattern,
+  PermissionRequest
 }
 import atc.platform.PlatformPath
 import atc.platform.PlatformPath./
@@ -119,9 +120,26 @@ object ProjectRules:
             val added = cleaned.filterNot(listed.contains)
             if added.nonEmpty then Outcome.Add(Plan(config, key, added.map(ujson.Str(_))))
             else Outcome.AlreadyPresent(config, key)
+    def networkPatterns(values: List[String]): Outcome =
+      val parsed =
+        try values.map(_.trim).filter(_.nonEmpty).map(NetworkPattern.parse).distinctBy(_.canonical)
+        catch case NonFatal(_) => Nil
+      if parsed.isEmpty then Outcome.Ineligible
+      else
+        existing.value.get("hosts") match
+          case Some(v) if v.arrOpt.isEmpty => Outcome.Ineligible
+          case existingValue =>
+            val listed = existingValue.flatMap(_.arrOpt).fold(Nil)(_.toList.flatMap(_.strOpt))
+            val listedCanonical = listed.map(s =>
+              try NetworkPattern.parse(s).canonical
+              catch case NonFatal(_) => s
+            ).toSet
+            val added = parsed.map(_.canonical).filterNot(listedCanonical.contains)
+            if added.nonEmpty then Outcome.Add(Plan(config, "hosts", added.map(ujson.Str(_))))
+            else Outcome.AlreadyPresent(config, "hosts")
     request match
       case req: ExecRequest => strings("commands", req.commands)
-      case req: NetRequest => strings("hosts", req.hosts)
+      case req: NetRequest => networkPatterns(req.hosts)
       case req: MemoryRequest =>
         if existing.value.get("memory").exists(_.arrOpt.isEmpty) then Outcome.Ineligible
         else

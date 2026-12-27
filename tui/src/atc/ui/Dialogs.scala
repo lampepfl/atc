@@ -69,6 +69,7 @@ private[ui] final class Dialogs(
     mapChoice: String => Decision,
     echoLabel: Decision => String,
     countdown: Option[Countdown] = None,
+    extraChoice: Option[(String, () => Int)] = None,
   )(writeBody: => Int): Decision =
     val scrolled = screen.frame:
       val totalRows = writeBody
@@ -95,6 +96,8 @@ private[ui] final class Dialogs(
           freeText(Under + styled("instructions> ", Cyan)) match
             case Some(text) => Some(Decision.Revise(text))
             case None => choose(choices.indexOf(Menus.ReviseLabel))
+        case Some(chosenLabel) if extraChoice.exists(_._1 == chosenLabel) =>
+          choose(extraChoice.get._2())
         case Some(choice) => Some(mapChoice(choice))
         case None => Option.when(outcome == MenuState.Outcome.TimedOut)(Decision.TimedOut)
 
@@ -120,16 +123,48 @@ private[ui] final class Dialogs(
 
   /** A permission request: allow once, allow for the session, always allow in the project
     * (when the request names the project config to save to), deny, or
-    * instructions for the agent. A cancelled menu denies, so Esc is shown as deny; empty or
+    * instructions for the agent. For network requests, offers editing/narrowing the URL patterns
+    * before approving. A cancelled menu denies, so Esc is shown as deny; empty or
     * cancelled instructions return to the menu. A plain terminal reads a typed reply
     * ([[Menus.permissionReply]]). With a `countdown`, nobody answering in time rejects the
     * request as [[Decision.TimedOut]]. */
   def permission(req: PermissionRequest, countdown: Option[Countdown] = None): Decision =
+    permissionAnswer(req, countdown).decision
+
+  /** As [[permission]], also returning any user-edited network URL patterns. */
+  def permissionAnswer(req: PermissionRequest, countdown: Option[Countdown] = None): PermissionDecision =
     val visibleTarget = req.saveTarget.map(Ansi.sanitizeInline)
     val always = visibleTarget.map(Menus.allowAlways)
-    val choices = List(Menus.AllowOnce, Menus.AllowSession) ++ always ++ List(Menus.DenyLabel, Menus.ReviseLabel)
+    val originalHosts = Option.when(req.kind == "network")(req.hosts.filter(_.nonEmpty)).flatten
+    val editUrls = Option.when(originalHosts.isDefined)(Menus.EditUrlsLabel)
+    val choices =
+      List(Menus.AllowOnce, Menus.AllowSession) ++ always ++ List(Menus.DenyLabel) ++ editUrls ++
+        List(Menus.ReviseLabel)
     val alwaysHint = visibleTarget.fold("")(target => s" / [a]lways (save to $target)")
-    runApproval(
+    var editedHosts: Option[List[String]] = None
+    val extraChoice: Option[(String, () => Int)] = originalHosts.map: initialHosts =>
+      val editIndex = choices.indexOf(Menus.EditUrlsLabel)
+      Menus.EditUrlsLabel ->
+        (() => {
+          val current = editedHosts.getOrElse(initialHosts)
+          note(s"Current: ${current.map(Ansi.sanitizeInline).mkString(", ")}")
+          note("Enter comma-separated URLs or hosts (e.g. https://github.com/owner/repo). Empty keeps current.")
+          freeText(Under + styled("urls> ", Cyan)) match
+            case Some(text) =>
+              val parsed = text.split(',').iterator.map(_.trim).filter(_.nonEmpty).toList
+              if parsed.isEmpty then editIndex
+              else
+                editedHosts = Some(parsed)
+                screen.frame(
+                  write(
+                    Under + styled(s"${g.arrow} targets: ${parsed.map(Ansi.sanitizeInline).mkString(", ")}", Cyan) +
+                      "\n"
+                  )
+                )
+                0
+            case None => editIndex
+        })
+    val decision = runApproval(
       choices = choices,
       reviseNote = "Describe what to change. The current request will not be approved.",
       plainPrompt = s"Allow? [y]es once / [s]ession$alwaysHint / [n]o / type instructions",
@@ -147,12 +182,16 @@ private[ui] final class Dialogs(
         case _ => styled(s"${g.arrow} denied", Red)
       },
       countdown = countdown,
+      extraChoice = extraChoice,
     ):
       // The request embeds model-chosen paths and command lines: sanitize.
       write(Indent + styled(s"${g.warn} Permission request: ${Ansi.sanitize(req.title)}", Yellow, Bold) + "\n")
       val rows = req.details.flatMap(detail => stylePermissionDetail(Ansi.sanitize(detail)))
       rows.foreach(line => write(Under + line + "\n"))
       rows.size
+    val isAllow =
+      decision == Decision.AllowOnce || decision == Decision.AllowSession || decision == Decision.AllowAlways
+    PermissionDecision(decision, if isAllow then editedHosts else None)
 
   /** Approval prompt for creating or updating a project skill, displaying its metadata and
     * full content or colored unified diff preview. Never offers session-wide approval; when

@@ -221,7 +221,7 @@ export function renderPermsSheetBodyHtml(state: StateEvent): string {
             <span class="perm-sub-title">Network Hosts</span>
             ${netModeTag}
           </div>
-          ${renderChips(pol.hosts, 'Ask before contacting any host')}
+          ${renderChips(pol.hosts, 'Ask before contacting any host or URL')}
           ${
             pol.denyHosts.length > 0
               ? `<div class="perm-deny-row"><span class="perm-deny-label">Denied:</span>${renderChips(pol.denyHosts, '', 'is-deny')}</div>`

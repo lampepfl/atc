@@ -28,7 +28,11 @@ import { ComposerController } from '../dist/test-lib/webview/composer.js';
 import { dispatchServerEvent } from '../dist/test-lib/webview/events.js';
 import { highlightScala, parseDiffStartLine, renderDiffHtml } from '../dist/test-lib/webview/highlight.js';
 import { parseMonitorMessage, renderMarkdown, splitMarkdownTail } from '../dist/test-lib/webview/markdown.js';
-import { PromptCardsController } from '../dist/test-lib/webview/prompts.js';
+import {
+  networkPrefixSuggestions,
+  PromptCardsController,
+  validateNetworkDraft,
+} from '../dist/test-lib/webview/prompts.js';
 import { TimelineController } from '../dist/test-lib/webview/timeline.js';
 import { SheetsController } from '../dist/test-lib/webview/sheets.js';
 import { renderProviderFooterHtml, renderProvidersListHtml } from '../dist/test-lib/webview/settings/providerDetail.js';
@@ -1322,5 +1326,139 @@ describe('PendingEventQueue', () => {
       bigDrain.slice(1).map((e) => e.message),
       ['keep-a', 'keep-b']
     );
+  });
+});
+
+describe('network permission prompt URL narrowing', () => {
+  it('supports optional hosts overrides on permission_response in protocol.ts and ClientMessage.scala', () => {
+    const repoRoot = path.resolve(__dirname, '..', '..');
+    const protocolTs = fs.readFileSync(path.resolve(__dirname, '..', 'src', 'protocol.ts'), 'utf8');
+    const clientScala = fs.readFileSync(
+      path.join(repoRoot, 'shared', 'src', 'atc', 'protocol', 'ClientMessage.scala'),
+      'utf8'
+    );
+    assert.match(protocolTs, /type:\s*'permission_response'[\s\S]*?hosts\?:\s*string\[\];/);
+    assert.match(clientScala, /PermissionResponse\([\s\S]*?hosts:\s*Option\[List\[String\]\]\s*=\s*None/);
+  });
+
+  it('suggests URL prefixes for bare hosts and deep URLs and validates edited drafts', () => {
+    assert.deepEqual(networkPrefixSuggestions('github.com'), [
+      { label: 'https://github.com/…', value: 'https://github.com/', focusEnd: true },
+    ]);
+    assert.deepEqual(networkPrefixSuggestions('https://raw.githubusercontent.com/lampepfl/atc/main/README.md'), [
+      { label: '/lampepfl/atc', value: 'https://raw.githubusercontent.com/lampepfl/atc' },
+      { label: '/lampepfl', value: 'https://raw.githubusercontent.com/lampepfl' },
+      { label: 'raw.githubusercontent.com', value: 'https://raw.githubusercontent.com' },
+    ]);
+    assert.equal(validateNetworkDraft(['https://github.com/lampepfl/atc']), null);
+    assert.ok(validateNetworkDraft(['']));
+    assert.ok(validateNetworkDraft(['ftp://github.com/lampepfl/atc']));
+    assert.ok(validateNetworkDraft(['https://github.com/lampepfl/../evil']));
+    assert.ok(validateNetworkDraft(['https://github.com/lampepfl/atc?tab=readme']));
+    assert.ok(validateNetworkDraft(['https://user@github.com/lampepfl/atc']));
+  });
+
+  it('sends edited URLs from PromptCardsController on Always Allow and blocks invalid drafts', () => {
+    const sent = [];
+    const mounted = [];
+    const prompts = new PromptCardsController({}, {
+      isOnboardingVisible: () => false,
+      getConnectionStatus: () => 'ready',
+      mountInRailOrTimeline: (card) => mounted.push(card),
+      sendAtc: (message) => sent.push(message),
+    });
+    const original = globalThis.document;
+    const makeEl = (tag) => {
+      const classes = new Set();
+      const el = {
+        tag,
+        children: [],
+        dataset: {},
+        value: '',
+        textContent: '',
+        innerHTML: '',
+        disabled: false,
+        classList: {
+          add: (...cs) => cs.forEach((c) => classes.add(c)),
+          remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+          toggle: (c) => (classes.has(c) ? classes.delete(c) : classes.add(c)),
+          contains: (c) => classes.has(c),
+        },
+        set className(v) {
+          classes.clear();
+          for (const c of String(v).split(/\s+/).filter(Boolean)) classes.add(c);
+        },
+        get className() {
+          return [...classes].join(' ');
+        },
+        focus() {},
+        setSelectionRange() {},
+        remove() {
+          el.removed = true;
+        },
+        querySelector: () => null,
+        querySelectorAll: (sel) => {
+          const cls = sel.startsWith('.') ? sel.slice(1) : sel;
+          const walk = (n) => [
+            ...(n.classList?.contains(cls) ? [n] : []),
+            ...(n.children ?? []).flatMap(walk),
+          ];
+          return walk(el);
+        },
+        appendChild(child) {
+          el.children.push(child);
+        },
+        addEventListener(name, fn) {
+          el[name] = fn;
+        },
+      };
+      return el;
+    };
+    const walkAll = (root) => [root, ...root.children.filter((c) => c.tag).flatMap(walkAll)];
+    globalThis.document = { createElement: makeEl };
+    try {
+      prompts.renderPermissionCard({
+        type: 'permission_request',
+        id: 'p-net',
+        kind: 'network',
+        title: 'Network access',
+        reason: 'read ATC docs',
+        details: ['reason: read ATC docs', 'host 1: github.com', 'host 2: raw.githubusercontent.com'],
+        saveTarget: '.atc/config.json',
+        hosts: ['github.com', 'raw.githubusercontent.com'],
+      });
+      const card = mounted.pop();
+      const all = walkAll(card);
+      const toggle = all.find((e) => e.tag === 'button' && e.textContent.includes('Edit URLs'));
+      assert.ok(toggle, 'expected Edit URLs toggle button');
+      toggle.click();
+
+      const inputs = all.filter((e) => e.tag === 'input' && e.classList.contains('network-edit-input'));
+      assert.equal(inputs.length, 2);
+      const alwaysBtn = all.find((e) => e.tag === 'button' && e.textContent === 'Always Allow');
+      assert.ok(alwaysBtn, 'expected Always Allow button');
+
+      // Invalid draft blocks submission without settling the card.
+      inputs[0].value = 'https://github.com/lampepfl/../evil';
+      alwaysBtn.click();
+      assert.equal(sent.length, 0);
+
+      // Valid narrowed URLs submit with `hosts` override.
+      inputs[0].value = 'https://github.com/lampepfl/atc';
+      inputs[1].value = 'https://raw.githubusercontent.com/lampepfl/atc';
+      alwaysBtn.click();
+      assert.deepEqual(sent, [
+        {
+          type: 'permission_response',
+          id: 'p-net',
+          decision: 'allow_always',
+          instructions: undefined,
+          hosts: ['https://github.com/lampepfl/atc', 'https://raw.githubusercontent.com/lampepfl/atc'],
+        },
+      ]);
+    } finally {
+      if (original === undefined) delete globalThis.document;
+      else globalThis.document = original;
+    }
   });
 });

@@ -1307,3 +1307,41 @@ class ConfigSuite extends munit.FunSuite:
     assertEquals(KeyBindings.allocateKeyVariable("my-proxy", empty), "MY_PROXY_API_KEY")
     val existing = KeyBindings(List(Path.of("keys.properties").nn -> Map("MY_PROXY_API_KEY" -> "secret")))
     assertEquals(KeyBindings.allocateKeyVariable("my-proxy", existing), "MY_PROXY_API_KEY_2")
+
+  test("hosts and denyHosts accept URL prefix patterns and reject invalid patterns at config load"):
+    val valid = configFile(
+      """{
+        |  "hosts": [
+        |    "docs.scala-lang.org",
+        |    "https://github.com/lampepfl/atc",
+        |    "https://raw.githubusercontent.com/lampepfl/atc/*",
+        |    "http://localhost:8080/api",
+        |    "gitlab.com/org/repo"
+        |  ],
+        |  "denyHosts": [
+        |    "http://*",
+        |    "https://github.com/lampepfl/atc/settings"
+        |  ]
+        |}""".stripMargin
+    )
+    val loaded = load(valid)
+    assertEquals(loaded.settings.hosts.size, 5)
+    assertEquals(loaded.settings.denyHosts.size, 2)
+
+    for bad <- List(
+        "",
+        "ftp://github.com/lampepfl/atc",
+        "https://user:pass@github.com/lampepfl/atc",
+        "https://github.com/lampepfl/atc?tab=readme",
+        "https://github.com/lampepfl/atc#top",
+        "https://github.com/lampepfl/../evil",
+        "https://github.com/lampepfl//atc",
+        "localhost:8080/api",
+      )
+    do
+      val hostsCfg = configFile(s"""{ "hosts": [${ujson.write(bad)}] }""")
+      val e1 = intercept[IllegalArgumentException](load(hostsCfg))
+      assert(e1.getMessage.nn.contains("hosts[0]"), s"$bad -> ${e1.getMessage}")
+      val denyCfg = configFile(s"""{ "denyHosts": [${ujson.write(bad)}] }""")
+      val e2 = intercept[IllegalArgumentException](load(denyCfg))
+      assert(e2.getMessage.nn.contains("denyHosts[0]"), s"$bad -> ${e2.getMessage}")
