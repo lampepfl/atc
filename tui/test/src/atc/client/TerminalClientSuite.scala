@@ -93,11 +93,14 @@ class TerminalClientSuite extends munit.FunSuite:
       val id = s.turn("go")
       s.terminal.send("\u0003")
       s.server.next[M.Cancel]
-      s.server.emit(InputReturned("use the other file"))
+      val image = ImageInfo("draft.png", "image/png", 4, 3, 3, "data:image/png;base64,AAAA")
+      s.server.emit(InputReturned("use the other file", Some(List(image))))
       s.endTurn(id, "interrupted")
       s.shows("use the other file")
       s.terminal.send(" please\r")
-      assertEquals(s.server.next[M.Prompt].text, "use the other file please")
+      val prompt = s.server.next[M.Prompt]
+      assertEquals(prompt.text, "use the other file please")
+      assertEquals(prompt.images, Some(List(image.attachment)))
 
   test("a permission request takes the terminal, and its answer names the request"):
     session(): s =>

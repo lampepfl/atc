@@ -154,7 +154,6 @@ export interface ProviderDetailState {
   draftApiKey: string;
   draftUrl: string;
   dirtyUrl: boolean;
-  editModelAlias?: string;
 }
 
 export interface ChatGptOAuthState {
@@ -223,12 +222,12 @@ export function defaultEffortOptions(choice?: ProviderModelChoice): string[] {
 }
 
 export function renderScopeGroupHtml(active: ConfigScope, attrName: string, projectExists: boolean): string {
-  return `<div class="config-scope-group" role="radiogroup">
-    <button type="button" class="scope-btn${active === 'session' ? ' active' : ''}" data-${attrName}="session"
+  return `<div class="config-scope-group" role="radiogroup" aria-label="Save scope">
+    <button type="button" role="radio" aria-checked="${active === 'session'}" class="scope-btn${active === 'session' ? ' active' : ''}" data-${attrName}="session"
       data-tip="Apply to this session only" data-tip-sub="Resets when ATC restarts">Session</button>
-    <button type="button" class="scope-btn${active === 'project' ? ' active' : ''}" data-${attrName}="project"${projectExists ? '' : ' disabled'}
+    <button type="button" role="radio" aria-checked="${active === 'project'}" class="scope-btn${active === 'project' ? ' active' : ''}" data-${attrName}="project"${projectExists ? '' : ' disabled'}
       data-tip="Save to .atc/config.json" data-tip-sub="${projectExists ? 'Persists for this workspace' : 'No .atc/config.json in this workspace'}">Project</button>
-    <button type="button" class="scope-btn${active === 'global' ? ' active' : ''}" data-${attrName}="global"
+    <button type="button" role="radio" aria-checked="${active === 'global'}" class="scope-btn${active === 'global' ? ' active' : ''}" data-${attrName}="global"
       data-tip="Save to ~/.atc/config.json" data-tip-sub="Default across all workspaces">Global</button>
   </div>`;
 }

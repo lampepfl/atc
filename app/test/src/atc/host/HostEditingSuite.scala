@@ -85,10 +85,23 @@ class HostEditingSuite extends munit.FunSuite:
     intercept[IllegalArgumentException](env.host.replaceExact("edit.txt", "same", "changed"))
     assertEquals(env.contents("edit.txt"), "same same")
 
+  test("literal edit errors identify ambiguous lines and line-ending mismatches without changing the file"):
+    val env = TestEnv()
+    import env.given
+    val original = "one\r\ntwo\rthree\ntwo\r\naaaa"
+    env.file("edit.txt", original)
+    def problem(text: String): String =
+      intercept[IllegalArgumentException](env.host.replaceExact("edit.txt", text, "changed")).getMessage.nn
+    assert(problem("two").contains("lines 2 and 4"))
+    assert(problem("aaa").contains("twice on line 5"))
+    assert(problem("one\ntwo").contains("\\r\\n"))
+    assertEquals(env.contents("edit.txt"), original)
+
   test("range reads stop at the requested window and report work limits"):
     val env = TestEnv()
     import env.given
     env.file("lines.txt", "one\r\ntwo\rthree\nfour")
+    assertEquals(env.host.readLines("lines.txt"), List("one", "two", "three", "four"))
     assertEquals(env.host.readRange("lines.txt", 2, 3), "two\nthree")
     assertEquals(env.host.readRange("lines.txt", 9, 10), "")
     intercept[IllegalArgumentException](env.host.readRange("lines.txt", 0, 2))
@@ -184,3 +197,26 @@ class HostEditingSuite extends munit.FunSuite:
       val err = intercept[SecurityException](edit())
       assert(err.getMessage.nn.contains("Access denied"), err.getMessage)
       assert(err.getMessage.nn.contains("Access.Write"), err.getMessage)
+
+  test("search convenience overloads, single-file search, and cat on an oversized single line"):
+    val env = TestEnv(TestEnv.withSecrets)
+    import env.given
+    env.file("one.txt", "needle here\nother line\n")
+    env.file("two.txt", "needle two\n")
+    env.file("huge.txt", "needle " + ("x" * (Host.CatMaxReadChars.toInt + 100)))
+    env.file("secrets/s.txt", "needle secret\n")
+
+    assertEquals(env.host.search(".", "needle").matches.map(_.file), List("one.txt", "two.txt"))
+    assertEquals(env.host.search(".", "needle", "one.*").matches.map(_.file), List("one.txt"))
+    assertEquals(env.host.search("one.txt", "needle").matches.map(_.lineNumber), List(1))
+    intercept[SecurityException](env.host.search("secrets/s.txt", "needle"))
+    // Mid-line truncation still marks the search limited without emitting a partial fragment.
+    val trunc = env.host.search("huge.txt", "needle", "*", SearchOptions(maxCharsPerFile = 20))
+    assertEquals(trunc.matches, Nil)
+    assert(trunc.limited)
+    // cat on a single huge line reports the read limit instead of "[empty file]".
+    env.clearOutput()
+    env.host.cat("huge.txt")
+    val shown = env.agentOut.toString
+    assert(shown.contains("cat read limit"), shown)
+    assert(!shown.contains("[empty file]"), shown)

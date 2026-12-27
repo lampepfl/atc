@@ -541,6 +541,36 @@ class AgentLoopSuite extends munit.FunSuite:
     agent.restore(saved)
     assertEquals(agent.history, saved.history)
 
+  test("automatic compaction delivers new instructions and images even with no retention budget"):
+    val findings = "old findings " * 1000
+    val image = ImageInput("image/png", "AAAA", "bug.png")
+    val (loop, model) = sized(
+      Config(autoCompactThreshold = 0.5, compactKeepRatio = 0),
+      Msg.User("investigate"),
+      Msg.Assistant(findings, Nil, None),
+    ): afterFirst =>
+      ScriptedModel(
+        "m",
+        Seq(ScriptedModel.Reply(findings), ScriptedModel.Reply("summary"), ScriptedModel.Reply("done")),
+        contextWindow = Some((afterFirst * 2).toInt),
+      )
+    loop.turnStub("investigate")
+    val request = "Use the screenshot to reproduce the bug"
+    loop.agent.runTurn(stubRunner(), request, () => false, List(image))
+    val transcript = model.seenHistories(1).head.asInstanceOf[Msg.User].text
+    assert(!transcript.contains(request))
+    assertEquals(model.seenHistories(2).last, Msg.User(request, List(image)))
+
+  test("automatic compaction keeps a tool image paired with its call until the model sees it"):
+    val image = ImageInput("image/png", "AAAA", "plot.png")
+    val model = ScriptedModel("m", Seq(ScriptedModel.tool("plot"), ScriptedModel.Reply("done")), Some(100000))
+    withLoop(model, Config(autoCompactThreshold = 0.01, compactKeepRatio = 0)): loop =>
+      val runner = stubRunner(call => ToolResult(call.id, "plot" * 1000, isError = false, images = List(image)))
+      assertEquals(loop.turnStub("inspect the plot", runner), TurnOutcome.Finished)
+      assertEquals(model.i, 2)
+      assertEquals(model.seenHistories.last, loop.agent.history.init)
+      assertEquals(loop.toolResults.head.results.head.images, List(image))
+
   test("automatic compaction runs when the output reserve leaves less room than the threshold"):
     val big = "old findings " * 1000
     val (loop, model) =
@@ -570,7 +600,12 @@ class AgentLoopSuite extends munit.FunSuite:
     agent.submit("first")
     agent.submit("  ")
     agent.submit("second")
-    assertEquals(agent.takeQueuedInput(), List("first", "second"))
+    val image = ImageInput("image/png", "AAAA", "diagram.png")
+    agent.submit("", List(image))
+    assertEquals(
+      agent.takeQueuedSteering(),
+      List(Agent.QueuedInput("first"), Agent.QueuedInput("second"), Agent.QueuedInput("", List(image))),
+    )
     assertEquals(agent.queuedInputCount, 0)
 
   test("a tool call cut by the output limit is reported as not run and retried a bounded number of times"):

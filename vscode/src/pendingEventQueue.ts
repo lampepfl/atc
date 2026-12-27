@@ -57,8 +57,8 @@ export class PendingEventQueue {
   }
 
   enqueue(event: ServerEvent): void {
-    // Latest state is replayed directly from `AtcClient.state` on `webview_ready`.
-    if (event.type === 'state' || event.type === 'ready') {
+    // Latest state and setup state are replayed directly from `AtcClient` on `webview_ready`.
+    if (event.type === 'state' || event.type === 'ready' || event.type === 'setup_required') {
       return;
     }
     if (event.type === 'session_cleared' || event.type === 'history_restored') {

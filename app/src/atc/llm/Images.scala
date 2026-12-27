@@ -7,7 +7,7 @@ import atc.platform.PlatformPath./
 import java.awt.{Color, RenderingHints}
 import java.awt.image.BufferedImage
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream}
-import java.net.{URI, URLDecoder}
+import java.net.URI
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
 import java.nio.file.attribute.BasicFileAttributes
@@ -257,7 +257,8 @@ private[atc] object Images:
     if !writers.hasNext then throw IllegalStateException("JPEG image encoder unavailable")
     val writer = writers.next().nn
     try
-      val ios = ImageIO.createImageOutputStream(baos).nn
+      val ios = ImageIO.createImageOutputStream(baos)
+      if ios == null then throw IllegalStateException("JPEG image output stream unavailable")
       Using.resource(ios): out =>
         writer.setOutput(out)
         val param = writer.getDefaultWriteParam.nn
@@ -367,10 +368,7 @@ private[atc] object Images:
 
   private def resolveToken(token: String, cwd: Path): Path =
     val cleaned =
-      if token.regionMatches(true, 0, "file://", 0, 7) then
-        val uri = URI(token)
-        if Option(uri.getScheme).exists(_.equalsIgnoreCase("file")) then Path.of(uri).nn.toString
-        else URLDecoder.decode(token.drop(7), UTF_8).nn
+      if token.regionMatches(true, 0, "file://", 0, 7) then Path.of(URI(token)).nn.toString
       else token
     val parsed = PlatformPath.parse(cleaned)
     val abs = if parsed.isAbsolute then parsed else cwd / parsed

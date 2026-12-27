@@ -201,6 +201,9 @@ object ConfigValidation:
       s"provider '$name' has no api (expected ${ProviderConfig.apiNames})"
     )
     provider.api.foreach(api => validateChoice(s"providers.$name.api", api, ProviderConfig.Apis.keys))
+    provider.url.foreach: url =>
+      ProviderEdits.validateHttpUrl(url).left.foreach: reason =>
+        throw IllegalArgumentException(s"providers.$name.url: $reason")
     for (headerName, headerValue) <- provider.headers do
       requireValid(
         isValidHeaderName(headerName),

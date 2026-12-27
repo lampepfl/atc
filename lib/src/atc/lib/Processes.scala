@@ -21,7 +21,7 @@ object ProcessResult
 
 // @api ExecOptions
 // @short Options for `exec`/`execOutput`/`spawn`: working dir, timeout (default 10m), stdin, and child `env` overrides.
-// @full Options for `exec`: the directory to run in (default: the working directory),
+// @full Options for `exec`, `execOutput`, and `spawn`: the directory to run in (default: the working directory),
 //   the wall-clock limit (default 10 minutes; raise it for longer builds), text to
 //   feed to the command's standard input (stdin is closed either way, so a command
 //   that reads it gets EOF instead of hanging), and child-only environment variable

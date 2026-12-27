@@ -187,7 +187,7 @@ private[server] final class ServerCommands(
             case Cmd.Todos =>
               transport.emit(ServerProtocol.todos(host.currentTodos))
               if host.currentTodos.isEmpty then transport.emit(ServerEvent.Info("No TODO items tracked."))
-              else transport.emit(ServerEvent.Info(s"${host.currentTodos.size} TODO item(s) tracked."))
+              else transport.emit(ServerEvent.Info(s"${Format.plural(host.currentTodos.size, "TODO item")} tracked."))
             case Cmd.Title =>
               ops.setTitle(arg)
               transport.emit(ServerEvent.Info(s"title: ${ops.effectiveTitle}"))
@@ -286,7 +286,7 @@ private[server] final class ServerCommands(
 
   private def showHelp(): Unit =
     val sb = StringBuilder()
-    val skills = Skills.active(ops.cachedAllSkills).map(s => s.usage -> s.helpDescription)
+    val skills = Skills.active(ops.refreshSkills()).map(s => s.usage -> s.helpDescription)
     val commands = if terminal.isDefined then SlashCommand.values.toList else SlashCommand.panelCommands
     SlashCommand.helpSections(skills, commands).filter(_._2.nonEmpty).foreach: (heading, rows) =>
       sb.append(s"### $heading\n")
@@ -362,9 +362,20 @@ private[server] final class ServerCommands(
           case None => listRejected()
       case sub :: target :: Nil if sub.equalsIgnoreCase("revoke") && target.equalsIgnoreCase("all") =>
         revokeGrant(None, None, None, None, all = true, asyncState = false)
-      case sub :: Nil if sub.equalsIgnoreCase("revoke") && menus.isDefined => menus.foreach(_.revokeGrant())
+      case sub :: Nil if sub.equalsIgnoreCase("revoke") =>
+        menus match
+          case Some(shown) => shown.revokeGrant()
+          case None =>
+            val grants = policy.sessionGrants
+            if grants.isEmpty then transport.emit(ServerEvent.Info("No session grants."))
+            else
+              val lines = grants.zipWithIndex.map((g, i) => s"  ${i + 1}. ${g.describe}")
+              transport.emit(ServerEvent.Info(("Session grants (/perms revoke <number|all>):" :: lines).mkString("\n")))
       case sub :: number :: Nil if sub.equalsIgnoreCase("revoke") =>
-        revokeGrant(None, None, None, number.toIntOption, all = false, asyncState = false)
+        number.toIntOption match
+          case Some(n) => revokeGrant(None, None, None, Some(n), all = false, asyncState = false)
+          case None =>
+            transport.emit(ServerEvent.Error("Unknown grant number. Run /perms to list session grants."))
       case _ =>
         transport.emit(ServerEvent.Error(s"Usage: ${SlashCommand.Perms.usage}"))
 

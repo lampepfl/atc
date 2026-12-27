@@ -156,7 +156,8 @@ object ServerEvent:
   @key("input_accepted") final case class InputAccepted(text: String, images: Option[List[ImageInfo]] = None)
       extends ServerEvent
   /** Unconsumed steering input from an interrupted turn, returned to the user's draft buffer. */
-  @key("input_returned") final case class InputReturned(text: String) extends ServerEvent
+  @key("input_returned") final case class InputReturned(text: String, images: Option[List[ImageInfo]] = None)
+      extends ServerEvent
   @key("monitor_message") final case class MonitorMessage(text: String) extends ServerEvent
   @key("process_event") final case class ProcessEvent(text: String) extends ServerEvent
   @key("todos") final case class Todos(items: List[TodoItem]) extends ServerEvent

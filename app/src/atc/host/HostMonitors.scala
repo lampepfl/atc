@@ -4,11 +4,8 @@ import atc.{TextFiles, Threads}
 import atc.concurrent.StateRef
 import atc.lib.*
 
-import ox.sleep
-
 import java.util.Locale
 import scala.collection.immutable.VectorMap
-import scala.concurrent.duration.*
 import scala.util.control.NonFatal
 
 /** Monitors: agent code that runs in the background on a schedule and reports to the agent.
@@ -126,10 +123,10 @@ private[host] trait HostMonitors:
 
   private def monitorLoop(m: HostMonitors.Scheduled, delayMs: Long, everyMs: Long): Unit =
     try
-      if delayMs > 0L then sleep(delayMs.millis)
+      if delayMs > 0L then Thread.sleep(delayMs)
       while !m.isStopped do
         run(m)
-        if !m.isStopped then sleep(everyMs.millis)
+        if !m.isStopped then Thread.sleep(everyMs)
     catch case _: InterruptedException => ()
 
   /** One run. Nothing may escape: an unhandled error would exit the monitor loop silently. */

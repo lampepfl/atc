@@ -2,7 +2,7 @@ package atc.commands
 
 import atc.{Debug, Models, SandboxRepl, SessionCore, TextFiles}
 import atc.agent.{Agent, AgentMessages, InputPredictor, SessionSnapshot, SessionStore}
-import atc.config.{Config, ConfigEdits, ConfigValidation, ProjectTrust}
+import atc.config.{ConfigEdits, ConfigValidation, ProjectTrust}
 import atc.host.Host
 import atc.perms.{Mode, Policy}
 import atc.platform.PlatformPath
@@ -58,7 +58,8 @@ object SessionCommands:
     val snippet =
       if saved.task.goal.nonEmpty then s"Goal: ${saved.task.goal}"
       else saved.userRequests.lastOption.fold("")(text => s"Last request: $text")
-    if snippet.isEmpty then meta else s"$meta — $snippet"
+    val detail = if snippet.isEmpty then meta else s"$meta — $snippet"
+    TextFiles.truncateEllipsis(TextFiles.collapseWhitespace(detail), 200)
 
   /** Fresh startup skips the checkpoint entirely. Keep it available for a later manual resume. */
   private[atc] def startupSession(
@@ -181,9 +182,8 @@ object SessionCommands:
 
   /** Saved sessions in `autoSaveFile`'s directory, with this directory's auto-save first. */
   def listOrdered(autoSaveFile: Path): List[(SessionStore.Summary, Boolean)] =
-    val sessions = SessionStore.listSaved(sessionsDir(autoSaveFile))
-    val (forHere, others) = sessions.partition(s => Config.samePath(s.path, autoSaveFile))
-    forHere.map(_ -> true) ++ others.map(_ -> false)
+    val current = autoSaveFile.toAbsolutePath.nn.normalize.nn
+    SessionStore.listSaved(sessionsDir(current), first = Some(current)).map(s => s -> (s.path == current))
 
   /** Restore `saved` into `host` and `agent` (after `startOver()`), returning an optional
     * model-difference notice and the confirmation message. */

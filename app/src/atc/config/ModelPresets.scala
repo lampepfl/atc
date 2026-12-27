@@ -30,18 +30,7 @@ final case class PresetMatch(
   name: String,
   provider: Option[String] = None,
   api: Option[String] = None,
-) derives ReadWriter:
-  /** Whether this scope is one provider rather than all of them. */
-  private[config] def scopesProvider: Boolean = PresetMatch.narrow(provider)
-  /** Whether this scope is one protocol rather than all of them. */
-  private[config] def scopesApi: Boolean = PresetMatch.narrow(api)
-
-private[config] object PresetMatch:
-  def narrow(value: Option[String]): Boolean = value.exists(v => v.trim.nonEmpty && v.trim != "*")
-
-  /** Whether `value` names `actual`, with an absent or `"*"` scope naming everything. */
-  def names(value: Option[String], actual: String): Boolean =
-    !narrow(value) || value.exists(_.trim.equalsIgnoreCase(actual.trim))
+) derives ReadWriter
 
 /** One entry of the preset model catalog: the models it describes and the
   * metadata to fill in for them.
@@ -138,20 +127,21 @@ object ModelPresets:
     private val canonicalApi: Option[String] =
       entry.when.api.map(_.trim).filter(v => v.nonEmpty && v != "*").map(Preset.canonicalApi)
 
-    /** How much of a model id the pattern spells out literally, as the count of
-      * its plainly literal characters: `glm-4\.7-flash` outranks `glm-4\.7`. */
-    val literals: Int =
-      entry.when.name.count(c => c.isLetterOrDigit || c == '-' || c == '_')
+    /** How much of a model id the pattern requires literally (minimum required literal
+      * characters across any alternation, excluding character classes and optional groups)
+      * and whether it is free of wildcards/quantifiers. */
+    val (literals: Int, isExact: Boolean) = Preset.specificity(entry.when.name)
 
     /** Ascending priority: the last of a sorted run wins each field it sets. A
       * provider names one entry of the user's own config and so outranks a
       * protocol, which names every provider that speaks it. */
-    val rank: (Int, Int, Int, Int) =
+    val rank: (Int, Int, Int, Int, Int) =
       (
         source,
         if scopedProvider.isDefined then 1 else 0,
         if canonicalApi.isDefined then 1 else 0,
         literals,
+        if isExact then 1 else 0,
       )
 
     def matches(provider: String, api: String, modelId: String): Boolean =
@@ -170,6 +160,94 @@ object ModelPresets:
   private object Preset:
     def canonicalApi(name: String): String =
       ProviderConfig.canonicalApi(name).getOrElse(name.trim.toLowerCase(Locale.ROOT))
+
+    /** Count guaranteed literal characters in a regex without inflating alternations,
+      * character classes, or optional groups, and report whether the pattern is exact. */
+    def specificity(regex: String): (Int, Boolean) =
+      var i = 0
+      val n = regex.length
+      var exact = true
+
+      def skipQuantifier(): Boolean =
+        var optional = false
+        if i < n then
+          regex.charAt(i) match
+            case '?' | '*' =>
+              optional = true
+              exact = false
+              i += 1
+            case '+' =>
+              exact = false
+              i += 1
+            case '{' =>
+              exact = false
+              val start = i + 1
+              while i < n && regex.charAt(i) != '}' do i += 1
+              if start < i && regex.charAt(start) == '0' &&
+                (start + 1 == i || regex.charAt(start + 1) == ',')
+              then optional = true
+              if i < n then i += 1
+            case _ => ()
+        if i < n && (regex.charAt(i) == '?' || regex.charAt(i) == '+') then i += 1
+        optional
+
+      def parseBranch(): Int =
+        var count = 0
+        while i < n && regex.charAt(i) != ')' && regex.charAt(i) != '|' do
+          val c = regex.charAt(i)
+          val atom =
+            if c == '\\' && i + 1 < n then
+              val next = regex.charAt(i + 1)
+              i += 2
+              if next.isLetterOrDigit then
+                exact = false
+                0
+              else if next == '.' || next == '-' || next == '_' then 1
+              else 0
+            else if c == '[' then
+              exact = false
+              i += 1
+              if i < n && regex.charAt(i) == '^' then i += 1
+              if i < n && regex.charAt(i) == ']' then i += 1
+              while i < n && regex.charAt(i) != ']' do
+                if regex.charAt(i) == '\\' && i + 1 < n then i += 2 else i += 1
+              if i < n then i += 1
+              0
+            else if c == '(' then
+              i += 1
+              if i + 1 < n && regex.charAt(i) == '?' then
+                i += 1
+                while i < n && regex.charAt(i) != ':' && regex.charAt(i) != ')' && regex.charAt(i) != '=' &&
+                  regex.charAt(i) != '!'
+                do i += 1
+                if i < n && regex.charAt(i) != ')' then i += 1
+              val inner = parseAlternation()
+              if i < n && regex.charAt(i) == ')' then i += 1
+              inner
+            else if c == '.' then
+              exact = false
+              i += 1
+              0
+            else if c == '^' || c == '$' then
+              i += 1
+              0
+            else
+              i += 1
+              if c.isLetterOrDigit || c == '-' || c == '_' then 1 else 0
+          val optional = skipQuantifier()
+          if !optional then count += atom
+        count
+
+      def parseAlternation(): Int =
+        var minBranch = parseBranch()
+        while i < n && regex.charAt(i) == '|' do
+          exact = false
+          i += 1
+          minBranch = math.min(minBranch, parseBranch())
+        minBranch
+
+      val count = parseAlternation()
+      (count, exact)
 
   private def mergeSettable(base: ModelConfig, preferred: ModelConfig, fallback: ModelConfig): ModelConfig =
     base.copy(

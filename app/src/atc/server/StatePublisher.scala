@@ -52,11 +52,15 @@ private[server] final class StatePublisher(
 ):
   import StatePublisher.{CachedStaticState, StaticStateKey}
 
+  private val canonicalCwd: Path = PlatformPath.canonical(cwd)
+  private val projectConfigAtCwd: Path = Config.projectPath(cwd)
+  private val cwdConfigIsGlobal: Boolean = Config.samePath(projectConfigAtCwd, globalPath)
   private val publishLock = ReentrantLock()
   private val staticCacheLock = ReentrantLock()
   private val listVersion = AtomicLong(0L)
   @volatile private var modelRefresh: Option[ModelRefreshInfo] = None
   private var cachedStatic: Option[(StaticStateKey, CachedStaticState)] = None
+  private var cachedParentProject: Option[(Configuration, Long, Option[String])] = None
   private var stateRevision: Long = 0L
   private val stateEmitPending = AtomicBoolean(false)
   private val stateSignals = Channel.unlimited[Unit]
@@ -140,8 +144,14 @@ private[server] final class StatePublisher(
     val catalog = models.catalog
     val granting = models.grantingCatalog
     val globalExists = Files.isRegularFile(globalPath)
-    val projectExists = onboarding.projectConfigExistsAtCwd
-    val parentProject = onboarding.parentProjectConfigDisplay
+    val projectExists = cwdConfigIsGlobal || Files.exists(projectConfigAtCwd, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+    val curListVer = listVersion.get()
+    val parentProject = cachedParentProject match
+      case Some((cachedCfg, ver, value)) if (cachedCfg eq cfg) && ver == curListVer => value
+      case _ =>
+        val value = onboarding.parentProjectConfigDisplay
+        cachedParentProject = Some((cfg, curListVer, value))
+        value
     val email = onboarding.chatGptEmailOpt
     val modelRef = activeModel.ref
     val modelId = activeModel.modelId
@@ -198,7 +208,7 @@ private[server] final class StatePublisher(
             beforeCat = afterCat
             beforeGrant = afterGrant
             attempts += 1
-        built.nn
+        built
 
   private def buildState(revision: Long): ServerEvent.State =
     val skills = allSkills()
@@ -252,7 +262,7 @@ private[server] final class StatePublisher(
         if onboarding.terminal.isDefined then SlashCommand.values.toList else SlashCommand.panelCommands,
       ),
       conventions = conventions.map(_._1),
-      cwdReadable = SessionCore.cwdReadable(policy, cwd),
+      cwdReadable = policy.effective(atc.perms.ScopeId.Base, canonicalCwd).canRead,
       projectConfigExists = static.projectConfigExists,
       hasAutoSave = Files.exists(autoSaveFile),
       busy = transport.isBusy,

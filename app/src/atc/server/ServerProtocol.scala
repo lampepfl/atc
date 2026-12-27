@@ -76,6 +76,9 @@ private[atc] object ServerProtocol extends StateEncoding:
   def inputAccepted(text: String, images: List[ImageInput] = Nil): ServerEvent =
     ServerEvent.InputAccepted(text, imageInfos(images))
 
+  def inputReturned(text: String, images: List[ImageInput]): ServerEvent =
+    ServerEvent.InputReturned(text, imageInfos(images))
+
   def processEvent(text: String): ServerEvent = ServerEvent.ProcessEvent(PermissionRequest.visible(text))
 
   def todoItems(items: List[Todo]): List[TodoItem] = items.map(t => TodoItem(t.text, t.status.toString))
@@ -278,10 +281,6 @@ private[atc] object ServerProtocol extends StateEncoding:
 
   // ── client -> server decoding ─────────────────────────────────────
 
-  /** Decode an optional `"images"` attachment array from a client `prompt` or `steer` message. */
-  def parseImages(obj: ujson.Obj, cancelled: () => Boolean = () => false): Either[String, List[ImageInput]] =
-    parseImagesValue(obj.value.get("images"), cancelled)
-
   /** Decode a raw JSON `"images"` field value off the reader thread, aborting early if `cancelled` fires. */
   def parseImagesValue(
     raw: Option[ujson.Value],
@@ -325,10 +324,8 @@ private[atc] object ServerProtocol extends StateEncoding:
   /** Decode a permission response including optional user-edited `hosts` URL patterns. */
   def parsePermissionAnswer(obj: ujson.Obj, allowAlwaysPermitted: Boolean): PermissionAnswer =
     val decision = parsePermissionDecision(obj, allowAlwaysPermitted)
-    val isAllow =
-      decision == Decision.AllowOnce || decision == Decision.AllowSession || decision == Decision.AllowAlways
     val hosts =
-      if !isAllow then None
+      if !decision.allows then None
       else
         obj.value.get("hosts").filterNot(_.isNull).map: value =>
           value.arrOpt match

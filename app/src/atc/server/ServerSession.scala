@@ -7,9 +7,9 @@ import atc.commands.{SessionCommands, SlashCommand, StatusCommands}
 import atc.config.{Config, Configuration, ProjectRules}
 import atc.host.{FileChange, Host}
 import atc.lib.Todo
-import atc.llm.{CancelledException, ChatModel, ImageInput, TokenUsage}
+import atc.llm.{CancelledException, ChatModel, ImageInput, Images, TokenUsage}
 import atc.memory.MemoryStore
-import atc.perms.{Decision, PermissionAnswer, PermissionRequest, Policy, ScopeId}
+import atc.perms.{Decision, NetworkPattern, PermissionAnswer, PermissionRequest, Policy, ScopeId}
 import atc.platform.PlatformPath
 import atc.skills.{Skill, Skills, SkillWritePreview}
 import atc.ui.Ansi
@@ -17,6 +17,7 @@ import atc.ui.Ansi
 import java.nio.file.{Files, Path}
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import scala.concurrent.duration.FiniteDuration
+import scala.util.Try
 import scala.util.control.NonFatal
 
 /** Active server session wiring models, permission policy, host, sandbox, and agent.
@@ -81,28 +82,27 @@ private[server] final class ServerSession(
     val dir = Option(cwd.getFileName).fold(PlatformPath.display(cwd))(_.toString)
     customTitle.getOrElse(s"atc · $dir")
 
-  private def askPermissionAnswer(request: PermissionRequest, timeout: Option[FiniteDuration]): PermissionAnswer =
-    val timeoutSeconds = timeout.map(_.toSeconds.toInt)
-    SessionCore.askAndPersistAnswer(
-      request,
-      req => ProjectRules.plan(cwd, req, globalDir).map(plan => ProjectRules.displayTarget(cwd, plan.config)),
-      (req, target) =>
-        transport.requestPopup("permission_response", Some(transport.activeGeneration))(id =>
-          ServerProtocol.permissionRequest(id, req, target, timeoutSeconds)
-        )
-          .map(ServerProtocol.parsePermissionAnswer(_, allowAlwaysPermitted = target.isDefined))
-          .getOrElse(PermissionAnswer(Decision.Deny)),
-      edited => runtime.policy.validateNetworkGrant(edited).map(_.map(_.canonical)),
-      req => ProjectRules.save(cwd, req, globalDir),
-      msg => transport.emit(ServerEvent.Info(msg)),
-      msg => transport.emit(ServerEvent.Error(msg)),
-    )
+  private val compiledDenyHosts: List[NetworkPattern] =
+    config.denyHosts.flatMap(raw => Try(NetworkPattern.parse(raw)).toOption)
 
   private val frontend: SessionCore.Frontend = new SessionCore.Frontend:
-    def askPermission(request: PermissionRequest, timeout: Option[FiniteDuration]): Decision =
-      ServerSession.this.askPermissionAnswer(request, timeout).decision
-    override def askPermissionAnswer(request: PermissionRequest, timeout: Option[FiniteDuration]): PermissionAnswer =
-      ServerSession.this.askPermissionAnswer(request, timeout)
+    def askPermission(request: PermissionRequest, timeout: Option[FiniteDuration]): PermissionAnswer =
+      val timeoutSeconds = timeout.map(_.toSeconds.toInt)
+      SessionCore.askAndPersist(
+        request,
+        req => ProjectRules.plan(cwd, req, globalDir).map(plan => ProjectRules.displayTarget(cwd, plan.config)),
+        (req, target) =>
+          transport.requestPopup("permission_response", Some(transport.activeGeneration))(id =>
+            ServerProtocol.permissionRequest(id, req, target, timeoutSeconds)
+          )
+            .map(ServerProtocol.parsePermissionAnswer(_, allowAlwaysPermitted = target.isDefined))
+            .getOrElse(PermissionAnswer(Decision.Deny)),
+        compiledDenyHosts,
+        req => ProjectRules.save(cwd, req, globalDir),
+        msg => transport.emit(ServerEvent.Info(msg)),
+        msg => transport.emit(ServerEvent.Error(msg)),
+      )
+
     def confirmSkill(preview: SkillWritePreview, timeout: Option[FiniteDuration]): Decision =
       val timeoutSeconds = timeout.map(_.toSeconds.toInt)
       transport.requestPopup("skill_response", Some(transport.activeGeneration))(id =>
@@ -471,7 +471,9 @@ private[server] final class ServerSession(
     case ServerAction.DeleteSkill(name, source) =>
       commands.deleteSkillByName(name, source); true
     case ServerAction.InitProject =>
-      if onboarding.initProjectConfig(restartRequired = true) then state.emitState()
+      if onboarding.initProjectConfig(restartRequired = true) then
+        state.bumpListVersion()
+        state.emitState()
       true
     case ServerAction.GetState =>
       state.bumpListVersion()
@@ -516,8 +518,14 @@ private[server] final class ServerSession(
   /** Return any unconsumed steering input after an interruption instead of immediately
     * starting another model turn. */
   private def returnQueuedInput(): Unit =
-    val queued = agent.takeQueuedInput()
-    if queued.nonEmpty then transport.emit(ServerEvent.InputReturned(queued.mkString("\n")))
+    val queued = agent.takeQueuedSteering()
+    if queued.nonEmpty then
+      val text = queued.map(_.text).filter(_.nonEmpty).mkString("\n")
+      // Several messages can return to a single draft. Keep it within the wire and composer limits.
+      val images = queued.flatMap(_.images)
+      transport.emit(ServerProtocol.inputReturned(text, images.take(Images.MaxImagesPerMessage)))
+      if images.size > Images.MaxImagesPerMessage then
+        transport.emit(ServerEvent.Warn(s"Only the first ${Images.MaxImagesPerMessage} images fit in the draft."))
 
   private def runTurn(
     input: String,
@@ -623,6 +631,7 @@ private[server] final class ServerSession(
               Debug.trace(e)
               TurnOutcome.Failed
         emitEnd(outcome)
+        if outcome == TurnOutcome.Finished then checkpoint()
       finally
         if !reported then state.withPublishLock(transport.endTurn())
 
@@ -641,11 +650,15 @@ private[server] final class ServerSession(
   private def newSession(): Unit =
     if startOver() then
       frontend.onTitleChanged("")
-      try Files.deleteIfExists(autoSaveFile)
-      catch case NonFatal(e) => Debug.trace(e)
+      val deletion = Try(Files.deleteIfExists(autoSaveFile))
       refreshSkills()
       transport.emit(ServerEvent.SessionCleared())
-      transport.emit(ServerEvent.Success("new session: conversation, task notes and session grants cleared"))
+      transport.emit(ServerEvent.Success("New session started. Conversation, task notes and session grants cleared."))
+      deletion.failed.foreach: error =>
+        transport.emit(
+          ServerEvent.Warn(s"Could not remove the previous session's checkpoint: ${Debug.describe(error)}")
+        )
+        Debug.trace(error)
       state.emitState()
 
   private def resetRepl(): Unit =
@@ -683,6 +696,7 @@ private[server] final class ServerSession(
           transport.endTurn()
           if cancelled then returnQueuedInput()
           state.emitStateLocked()
+        if finished then checkpoint()
         if finished && !hasPendingInput && !transport.isClosing then predictor.start()
 
   private def checkpoint(): Boolean =
@@ -698,26 +712,17 @@ private[server] final class ServerSession(
     transport.emit(ServerProtocol.sessionsList(SessionCommands.listOrdered(autoSaveFile), requestId = requestId))
 
   private def resumeSession(arg: String): Unit =
-    try
-      val cleaned = SessionStore.unquotePath(arg)
-      val target = if cleaned.isEmpty then autoSaveFile else SessionCommands.sessionPath(cwd, cleaned)
-      if !Files.exists(target) then
-        transport.emit(
-          ServerEvent.Info(
-            if cleaned.isEmpty then "No saved session for this directory."
-            else s"Saved session not found: $cleaned"
-          )
-        )
-      else restoreSession(SessionStore.read(target))
-    catch
-      case NonFatal(e) =>
-        transport.emit(ServerEvent.Error(s"Could not resume session: ${Debug.describe(e)}"))
-        Debug.trace(e)
+    val cleaned = SessionStore.unquotePath(arg)
+    if cleaned.isEmpty then loadSession(autoSaveFile, "No saved session for this directory.")
+    else loadSession(SessionCommands.sessionPath(cwd, cleaned), s"Saved session not found: $cleaned")
 
   private def resumeSessionPath(target: Path): Unit =
+    loadSession(target, s"Saved session not found: ${PlatformPath.display(target)}")
+
+  private def loadSession(path: => Path, missing: => String): Unit =
     try
-      if !Files.exists(target) then
-        transport.emit(ServerEvent.Info(s"Saved session not found: ${PlatformPath.display(target)}"))
+      val target = path
+      if Files.notExists(target) then transport.emit(ServerEvent.Info(missing))
       else restoreSession(SessionStore.read(target))
     catch
       case NonFatal(e) =>

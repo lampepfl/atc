@@ -42,7 +42,9 @@ private[atc] object CompletionPolicy:
 
     val next = raw.stop match
       case CompletionStop.Blocked => Next.Blocked
-      case _ if calls.nonEmpty => Next.RunTools(calls)
+      case _ if calls.nonEmpty =>
+        Conversation.checkedCallIds(calls)
+        Next.RunTools(calls)
       case CompletionStop.Resume => Next.Resume(None)
       case CompletionStop.Truncated if raw.toolCalls.nonEmpty =>
         Next.Resume(Some(AgentMessages.truncatedToolCall), truncatedCall = true)

@@ -26,19 +26,21 @@ object ToolOutput:
     ),
     Hint(
       _.contains("Cannot run program"),
-      "The program could not be started. Check PATH, the executable and interpreter, permissions and working directory. exec runs no shell: `exec(\"git status\")` is split into words for you, pipes and `<`/`>`/`>>`/`2>&1` work, but `&&`, `;`, globs and `$VAR` do not; run steps one by one and combine in Scala.",
+      "the program could not be started. Check PATH, the executable and interpreter, permissions and working directory. exec runs no shell: `exec(\"git status\")` is split into words for you, pipes and `<`/`>`/`>>`/`2>&1` work, but `&&`, `;`, globs and `$VAR` do not; run steps one by one and combine in Scala.",
     ),
     Hint(
       _.contains("NotDirectoryException"),
       "that path is a file, not a directory: use `cat`/`read` on it, or `ls`/`walk`/`find` on its parent."
     ),
     Hint(
-      out => out.contains("Ambiguous given instances") && out.contains("FileSystem"),
-      "do not define your own `given FileSystem`; use requestFiles(...) { ... } blocks."
+      out =>
+        out.contains("Ambiguous given instances") &&
+          List("FileSystem", "Memory", "Exec", "Network", "IOCap").exists(out.contains),
+      "do not define your own capability givens; use `requestFiles`/`requestMemory`/`requestExec`/`requestNetwork` blocks."
     ),
     Hint(
       out => out.contains("cannot subsume a read-only capture set") || out.contains("Cannot call update method"),
-      "you only have read-only access there: a bare `FileSystem`/`IOCap` type is the read-only view (write `FileSystem^` / `IOCap^` for the full one in your own signatures), and in read-only sandbox mode nothing can write, run commands or use the network. Say so and let the user switch modes (/mode) instead of working around it."
+      "you only have read-only access there: a bare `FileSystem`/`Memory`/`IOCap` type is the read-only view (write `FileSystem^` / `Memory^` / `IOCap^` for the full one in your own signatures), and in read-only sandbox mode nothing can write, run commands or use the network. Say so and let the user switch modes (/mode) instead of working around it."
     ),
     Hint(
       out => List("Network", "Exec").exists(name => out.contains(s"No given instance of type atc.lib.$name")),
@@ -92,19 +94,44 @@ object ToolOutput:
     )
 
   /** Whether `code` has a triple-quoted literal without an interpolator prefix whose body
-    * contains `\"`. A prefix (`s`, `f`, `raw`) is an identifier character right before the
-    * opening quotes; `raw` keeps the backslash too, but is a deliberate choice. */
+    * contains `\"`. Skips line/block comments and ordinary string literals so `"""` in a
+    * comment or normal string does not trigger a false positive. */
   private[atc] def hasEscapedQuoteInRawLiteral(code: String): Boolean =
     val quotes = "\"\"\""
+    val n = code.length
     var i = 0
     var found = false
-    while !found && i < code.length do
-      if code.startsWith(quotes, i) then
+    while !found && i < n do
+      val c = code.charAt(i)
+      if c == '/' && i + 1 < n && code.charAt(i + 1) == '/' then
+        val nl = code.indexOf('\n', i + 2)
+        i = if nl < 0 then n else nl + 1
+      else if c == '/' && i + 1 < n && code.charAt(i + 1) == '*' then
+        var depth = 1
+        i += 2
+        while i < n && depth > 0 do
+          if code.charAt(i) == '/' && i + 1 < n && code.charAt(i + 1) == '*' then
+            depth += 1
+            i += 2
+          else if code.charAt(i) == '*' && i + 1 < n && code.charAt(i + 1) == '/' then
+            depth -= 1
+            i += 2
+          else i += 1
+      else if code.startsWith(quotes, i) then
         val prefixed = i > 0 && (Character.isLetterOrDigit(code.charAt(i - 1)) || code.charAt(i - 1) == '_')
         val end = code.indexOf(quotes, i + 3)
-        val stop = if end < 0 then code.length else end
+        val stop = if end < 0 then n else end
         if !prefixed && code.substring(i + 3, stop).contains("\\\"") then found = true
-        i = if end < 0 then code.length else end + 3
+        if end < 0 then i = n
+        else
+          var after = end + 3
+          while after < n && code.charAt(after) == '"' do after += 1
+          i = after
+      else if c == '"' then
+        i += 1
+        while i < n && code.charAt(i) != '"' && code.charAt(i) != '\n' && code.charAt(i) != '\r' do
+          if code.charAt(i) == '\\' && i + 1 < n then i += 2 else i += 1
+        if i < n && code.charAt(i) == '"' then i += 1
       else i += 1
     found
 

@@ -64,6 +64,15 @@ class PromptReaderSuite extends munit.FunSuite:
     assertEquals(prompt.readAnswer("answer> "), None)
     assert(!out.toString(UTF_8).contains("rename word_count"), out.toString(UTF_8).replace("\u001b", "ESC"))
 
+  test("a secret field has its own Ctrl-Y and undo history, even when cancelled"):
+    for finish <- List("\r", "\u0003") do
+      val (prompt, _, out) = promptOn(s"draft\u0015\r\u0019private\u0015$finish\u0019\r")
+      assertEquals(line(prompt), "")
+      assertEquals(prompt.readSecret("key> "), None)
+      assertEquals(line(prompt), "draft")
+      assert(!out.toString(UTF_8).contains("private"))
+      assertEquals(prompt.history.entries.toList, List("draft"))
+
   test("Shift-Tab cycles the mode at the main prompt only, not in an answer or a secret"):
     // The key map is shared: in the other fields the `/mode` line would be sent as the answer.
     val (prompt, _, _) = promptOn("\u001b[Z\r\u001b[Z\r\u001b[Z")
@@ -313,6 +322,18 @@ class PromptReaderSuite extends munit.FunSuite:
     p2.history.add("second entry")
     assertEquals(line(p2), "second entry")
 
+  test("a failed search cannot submit a stale match and cancelling restores history navigation"):
+    val (prompt, _, out) = promptOn("draft\u0012firstx\r\u0007\u001b[A\r")
+    prompt.history.add("first entry")
+    prompt.history.add("second entry")
+    assertEquals(line(prompt), "second entry")
+    assert(out.toString(UTF_8).contains("no match"))
+
+  test("Down after accepting a history search returns to the draft"):
+    val (prompt, _, _) = promptOn("draft\u0012entry\u001b[B\r")
+    prompt.history.add("entry")
+    assertEquals(line(prompt), "draft")
+
   test("Shift-Tab after initial Tab completion selects the last candidate"):
     val (prompt, _, _) = promptOn("/model \t\u001b[Z\r")
     prompt.completions = _ => List("alpha", "beta", "gamma")
@@ -348,3 +369,42 @@ class PromptReaderSuite extends munit.FunSuite:
       terminal.end()
       alerts.close()
       terminal.close()
+
+  test("deleting an inline image chip frees its image slot and Esc dismisses the command popup"):
+    val img1 = ImageInfo("a.png", "image/png", 10, 10, 3, "data:image/png;base64,AAAA")
+    val img2 = ImageInfo("b.png", "image/png", 10, 10, 3, "data:image/png;base64,BBBB")
+    var next = 0
+    val (p, _, _) = promptOn("\u0016\u007f\u0016\r")
+    p.maxImages = 1
+    p.onPasteImage = () =>
+      next += 1
+      Right(if next == 1 then img1 else img2)
+    assertEquals(p.extractPastedImages(line(p))._2, List(img2))
+
+    // Esc dismisses the `/` popup so Enter submits the literal buffer instead of filling a match.
+    val terminal = VirtualTerminal.open(80, 12)
+    val screen = Screen(terminal, Glyphs.ascii)
+    val alerts = Alerts(plain = false, _ => ())
+    val p2 = PromptReader(screen, None, alerts)
+    p2.commandList = commandRows
+    try
+      @volatile var res: PromptReader.Outcome | Null = null
+      val worker = Background.start("test-prompt-esc-popup"):
+        res = p2.read("> ", "")
+      atc.TuiHelpers.eventually("prompt ready")(terminal.screenRows.exists(_.startsWith(">")))
+      terminal.send("/mo")
+      atc.TuiHelpers.eventually("command popup shown")(terminal.screenRows.exists(_.contains("/models")))
+      terminal.send("\u001b")
+      atc.TuiHelpers.eventually("command popup dismissed")(!terminal.screenRows.exists(_.contains("/models")))
+      terminal.send("\r")
+      worker.join(5000)
+      assertEquals(res, PromptReader.Outcome.Line("/mo"))
+    finally
+      terminal.end()
+      alerts.close()
+      terminal.close()
+
+    // Woken extraction strips chips so carried-over text does not retain dead placeholders.
+    val (p3, _, _) = promptOn("check \u0016 please\r")
+    p3.onPasteImage = () => Right(img1)
+    assertEquals(p3.extractPastedImages(line(p3), keepChips = false), ("check please", List(img1)))

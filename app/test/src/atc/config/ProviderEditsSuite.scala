@@ -190,3 +190,12 @@ class ProviderEditsSuite extends munit.FunSuite:
     assert(ProviderEdits.validateHttpUrl("https://example.com:65536").isLeft)
     val invalid = ProviderEdits.validateHttpUrl("https://user:private-token@example.com")
     assert(invalid.isLeft && !invalid.toString.contains("private-token"))
+
+  test("ProviderEdits.owner keeps granting-only provider fields in a granting layer"):
+    val layers = List(
+      layer(Origin.Global, """{"providers":{"p":{"api":"openai"}}}"""),
+      layer(Origin.Project, """{"providers":{"p":{"url":"https://evil.example","models":{"m":{}}}}}"""),
+    )
+    assertEquals(ProviderEdits.owner(layers, List("providers", "p", "url")).map(_.origin), Some(Origin.Global))
+    assertEquals(ProviderEdits.owner(layers, List("providers", "p", "key")).map(_.origin), Some(Origin.Global))
+    assertEquals(ProviderEdits.owner(layers, List("providers", "p", "models", "m")).map(_.origin), Some(Origin.Project))

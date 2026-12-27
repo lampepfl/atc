@@ -25,6 +25,12 @@ private[ui] final class Dialogs(
 
   private val menus = ListMenu(screen, status, alerts, enterDelayNanos, dismissed = dismissed)
 
+  /** Clear any open menu before Ctrl-Z suspension. */
+  def beforeSuspend(): Unit = menus.beforeSuspend()
+
+  /** Re-hide the cursor and redraw any open menu after resuming from Ctrl-Z. */
+  def resume(): Unit = menus.resume()
+
   /** Redraw any open menu after a terminal resize. */
   def resize(): Unit = menus.resize()
 
@@ -90,16 +96,16 @@ private[ui] final class Dialogs(
       val label = outcome match
         case MenuState.Outcome.Chosen(items) => items.headOption.flatMap(choices.lift)
         case _ => None
-      label match
-        case Some(Menus.ReviseLabel) =>
+      (label, extraChoice) match
+        case (Some(Menus.ReviseLabel), _) =>
           note(reviseNote)
           freeText(Under + styled("instructions> ", Cyan)) match
             case Some(text) => Some(Decision.Revise(text))
             case None => choose(choices.indexOf(Menus.ReviseLabel))
-        case Some(chosenLabel) if extraChoice.exists(_._1 == chosenLabel) =>
-          choose(extraChoice.get._2())
-        case Some(choice) => Some(mapChoice(choice))
-        case None => Option.when(outcome == MenuState.Outcome.TimedOut)(Decision.TimedOut)
+        case (Some(chosenLabel), Some((extraLabel, handleExtra))) if chosenLabel == extraLabel =>
+          choose(handleExtra())
+        case (Some(choice), _) => Some(mapChoice(choice))
+        case (None, _) => Option.when(outcome == MenuState.Outcome.TimedOut)(Decision.TimedOut)
 
     val chosen =
       if !plain then choose(if scrolled then choices.indexOf(Menus.DenyLabel) else 0)
@@ -185,10 +191,19 @@ private[ui] final class Dialogs(
       extraChoice = extraChoice,
     ):
       // The request embeds model-chosen paths and command lines: sanitize.
-      write(Indent + styled(s"${g.warn} Permission request: ${Ansi.sanitize(req.title)}", Yellow, Bold) + "\n")
+      val titlePrefix = s"${g.warn} Permission request: "
+      val titlePrefixWidth = Screen.displayWidth(titlePrefix)
+      val titleRows = TextLayout.wrap(
+        Ansi.sanitizeInline(req.title),
+        (width - Indent.length - titlePrefixWidth - 1).max(10),
+        Indent.length + titlePrefixWidth,
+      )
+      titleRows.zipWithIndex.foreach: (line, idx) =>
+        val lead = if idx == 0 then titlePrefix else " " * titlePrefixWidth
+        write(Indent + styled(lead + line, Yellow, Bold) + "\n")
       val rows = req.details.flatMap(detail => stylePermissionDetail(Ansi.sanitize(detail)))
       rows.foreach(line => write(Under + line + "\n"))
-      rows.size
+      (titleRows.size - 1).max(0) + rows.size
     val isAllow =
       decision == Decision.AllowOnce || decision == Decision.AllowSession || decision == Decision.AllowAlways
     PermissionDecision(decision, if isAllow then editedHosts else None)
@@ -226,9 +241,10 @@ private[ui] final class Dialogs(
             case "delete" => s"${f.relativePath} (deleted -${f.removedLines})"
             case _ => f.relativePath
         .mkString(", ")
+      val cleanName = Ansi.sanitizeInline(preview.name)
       val invocation =
-        if preview.disableModelInvocation then s"manual /${preview.name} only (disable-model-invocation)"
-        else s"manual /${preview.name} & model catalog"
+        if preview.disableModelInvocation then s"manual /$cleanName only (disable-model-invocation)"
+        else s"manual /$cleanName & model catalog"
       val metaFields =
         Option.when(preview.reason.nonEmpty)("reason" -> Ansi.sanitizeInline(preview.reason)).toList ++
           List(

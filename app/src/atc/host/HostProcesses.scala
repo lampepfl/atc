@@ -143,7 +143,7 @@ private[host] trait HostProcesses:
         else s"commands $listed"
       val verb = if missing.lengthIs == 1 then "matches" else "match"
       val missingSet = missing.toSet
-      val missingAssignments = missing.flatMap(GlobMatcher.leadingAssignment).toSet
+      val missingAssignments = missing.flatMap(GlobMatcher.leadingAssignments).toSet
       val missingEnv =
         needsApproval.filter((name, value) => missingAssignments.contains(CommandLine.assignment(name, value)))
       val missingStages = stages.filter: stage =>

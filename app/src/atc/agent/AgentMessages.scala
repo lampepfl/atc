@@ -96,8 +96,10 @@ object AgentMessages:
     List(sandboxRestarted("a saved conversation was resumed; previous tool calls were not replayed"), grantsNotRestored)
 
   /** The first prompt after resume includes these instructions for the model only. */
-  private val resumePrefix = resumeNotices.mkString("", "\n\n", "\n\n")
-  private[atc] def displayedInput(text: String): String = text.stripPrefix(resumePrefix)
+  private val resumeText = resumeNotices.mkString("\n\n")
+  private val resumePrefix = resumeText + "\n\n"
+  private[atc] def displayedInput(text: String): String =
+    if text == resumeText then "" else text.stripPrefix(resumePrefix)
 
   /** A monitor's message, fenced as untrusted data so payloads from external logs/HTTP cannot
     * masquerade as user instructions or break framing. */
@@ -137,7 +139,7 @@ object AgentMessages:
     s"[$stopReason model response; tool calls were not executed]"
 
   def unsafeToolCallsWarning(count: Int, stopReason: String): String =
-    s"ignored $count tool call(s) from a $stopReason response"
+    s"ignored ${atc.ui.Format.plural(count, "tool call")} from a $stopReason response"
 
   def blockedResponseWarning(stopReason: String): String =
     s"The model blocked this request (stop_reason=$stopReason)."
@@ -152,11 +154,15 @@ object AgentMessages:
     s"Unknown tool '$name'. Only $available is available; everything else is a Scala function."
 
   def contextCutNotice(dropped: Int): String =
-    s"[context notice] The $dropped oldest messages of this conversation were dropped to fit your context window; " +
+    val what = if dropped == 1 then "oldest message" else s"$dropped oldest messages"
+    val verb = if dropped == 1 then "was" else "were"
+    s"[context notice] The $what of this conversation $verb dropped to fit your context window; " +
       "if you need something from them, ask the user or read it again."
 
   def contextDroppedWarning(modelAlias: String, window: Int, dropped: Int): String =
-    s"context window of $modelAlias ($window tokens): the oldest $dropped messages were omitted from model context"
+    val what = if dropped == 1 then "oldest message" else s"oldest $dropped messages"
+    val verb = if dropped == 1 then "was" else "were"
+    s"context window of $modelAlias ($window tokens): the $what $verb omitted from model context"
 
   enum ContextOverflowCause:
     case FixedPrompt, RetainedExchange

@@ -518,6 +518,73 @@ describe('createBackendLifecycle', () => {
   });
 });
 
+describe('composer drafts and completions', () => {
+  function fixture(value) {
+    const input = {
+      value, selectionStart: value.length, style: {}, focus() {}, removeAttribute() {}, setAttribute() {},
+      setRangeText(text, start, end) {
+        this.value = this.value.slice(0, start) + text + this.value.slice(end);
+        this.selectionStart = start + text.length;
+      },
+    };
+    const popupMenu = { classList: { add() {}, remove() {} }, children: [] };
+    const commands = ['/model', '/models', '/mode'].map((name) => ({
+      name, usage: name, help: '', aliases: [], isSkill: false,
+    }));
+    const notices = [];
+    const composer = Object.assign(Object.create(ComposerController.prototype), {
+      dom: { promptInput: input, popupMenu },
+      host: {
+        getState: () => ({ commands }), setActiveSheet() {},
+        appendNotice: (_, text) => notices.push(text),
+      },
+      images: { toInputs: () => [] },
+      closePlusMenu() {}, syncPlaceholderAndSuggestion() {}, syncComposerButtons() {},
+    });
+    return { input, composer, notices };
+  }
+
+  it('prefers an exact command and inserts from the menu without replacing a draft', () => {
+    const { input, composer } = fixture('/mode');
+    composer.updateSlashPopup();
+    composer.acceptPopupCandidate(composer.popupIndex);
+    assert.equal(input.value, '/mode ');
+    input.value = 'preserve my draft';
+    composer.updateSlashPopup(true);
+    composer.acceptPopupCandidate(0);
+    assert.equal(input.value, '/model preserve my draft');
+  });
+
+  it('keeps the caret next to a completed file in the middle of a draft', () => {
+    const { input, composer } = fixture('read @src next');
+    input.selectionStart = 9;
+    composer.popupKind = 'file';
+    composer.popupRange = { start: 5, end: 9 };
+    composer.lastFileSearchQuery = 'src';
+    composer.handleFileMatches('s', [{ relativePath: 'wrong' }]);
+    composer.handleFileMatches('src', [{ relativePath: 'src/lib.ts', label: 'lib.ts' }]);
+    composer.acceptPopupCandidate(0);
+    assert.equal(input.value, 'read `src/lib.ts` next');
+    assert.equal(input.selectionStart, 'read `src/lib.ts`'.length);
+  });
+
+  it('keeps a command typed while busy and restores returned text and images ahead of the draft', () => {
+    const { input, composer, notices } = fixture('/compact keep decisions');
+    composer.isBusy = true;
+    composer.submitComposer();
+    assert.equal(notices.length, 1);
+    assert.equal(input.value, '/compact keep decisions');
+    const images = [];
+    composer.addPendingImage = (image) => images.push(image);
+    const dataUri = 'data:image/png;base64,AAAA';
+    dispatchServerEvent({
+      type: 'input_returned', text: 'see attached', images: [{ label: 'a.png', mediaType: 'image/png', dataUri }],
+    }, { composer });
+    assert.equal(input.value, 'see attached\n/compact keep decisions');
+    assert.deepEqual(images, [{ label: 'a.png', mediaType: 'image/png', data: dataUri }]);
+  });
+});
+
 describe('streaming speed above the composer', () => {
   it('keeps the latest sample across deltas and clears it on pauses, completion and disconnect', () => {
     const original = globalThis.window;
@@ -1370,10 +1437,12 @@ describe('network permission prompt URL narrowing', () => {
     const original = globalThis.document;
     const makeEl = (tag) => {
       const classes = new Set();
+      const attrs = {};
       const el = {
         tag,
         children: [],
         dataset: {},
+        attrs,
         value: '',
         textContent: '',
         innerHTML: '',
@@ -1381,7 +1450,14 @@ describe('network permission prompt URL narrowing', () => {
         classList: {
           add: (...cs) => cs.forEach((c) => classes.add(c)),
           remove: (...cs) => cs.forEach((c) => classes.delete(c)),
-          toggle: (c) => (classes.has(c) ? classes.delete(c) : classes.add(c)),
+          toggle: (c) => {
+            if (classes.has(c)) {
+              classes.delete(c);
+              return false;
+            }
+            classes.add(c);
+            return true;
+          },
           contains: (c) => classes.has(c),
         },
         set className(v) {
@@ -1390,6 +1466,12 @@ describe('network permission prompt URL narrowing', () => {
         },
         get className() {
           return [...classes].join(' ');
+        },
+        setAttribute(k, v) {
+          attrs[k] = String(v);
+        },
+        getAttribute(k) {
+          return attrs[k] ?? null;
         },
         focus() {},
         setSelectionRange() {},
@@ -1459,6 +1541,46 @@ describe('network permission prompt URL narrowing', () => {
     } finally {
       if (original === undefined) delete globalThis.document;
       else globalThis.document = original;
+    }
+  });
+
+  it('covers PendingEventQueue setup_required skip, markdown link URL safety, headings h5/h6, and launcher ~ / backslash quoting', () => {
+    const queue = new PendingEventQueue();
+    queue.enqueue({
+      type: 'setup_required',
+      protocolVersion: 1,
+      version: '0.3.1',
+      cwd: '.',
+      reason: 'first_run',
+      globalConfigExists: false,
+      projectConfigExists: false,
+      cwdReadable: false,
+      canSkip: true,
+      presets: [],
+      providers: [],
+    });
+    assert.equal(queue.length, 0);
+
+    const md = renderMarkdown('##### Deep heading\n\nSee [**bold**](https://example.com/a~~b~~/c*d*)');
+    assert.match(md, /<h5 class="md-h md-h4">Deep heading<\/h5>/);
+    assert.match(md, /href="https:\/\/example\.com\/a~~b~~\/c\*d\*"/);
+    assert.match(md, /<strong>bold<\/strong>/);
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'atc-vscode-cfg-'));
+    try {
+      const cmdPath = path.join(tmp, 'atc.cmd');
+      fs.writeFileSync(cmdPath, '@echo off\r\n');
+      const spec = buildLaunchSpec({
+        executablePath: cmdPath,
+        workspaceRoot: 'C:\\my project\\',
+        configPath: '~/custom/atc.json',
+        platform: 'win32',
+        env: {},
+      });
+      assert.ok(spec.args.some((a) => a.includes(path.join(os.homedir(), 'custom', 'atc.json'))));
+      assert.ok(spec.args.some((a) => a.includes('"C:\\my project\\\\"')), spec.args.join(' '));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 });

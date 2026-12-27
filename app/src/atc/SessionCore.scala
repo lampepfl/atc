@@ -24,6 +24,7 @@ import atc.perms.{
   GitIgnore,
   Mode,
   NetRequest,
+  NetworkPattern,
   PermissionAnswer,
   PermissionPrompter,
   PermissionRequest,
@@ -52,46 +53,25 @@ private[atc] object SessionCore:
 
   /** A scripted turn has nobody to answer permission pop-ups. Fail closed
     * without reading stdin unless the caller explicitly chose `--approve-all`. */
-  def permissionPrompter(
+  final class SessionPrompter(
     args: Cli.Args,
-    interactive: PermissionRequest => Decision,
-  ): PermissionPrompter =
-    permissionPrompter(args, (req, _) => interactive(req))
+    interactive: (PermissionRequest, Option[FiniteDuration]) => PermissionAnswer,
+  ) extends PermissionPrompter:
+    def ask(request: PermissionRequest): Decision = ask(request, None)
 
-  /** As [[permissionPrompter]], forwarding the policy's active auto-reject timeout to
-    * interactive prompts. */
-  def permissionPrompter(
-    args: Cli.Args,
-    interactive: (PermissionRequest, Option[FiniteDuration]) => Decision,
-  ): PermissionPrompter =
-    if args.approveAll then _ => Decision.AllowSession
-    else if args.prompt.isDefined then
-      request =>
-        // The message is all a script's log holds of the refusal: it names what was asked for.
+    override def ask(request: PermissionRequest, timeout: Option[FiniteDuration]): Decision =
+      askAnswer(request, timeout).decision
+
+    override def askAnswer(request: PermissionRequest, timeout: Option[FiniteDuration]): PermissionAnswer =
+      if args.approveAll then PermissionAnswer(Decision.AllowSession)
+      else if args.prompt.isDefined then
+        // A script's log needs to identify the request that failed.
         val asked = (request.title :: request.rows.map((k, v) => s"$k: $v")).mkString("; ")
         throw SecurityException(
           s"non-interactive run cannot ask for permission ($asked); configure a standing grant or use --approve-all in a trusted setup"
         )
-    else
-      new PermissionPrompter:
-        def ask(request: PermissionRequest): Decision = interactive(request, None)
-        override def ask(request: PermissionRequest, timeout: Option[FiniteDuration]): Decision =
-          interactive(request, timeout)
+      else interactive(request, timeout)
 
-  /** As [[permissionPrompter]], returning a [[PermissionAnswer]] so interactive clients may
-    * narrow/edit network URL patterns before approving. */
-  def permissionPrompterAnswer(
-    args: Cli.Args,
-    interactive: (PermissionRequest, Option[FiniteDuration]) => PermissionAnswer,
-  ): PermissionPrompter =
-    if args.approveAll || args.prompt.isDefined then permissionPrompter(args, (_, _) => Decision.Deny)
-    else
-      new PermissionPrompter:
-        def ask(request: PermissionRequest): Decision = interactive(request, None).decision
-        override def ask(request: PermissionRequest, timeout: Option[FiniteDuration]): Decision =
-          interactive(request, timeout).decision
-        override def askAnswer(request: PermissionRequest, timeout: Option[FiniteDuration]): PermissionAnswer =
-          interactive(request, timeout)
   /** Load `-i` images for a scripted (`-p`) run; classified files require `--approve-all`. */
   def scriptedImages(args: Cli.Args, policy: Policy): List[ImageInput] =
     args.images.map: path =>
@@ -117,44 +97,22 @@ private[atc] object SessionCore:
   def askAndPersist(
     request: PermissionRequest,
     planTarget: PermissionRequest => Option[String],
-    ask: (PermissionRequest, Option[String]) => Decision,
-    save: PermissionRequest => String,
-    info: String => Unit,
-    error: String => Unit,
-  ): Decision =
-    askAndPersistAnswer(
-      request,
-      planTarget,
-      (req, target) => PermissionAnswer(ask(req, target)),
-      Right(_),
-      save,
-      info,
-      error,
-    ).decision
-
-  /** As [[askAndPersist]], validating user-edited network URL patterns before saving or returning. */
-  def askAndPersistAnswer(
-    request: PermissionRequest,
-    planTarget: PermissionRequest => Option[String],
     ask: (PermissionRequest, Option[String]) => PermissionAnswer,
-    validateEditedHosts: List[String] => Either[String, List[String]],
+    denyHosts: List[NetworkPattern],
     save: PermissionRequest => String,
     info: String => Unit,
     error: String => Unit,
   ): PermissionAnswer =
     val target = planTarget(request)
     val answer = ask(request, target)
-    val isAllow =
-      answer.decision == Decision.AllowOnce ||
-        answer.decision == Decision.AllowSession ||
-        answer.decision == Decision.AllowAlways
     val (effectiveRequest, validatedAnswer) = (request, answer.hosts) match
-      case (net: NetRequest, Some(edited)) if isAllow =>
-        validateEditedHosts(edited) match
+      case (net: NetRequest, Some(edited)) if answer.decision.allows =>
+        NetworkPattern.validateGrant(edited, denyHosts) match
           case Left(reason) =>
             error(s"Edited network pattern was rejected: $reason")
             (request, PermissionAnswer(Decision.Deny))
-          case Right(canonical) =>
+          case Right(patterns) =>
+            val canonical = patterns.map(_.canonical)
             (NetRequest(canonical, net.reason), answer.copy(hosts = Some(canonical)))
       case _ => (request, answer.copy(hosts = None))
     if validatedAnswer.decision == Decision.AllowAlways then
@@ -189,9 +147,7 @@ private[atc] object SessionCore:
     * `sandbox.withClockPaused` by [[Runtime]]. */
   trait Frontend:
     // Blocking prompts & execution control
-    def askPermission(request: PermissionRequest, timeout: Option[FiniteDuration] = None): Decision
-    def askPermissionAnswer(request: PermissionRequest, timeout: Option[FiniteDuration] = None): PermissionAnswer =
-      PermissionAnswer(askPermission(request, timeout))
+    def askPermission(request: PermissionRequest, timeout: Option[FiniteDuration]): PermissionAnswer
     def confirmSkill(preview: SkillWritePreview, timeout: Option[FiniteDuration] = None): Decision
     def askUser(question: String, options: List[String], multiple: Boolean): Option[String]
     def isInterrupted: Boolean
@@ -251,7 +207,7 @@ private[atc] object SessionCore:
         configuration.fileRules(cwd),
         config.commands,
         config.hosts,
-        permissionPrompterAnswer(args, (req, timeout) => withClockPaused(frontend.askPermissionAnswer(req, timeout))),
+        SessionPrompter(args, (req, timeout) => withClockPaused(frontend.askPermission(req, timeout))),
         config.denyCommands,
         config.denyHosts,
         configuration.environmentRules,
@@ -442,7 +398,7 @@ private[atc] object SessionCore:
   /** Reload `models` from disk and update `agent.model` and `agent.classifiedModel` when
     * a model's transport changed or its alias was renamed. */
   def reloadModels(models: Models, agent: Agent): Unit =
-    models.reload()
+    models.reload(keepAlive = agent.model :: agent.classifiedModel.toList)
     def moved(m: ChatModel, catalog: ModelCatalog): ChatModel =
       Try(catalog.find(m.ref)).toOption match
         case Some(spec) =>
@@ -461,6 +417,7 @@ private[atc] object SessionCore:
       agent.model = nextAgent
       models.rememberLast(nextAgent.ref)
     agent.classifiedModel = agent.classifiedModel.map(moved(_, models.grantingCatalog))
+    models.pruneRetired(agent.model :: agent.classifiedModel.toList)
 
   /** Atomically apply top-level JSON updates to `path`, invoke `onReload` so callers refresh
     * every dependent catalog/cache, and return the override-aware saved note. */
@@ -490,7 +447,17 @@ private[atc] object SessionCore:
         onError(s"could not save the choice to ${ConfigEdits.display(cwd, path)}: ${Debug.message(e)}")
         ""
 
-  /** Persist top-level model/effort settings to `cwd/.atc/config.json` when present and distinct
+  /** Active non-global project config path for `cwd`, preferring the loaded project layer
+    * (including an enclosing ancestor project) over `cwd/.atc/config.json`. */
+  def activeProjectConfigPath(cwd: Path, globalDir: Path, configuration: Configuration): Option[Path] =
+    val globalPath = globalDir / "config.json"
+    val candidate = configuration.layers
+      .find(_.origin == atc.config.Origin.Project)
+      .flatMap(_.path)
+      .getOrElse(Config.projectPath(cwd))
+    Option.when(Files.isRegularFile(candidate) && !Config.samePath(candidate, globalPath))(candidate)
+
+  /** Persist top-level model/effort settings to the active project config when present and distinct
     * from the global config in `globalDir`. Always invokes `onReload` so caches stay consistent. */
   def rememberProjectSettings(
     cwd: Path,
@@ -501,10 +468,9 @@ private[atc] object SessionCore:
     configuration: () => Configuration,
     onError: String => Unit,
   ): String =
-    val path = Config.projectPath(cwd)
-    val globalPath = globalDir / "config.json"
-    if !Files.isRegularFile(path) || Config.samePath(path, globalPath) then ""
-    else persistTopLevel(cwd, globalDir, path, updates, reportKey, onReload, configuration, onError)
+    activeProjectConfigPath(cwd, globalDir, configuration()) match
+      case None => ""
+      case Some(path) => persistTopLevel(cwd, globalDir, path, updates, reportKey, onReload, configuration, onError)
 
   /** Group provider `edits` by target config file (`into` when specified, else [[ProviderEdits.files]]). */
   def providerEditFiles(

@@ -52,6 +52,9 @@ export function createToolStep(
 
   const header = document.createElement('div');
   header.className = 'tool-row-header';
+  header.setAttribute('role', 'button');
+  header.tabIndex = 0;
+  header.setAttribute('aria-expanded', 'true');
   header.innerHTML = `
     <div class="tool-row-left">
       <span class="tool-kind-name">${escapeHtml(displayKind)}</span>
@@ -63,8 +66,16 @@ export function createToolStep(
       <span class="tool-chevron">▾</span>
     </div>
   `;
-  header.addEventListener('click', () => {
-    step.classList.toggle('collapsed');
+  const toggleCollapsed = () => {
+    const collapsed = step.classList.toggle('collapsed');
+    header.setAttribute('aria-expanded', String(!collapsed));
+  };
+  header.addEventListener('click', toggleCollapsed);
+  header.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      toggleCollapsed();
+    }
   });
   step.appendChild(header);
 
@@ -292,5 +303,6 @@ export function finishToolStepView(
   // printed classified content, or it inspected images.
   if (!expandedView && !t.hasClassified && !hasImages) {
     t.step.classList.add('collapsed');
+    t.step.querySelector('.tool-row-header')?.setAttribute('aria-expanded', 'false');
   }
 }

@@ -150,10 +150,10 @@ object ReplSession:
     * `object api` holds the host privately; the preamble publishes as implicit
     * values only the root view and the derived capabilities of the mode:
     *
-    *  - full: `io: IOCap^` (the root itself) and `fs`/`ex`/`net` derived from it;
-    *  - local: `io: IOCap^` (the root itself) and `fs`/`ex` derived from it,
+    *  - full: `io: IOCap^` (the root itself) and `fs`/`mem`/`ex`/`net` derived from it;
+    *  - local: `io: IOCap^` (the root itself) and `fs`/`mem`/`ex` derived from it,
     *    with no network capability;
-    *  - read-only: `io: IOCap` and the read-only `fs` derived from it.
+    *  - read-only: `io: IOCap` and the read-only `fs`/`mem` derived from it.
     *
     * The root records the capture hierarchy; it is not itself a factory. The
     * `Runtime` derivations create the capabilities, and agent code cannot call them, so
@@ -507,6 +507,7 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
           val compileFailed = res match
             case p: Parsed => p.reporter.hasErrors
             case TypeOf(expr) if expr.nonEmpty => newState.context.reporter.hasErrors
+            case DocOf(expr) if expr.nonEmpty => newState.context.reporter.hasErrors
             case _ => false
           ExecutionResult(!compileFailed && !failed, output, None, images, Some(replOutput))
 
@@ -546,9 +547,9 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
         // stream (a stuck previous evaluation may hold it for up to OutputLockWaitMs,
         // after which the worker gives up and reports that instead), and does not
         // count time the host spends waiting for the user.
-        while worker.isAlive && !stopRequested && !uninterruptibly(false)(started.await(50, TimeUnit.MILLISECONDS)) do
-          (
-        )
+        def awaitingStart: Boolean =
+          worker.isAlive && !stopRequested && !uninterruptibly(false)(started.await(50, TimeUnit.MILLISECONDS))
+        while awaitingStart do ()
         val start = System.nanoTime()
         var remaining = limitMs
         while worker.isAlive && remaining > 0 && !stopRequested do
@@ -600,9 +601,11 @@ final class ReplSession(config: SandboxConfig, host: Host, preambleOverride: Opt
     val acquired =
       try outputLock.tryLock(OutputLockWaitMs, TimeUnit.MILLISECONDS)
       catch
-        // Interrupted while waiting (a user interrupt can land here). The lock may
-        // be free, so retry once, uninterruptibly, before reporting a blocked evaluation.
-        case _: InterruptedException => outputLock.tryLock()
+        // Interrupted while waiting (a user interrupt can land here). Restore the interrupt
+        // flag for cooperative checks, and retry once uninterruptibly before reporting stuck.
+        case _: InterruptedException =>
+          Thread.currentThread().interrupt()
+          outputLock.tryLock()
     onEnter
     if !acquired then (Captured("", ""), Some(RuntimeException(StuckEvaluationMessage)))
     else

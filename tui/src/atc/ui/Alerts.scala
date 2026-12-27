@@ -1,6 +1,6 @@
 package atc.ui
 
-import atc.Debug
+import atc.{Debug, TextFiles}
 import atc.agent.TurnOutcome
 import atc.concurrent.Locks.withLock
 import atc.concurrent.StateRef
@@ -42,17 +42,20 @@ private[ui] final class Alerts(
       while running do
         val toSend: Option[String] = stateLock.withLock:
           var due: Option[String] = None
-          while !closed && due.isEmpty && pending.isDefined do
-            val (deadline, body) = pending.get
-            val remaining = deadline - System.nanoTime()
-            if remaining <= 0L then
-              pending = None
-              hasPending = false
-              due = Some(body)
-            else
-              try
-                val _ = stateChanged.awaitNanos(remaining)
-              catch case _: InterruptedException => ()
+          var waiting = true
+          while !closed && due.isEmpty && waiting do
+            pending match
+              case Some((deadline, body)) =>
+                val remaining = deadline - System.nanoTime()
+                if remaining <= 0L then
+                  pending = None
+                  hasPending = false
+                  due = Some(body)
+                else
+                  try
+                    val _ = stateChanged.awaitNanos(remaining)
+                  catch case _: InterruptedException => ()
+              case None => waiting = false
           if closed || (pending.isEmpty && due.isEmpty) then running = false
           due
         toSend.foreach: body =>
@@ -118,8 +121,9 @@ private[ui] final class Alerts(
   /** Streamed prose; `newBlock` starts the block the alert quotes. */
   def proseDelta(text: String, newBlock: Boolean): Unit = turnTextRef.update: cur =>
     val base = if newBlock then "" else cur.prose
-    if base.length >= Alerts.ProseChars then if newBlock then cur.copy(prose = "") else cur
-    else cur.copy(prose = base + text)
+    val room = Alerts.ProseChars - base.length
+    if room <= 0 then cur
+    else cur.copy(prose = base + TextFiles.takeChars(text, room))
 
   def turnError(message: String): Unit = turnTextRef.update(_.copy(error = message))
 

@@ -4,9 +4,9 @@ import atc.lib.Todo
 import atc.perms.Decision
 import atc.skills.SkillWritePreview
 
-// Host dependencies supplied by App or test implementations.
+// Host dependencies supplied by SessionCore.Runtime or test implementations.
 
-/** Output and event callbacks supplied to [[Host]] by [[atc.App]] or tests. */
+/** Output and event callbacks supplied to [[Host]] by [[atc.SessionCore.Runtime]] or tests. */
 trait HostOutput:
   /** Report a preview of a successful unclassified file mutation. */
   def fileChanged(change: FileChange): Unit = ()

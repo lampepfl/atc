@@ -215,19 +215,24 @@ final class Tui(
       redrawSized()
       prompt.redisplay(anew = true)
 
-  /** Release the scroll region before returning control to the shell on Ctrl-Z. */
+  /** Clear transient regions and release the scroll region before returning control to the shell on Ctrl-Z. */
   terminal.onBeforeSuspend = () =>
     frame:
+      prompt.beforeSuspend()
+      dialogs.beforeSuspend()
+      thinking.beforeSuspend()
+      tool.beforeSuspend()
       statusLine.suspend()
 
   /** Re-establish the footer and redraw after resuming from Ctrl-Z. */
   terminal.onResume = () =>
     frame:
+      screen.markNewline()
       screen.resized()
       statusLine.redraw()
       thinking.resize()
       tool.resize()
-      dialogs.resize()
+      dialogs.resume()
       prompt.redisplay(anew = true)
 
   /** Redraw what depends on the terminal's size. */
@@ -305,7 +310,7 @@ final class Tui(
   def showScala(code: String): Unit =
     val clean = Ansi.sanitize(code.stripTrailing)
     val lines = if screen.colors then Highlight.scala(clean) else clean.split("\n", -1).toList
-    renderedLine(lines.mkString("\n"))
+    printLines(if plain then lines else lines.flatMap(TextLayout.wrap(_, width - 1)))
 
   /** Draw the saved transcript without starting a turn, replaying tools or triggering notifications. */
   def showHistory(history: List[RestoredMessage], title: Option[String]): Unit = frame:
@@ -357,7 +362,7 @@ final class Tui(
   /** One dim line of context, set apart from what came before. */
   def preview(s: String): Unit =
     printLines(List(styled(screen.fit(Ansi.sanitize(s), 0), Dim)), apart = true)
-  def success(s: String): Unit = renderedLine(styled(Ansi.sanitize(s), Green) + "\n")
+  def success(s: String): Unit = renderedLine(styled(Ansi.sanitize(s), Green))
   def warn(s: String): Unit = renderedLine(styled(s"${g.warn} ${Ansi.sanitize(s)}", Yellow))
   def error(s: String): Unit =
     if busy then alerts.turnError(s)
@@ -370,15 +375,17 @@ final class Tui(
         println(s"$heading:")
         val fields =
           rows.map((command, description) => styled(Ansi.sanitize(command), Cyan) -> Ansi.sanitize(description))
-        TextLayout.fields(fields, width).foreach(renderedLine)
+        printLines(TextLayout.fields(fields, width))
     val rightKey = if g == Glyphs.ascii then "Right" else "→"
     val shortcuts = List(
-      "Shift-Tab" -> "Cycle sandbox mode (or move backward in completions)",
+      "Shift-Tab" -> "Cycle sandbox mode on an empty prompt (or move backward in completions)",
       "Shift-Enter / Alt-Enter / \\ + Enter" -> "Insert a newline without sending",
       s"Tab / $rightKey" -> "Complete a command or accept a suggestion",
       "1..9" -> "Pick a menu item directly (in short single-choice popups)",
+      "Ctrl-R" -> "Search prompt history",
       "Ctrl-O" -> "Toggle expanded tool output and reasoning",
-      "Ctrl-V" -> "Paste an image from the clipboard (or drag-and-drop image files)",
+      "Ctrl-V / Alt-V" -> "Paste an image from the clipboard (or drag-and-drop image files)",
+      "Ctrl-_" -> "Undo last prompt edit",
       "Ctrl-C" -> "Interrupt the current turn, or clear the prompt",
       "Ctrl-U / Ctrl-W / Esc" -> "Clear draft or delete a word while steering mid-turn",
       "Ctrl-L" -> "Clear the screen",
@@ -387,7 +394,7 @@ final class Tui(
     blankLine()
     println("Shortcuts:")
     val shortcutFields = shortcuts.map((keys, description) => styled(keys, Cyan) -> description)
-    TextLayout.fields(shortcutFields, width).foreach(renderedLine)
+    printLines(TextLayout.fields(shortcutFields, width))
 
   /** The startup banner: ATC tower emblem, title, aligned metadata rows and key hints. */
   def banner(
@@ -714,7 +721,7 @@ final class Tui(
           val (text, images) = prompt.extractPastedImages(line)
           Some(Tui.Input.Sent(text, images))
         case Outcome.Woken(partial) =>
-          val (text, images) = prompt.extractPastedImages(partial)
+          val (text, images) = prompt.extractPastedImages(partial, keepChips = false)
           if !prompt.blockMode then keys.continueWith(text)
           Some(Tui.Input.Woken(images))
         case Outcome.Interrupted if prompt.blockMode => None

@@ -13,15 +13,18 @@ import scala.util.control.NonFatal
 private[host] trait HostSkills:
   self: Host =>
 
+  private def isClassifiedSkillPath(path: java.nio.file.Path): Boolean =
+    policy.effective(ScopeId.Base, path).classified
+
   def readSkill(name: String): Option[LibSkill] =
     val normalized = Skills.normalizeName(name)
-    skills().filter(_.modelInvocable).find(_.name == normalized).map(_.toLibSkill)
+    skills().filter(_.modelInvocable).find(_.name == normalized).map(_.toLibSkill(isClassifiedSkillPath))
 
   def searchSkill(): List[LibSkill] =
     searchSkill("")
 
   def searchSkill(query: String): List[LibSkill] =
-    Skills.search(skills(), query)
+    Skills.search(skills(), query, isClassifiedSkillPath)
 
   def createSkill(skill: LibSkill)(using UserIO, FileSystem): String =
     createSkill(skill, "")
@@ -42,8 +45,15 @@ private[host] trait HostSkills:
     policy.requireScopeOpen(scopeOf(fs))
 
     val prepared =
-      SkillWriter.prepare(skillProjectRoot().getOrElse(cwd), skillGlobalDir, reservedSkillNames, skill, reason)
-    prepared.writes.find(file => policy.effective(ScopeId.Base, file.target).classified).foreach: classifiedFile =>
+      SkillWriter.prepare(
+        skillProjectRoot().getOrElse(cwd),
+        skillGlobalDir,
+        reservedSkillNames,
+        skill,
+        reason,
+        isClassified = isClassifiedSkillPath,
+      )
+    prepared.writes.find(file => isClassifiedSkillPath(file.target)).foreach: classifiedFile =>
       throw SecurityException(
         s"Access denied: refusing to modify classified file path '${classifiedFile.relativePath}' inside a project skill."
       )

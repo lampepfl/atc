@@ -91,6 +91,7 @@ object SkillWriter:
     reservedNames: Set[String],
     skill: LibSkill,
     reason: String = "",
+    isClassified: Path => Boolean = _ => false,
   ): PreparedSkillWrite =
     val name = Skills.normalizeName(skill.name)
     if !Skills.NameRe.matches(name) then
@@ -130,6 +131,10 @@ object SkillWriter:
 
     val skillTargetPrepared =
       verifyTargetFile(canonicalProject, skillDir, skillFile, Skills.SkillFileName)
+      if isClassified(skillFile) then
+        throw SecurityException(
+          s"Access denied: refusing to modify classified file path '${Skills.SkillFileName}' inside a project skill."
+        )
       val existed = Files.exists(skillFile, LinkOption.NOFOLLOW_LINKS)
       val beforeText = if existed then Some(readExistingUtf8(skillFile, Skills.SkillFileName)) else None
       val action = beforeText match
@@ -149,6 +154,10 @@ object SkillWriter:
     val companionTargetsPrepared = normalizedCompanions.map: (relPath, rawContent, normalizedContent) =>
       val target = skillDir / relPath
       verifyTargetFile(canonicalProject, skillDir, target, relPath)
+      if isClassified(target) then
+        throw SecurityException(
+          s"Access denied: refusing to modify classified file path '$relPath' inside a project skill."
+        )
       val existed = Files.exists(target, LinkOption.NOFOLLOW_LINKS)
       val beforeText = if existed then Some(readExistingUtf8(target, relPath)) else None
       // Preserve untouched files byte-for-byte (including CRLF) when the caller passed back what readSkill returned.
@@ -158,12 +167,12 @@ object SkillWriter:
         case Some(_) => (SkillFileAction.Update, normalizedContent)
       PreparedSkillFile(relPath, s".atc/skills/$name/$relPath", target, finalContent, action, existed, beforeText)
 
-    // Detect existing text companion files omitted from `skill.files` so removals are shown explicitly in red.
+    // Detect existing unclassified text companion files omitted from `skill.files` so removals are shown in red.
     val proposedPaths = normalizedCompanions.map(_._1).toSet
     val deletedTargetsPrepared =
       if !Files.isDirectory(skillDir, LinkOption.NOFOLLOW_LINKS) then Nil
       else
-        val existingText = Skills.readTextResources(skillDir, Skill.Source.Project)
+        val existingText = Skills.readTextResources(skillDir, Skill.Source.Project, isClassified)
         existingText.toList
           .filterNot((relPath, _) => proposedPaths.contains(relPath))
           .sortBy(_._1)
@@ -413,6 +422,7 @@ object SkillWriter:
         s"Too many companion files (${files.size}); at most ${Skills.MaxResourceFiles} are allowed per skill."
       )
     val seenLower = mutable.HashMap[String, String]()
+    var totalBytes = 0
     val normalized = files.toList.map: (rawPath, rawContent) =>
       val rel = Skills
         .validateRelativePath(rawPath, "companion file path", Some(Skills.MaxResourceDepth), forbidSkillFile = true)
@@ -426,16 +436,21 @@ object SkillWriter:
       if rawContent.contains('\u0000') then
         throw IllegalArgumentException(s"Companion file '$rel' must not contain NUL characters (text files only).")
       val content = TextFiles.normalizeLf(TextFiles.stripBom(rawContent))
-      checkByteLimit(rel, content)
+      totalBytes += checkByteLimit(rel, content)
+      if totalBytes > Skills.MaxTotalResourceBytes then
+        throw IllegalArgumentException(
+          s"Total companion file size exceeds the ${Skills.MaxTotalResourceBytes / 1024} KiB limit."
+        )
       (rel, rawContent, content)
     normalized.sortBy(_._1)
 
-  private def checkByteLimit(label: String, content: String): Unit =
+  private def checkByteLimit(label: String, content: String): Int =
     val bytes = content.getBytes(UTF_8).length
     if bytes > Skills.MaxFileBytes then
       throw IllegalArgumentException(
         s"Skill file '$label' exceeds the ${Skills.MaxFileBytes / 1024} KiB size limit ($bytes bytes)."
       )
+    bytes
 
   private def verifyDirectoryChain(canonicalProject: Path, dirs: List[Path]): Unit =
     dirs.foreach: dir =>

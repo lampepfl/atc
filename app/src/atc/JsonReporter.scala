@@ -15,6 +15,7 @@ import java.util.concurrent.locks.ReentrantLock
 private[atc] final class JsonReporter(out: PrintStream) extends AgentUI:
   private val lock = ReentrantLock()
   private val answer = StringBuilder()
+  private var roundNeedsSeparator = false
 
   private def emit(obj: ujson.Obj): Unit = lock.withLock:
     out.println(ujson.write(obj))
@@ -26,13 +27,16 @@ private[atc] final class JsonReporter(out: PrintStream) extends AgentUI:
   override def assistantDelta(text: String): Unit =
     if text.nonEmpty then
       lock.withLock:
+        if roundNeedsSeparator && answer.nonEmpty then answer.append("\n\n")
+        roundNeedsSeparator = false
         answer.append(text)
         emit(ujson.Obj("type" -> "delta", "text" -> text))
 
   override def assistantNote(text: String): Unit =
     if text.nonEmpty then emit(ujson.Obj("type" -> "note", "text" -> text))
 
-  override def assistantEnd(): Unit = ()
+  override def assistantEnd(): Unit = lock.withLock:
+    if answer.nonEmpty then roundNeedsSeparator = true
 
   override def thinkingDelta(text: String): Unit =
     if text.nonEmpty then emit(ujson.Obj("type" -> "thinking", "delta" -> text))

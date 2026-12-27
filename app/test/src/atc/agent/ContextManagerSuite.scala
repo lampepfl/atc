@@ -62,7 +62,7 @@ class ContextManagerSuite extends munit.FunSuite:
     val manager = ContextManager()
     val model = ModelContext("m", "p", "p/m")
     val history = List(user("abcd"), assistant("abcdefgh"))
-    val prepared = manager.prepare(10, history, model, "")
+    val prepared = manager.prepare(10, history, model, fail("a request that fits needs no retention snapshot"))
     assertEquals(prepared.history, history)
     assertEquals(prepared.estimatedInput, 21L)
     assertEquals(prepared.warnings, Nil)

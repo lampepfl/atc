@@ -10,6 +10,10 @@ class WireSuite extends munit.FunSuite:
   test("defaulted optional fields are omitted and non-defaulted options encode as null"):
     assertEquals(ujson.write(Wire.encode(ServerEvent.Delta("a"))), """{"type":"delta","text":"a"}""")
     assertEquals(
+      ujson.write(Wire.encode(ServerEvent.InputReturned("draft"))),
+      """{"type":"input_returned","text":"draft"}""",
+    )
+    assertEquals(
       ujson.write(Wire.encode(ServerEvent.Delta("a", Some(12L)))),
       """{"type":"delta","text":"a","tokensPerSecond":12}""",
     )
@@ -32,6 +36,10 @@ class WireSuite extends munit.FunSuite:
 
   test("events round-trip and ignore unknown fields added by a newer server"):
     val events = List(
+      ServerEvent.InputReturned(
+        "",
+        Some(List(ImageInfo("draft.png", "image/png", 1, 1, 3, "data:image/png;base64,AAAA")))
+      ),
       ServerEvent.TurnEnd("finished", "finished", 0, 1.5, 2, Usage(10, 20, 5), ContextInfo(100L, Some(1000))),
       ServerEvent.ToolStart(3, "run_scala", "\"é\u0000\"", List(ToolText("t", 2, Some("ab")))),
       ServerEvent.ToolEnd(3, success = false, 12L, "out", error = Some("boom")),

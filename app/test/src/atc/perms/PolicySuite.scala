@@ -991,3 +991,32 @@ class PolicySuite extends munit.FunSuite:
       assertEquals(p2.openScopeCount, 0)
       assert(p2.sessionGrants.isEmpty)
       assertEquals(p2.decisionsSince(0).map(_._1), List(Decision.Deny))
+
+  test("NetworkPattern rejects bare host:port and guides callers to include a scheme"):
+    for bare <- List("localhost:8080", "example.com:443", "[::1]:8080") do
+      val err = intercept[IllegalArgumentException](NetworkPattern.parse(bare))
+      assert(err.getMessage.nn.contains("http://"), err.getMessage)
+
+  test("multi-assignment denyEnv and wildcard env-name patterns normalize consistently"):
+    val prompter = ScriptedPrompter(List(Decision.AllowSession))
+    val p = Policy(
+      rules = Nil,
+      baseCommands = List("RUST_*=debug cargo test"),
+      baseHosts = Nil,
+      prompter = prompter,
+      denyEnv = List("LD_*"),
+    )
+    // Multi-assignment command referencing a denied env var is refused without prompting.
+    intercept[SecurityException](p.requestExec(ScopeId.Base, List("FOO=1 LD_PRELOAD=bad echo hi"), "run"))
+    assert(prompter.requests.isEmpty)
+    // Wildcard env-name pattern already held does not re-prompt.
+    p.closeScope(p.requestExec(ScopeId.Base, List("RUST_*=debug cargo test"), "run tests"))
+    assert(prompter.requests.isEmpty)
+
+  test("MemoryPattern handles root-level brace globs without throwing"):
+    val pat = MemoryPattern("{project/a,global/b}")
+    assert(pat.canMatchUnder(MemoryScope.Project))
+    assert(pat.canMatchUnder(MemoryScope.Global))
+    assert(pat.matches("project/a"))
+    assert(pat.matches("global/b"))
+    assert(!pat.matches("project/b"))

@@ -86,9 +86,9 @@ private[atc] object Providers:
 
   /** As [[transcript]], also returning any live images from the latest user message (or trailing
     * tool results) so a freshly started CLI session still sees them visually, while older images
-    * remain in the transcript as compact metadata placeholders. */
-  /** With `maxBytes`, the text stays within that many UTF-8 bytes: the oldest transcript entries
-    * are left out first (with a note saying how many), and the latest message keeps its start and end. */
+    * remain in the transcript as compact metadata placeholders. With `maxBytes`, the text stays
+    * within that many UTF-8 bytes: the oldest transcript entries are left out first (with a note
+    * saying how many), and the latest message keeps its start and end. */
   private[atc] def transcriptWithImages(
     history: List[Msg],
     maxBytes: Option[Int] = None,
@@ -113,11 +113,11 @@ private[atc] object Providers:
     if total <= maxBytes then text
     else
       val room = maxBytes - MarkerReserve
-      if room <= 0 then prefixWithin(text, maxBytes.max(0))
+      if room <= 0 then prefixWithin(text, maxBytes.max(0))._1
       else
-        val head = prefixWithin(text, room / 2)
-        val tail = suffixWithin(text, room - utf8Bytes(head))
-        val omitted = total - utf8Bytes(head) - utf8Bytes(tail)
+        val (head, headBytes) = prefixWithin(text, room / 2)
+        val (tail, tailBytes) = suffixWithin(text, room - headBytes)
+        val omitted = total - headBytes - tailBytes
         s"$head\n\n[... $omitted bytes omitted to fit the prompt size limit ...]\n\n$tail"
 
   /** Room for the note [[truncateMiddle]] and [[formatTranscript]] insert. */
@@ -126,13 +126,21 @@ private[atc] object Providers:
   /** Below this many bytes of room, an older entry is left out rather than cut to a fragment. */
   private val MinPartialEntry = 2000
 
-  private def utf8Bytes(text: String): Int = text.getBytes(UTF_8).length
+  private def utf8Bytes(text: String): Int =
+    var bytes = 0
+    var i = 0
+    val n = text.length
+    while i < n do
+      val cp = text.codePointAt(i)
+      bytes += utf8Length(cp)
+      i += Character.charCount(cp)
+    bytes
 
   private def utf8Length(codePoint: Int): Int =
     if codePoint < 0x80 then 1 else if codePoint < 0x800 then 2 else if codePoint < 0x10000 then 3 else 4
 
-  /** The longest prefix of `text` within `maxBytes` UTF-8 bytes, never splitting a code point. */
-  private def prefixWithin(text: String, maxBytes: Int): String =
+  /** The longest prefix of `text` within `maxBytes` UTF-8 bytes (and its byte count), never splitting a code point. */
+  private def prefixWithin(text: String, maxBytes: Int): (String, Int) =
     var end = 0
     var used = 0
     var full = false
@@ -143,10 +151,10 @@ private[atc] object Providers:
       else
         used += n
         end += Character.charCount(cp)
-    text.substring(0, end).nn
+    (text.substring(0, end).nn, used)
 
-  /** The longest suffix of `text` within `maxBytes` UTF-8 bytes, never splitting a code point. */
-  private def suffixWithin(text: String, maxBytes: Int): String =
+  /** The longest suffix of `text` within `maxBytes` UTF-8 bytes (and its byte count), never splitting a code point. */
+  private def suffixWithin(text: String, maxBytes: Int): (String, Int) =
     var start = text.length
     var used = 0
     var full = false
@@ -157,7 +165,7 @@ private[atc] object Providers:
       else
         used += n
         start -= Character.charCount(cp)
-    text.substring(start).nn
+    (text.substring(start).nn, used)
 
   private def formatTranscript(
     history: List[Msg],

@@ -229,6 +229,7 @@ export class PromptCardsController {
       const editToggle = document.createElement('button');
       editToggle.type = 'button';
       editToggle.className = 'text-link-btn';
+      editToggle.setAttribute('aria-expanded', 'false');
       editToggle.textContent = 'Edit URLs / narrow scope…';
 
       networkEditBox = document.createElement('div');
@@ -272,7 +273,8 @@ export class PromptCardsController {
         removeBtn.type = 'button';
         removeBtn.className = 'btn btn-secondary btn-sm network-edit-remove';
         removeBtn.textContent = '×';
-        removeBtn.title = 'Remove target';
+        removeBtn.setAttribute('aria-label', 'Remove target');
+        removeBtn.dataset.tip = 'Remove target';
         removeBtn.addEventListener('click', () => {
           if (networkInputs.length <= 1) {
             return;
@@ -296,7 +298,7 @@ export class PromptCardsController {
             chip.type = 'button';
             chip.className = 'network-edit-chip';
             chip.textContent = suggestion.label;
-            chip.title = suggestion.value;
+            chip.dataset.tip = suggestion.value;
             chip.addEventListener('click', () => {
               input.value = suggestion.value;
               clearError();
@@ -339,8 +341,9 @@ export class PromptCardsController {
         if (!networkEditBox) {
           return;
         }
-        networkEditBox.classList.toggle('hidden');
-        if (!networkEditBox.classList.contains('hidden')) {
+        const nowHidden = networkEditBox.classList.toggle('hidden');
+        editToggle.setAttribute('aria-expanded', String(!nowHidden));
+        if (!nowHidden) {
           networkInputs[0]?.focus();
         }
       });
@@ -450,6 +453,13 @@ export class PromptCardsController {
     questionEl.textContent = ev.question;
     body.appendChild(questionEl);
 
+    if (ev.detail && ev.detail.trim().length > 0) {
+      const detailEl = document.createElement('div');
+      detailEl.className = 'prompt-meta';
+      detailEl.textContent = ev.detail.trim();
+      body.appendChild(detailEl);
+    }
+
     const controls = document.createElement('div');
     controls.className = 'ask-controls';
     body.appendChild(controls);
@@ -517,6 +527,9 @@ export class PromptCardsController {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'ask-option-btn';
+        if (ev.multiple) {
+          btn.setAttribute('aria-pressed', 'false');
+        }
         btn.innerHTML =
           `<span class="ask-option-label">${escapeHtml(opt)}</span>` +
           `<span class="ask-option-indicator">${ev.multiple ? '○' : '→'}</span>`;
@@ -528,10 +541,12 @@ export class PromptCardsController {
             if (selected.has(opt)) {
               selected.delete(opt);
               btn.classList.remove('selected');
+              btn.setAttribute('aria-pressed', 'false');
               check.textContent = '○';
             } else {
               selected.add(opt);
               btn.classList.add('selected');
+              btn.setAttribute('aria-pressed', 'true');
               check.textContent = '✓';
             }
             syncSubmitLabel();

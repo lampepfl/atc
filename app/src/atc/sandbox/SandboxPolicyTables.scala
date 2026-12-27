@@ -79,8 +79,6 @@ private[sandbox] trait SandboxPolicyTables:
     "java.lang.Comparable",
     "java.lang.Iterable",
     "java.lang.StackTraceElement",
-    "java.lang.Class",
-    "java.lang.System", // member-allowlisted to currentTimeMillis/nanoTime/lineSeparator
     "java.lang.Throwable",
     "java.lang.Exception",
     "java.lang.RuntimeException",
@@ -237,7 +235,6 @@ private[sandbox] trait SandboxPolicyTables:
     "java.lang.StringBuilder",
     "java.lang.StringBuffer",
     "java.lang.Appendable",
-    "java.lang.Thread", // member-allowlisted to read-only currentThread/getName/threadId/getId
     "java.util.Random",
     "java.util.ArrayList",
     "java.util.LinkedList",
@@ -269,7 +266,6 @@ private[sandbox] trait SandboxPolicyTables:
     "java.util.Enumeration",
     "java.util.StringJoiner",
     "java.util.StringTokenizer",
-    "java.util.Formatter",
     "java.util.Date",
     "java.util.Calendar",
     "java.util.GregorianCalendar",
@@ -318,6 +314,10 @@ private[sandbox] trait SandboxPolicyTables:
     "scala.caps.rejectSafe" -> Denial(RuleId.CcAssumeSafe, "@rejectSafe may only be used by the library"),
     "scala.caps.unsafe" -> Denial(RuleId.CcUnsafeCaps, "caps.unsafe explicitly escapes capture checking"),
     "scala.caps.internal" -> Denial(RuleId.CcUnsafeCaps, "caps.internal is internal to capture checking"),
+    "java.time.zone.ZoneRulesProvider" -> Denial(
+      RuleId.SysTimezone,
+      "ZoneRulesProvider mutates global JVM timezone state and is forbidden",
+    ),
   )
 
   /** Classes inside otherwise-allowed packages that are forbidden ONLY in `safeMode = true`

@@ -147,21 +147,30 @@ private[ui] final class StatusLine(
     if !plain && !s.closed then
       val waiting = busy() && popupOpen()
       val marker = if waiting then "? " else if busy() then s"${g.bullet} " else ""
-      val title = s.titleBase
-        .map(base => Ansi.sanitizeInline(marker + base))
-        .filter(_ != lastTitle)
+      val nextTitle = s.titleBase.map(base => Ansi.sanitizeInline(marker + base))
+      val titleChanged = nextTitle match
+        case Some(name) => name != lastTitle
+        case None => titlePushed || lastTitle.nonEmpty
       val status: StatusLine.Program =
         if waiting then ("blocked", s.waitingFor.kind, s.waitingFor.message)
         else if busy() then ("working", "", s.operation)
         else s.resting
-      if title.isDefined || status != lastStatus then
-        title.foreach: name =>
-          if !titlePushed then
-            screen.writeStyle(s"${Ansi.Esc}[22;0t")
-            titlePushed = true
-          screen.writeStyle(s"${Ansi.Esc}]0;$name${Ansi.Bel}")
-          window.foreach(_.rename(name))
-          lastTitle = name
+      if titleChanged || status != lastStatus then
+        if titleChanged then
+          nextTitle match
+            case Some(name) =>
+              if !titlePushed then
+                screen.writeStyle(s"${Ansi.Esc}[22;0t")
+                titlePushed = true
+              screen.writeStyle(s"${Ansi.Esc}]0;$name${Ansi.Bel}")
+              window.foreach(_.rename(name))
+              lastTitle = name
+            case None =>
+              if titlePushed then
+                screen.writeStyle(s"${Ansi.Esc}[23;0t")
+                titlePushed = false
+              window.foreach(_.unname())
+              lastTitle = ""
         if status != lastStatus then
           screen.writeStyle(StatusLine.programStatus(status.state, status.kind, status.message))
         lastStatus = status
@@ -280,8 +289,8 @@ private[ui] final class StatusLine(
           val elapsed = s" ${screen.styled(Format.duration((now - s.turnStarted) / 1e9), Ansi.Dim)}"
           val step = Math.floorMod((now - s.turnStarted) / 100_000_000L, g.spinner.length.toLong).toInt
           val frame = screen.styled(g.spinner(step), Ansi.Cyan, Ansi.Bold)
-          val left =
-            s"$frame ${TextFiles.takeChars(Ansi.sanitizeInline(s.operation), (width / 2).max(20))}$elapsed$waitingText$sep$ctxText$live$exp"
+          val op = TextFiles.truncateEllipsis(Ansi.sanitizeInline(s.operation), (width / 2).max(20))
+          val left = s"$frame $op$elapsed$waitingText$sep$ctxText$live$exp"
           placeRight(left, ctx, streamRate.current)
         else placeRight(s"$ctxText$live$exp", ctx)
 

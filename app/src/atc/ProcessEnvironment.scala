@@ -10,7 +10,6 @@ import scala.jdk.CollectionConverters.*
   * lost in a copied Scala map. */
 private[atc] object ProcessEnvironment:
   def get(name: String): Option[String] = Option(System.getenv(name))
-  def contains(name: String): Boolean = System.getenv(name) != null
   def entries: collection.Map[String, String] = System.getenv().nn.asScala
 
   /** Remove inherited launcher arguments and credentials before adding the child's own values.

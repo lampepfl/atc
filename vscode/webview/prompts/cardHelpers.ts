@@ -102,10 +102,12 @@ export function createReviseSection(
   const toggle = document.createElement('button');
   toggle.type = 'button';
   toggle.className = 'text-link-btn';
+  toggle.setAttribute('aria-expanded', 'false');
   toggle.textContent = toggleLabel;
   toggle.addEventListener('click', () => {
-    reviseBox.classList.toggle('hidden');
-    if (!reviseBox.classList.contains('hidden')) {
+    const nowHidden = reviseBox.classList.toggle('hidden');
+    toggle.setAttribute('aria-expanded', String(!nowHidden));
+    if (!nowHidden) {
       reviseInput.focus();
     }
   });

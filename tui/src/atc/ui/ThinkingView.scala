@@ -22,6 +22,11 @@ private[ui] final class ThinkingView(
 
   def active: Boolean = streaming || region.isDefined
 
+  /** Clear the live window before Ctrl-Z suspension so resuming draws cleanly below shell output. */
+  def beforeSuspend(): Unit = region.foreach: live =>
+    live.clear()
+    throttle.reset()
+
   def resize(): Unit = region.foreach: live =>
     throttle.run(immediate = true)(live.redraw(window(), force = true, preFitted = true))
 

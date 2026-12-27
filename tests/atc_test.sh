@@ -1770,12 +1770,51 @@ assert_contains "rebuild-cache unexpected arg error" "only accepts JVM heap flag
 
 # Fails cleanly and removes key.txt when the cache file is not produced.
 rm -rf "$rc_cache/startup"
+rc_fail_err="$(env PATH="$rc_fail_bin:$PATH" ATC_CACHE_DIR="$rc_cache" \
+  bash -c "source '$WRAPPER'; main rebuild-cache" 2>&1 || true)"
 assert_fails "rebuild-cache fails when JDK does not create cache" \
   env PATH="$rc_fail_bin:$PATH" ATC_CACHE_DIR="$rc_cache" \
     bash -c "source '$WRAPPER'; main rebuild-cache"
+assert_fails "rebuild-cache failure omits 'running without it'" grep -Fq "running without it" <<< "$rc_fail_err"
 assert_fails "rebuild-cache failure leaves no key.txt" test -e "$rc_cache/startup/key.txt"
 assert_fails "rebuild-cache failure leaves no cache file" test -e "$rc_cache/startup/atc.aot"
 unset JAVA_CALLS JAVA_VERSION_CALLS
+
+echo "--- GITHUB_TOKEN stdin curl config ---"
+tok_dir="$TEST_TMP/github-token-curl"
+mkdir -p "$tok_dir/bin"
+cat > "$tok_dir/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+out=""
+has_stdin_cfg=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --config)
+      [[ "${2:-}" == "-" ]] && has_stdin_cfg=1
+      shift 2 ;;
+    -o) out="${2:-}"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[[ "$has_stdin_cfg" -eq 1 ]] || { echo "missing --config -" >&2; exit 2; }
+cat > "${TOK_CAPTURE}"
+if [[ -n "$out" ]]; then
+  printf '#!/usr/bin/env bash\n' > "$out"
+else
+  printf '{"id":1,"tag_name":"v0.1.0","assets":[]}\n200'
+fi
+EOF
+chmod +x "$tok_dir/bin/curl"
+tok_json="$(env PATH="$tok_dir/bin:$PATH" GITHUB_TOKEN="ghp_testToken123" TOK_CAPTURE="$tok_dir/rel.cfg" \
+  bash -c "source '$WRAPPER'; release_json")"
+assert_contains "release_json succeeds with GITHUB_TOKEN via stdin config" '"tag_name":"v0.1.0"' "$tok_json"
+assert_eq "release_json writes Authorization header to curl stdin" \
+  'header = "Authorization: Bearer ghp_testToken123"' "$(cat "$tok_dir/rel.cfg")"
+env PATH="$tok_dir/bin:$PATH" GITHUB_TOKEN="ghp_testToken123" TOK_CAPTURE="$tok_dir/self.cfg" \
+  bash -c "source '$WRAPPER'; download_latest_self '$tok_dir/out.sh'"
+assert_eq "download_latest_self writes Authorization header to curl stdin" \
+  'header = "Authorization: Bearer ghp_testToken123"' "$(cat "$tok_dir/self.cfg")"
 
 # ---------------------------------------------------------------------------
 echo

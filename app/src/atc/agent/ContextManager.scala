@@ -2,6 +2,8 @@ package atc.agent
 
 import atc.llm.{ChatModel, Msg, NativeTurn, ToolCall}
 
+import scala.annotation.tailrec
+
 /** Estimates context usage, calibrates estimates against provider token counts,
   * and removes older exchanges when necessary. Call [[beginTurn]] once per user
   * turn to reset the overflow warning. */
@@ -38,13 +40,13 @@ final class ContextManager:
 
   /** Estimate what the next request would use without changing history. */
   def contextUsage(fixedTokens: Long, history: List[Msg], model: ModelContext): ContextUsage =
-    val raw = fixedTokens + history.map(estimateFor(_, model)).sum
+    val raw = fixedTokens + history.iterator.map(estimateFor(_, model)).sum
     ContextUsage((raw * tokenCalibration).round, model.contextWindow)
 
   /** Detailed breakdown of the next request's context estimate: fixed overhead vs history,
     * calibration factor, output reserve, and total tokens. */
   def contextBreakdown(fixedTokens: Long, history: List[Msg], model: ModelContext): ContextBreakdown =
-    val historyRaw = history.map(estimateFor(_, model)).sum
+    val historyRaw = history.iterator.map(estimateFor(_, model)).sum
     val fixed = (fixedTokens * tokenCalibration).round
     val total = ((fixedTokens + historyRaw) * tokenCalibration).round
     val hist = (total - fixed).max(0L)
@@ -94,7 +96,9 @@ final class ContextManager:
     * has counted it, and warnings for the user. When messages are dropped, the first one
     * left starts with a cut notice giving the conversation's total of dropped messages,
     * followed by the `retained` task context, for which room is reserved. */
-  def prepare(fixedTokens: Long, history: List[Msg], model: ModelContext, retained: String): Preparation =
+  def prepare(fixedTokens: Long, history: List[Msg], model: ModelContext, retained: => String): Preparation =
+    // Serializing task state and recent requests is only necessary on overflow.
+    lazy val taskContext = retained
     // A maxTokens larger than the window leaves no room at all and raises the
     // warning below, which names both settings.
     val allowance = model.contextWindow.map: window =>
@@ -108,15 +112,15 @@ final class ContextManager:
         else
           // A cut rewrites the first message and so every cached prefix after it. Cutting to
           // part of the budget leaves room for the next rounds before another cut.
-          val target = ((budget - estimateTokens(retained)) * CutTarget).toLong
+          val target = ((budget - estimateTokens(taskContext)) * CutTarget).toLong
           fitWithSizes(history, sizes, historyTokens, target)
       case None => (history, 0)
     contextDropped += dropped
     val preparedHistory = fitted match
       case Msg.User(text, images) :: rest if dropped > 0 =>
         val notes =
-          if retained.isEmpty then ""
-          else s"\n\n[retained task context; current user instructions take precedence]\n$retained"
+          if taskContext.isEmpty then ""
+          else s"\n\n[retained task context; current user instructions take precedence]\n$taskContext"
         Msg.User(s"${AgentMessages.contextCutNotice(contextDropped)}$notes\n\n$text", images) :: rest
       case other => other
 
@@ -236,25 +240,21 @@ object ContextManager:
     neutral.max(native.map(turn => (turn.payloadChars + 3L) / 4).getOrElse(0L)) + 4
 
   /** Preserve the largest suffix of whole user exchanges within the budget.
-    * Unlike overflow fitting, even the latest exchange may be summarized if
-    * it cannot fit. Continuations and tool results never introduce a boundary. */
+    * When `keepLatest` is set, the latest exchange survives even if it exceeds
+    * the budget. Continuations and tool results never introduce a boundary. */
   def splitForCompaction(
     history: List[Msg],
     budget: Long,
     estimate: Msg => Long = ContextManager.estimateTokens,
+    keepLatest: Boolean = false,
   ): (List[Msg], List[Msg]) =
-    val suffixSizes = history.map(estimate).scanRight(0L)(_ + _).toVector
-    val start = history.zipWithIndex
-      .collectFirst:
-        case (Msg.User(_, _), index) if suffixSizes(index) <= budget => index
-      .getOrElse(history.size)
-    history.splitAt(start)
+    val sizes = history.map(estimate)
+    history.splitAt(cutIndex(history, sizes, sizes.sum, budget, keepLatest))
 
   /** Cut history to an estimated token budget by dropping whole exchanges
     * from the front. A cut starts at a real user message, and the last real
     * user message plus everything following it is always retained. Linear in
-    * the history length: per-message estimates and their prefix sums are
-    * computed once, then the earliest viable user boundary is chosen. */
+    * the history length, estimating each message once. */
   def fitToContext(
     history: List[Msg],
     budget: Long,
@@ -264,11 +264,18 @@ object ContextManager:
     fitWithSizes(history, sizes, sizes.sum, budget)
 
   private def fitWithSizes(history: List[Msg], sizes: List[Long], total: Long, budget: Long): (List[Msg], Int) =
-    val users = history.zipWithIndex.collect { case (Msg.User(_, _), i) => i }
-    if total <= budget || users.lastOption.forall(_ == 0) then (history, 0)
-    else
-      // The earliest user boundary that sheds enough (`before(i)` is the size of
-      // everything in front of message `i`); when none does, the last one.
-      val before = sizes.scanLeft(0L)(_ + _).toVector
-      val start = users.find(before(_) >= total - budget).getOrElse(users.last)
-      (history.drop(start), start)
+    val start = if total <= budget then 0 else cutIndex(history, sizes, total, budget, keepLatest = true)
+    (history.drop(start), start)
+
+  /** Find the first user boundary whose suffix fits. If none fits, keep the
+    * final exchange for ordinary trimming and any inputs still awaiting delivery. */
+  private def cutIndex(history: List[Msg], sizes: List[Long], total: Long, budget: Long, keepLatest: Boolean): Int =
+    @tailrec
+    def scan(messages: List[Msg], sizes: List[Long], remaining: Long, index: Int, lastUser: Int): Int =
+      messages match
+        case Nil => if keepLatest then lastUser else index
+        case (_: Msg.User) :: rest =>
+          if remaining <= budget then index
+          else scan(rest, sizes.tail, remaining - sizes.head, index + 1, index)
+        case _ :: rest => scan(rest, sizes.tail, remaining - sizes.head, index + 1, lastUser)
+    scan(history, sizes, total, 0, 0)

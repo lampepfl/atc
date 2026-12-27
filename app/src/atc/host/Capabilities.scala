@@ -130,7 +130,10 @@ final class FileEntryImpl(fs: FileSystemImpl, at: Path) extends FileEntry:
 
   def readBytes(): Array[Byte] = Files.readAllBytes(readable("read", "readClassified()")).nn
 
-  def readLines(): List[String] = read().linesIterator.toList
+  def readLines(): List[String] =
+    val lines = List.newBuilder[String]
+    forEachLine("readLines", (line, _) => lines += line)
+    lines.result()
 
   /** Stream the file line by line (never loaded whole); `op` receives each
     * line with its 1-based number. Decoding is lenient like `read()`: invalid

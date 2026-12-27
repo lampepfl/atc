@@ -325,6 +325,9 @@ private final class Checker(safeMode: Boolean)(using Context) extends tpd.TreeTr
         else
           for alt <- alts do
             val s = alt.symbol
+            if exprSym.exists && !exprSym.is(Flags.Package) &&
+              s.owner != exprSym && s.owner != exprSym.moduleClass
+            then checkSym(exprSym, pos)
             checkSym(s, pos)
             if s.isAliasType then checkType(s.typeRef.dealias, pos)
             else if s.isTerm && !s.is(Flags.Method) && !s.is(Flags.Package) then checkType(s.info, pos)
@@ -398,16 +401,15 @@ private final class Checker(safeMode: Boolean)(using Context) extends tpd.TreeTr
           case at: AnnotatedType => classify(at.parent)
           case OrType(t1, t2) => classify(t1).orElse(classify(t2))
           case AndType(t1, t2) =>
-            // Neither branch may name a stop signal, and at least one branch must narrow
+            // Neither branch may violate symbol policy, and at least one branch must narrow
             // the runtime `isInstanceOf` test to a concrete non-fatal class.
             val d1 = classify(t1)
             val d2 = classify(t2)
-            def isStop(d: Option[Denial]) =
-              d.exists(x => x.ruleId == RuleId.ThrowableInterrupted || x.ruleId == RuleId.ThrowableThreadDeath)
-            if isStop(d1) then d1
-            else if isStop(d2) then d2
-            else if d1.isEmpty || d2.isEmpty then None
-            else d1
+            def isNarrowable(d: Denial): Boolean =
+              d.ruleId == RuleId.CatchFatal || d.ruleId == RuleId.CatchTypeParam
+            d1.filterNot(isNarrowable)
+              .orElse(d2.filterNot(isNarrowable))
+              .orElse(if d1.isEmpty || d2.isEmpty then None else d1)
           case rt: RefinedType => classify(rt.parent)
           case rt: RecType => classify(rt.parent)
           case at: AppliedType =>
@@ -467,18 +469,29 @@ private final class Checker(safeMode: Boolean)(using Context) extends tpd.TreeTr
       else None
     denial.foreach(deny(_, pos))
 
-  /** Check type arguments of a caught type (e.g. `case _: List[java.io.File]`)
-    * without re-checking the outer caught class already verified by [[checkCatchType]]. */
-  private def checkCatchTypeArguments(tp: Type, pos: SrcPos): Unit = tp.dealias match
-    case AppliedType(_, args) => args.foreach(checkType(_, pos))
-    case OrType(t1, t2) =>
-      checkCatchTypeArguments(t1, pos)
-      checkCatchTypeArguments(t2, pos)
-    case AndType(t1, t2) =>
-      checkCatchTypeArguments(t1, pos)
-      checkCatchTypeArguments(t2, pos)
-    case AnnotatedType(u, _) => checkCatchTypeArguments(u, pos)
-    case _ => ()
+  /** Check type arguments, annotations, and refinements of a caught type
+    * (e.g. `case _: List[java.io.File]`) without re-checking the outer caught class
+    * already verified by [[checkCatchType]]. */
+  private def checkCatchTypeArguments(tp: Type, pos: SrcPos): Unit = tp match
+    case at: AnnotatedType =>
+      val annTree = at.annot.tree
+      if annTree.span.exists && !annTree.span.isZeroExtent && annTree.source == ctx.source then
+        val annotSym = at.annot.symbol
+        if annotSym.exists then checkSym(annotSym, annTree.srcPos.orElse(pos))
+      checkCatchTypeArguments(at.parent, pos)
+    case _ =>
+      tp.dealias match
+        case AppliedType(_, args) => args.foreach(checkType(_, pos))
+        case OrType(t1, t2) =>
+          checkCatchTypeArguments(t1, pos)
+          checkCatchTypeArguments(t2, pos)
+        case AndType(t1, t2) =>
+          checkCatchTypeArguments(t1, pos)
+          checkCatchTypeArguments(t2, pos)
+        case rt: RefinedType =>
+          checkType(rt.refinedInfo, pos)
+          checkCatchTypeArguments(rt.parent, pos)
+        case _ => ()
 
   // ── Tree traversal ─────────────────────────────────────────────────────
 
@@ -496,6 +509,7 @@ private final class Checker(safeMode: Boolean)(using Context) extends tpd.TreeTr
       // trusted library `inline` definitions (matching `SafeRefs`).
       traverse(call)
       bindings.foreach(traverse)
+      checkExprType(tree)
 
     case _: tpd.Quote | _: tpd.Splice =>
       deny(Denial(RuleId.ScalaQuoted, "Quotes and splices (scala.quoted) are forbidden"), tree.srcPos)
@@ -529,6 +543,11 @@ private final class Checker(safeMode: Boolean)(using Context) extends tpd.TreeTr
         // cause (e.g. `System.out.println` reports `[io-system-out]` on `System.out`
         // rather than `[file-io-java]` on `PrintStream.println`).
         if !isStaticPrefix(tree.qualifier) then traverse(tree.qualifier)
+        else
+          val qualSym = tree.qualifier.symbol
+          if qualSym.exists && !qualSym.is(Flags.Package) && sym.exists &&
+            sym.owner != qualSym && sym.owner != qualSym.moduleClass
+          then checkSym(qualSym, tree.qualifier.srcPos.orElse(tree.srcPos))
         if sym.exists && !sym.is(Flags.Package) then checkSym(sym, tree.srcPos)
         checkExprType(tree)
 

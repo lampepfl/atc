@@ -556,7 +556,7 @@ export type ServerEvent =
     }
   | { type: 'input_accepted'; text: string; images?: ImageAttachmentInfo[] }
   /** Unconsumed steering input from an interrupted turn, returned to the draft buffer. */
-  | { type: 'input_returned'; text: string }
+  | { type: 'input_returned'; text: string; images?: ImageAttachmentInfo[] }
   | { type: 'monitor_message'; text: string }
   | { type: 'process_event'; text: string }
   | { type: 'todos'; items: TodoItem[] }

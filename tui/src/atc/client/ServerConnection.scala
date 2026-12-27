@@ -15,7 +15,7 @@ final class ServerConnection(events: InputStream, messages: OutputStream):
   /** Send `message` to the server, ignoring writes once the pipe has closed. */
   def send(message: ClientMessage): Unit = lock.withLock:
     try
-      messages.write((ujson.write(Wire.encode(message)) + "\n").getBytes(UTF_8))
+      messages.write((Wire.write(message) + "\n").getBytes(UTF_8))
       messages.flush()
     catch case e: IOException => Debug.trace(e)
 

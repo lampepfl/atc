@@ -77,8 +77,19 @@ private[server] final class Onboarding(
       val k = iter.next().nn
       if k.providerLower == providerLower then probedModels.remove(k)
 
+  private val chatGptAuthPath: Path = globalDir / "chatgpt-auth.json"
+  @volatile private var cachedChatGptEmail: Option[(Option[java.nio.file.attribute.FileTime], Option[String])] = None
+
   def chatGptEmailOpt: Option[String] =
-    chatGptAuth.load().map(saved => saved.email.getOrElse("signed in"))
+    val mtime =
+      try Option.when(Files.isRegularFile(chatGptAuthPath))(Files.getLastModifiedTime(chatGptAuthPath).nn)
+      catch case NonFatal(_) => None
+    cachedChatGptEmail match
+      case Some((stamp, email)) if stamp == mtime => email
+      case _ =>
+        val email = chatGptAuth.load().map(saved => saved.email.getOrElse("signed in"))
+        cachedChatGptEmail = Some((mtime, email))
+        email
 
   /** Run browser OAuth sign-in using this server's `chatGptAuth` store (respecting `globalDir`). */
   def signIn(ui: FirstRun.Ui, again: Boolean): Boolean = Setup.signIn(ui, again, chatGptAuth)
@@ -463,7 +474,10 @@ private[server] final class Onboarding(
     case ProviderChange.Add(preset) if globalMissing =>
       Config.writeGlobalConfig(globalPath, List(preset))
       if ProviderConfig.canonicalApi(preset.api).contains("echo") then
-        val alias = selectedModel.trimmedOption.map(ref => ref.drop(ref.indexOf('/') + 1)).getOrElse("echo")
+        val alias = selectedModel.trimmedOption
+          .map(ref => ref.drop(ref.indexOf('/') + 1).trim)
+          .filter(a => a.nonEmpty && !a.contains('/'))
+          .getOrElse("echo")
         Config.editFile(globalPath): text =>
           ObjectText.withMember(
             text,

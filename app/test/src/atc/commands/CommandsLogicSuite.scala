@@ -129,6 +129,22 @@ class CommandsLogicSuite extends munit.FunSuite:
     // 48-char cap including ellipsis leaves 47 UTF-16 units = 23 complete surrogate-pair rockets without splitting.
     assert(formatted.contains("🚀" * 23 + "…"), formatted)
 
+  test("the resume picker keeps this directory's checkpoint even after 20 newer saves"):
+    val dir = TestEnv.tempDir("atc-resume")
+    val current = dir.resolve("current.json").nn
+    val saved = atc.agent.SessionSnapshot(Nil, Nil, List("first\nsecond " * 80), atc.lib.TaskNotes(), Nil, "echo")
+    SessionStore.write(current, saved)
+    Files.setLastModifiedTime(current, java.nio.file.attribute.FileTime.fromMillis(1000))
+    for i <- 1 to 20 do SessionStore.write(dir.resolve(s"$i.json").nn, saved)
+    val sessions = SessionCommands.listOrdered(current)
+    assertEquals(sessions.size, 20)
+    assertEquals(sessions.head._1.path, current)
+    assertEquals(sessions.filter(_._2), sessions.take(1))
+    val detail = SessionCommands.describeSaved(saved, current)
+    assert(detail.contains("first second") && !detail.contains('\n') && detail.endsWith("…"))
+    Files.writeString(current, "broken")
+    assertEquals(SessionCommands.listOrdered(current).count(!_._2), 20)
+
   test("SlashCommand.splitFirst, resolve, and section metadata stay consistent"):
     assertEquals(SlashCommand.splitFirst("  /model   gpt-5   extra  "), ("/model", "gpt-5   extra"))
     assertEquals(SlashCommand.splitFirst("/help"), ("/help", ""))

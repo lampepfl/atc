@@ -16,8 +16,10 @@ separators on every platform.
 replaced text; callers must account for line-number changes between edits. `copy` and `move`
 stream data, check both paths and avoid truncating a file copied onto itself or a hard-link
 alias. `move` checks source write permission before copying but is not atomic.
-`replaceExact` requires one non-empty literal occurrence and validates it before any write;
-it does not interpret regex or replacement escapes.
+`replaceExact` requires one non-empty literal occurrence and validates it before writing.
+It reports where the first two matches start if the text is ambiguous. If changing only
+the expected line endings would find a match, the error suggests the file's line ending.
+The caller decides how to adjust the edit.
 
 `readRange` returns at most 1000 lines and `cat` prints at most 400 numbered lines; both
 stream the file, keep at most 2000 characters of a line and mark a cut line with
@@ -90,8 +92,9 @@ host call. An interrupted call returns once its workers have ended, or after one
 (`Host.ParallelStopGraceMs`), so the stop flag is still raised while they finish: until then
 the evaluation holds the lock that a later evaluation, or a monitor's run, needs to lower it.
 Shared host state is thread-safe: the TUI's output methods are synchronized, `Policy`, the
-process registry and the TODO list lock their mutable state, and `Tui.popupBlock` shows
-questions and permission prompts from several tasks one at a time.
+process registry and the TODO list lock their mutable state, and `Tui.popupBlock` (in the
+terminal client) and `ServerTransport.requestPopup` (in the server) serialize questions and
+permission prompts from parallel tasks one at a time.
 
 The tasks are declared `Seq[() ->{C} A]` with a capture-set parameter `C^`. A function inside
 a `Seq` is boxed, and the checker charges a boxed closure's captures only where it is

@@ -52,9 +52,10 @@ private[ui] final class KeyReader(
       thread = None
       giveBack()
 
-  private def giveBack(): Unit =
-    terminal.unread(held.reverse)
-    held = Nil
+  private def giveBack(): Unit = pauseLock.withLock:
+    if held.nonEmpty then
+      terminal.unread(held.reverse)
+      held = Nil
 
   /** Run `body` with the key thread idle (a pop-up is about to read the terminal). */
   def withPaused[T](body: => T): T =

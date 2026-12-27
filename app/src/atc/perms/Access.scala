@@ -2,7 +2,7 @@ package atc.perms
 
 import java.util.Locale
 
-/** Level of access to a path. Ordered: `None < Read < Write` (write includes read). */
+/** Level of access to a file path or memory namespace. Ordered: `None < Read < Write` (write includes read). */
 enum Access(val label: String):
   case None extends Access("none")
   case Read extends Access("read")
@@ -22,9 +22,9 @@ object Access:
     case "write" | "w" | "rw" | "readwrite" | "read-write" => Write
     case _ => throw IllegalArgumentException(s"Unknown access level '$s' (expected none|read|write)")
 
-/** The effective permission of a path. `classified` means the content (and, for directories, the
-  * structure) may only be observed through `Classified` values; `locked` means the configuration
-  * forbids widening the access through a user prompt. */
+/** The effective permission of a file path or memory namespace. `classified` means the content
+  * (and, for directories, the structure) may only be observed through `Classified` values;
+  * `locked` means the configuration forbids widening the access through a user prompt. */
 final case class Perm(access: Access, classified: Boolean, locked: Boolean = false):
   def canRead: Boolean = access >= Access.Read
   def canWrite: Boolean = access >= Access.Write

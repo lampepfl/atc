@@ -34,6 +34,10 @@ object ExecutionResult:
   private val hostFrame = """^\s+at (atc\.|java\.|jdk\.|scala\.|dotty\.|sun\.).*$""".r
   private[sandbox] val ElidedFrame = """^\.\.\. \d+ (more|elided)$""".r
 
+  /** Bounded prefix rendering of `atc.lib.Json` for `CappedRendering` (which lives in `dotty.tools.repl`). */
+  def renderJsonPrefix(value: atc.lib.Json, maxChars: Int): String =
+    atc.lib.JsonCodec.renderPrefix(value, maxChars)
+
   /** Drop stack frames that point into the host or the runtime from a trace the REPL
     * renders; frames in agent code (`rs$line$N`) are kept because they locate the
     * failing line. Printed output is never passed here. */
@@ -53,16 +57,14 @@ final class ExecutionClock:
   private val state = StateRef(ExecutionClock.State())
 
   def pause(): Unit =
-    val now = System.nanoTime()
     state.update: s =>
-      if s.depth == 0 then s.copy(pauseStart = now, depth = 1)
+      if s.depth == 0 then s.copy(pauseStart = System.nanoTime(), depth = 1)
       else s.copy(depth = s.depth + 1)
 
   def resume(): Unit =
-    val now = System.nanoTime()
     state.update: s =>
       if s.depth <= 0 then s
-      else if s.depth == 1 then s.copy(pausedNanos = s.pausedNanos + (now - s.pauseStart), depth = 0)
+      else if s.depth == 1 then s.copy(pausedNanos = s.pausedNanos + (System.nanoTime() - s.pauseStart), depth = 0)
       else s.copy(depth = s.depth - 1)
 
   /** Nanoseconds spent paused since the last `reset()`, including an open pause. */

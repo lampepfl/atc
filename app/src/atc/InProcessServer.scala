@@ -17,8 +17,7 @@ private[atc] final class InProcessServer(serve: (InputStream, PrintStream) => In
   private val ended = CompletableFuture[Int]()
 
   // Platform thread: the session owns the Scala compiler/REPL, which requires one.
-  private val thread = Thread((() => runServer()): Runnable, "atc-server")
-  thread.setDaemon(true)
+  private val thread = Threads.daemon("atc-server")(() => runServer())
   thread.start()
 
   private def runServer(): Unit =
@@ -37,7 +36,7 @@ private[atc] final class InProcessServer(serve: (InputStream, PrintStream) => In
   /** Stop the in-process server immediately without waiting for graceful shutdown. */
   def destroy(): Unit =
     ended.complete(130)
-    for ch <- List(toClient.sink().nn, toServer.sink().nn) do
+    for ch <- List(toClient.sink().nn, toClient.source().nn, toServer.sink().nn, toServer.source().nn) do
       try ch.close()
       catch case _: IOException => ()
     thread.interrupt()

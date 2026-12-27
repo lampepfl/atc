@@ -68,7 +68,12 @@ object ProjectRules:
       val atc = config.getParent.nn
       val existed = Files.exists(config, LinkOption.NOFOLLOW_LINKS)
       val atcExisted = Files.exists(atc, LinkOption.NOFOLLOW_LINKS)
-      val originalBytes = Option.when(existed)(Files.readAllBytes(config).nn)
+      val originalBytes = Option.when(existed):
+        val bytes =
+          scala.util.Using.resource(Files.newInputStream(config).nn)(_.readNBytes(ConfigLayer.MaxConfigBytes + 1).nn)
+        if bytes.length > ConfigLayer.MaxConfigBytes then
+          throw IllegalArgumentException(s"Cannot read config $config: exceeds size limit")
+        bytes
       val beforeText = originalBytes.map: bytes =>
         TextFiles.decodeStrictUtf8(bytes).getOrElse(
           throw IllegalArgumentException(s"Cannot read config $config: invalid UTF-8")

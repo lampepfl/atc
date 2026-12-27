@@ -36,6 +36,8 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
   def configuration: Configuration = snapshotRef.get.configuration
 
   private val clients = mutable.Map[Models.TransportKey, Models.CachedClient]()
+  /** Clients evicted during a reload while still referenced by an active agent/classified model. */
+  private val retired = mutable.ListBuffer.empty[ChatModel]
   /** In-memory narrowing layer for session-scoped `/config` overrides. */
   private var session = Map.empty[String, ujson.Value]
 
@@ -95,8 +97,9 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
         warn(s"Ignoring effort in ${settingFile("effort", cfg)}: ${model.ref} $reason")
     // A key variable that nothing binds leaves the request without the key, and the provider's
     // "401" does not say which variable to set.
+    val providerName = model.ref.takeWhile(_ != '/')
     for
-      provider <- cfg.settings.providers.get(cat.find(model.ref).provider)
+      provider <- cfg.settings.providers.get(providerName)
       if cfg.keys.apiKey(provider).isEmpty
       variable <- provider.key.flatMap(KeyBindings.envRefName).orElse(provider.keyEnv)
       if cfg.keys.get(variable).isEmpty
@@ -163,8 +166,7 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
 
   /** Short label for the status bar, falling back to `m.ref` if the model was removed from the catalog. */
   def label(m: ChatModel): String =
-    val cat = catalog
-    findSpec(cat, m.ref).fold(m.ref)(cat.label)
+    catalog.labelFor(m.ref).getOrElse(m.ref)
 
   private def findSpec(cat: ModelCatalog, ref: String): Option[ModelSpec] = Try(cat.find(ref)).toOption
 
@@ -172,7 +174,7 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
     findSpec(snap.catalog, key.ref).filter(s => Models.TransportKey.of(s) == key)
       .orElse(findSpec(snap.grantingCatalog, key.ref).filter(s => Models.TransportKey.of(s) == key))
 
-  private def reloadLocked(): List[ChatModel] =
+  private def reloadLocked(keepAlive: Iterable[ChatModel] = Nil): List[ChatModel] =
     val global = atcDir / "config.json"
     val files = Config.load(args.cwd, args.config, global, start.bundledGlobal, trustProject = args.approveAll)
     val nextConfig =
@@ -184,14 +186,15 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
     // `webSearch` and `displayName` changes are handled in place by `applyWebSearch()` and `describe()`.
     val stale = clients.collect:
       case (key, cached) if matchingSpec(nextSnapshot, key).isEmpty => key -> cached.model
-    val staleModels = stale.values.toList
+    val (kept, closeNow) = stale.values.toList.partition(m => keepAlive.exists(_ eq m))
     stale.foreach((key, _) => clients.remove(key))
+    kept.foreach(m => if !retired.exists(_ eq m) then retired += m)
     try applyWebSearch()
     catch
       case NonFatal(e) =>
-        closeQuietly(staleModels)
+        closeQuietly(closeNow)
         throw e
-    staleModels
+    closeNow
 
   private def closeQuietly(modelsToClose: List[ChatModel], trace: Boolean = false): Unit =
     modelsToClose.foreach: model =>
@@ -199,10 +202,20 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
       catch case NonFatal(error) => if trace then Debug.trace(error)
 
   /** Load the configuration again, with this session's settings over it, and
-    * rebuild the catalog. The clients made so far take up the new `webSearch`. */
-  def reload(): Unit =
-    val stale = lock.withLock(reloadLocked())
+    * rebuild the catalog. The clients made so far take up the new `webSearch`.
+    * Evicted clients present in `keepAlive` stay open until [[pruneRetired]] or [[close]]. */
+  def reload(keepAlive: Iterable[ChatModel] = Nil): Unit =
+    val stale = lock.withLock(reloadLocked(keepAlive))
     closeQuietly(stale)
+
+  /** Close any previously evicted clients that are no longer referenced in `keepAlive`. */
+  def pruneRetired(keepAlive: Iterable[ChatModel]): Unit =
+    val toClose = lock.withLock:
+      val (stillUsed, unused) = retired.partition(m => keepAlive.exists(_ eq m))
+      retired.clear()
+      retired ++= stillUsed
+      unused.toList
+    closeQuietly(toClose)
 
   private def applyWebSearch(): Unit =
     val snap = snapshotRef.get
@@ -228,8 +241,9 @@ final class Models(args: Cli.Args, start: Configuration, atcDir: Path):
 
   def close(): Unit =
     val toClose = lock.withLock:
-      val list = clients.values.map(_.model).toList
+      val list = clients.values.map(_.model).toList ++ retired.toList
       clients.clear()
+      retired.clear()
       list
     closeQuietly(toClose, trace = true)
 

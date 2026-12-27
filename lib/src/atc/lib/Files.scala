@@ -165,13 +165,14 @@ trait FilesApi:
   def grepRecursive(dir: String, pattern: String, glob: String)(using FileSystem): List[GrepMatch]
 
   // @api search
-  // @short Search unclassified files with explicit limits (`limited` reports any cap reached).
-  // @full Search readable, unclassified files, with explicit work and output limits.
-  //   Matching examines retained line prefixes only; `limited` reports any cap reached.
+  // @short Search readable, unclassified files (or a single file) with explicit limits (`limited` reports any cap reached).
+  // @full Search readable, unclassified files under `dir` (or a single file), with explicit work and
+  //   output limits. Matching examines retained line prefixes only; `limited` reports any cap reached.
   //   Glob syntax is the same as `find`. Narrow the directory or raise limits when needed.
-  // @show
+  // @code def search(dir: String, pattern: String, glob: String = "**", options: SearchOptions = SearchOptions())(using FileSystem): SearchResult
+  def search(dir: String, pattern: String)(using FileSystem): SearchResult
+  def search(dir: String, pattern: String, glob: String)(using FileSystem): SearchResult
   def search(dir: String, pattern: String, glob: String, options: SearchOptions)(using FileSystem): SearchResult
-  // @end
 
   // @api quote
   // @short Regex matching `text` literally (`\Q…\E`), for `grep`, `search`, or `sed`.

@@ -31,7 +31,7 @@ final class CappedRendering(parent: Option[ClassLoader], maxChars: Int) extends 
     fansi.Str(s"$kept… [$omitted more characters not shown; println the value to see all]")
 
   override def replStringOf(value: Object, prefixLength: Int)(using Context): fansi.Str =
-    // Avoid materializing a huge `fansi.Str` (which allocates a parallel Long array) for large Strings.
+    // Avoid materializing a huge `fansi.Str` (which allocates a parallel Long array) for large values.
     value match
       case s: String if s.length > maxChars =>
         val slice = atc.TextFiles.takeChars(s, (maxChars + 2).min(s.length))
@@ -39,6 +39,12 @@ final class CappedRendering(parent: Option[ClassLoader], maxChars: Int) extends 
         val kept = atc.TextFiles.takeChars(rendered, maxChars)
         val omitted = (rendered.length - kept.length) + (s.length - slice.length)
         truncated(kept, omitted)
+      case j: atc.lib.Json =>
+        val prefix = atc.sandbox.ExecutionResult.renderJsonPrefix(j, maxChars + 1)
+        if prefix.length <= maxChars then fansi.Str(prefix)
+        else
+          val kept = atc.TextFiles.takeChars(prefix, maxChars)
+          fansi.Str(s"$kept… [truncated; println the value to see all]")
       case _ =>
         val full = super.replStringOf(value, prefixLength)
         if full.length <= maxChars then full

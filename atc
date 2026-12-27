@@ -221,13 +221,14 @@ release_json() {
   require_command curl
   if [[ -n "${GITHUB_TOKEN:-}" ]]; then
     validate_github_token "$GITHUB_TOKEN"
-    # Through an anonymous-pipe config file, not the command line: a -H
-    # argument would show the token in the process list.
-    curl_args+=(--config <(printf 'header = "Authorization: Bearer %s"\n' "${GITHUB_TOKEN}"))
+    # Pass the auth header through stdin config so the token never appears in the process list.
+    response="$(printf 'header = "Authorization: Bearer %s"\n' "${GITHUB_TOKEN}" \
+      | curl "${curl_args[@]}" --config - -w $'\n%{http_code}' "$api_url")" \
+      || fail "failed to query the GitHub API at ${api_url}."
+  else
+    response="$(curl "${curl_args[@]}" -w $'\n%{http_code}' "$api_url")" \
+      || fail "failed to query the GitHub API at ${api_url}."
   fi
-
-  response="$(curl "${curl_args[@]}" -w $'\n%{http_code}' "$api_url")" \
-    || fail "failed to query the GitHub API at ${api_url}."
   http_code="${response##*$'\n'}"
   body="${response%$'\n'*}"
 
@@ -1313,9 +1314,13 @@ download_latest_release() (
 
   require_not_distro_managed "atc update"
   # Setup has its tower up already; an update (or the startup offer) raises its own.
+  # When the parent owns the tower, drop the inherited interrupt trap so Ctrl-C does not
+  # run `tower_interrupt` in both the subshell and the parent.
   if [[ -z "$TOWER_PID" ]]; then
     tower_start update
     started=1
+  else
+    trap - INT TERM HUP
   fi
   TOWER_STAGE=release
   mkdir -p "$CACHE_DIR" || fail "cannot create the cache directory ${CACHE_DIR}."
@@ -1713,9 +1718,11 @@ download_latest_self() { # $1 = output path, then extra curl arguments
   if [[ -n "${GITHUB_TOKEN:-}" ]]; then
     validate_github_token "$GITHUB_TOKEN"
     # See release_json: keep the token out of the process list.
-    curl_args+=(--config <(printf 'header = "Authorization: Bearer %s"\n' "${GITHUB_TOKEN}"))
+    printf 'header = "Authorization: Bearer %s"\n' "${GITHUB_TOKEN}" \
+      | curl "${curl_args[@]}" --config - -o "$output_path" "$SCRIPT_SOURCE_URL"
+  else
+    curl "${curl_args[@]}" -o "$output_path" "$SCRIPT_SOURCE_URL"
   fi
-  curl "${curl_args[@]}" -o "$output_path" "$SCRIPT_SOURCE_URL"
 }
 
 require_cached_jars() {
@@ -2112,7 +2119,7 @@ build_startup_cache() {
   done
   if [[ ! -s "$STARTUP_CACHE_FILE" ]]; then
     rm -f -- "$STARTUP_CACHE_FILE"
-    echo "atc: could not build the startup cache; running without it." >&2
+    return 1
   fi
 }
 
@@ -2126,7 +2133,9 @@ prepare_startup_cache() {
   if ! startup_cache_current; then
     ! is_distro_managed || return 0
     { mkdir -p "$STARTUP_CACHE_DIR" && [[ -w "$STARTUP_CACHE_DIR" ]]; } 2>/dev/null || return 0
-    build_startup_cache || true
+    if ! build_startup_cache; then
+      echo "atc: could not build the startup cache; running without it." >&2
+    fi
   fi
   [[ -s "$STARTUP_CACHE_FILE" ]] && STARTUP_CACHE_OPTS=("$STARTUP_CACHE_USE")
   return 0
@@ -2142,8 +2151,7 @@ cmd_rebuild_cache() {
   startup_cache_flags || fail "JVM startup cache is not supported on Java ${JAVA_MAJOR}."
   mkdir -p "$STARTUP_CACHE_DIR" || fail "cannot create the startup cache directory ${STARTUP_CACHE_DIR}."
   [[ -w "$STARTUP_CACHE_DIR" ]] || fail "startup cache directory ${STARTUP_CACHE_DIR} is not writable."
-  build_startup_cache || fail "could not build the JVM startup cache."
-  if [[ ! -s "$STARTUP_CACHE_FILE" ]]; then
+  if ! build_startup_cache || [[ ! -s "$STARTUP_CACHE_FILE" ]]; then
     rm -f -- "$STARTUP_CACHE_KEY"
     fail "could not build the JVM startup cache."
   fi

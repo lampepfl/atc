@@ -250,7 +250,7 @@ export class SheetsController {
         return;
       }
       if (target.closest('[data-cost-set-window]')) {
-        if (state && this.settingsUi?.openModelEditorByRef(state.model.ref)) {
+        if (state && this.settingsUi?.openModelEditorByRef(state.model.ref, false)) {
           this.setActiveSheet('config');
           const ctxInput = this.dom.configPanelBody.querySelector<HTMLInputElement>('#me-contextWindow');
           ctxInput?.focus();

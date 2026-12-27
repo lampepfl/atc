@@ -124,7 +124,7 @@ final class MemoryPattern private (val raw: String, private val kind: MemoryPatt
     kind match
       case Kind.All => true
       case Kind.Exact(target) => MemoryKey.within(lower, target)
-      case Kind.Anchored(_, matchers) => matchers.exists(_.matcher(Interruptible(lower)).matches())
+      case Kind.Anchored(_, matchers, _) => matchers.exists(_.matcher(Interruptible(lower)).matches())
       case Kind.ComponentLiteral(literal) => hasSegment(lower, literal)
       case Kind.ComponentGlob(glob) =>
         lower.split('/').exists(seg => glob.matcher(Interruptible(seg)).matches())
@@ -133,11 +133,7 @@ final class MemoryPattern private (val raw: String, private val kind: MemoryPatt
   private[perms] def canMatchUnder(scope: MemoryScope): Boolean = kind match
     case Kind.All | Kind.ComponentLiteral(_) | Kind.ComponentGlob(_) => true
     case Kind.Exact(target) => MemoryKey.within(target, scope.label)
-    case Kind.Anchored(rootPrefix, _) =>
-      if rootPrefix.nonEmpty then MemoryKey.within(rootPrefix, scope.label)
-      else
-        val firstSeg = MemoryKey.stripTrailingSlashes(raw.trim).toLowerCase(Locale.ROOT).takeWhile(_ != '/')
-        PathGlob.pattern(firstSeg).matcher(Interruptible(scope.label)).matches()
+    case Kind.Anchored(_, _, scopes) => scopes.contains(scope)
 
   /** How this pattern can match keys strictly beneath `namespace`, or `None` when it already
     * matches `namespace` or cannot match any descendant of `namespace`. */
@@ -149,7 +145,7 @@ final class MemoryPattern private (val raw: String, private val kind: MemoryPatt
         case Kind.All => None
         case Kind.Exact(target) if target != lower && MemoryKey.within(target, lower) =>
           Some(Descendant.Exact(target, target))
-        case Kind.Anchored(rootPrefix, _) =>
+        case Kind.Anchored(rootPrefix, _, _) =>
           val couldIntersect =
             rootPrefix.isEmpty ||
               MemoryKey.within(rootPrefix, lower) ||
@@ -170,7 +166,7 @@ object MemoryPattern:
     case All
     case Exact(target: String)
     /** `rootPrefix` is the literal directory prefix before the first glob-bearing segment (may be empty). */
-    case Anchored(rootPrefix: String, matchers: List[Pattern])
+    case Anchored(rootPrefix: String, matchers: List[Pattern], scopes: Set[MemoryScope])
     case ComponentLiteral(literal: String)
     case ComponentGlob(glob: Pattern)
 
@@ -212,7 +208,7 @@ object MemoryPattern:
       new MemoryPattern(pattern, Kind.Exact(canonical))
     else if !canonical.contains('/') then
       if GlobChars.exists(canonical.contains(_)) then
-        new MemoryPattern(pattern, Kind.ComponentGlob(PathGlob.pattern(canonical)))
+        new MemoryPattern(pattern, Kind.ComponentGlob(PathGlob.pattern(canonical, caseSensitive = true)))
       else new MemoryPattern(pattern, Kind.ComponentLiteral(canonical))
     else
       canonical.indexWhere(GlobChars.contains) match
@@ -220,12 +216,16 @@ object MemoryPattern:
         case firstGlob =>
           val boundary = canonical.lastIndexOf('/', firstGlob)
           val rootPrefix = if boundary < 0 then "" else canonical.substring(0, boundary)
-          new MemoryPattern(pattern, Kind.Anchored(rootPrefix, globOrDescendantMatchers(canonical)))
-
-  private def globOrDescendantMatchers(glob: String): List[Pattern] =
-    val direct = PathGlob.pattern(glob)
-    if direct.matcher("").matches() then List(PathGlob.pattern("**"))
-    else List(direct, PathGlob.pattern(s"$glob/**"))
+          val matchers = PathGlob.subtreePatterns(canonical, caseSensitive = true)
+          val scopes =
+            if rootPrefix.nonEmpty then MemoryScope.values.filter(s => MemoryKey.within(rootPrefix, s.label)).toSet
+            else
+              val firstSeg = canonical.takeWhile(_ != '/')
+              if firstSeg.contains('{') then MemoryScope.values.toSet
+              else
+                val segPat = PathGlob.pattern(firstSeg, caseSensitive = true)
+                MemoryScope.values.filter(s => segPat.matcher(Interruptible(s.label)).matches()).toSet
+          new MemoryPattern(pattern, Kind.Anchored(rootPrefix, matchers, scopes))
 
 /** One configured memory permission rule. Symmetric with [[FileRule]]:
   * a project config rule (`projectOnly = true`) may grant access only within `project/...`,

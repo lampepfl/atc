@@ -31,6 +31,23 @@ function isRelativeInsideRoot(rel: string): boolean {
   return rel !== '..' && !rel.startsWith('../') && !path.isAbsolute(rel);
 }
 
+export function formatEditorSelection(
+  editor: vscode.TextEditor,
+  root?: string
+): { label: string; block: string; rawCode: string } {
+  const rel = root
+    ? path.relative(root, editor.document.uri.fsPath).replace(/\\/g, '/')
+    : editor.document.uri.fsPath;
+  const sel = editor.selection;
+  const startLine = sel.start.line + 1;
+  const endLine = sel.end.line + 1;
+  const lang = editor.document.languageId;
+  const rawCode = editor.document.getText(sel);
+  const label = `${rel}:${startLine}-${endLine}`;
+  const block = `\`${label}\`:\n\`\`\`${lang}\n${rawCode}\n\`\`\``;
+  return { label, block, rawCode };
+}
+
 /** Handles workspace file opening, `@` file search/caching, active-editor attachment, and image file loading. */
 export class WorkspaceContextHelper implements vscode.Disposable {
   private fileSearchCts: vscode.CancellationTokenSource | undefined;
@@ -263,18 +280,13 @@ export class WorkspaceContextHelper implements vscode.Disposable {
         return;
       }
     }
-    const rel = root
-      ? path.relative(root, editor.document.uri.fsPath).replace(/\\/g, '/')
-      : editor.document.uri.fsPath;
     if (!sel.isEmpty) {
-      const startLine = sel.start.line + 1;
-      const endLine = sel.end.line + 1;
-      const lang = editor.document.languageId;
-      const text = editor.document.getText(sel);
-      const label = `${rel}:${startLine}-${endLine}`;
-      const snippet = `Regarding \`${label}\`:\n\`\`\`${lang}\n${text}\n\`\`\`\n`;
-      this.postToWebview({ type: 'active_editor_context', label, snippet });
+      const { label, block } = formatEditorSelection(editor, root);
+      this.postToWebview({ type: 'active_editor_context', label, snippet: `Regarding ${block}\n` });
     } else {
+      const rel = root
+        ? path.relative(root, editor.document.uri.fsPath).replace(/\\/g, '/')
+        : editor.document.uri.fsPath;
       const line = sel.active.line + 1;
       const label = `${rel}:${line}`;
       const snippet = `\`${rel}\` (line ${line}) `;

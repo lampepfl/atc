@@ -196,7 +196,9 @@ object ProjectTrust:
             "The previous approval did not record individual grants; showing all current grants."
           ),
           Option.when(pending.previous.isDefined && !hasVisibleDiff)(
-            "The listed grants are unchanged; a key value or classified-model provider setting changed."
+            if hasHidden then
+              "The listed grants are unchanged; a key value or classified-model provider setting changed."
+            else "The listed grants have the same entries in a different order or formatting."
           ),
           Option.when(hasHidden && (pending.previous.isEmpty || hasVisibleDiff))(
             "Key values and classified-model provider settings are not shown and may also have changed."
@@ -300,7 +302,7 @@ object ProjectTrust:
 
   /** `layer` without the settings that need trust. */
   def withoutGrants(layer: ConfigLayer): ConfigLayer =
-    val json = new ujson.Obj(ujson.copy(layer.json).obj)
+    val json = ujson.copy(layer.json).asInstanceOf[ujson.Obj]
     // A `null` stays: only `classifiedModel` may be null, which unsets the global one and so
     // sends classified data to no model.
     for key <- GrantFields if json.value.get(key).exists(!_.isNull) do json.value.remove(key)

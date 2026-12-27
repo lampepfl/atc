@@ -38,7 +38,7 @@ export function renderWizardModelListHtml(w: ProviderWizardState): string {
 }
 
 export function renderLaunchErrorHtml(launchError: string): string {
-  const installCmd = 'curl -fsSL https://lampepfl.github.io/atc/install.sh | sh';
+  const installCmd = 'curl -fsSL https://raw.githubusercontent.com/lampepfl/atc/refs/heads/main/atc -o atc && chmod +x atc && ./atc setup';
   return `
     <div class="onboard-shell">
       <div class="onboard-hero">
@@ -281,6 +281,8 @@ export function renderProviderWizardHtml(
       </label>`
     : '';
 
+  const errorHtml = w.probeError ? `<div class="inline-error-box">${escapeHtml(w.probeError)}</div>` : '';
+
   return `
     <div class="wiz-step">
       <div class="wiz-subhead">
@@ -290,6 +292,7 @@ export function renderProviderWizardHtml(
       ${listHtml}
       ${effortHtml}
       ${wsHtml}
+      ${errorHtml}
       <button type="button" class="btn btn-primary btn-sm" data-wiz-finish data-wiz-mode="${scopeAttr}"${w.saving ? ' disabled' : ''}>
         ${w.saving ? '<span class="spinner"></span> Saving…' : w.mode === 'onboarding' ? 'Start ATC' : 'Add Provider & Switch'}
       </button>

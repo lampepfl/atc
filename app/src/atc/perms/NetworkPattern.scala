@@ -125,6 +125,30 @@ final class NetworkPattern private (
   override def toString: String = raw
 
 object NetworkPattern:
+  private[perms] def parseAll(raw: List[String]): List[NetworkPattern] =
+    raw.map(_.trim).filter(_.nonEmpty).map(parse).distinctBy(_.canonical).sortBy(_.canonical)
+
+  private[perms] def denyOverlapHits(requested: List[NetworkPattern], deny: List[NetworkPattern]): List[String] =
+    (for
+      req <- requested
+      denied <- deny
+      if NetworkPattern.overlapsDeny(req, denied)
+    yield s"'${req.canonical}' (deny pattern '${denied.raw}')").distinct
+
+  /** Apply the same checks before saving a prompt edit and before opening its scope. */
+  private[atc] def validateGrant(
+    raw: List[String],
+    deny: List[NetworkPattern],
+  ): Either[String, List[NetworkPattern]] =
+    try
+      val parsed = parseAll(raw)
+      val hits = denyOverlapHits(parsed, deny)
+      if parsed.isEmpty then Left("at least one host or URL pattern is required")
+      else if hits.nonEmpty then Left(s"denied by configuration: ${hits.mkString(", ")}")
+      else Right(parsed)
+    catch
+      case e: IllegalArgumentException => Left(Option(e.getMessage).filter(_.nonEmpty).getOrElse("invalid pattern"))
+
   enum PortSpec:
     case Any
     case Default
@@ -223,9 +247,18 @@ object NetworkPattern:
       new NetworkPattern(raw, canonical, None, hostPart, normHost, PortSpec.Any, pathSpec)
     else
       if trimmed.contains('@') then invalid("credentials/userInfo ('@') are not allowed")
-      if trimmed.startsWith("[") && !trimmed.endsWith("]") then invalid("unclosed '[' in IPv6 host")
-      if !trimmed.startsWith("[") && (trimmed.contains('[') || trimmed.contains(']')) then
-        invalid("unexpected bracket in host")
+      if trimmed.startsWith("[") then
+        val close = trimmed.indexOf(']')
+        if close < 0 then invalid("unclosed '[' in IPv6 host")
+        val rest = trimmed.substring(close + 1)
+        if rest.startsWith(":") then
+          invalid("specify http:// or https:// when setting a port (e.g. http://[::1]:8080)")
+        else if rest.nonEmpty then invalid(s"unexpected text '$rest' after IPv6 host")
+      else
+        if trimmed.contains('[') || trimmed.contains(']') then invalid("unexpected bracket in host")
+        val firstColon = trimmed.indexOf(':')
+        if firstColon >= 0 && firstColon == trimmed.lastIndexOf(':') then
+          invalid("specify http:// or https:// when setting a port (e.g. http://localhost:8080)")
       val normHost = GlobMatcher.normalizeHost(trimmed)
       if normHost.isEmpty then invalid("missing host")
       val canonical = formatBareHost(normHost)
@@ -443,14 +476,9 @@ object NetworkPattern:
         else if !PathGlobChars.exists(canonicalPath.contains(_)) then PathSpec.Prefix(canonicalPath)
         else
           val literalPrefix = leadingLiteralSegments(canonicalPath)
-          val allowMatchers = globOrDescendantMatchers(canonicalPath, caseSensitive = true)
-          val denyMatchers = globOrDescendantMatchers(canonicalPath, caseSensitive = false)
+          val allowMatchers = PathGlob.subtreePatterns(canonicalPath, caseSensitive = true)
+          val denyMatchers = PathGlob.subtreePatterns(canonicalPath, caseSensitive = false)
           PathSpec.Glob(canonicalPath, literalPrefix, allowMatchers, denyMatchers)
-
-  private def globOrDescendantMatchers(glob: String, caseSensitive: Boolean): List[Pattern] =
-    val direct = PathGlob.pattern(glob, caseSensitive = caseSensitive)
-    if direct.matcher("").matches() then List(PathGlob.pattern("**", caseSensitive = caseSensitive))
-    else List(direct, PathGlob.pattern(s"$glob/**", caseSensitive = caseSensitive))
 
   private def leadingLiteralSegments(glob: String): String =
     glob.split('/').takeWhile(seg => !PathGlobChars.exists(seg.contains(_))).mkString("/")

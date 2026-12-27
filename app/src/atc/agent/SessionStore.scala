@@ -37,8 +37,6 @@ private[atc] object SessionStore:
   private val MaxBytes = 8 * 1024 * 1024
   private val MaxJsonDepth = 32
   private val MaxPendingNotes = 200
-  private val MaxTodos = 500
-  private val MaxTodoChars = 2000
   private val DateFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.ROOT).nn
   private val FileStampFmt = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss", Locale.ROOT).nn
 
@@ -77,12 +75,12 @@ private[atc] object SessionStore:
     else if seconds < 14 * 86400 then s"${seconds / 86400}d ago"
     else DateFmt.format(savedAt.atZone(zone))
 
-  /** List up to `limit` readable saved sessions in `sessionsDir`, newest first. Corrupt or
-    * non-regular entries are skipped quietly so one bad file never breaks `/resume`. Stats
-    * modification times and sorts descending first so only up to `limit` valid files are parsed. */
-  def listSaved(sessionsDir: Path, limit: Int = 20): List[Summary] =
+  /** List up to `limit` readable sessions, prioritizing `first` before the newest saves.
+    * Order paths before parsing so a large archive only costs us a directory scan. */
+  def listSaved(sessionsDir: Path, limit: Int = 20, first: Option[Path] = None): List[Summary] =
     if limit <= 0 || !Files.isDirectory(sessionsDir) then Nil
     else
+      val firstNorm = first.map(_.toAbsolutePath.nn.normalize.nn)
       val dated =
         try
           Using.resource(Files.list(sessionsDir).nn): stream =>
@@ -90,13 +88,14 @@ private[atc] object SessionStore:
               .filter(p => p.getFileName.toString.endsWith(".json"))
               .flatMap: p =>
                 try
-                  val attrs = Files.readAttributes(p, classOf[BasicFileAttributes]).nn
-                  Option.when(attrs.isRegularFile)(p -> attrs.lastModifiedTime().nn.toInstant.nn)
+                  val norm = p.toAbsolutePath.nn.normalize.nn
+                  val attrs = Files.readAttributes(norm, classOf[BasicFileAttributes]).nn
+                  Option.when(attrs.isRegularFile)(norm -> attrs.lastModifiedTime().nn.toInstant.nn)
                 catch case NonFatal(_) => None
               .toList
         catch case NonFatal(_) => Nil
-      dated
-        .sortBy(_._2)(using Ordering[Instant].reverse)
+      val (pinned, others) = dated.partition((path, _) => firstNorm.contains(path))
+      (pinned ++ others.sortBy(_._2)(using Ordering[Instant].reverse))
         .iterator
         .flatMap: (p, mtime) =>
           try
@@ -204,10 +203,7 @@ private[atc] object SessionStore:
         case other =>
           if pending.nonEmpty then throw IllegalArgumentException("The session has unanswered tool calls")
           other match
-            case Msg.Assistant(_, calls, _) =>
-              val ids = calls.map(_.id).toSet
-              if ids.size != calls.size then throw IllegalArgumentException("The session has duplicate tool call IDs")
-              ids
+            case Msg.Assistant(_, calls, _) => Conversation.checkedCallIds(calls)
             case _ => Set.empty
     if remaining.nonEmpty then throw IllegalArgumentException("The session has unanswered tool calls")
 
@@ -220,8 +216,7 @@ private[atc] object SessionStore:
       throw IllegalArgumentException("Saved user request history exceeds its limit")
     if session.pendingNotes.size > MaxPendingNotes then
       throw IllegalArgumentException(s"Saved pending notes exceed $MaxPendingNotes entries")
-    if session.todos.size > MaxTodos || session.todos.exists(_.text.length > MaxTodoChars) then
-      throw IllegalArgumentException(s"Saved TODOs exceed $MaxTodos items or $MaxTodoChars characters")
+    HostInteraction.validateTodos(session.todos)
 
   private[atc] def decode(text: String): SessionSnapshot =
     TextFiles.checkJsonDepth(text, MaxJsonDepth, "Saved session JSON")

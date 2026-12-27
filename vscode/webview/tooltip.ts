@@ -73,6 +73,30 @@ export function initTooltip(tooltipEl: HTMLDivElement): { hideTooltip: () => voi
     }
   });
 
+  document.addEventListener('focusin', (e) => {
+    const target = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-tip]') ?? null;
+    if (!target || target === tipTarget) {
+      return;
+    }
+    // Only show keyboard-focus tooltips for keyboard navigation (`:focus-visible`), not mouse clicks.
+    try {
+      if (!target.matches(':focus-visible')) {
+        return;
+      }
+    } catch {
+      return;
+    }
+    hideTooltip();
+    tipTarget = target;
+    tipTimer = window.setTimeout(() => {
+      if (tipTarget === target && document.contains(target)) {
+        positionTooltip(target);
+      }
+    }, 180);
+  });
+
+  document.addEventListener('focusout', () => hideTooltip());
+
   document.addEventListener('mousedown', hideTooltip);
   document.addEventListener('keydown', hideTooltip);
   window.addEventListener('resize', hideTooltip);

@@ -18,7 +18,7 @@ import scala.util.control.NonFatal
 final class Host(
   val policy: Policy,
   val cwd: Path,
-  /** The App's or a test's ports; host code reports through [[output]]. */
+  /** Host output callbacks supplied by [[atc.SessionCore.Runtime]] or tests; host code reports through [[output]]. */
   ports: HostOutput,
   private[host] val llm: HostLlm,
   private[host] val ui: HostUi,

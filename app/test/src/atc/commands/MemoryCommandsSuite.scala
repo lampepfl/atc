@@ -52,6 +52,18 @@ class MemoryCommandsSuite extends munit.FunSuite:
     assert(MemoryCommands.parseAddArgs("project/only-key").isLeft)
     assert(MemoryCommands.parseAddArgs("--bogus project/k v").isLeft)
     assert(MemoryCommands.parseAddArgs("--kind invalid project/k v").isLeft)
+    assertEquals(
+      MemoryCommands.parseAddArgs("--summary 'short note' project/notes/s full content"),
+      Right(MemoryCommands.ParsedAdd("project/notes/s", "full content", false, MemoryKind.Note, Nil, "short note")),
+    )
+
+  test("adding an invalid classified entry validates before mutating an existing plain entry"):
+    val (store, policy) = newFixture()
+    store.putPlain("project/notes/keep", "original value")
+    val err = MemoryCommands.add(store, policy, "--classified project/notes/keep " + ("x" * 100_000))
+    assert(err.isLeft)
+    assertEquals(store.get("project/notes/keep").map(_.content), Some("original value"))
+    assertEquals(store.get("project/notes/keep").map(_.classified), Some(false))
 
   test("formatList hides classified summaries while formatEntry shows full details to the user"):
     val (store, policy) = newFixture()

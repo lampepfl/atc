@@ -69,7 +69,6 @@ private[server] final class ModelActions(
                 val _ =
                   pending.thenAccept(result => transport.offerAction(ServerAction.ModelsRefreshed(catalog, result)))
               case _: InterruptedException =>
-                Thread.interrupted()
                 val _ =
                   pending.thenAccept(result => transport.offerAction(ServerAction.ModelsRefreshed(catalog, result)))
               case NonFatal(e) =>
@@ -261,11 +260,11 @@ private[server] final class ModelActions(
       case "session" => " (this session only)"
       case "global" => persistTopLevelTo(globalPath, updates, reportKey)
       case "project" =>
-        val path = Config.projectPath(cwd)
-        if !Files.isRegularFile(path) || Config.samePath(path, globalPath) then
-          transport.emit(ServerEvent.Warn("No project .atc/config.json exists here; applied for this session only."))
-          " (this session only)"
-        else persistTopLevelTo(path, updates, reportKey)
+        SessionCore.activeProjectConfigPath(cwd, globalDir, models.configuration) match
+          case None =>
+            transport.emit(ServerEvent.Warn("No project .atc/config.json exists here; applied for this session only."))
+            " (this session only)"
+          case Some(path) => persistTopLevelTo(path, updates, reportKey)
       case _ => rememberProjectSettings(updates, reportKey)
 
   private def persistTopLevelTo(

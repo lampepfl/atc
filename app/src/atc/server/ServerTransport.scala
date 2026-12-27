@@ -263,17 +263,17 @@ private[server] final class ServerTransport(
     until: Option[CompletableFuture[?]] = None,
   )(payload: String => ServerEvent): Option[ujson.Obj] =
     val targetGen = generation.getOrElse(cancelGeneration.get())
-    if isCancelled(targetGen) then None
-    else
-      val id = s"req-$sessionToken-${nextRequestId.incrementAndGet()}"
-      val future = CompletableFuture[ujson.Obj]()
-      pendingRequests.put(id, PendingRequest(expectedResponseType, future))
-      // Re-check after registering so a concurrent cancel/EOF cannot miss this future.
-      if isCancelled(targetGen) then
-        pendingRequests.remove(id)
-        None
+    val registered: Option[(String, CompletableFuture[ujson.Obj])] = writeLock.withLock:
+      if isCancelled(targetGen) then None
       else
-        emit(payload(id))
+        val id = s"req-$sessionToken-${nextRequestId.incrementAndGet()}"
+        val future = CompletableFuture[ujson.Obj]()
+        pendingRequests.put(id, PendingRequest(expectedResponseType, future))
+        ServerTransport.write(out, payload(id))
+        Some((id, future))
+    registered match
+      case None => None
+      case Some((id, future)) =>
         until.foreach(_.whenComplete((_, _) => withdraw(id)))
         try Some(future.get().nn)
         catch
@@ -288,24 +288,28 @@ private[server] final class ServerTransport(
 
   /** Withdraw a pending prompt that is no longer needed. */
   private def withdraw(id: String): Unit =
-    val pending = pendingRequests.remove(id)
-    if pending != null then
-      emit(ServerEvent.PromptCancelled(List(id), "withdrawn"))
-      pending.future.cancel(true)
+    val pending = writeLock.withLock:
+      val p = pendingRequests.remove(id)
+      if p != null then ServerTransport.write(out, ServerEvent.PromptCancelled(List(id), "withdrawn"))
+      p
+    if pending != null then pending.future.cancel(true)
 
   def cancelAllPending(reason: String): Unit =
-    val cancelled = List.newBuilder[(String, CompletableFuture[ujson.Obj])]
-    val iter = pendingRequests.entrySet().nn.iterator().nn
-    while iter.hasNext do
-      val entry = iter.next().nn
-      val id = entry.getKey.nn
-      val pending = entry.getValue.nn
-      if pendingRequests.remove(id, pending) then cancelled += (id -> pending.future)
-    val items = cancelled.result()
-    if items.nonEmpty then
-      // Emit prompt_cancelled before waking blocked callers so it always precedes tool_end/turn_end.
-      emit(ServerEvent.PromptCancelled(items.map(_._1), reason))
-      items.foreach(_._2.cancel(true))
+    // Hold `writeLock` while draining and writing `prompt_cancelled` so it is strictly ordered
+    // after any prompt emitted by `requestBlocking` and before `tool_end`/`turn_end`.
+    val items = writeLock.withLock:
+      val cancelled = List.newBuilder[(String, CompletableFuture[ujson.Obj])]
+      val iter = pendingRequests.entrySet().nn.iterator().nn
+      while iter.hasNext do
+        val entry = iter.next().nn
+        val id = entry.getKey.nn
+        val pending = entry.getValue.nn
+        if pendingRequests.remove(id, pending) then cancelled += (id -> pending.future)
+      val result = cancelled.result()
+      if result.nonEmpty then
+        ServerTransport.write(out, ServerEvent.PromptCancelled(result.map(_._1), reason))
+      result
+    items.foreach(_._2.cancel(true))
 
   private def initiateShutdown(): Unit =
     closing.set(true)

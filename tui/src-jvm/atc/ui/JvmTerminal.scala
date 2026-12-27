@@ -45,7 +45,7 @@ private[atc] final class JvmTerminal private[ui] (terminal: org.jline.terminal.T
     try
       val raw = Attributes(original)
       raw.setLocalFlags(EnumSet.of(LocalFlag.ICANON, LocalFlag.ECHO, LocalFlag.IEXTEN, LocalFlag.ISIG), false)
-      raw.setInputFlags(EnumSet.of(InputFlag.IXON, InputFlag.ICRNL, InputFlag.INLCR), false)
+      raw.setInputFlags(EnumSet.of(InputFlag.IXON, InputFlag.ICRNL, InputFlag.INLCR, InputFlag.IGNCR), false)
       raw.setControlChar(ControlChar.VMIN, 1)
       raw.setControlChar(ControlChar.VTIME, 0)
       terminal.setAttributes(raw)
@@ -68,6 +68,7 @@ private[atc] final class JvmTerminal private[ui] (terminal: org.jline.terminal.T
         else
           if low >= 0 then unread(List(low))
           JvmTerminal.Replacement
+      else if unit >= 0 && Character.isLowSurrogate(unit.toChar) then JvmTerminal.Replacement
       else unit
     catch
       case _: IOException => Terminal.Eof

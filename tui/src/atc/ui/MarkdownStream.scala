@@ -38,8 +38,9 @@ final class MarkdownStream(
   private val wrapper = WordWrapper(columns)
   private val tableState = MarkdownTable(glyphs)
   private var inFence = false
+  private var openFenceTicks = 0
   /** Inside a dropped ```markdown wrapper: its bare closing fence must not open a code block. */
-  private var droppedFence = false
+  private var droppedFenceTicks = 0
   private var fenceScala = false
   /** The context the next fenced line is highlighted with (see [[fenceLine]]). */
   private val fenceLines = mutable.ArrayDeque[String]()
@@ -58,8 +59,11 @@ final class MarkdownStream(
       if inFence then
         if nl >= 0 then
           val line = takeLine(nl)
-          if CloseFenceRe.matches(line) then inFence = false
-          else out.append(fenceLine(line))
+          line match
+            case CloseFenceRe(ticks) if ticks.nn.length >= openFenceTicks =>
+              inFence = false
+              openFenceTicks = 0
+            case _ => out.append(fenceLine(line))
           progress = true
       else if !decided then
         if nl >= 0 then
@@ -88,7 +92,9 @@ final class MarkdownStream(
     if pending.length > 0 then
       val text = pending.toString; pending.setLength(0)
       if inFence then
-        if !CloseFenceRe.matches(text) then out.append(fenceLine(text))
+        text match
+          case CloseFenceRe(ticks) if ticks.nn.length >= openFenceTicks => ()
+          case _ => out.append(fenceLine(text))
       else if !decided then completeLine(text, out)
       else
         styledText(text, out)
@@ -97,7 +103,8 @@ final class MarkdownStream(
     leaveTable(out)
     decided = false
     inFence = false
-    droppedFence = false
+    openFenceTicks = 0
+    droppedFenceTicks = 0
     style.resetLine()
     wrapper.reset()
     out.toString
@@ -163,26 +170,29 @@ final class MarkdownStream(
 
   private def linePrefix(line: String): String =
     line match
-      case FenceRe(lang0) =>
+      case FenceRe(ticks0, lang0) =>
+        val ticks = ticks0.nn.length
         val lang = lang0.nn.lowerCase
         restStart = line.length
         // A whole answer wrapped in ```markdown: render its content, drop the fence.
         if lang == "markdown" || lang == "md" then
-          droppedFence = true
+          droppedFenceTicks = ticks
           dropLine = true
           ""
-        else if droppedFence && lang.isEmpty then
-          droppedFence = false
+        else if droppedFenceTicks > 0 && lang.isEmpty && ticks >= droppedFenceTicks then
+          droppedFenceTicks = 0
           dropLine = true
           ""
         else
           inFence = true
+          openFenceTicks = ticks
           fenceScala = lang == "scala" || lang == "sc" // other languages render verbatim
           fenceLines.clear()
           if lang.nonEmpty then glyphs.codeGutter + sgr(Dim) + lang + Reset + "\n" else ""
       case RuleRe() =>
         restStart = line.length
-        sgr(Dim) + glyphs.rule * 40 + Reset
+        val ruleWidth = if columns() == Int.MaxValue then 40 else (columns() - 2).min(40).max(10)
+        sgr(Dim) + glyphs.rule * ruleWidth + Reset
       case HeadingRe(hashes0) =>
         val hashes = hashes0.nn
         restStart = line.indexOf(hashes) + hashes.length
@@ -668,8 +678,8 @@ object MarkdownStream:
       else i += 1
     (None, inCode)
 
-  private val FenceRe = """^ {0,3}```+\s*([A-Za-z0-9_+-]*).*$""".r
-  private val CloseFenceRe = """^ {0,3}```+\s*$""".r
+  private val FenceRe = """^ {0,3}(`{3,})\s*([A-Za-z0-9_+-]*).*$""".r
+  private val CloseFenceRe = """^ {0,3}(`{3,})\s*$""".r
   private val RuleRe = """^ {0,3}(?:-{3,}|\*{3,}|_{3,}) *$""".r
   private val HeadingRe = """^ {0,3}(#{1,6}) +.*$""".r
   private val BulletRe = """^( *)[-*+] .*$""".r

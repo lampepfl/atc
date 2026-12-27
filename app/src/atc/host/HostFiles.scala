@@ -69,7 +69,9 @@ private[host] trait HostFiles:
       if lineCount <= Host.CatMaxLines then kept += CappedLine(prefix, chars)
       true
     val text =
-      if lineCount == 0 then "[empty file]\n"
+      if lineCount == 0 then
+        if cut then s"[line 1 exceeds the ${Host.CatMaxReadChars}-character cat read limit]\n"
+        else "[empty file]\n"
       else
         val body = numbered(kept.result(), 1)
         val more = if cut then "+" else ""
@@ -250,10 +252,35 @@ private[host] trait HostFiles:
     val entry = fs.access(path)
     val (bom, before) = editable(entry, "replaceExact")
     val index = before.indexOf(expected)
-    if index < 0 then throw IllegalArgumentException("replaceExact: expected text was not found; read the file again")
-    if before.lastIndexOf(expected) != index then
-      throw IllegalArgumentException("replaceExact: expected text is ambiguous; include more surrounding context")
+    if index < 0 then
+      val ending = TextFiles.lineEnding(before)
+      val adjusted = TextFiles.normalizeLf(expected).replace("\n", ending)
+      val hint =
+        if adjusted != expected && before.contains(adjusted) then
+          val quoted = ScalaSource.stringLiteral(ending)
+          s"The text matches with $quoted line endings. Use them in both arguments."
+        else "Read the file again before retrying."
+      throw IllegalArgumentException(s"replaceExact: expected text was not found in '$path'. $hint")
+    // Start one character later so overlapping matches count too.
+    val second = before.indexOf(expected, index + 1)
+    if second >= 0 then
+      val firstLine = lineAt(before, index)
+      val secondLine = lineAt(before, second)
+      val where =
+        if firstLine == secondLine then s"twice on line $firstLine" else s"on lines $firstLine and $secondLine"
+      throw IllegalArgumentException(
+        s"replaceExact: expected text is ambiguous in '$path'. It matches $where. Include more surrounding context."
+      )
     entry.write(bom + before.substring(0, index) + replacement + before.substring(index + expected.length))
+
+  private def lineAt(text: String, offset: Int): Int =
+    var line = 1
+    var i = 0
+    while i < offset do
+      val c = text.charAt(i)
+      if c == '\r' || (c == '\n' && (i == 0 || text.charAt(i - 1) != '\r')) then line += 1
+      i += 1
+    line
 
   def replaceLines(path: String, from: Int, to: Int, text: String)(using fs: FileSystem): String =
     val entry = fs.access(path)
@@ -295,9 +322,11 @@ private[host] trait HostFiles:
 
   def delete(path: String)(using fs: FileSystem): Unit = fs.access(path).delete()
 
-  def ls(dir: String)(using fs: FileSystem): List[String] = fs.access(dir).children.map(entry => fromCwd(entry.path))
+  def ls(dir: String)(using fs: FileSystem): List[String] =
+    fs.access(dir).children.map(entry => fromCwd(impl(entry).rawPath))
 
-  def walk(dir: String)(using fs: FileSystem): List[String] = fs.access(dir).walk().map(entry => fromCwd(entry.path))
+  def walk(dir: String)(using fs: FileSystem): List[String] =
+    fs.access(dir).walk().map(entry => fromCwd(impl(entry).rawPath))
 
   private def grepEntry(entry: FileEntryImpl, operation: String, regex: Pattern): List[GrepMatch] =
     val matches = List.newBuilder[GrepMatch]
@@ -317,13 +346,19 @@ private[host] trait HostFiles:
 
   def grepRecursive(dir: String, pattern: String, glob: String)(using fs: FileSystem): List[GrepMatch] =
     val regex = Pattern.compile(pattern).nn
-    filesNamed(dir, glob, classified = false, operation = "grepRecursive").flatMap: entry =>
+    filesNamed(dir, glob, classified = false, operation = "grepRecursive", allowFile = true).flatMap: entry =>
       try grepEntry(entry, "grepRecursive", regex)
       catch case _: IOException => Nil
     .toList
 
   def find(dir: String, glob: String)(using fs: FileSystem): List[String] =
     filesNamed(dir, glob, classified = true, operation = "find").map(entry => fromCwd(entry.rawPath)).toList
+
+  def search(dir: String, pattern: String)(using fs: FileSystem): SearchResult =
+    search(dir, pattern, "**", SearchOptions())
+
+  def search(dir: String, pattern: String, glob: String)(using fs: FileSystem): SearchResult =
+    search(dir, pattern, glob, SearchOptions())
 
   def search(dir: String, pattern: String, glob: String, options: SearchOptions)(using fs: FileSystem): SearchResult =
     val limits = List(
@@ -338,7 +373,7 @@ private[host] trait HostFiles:
         s"search: limits must be positive (maxMatches <= ${HostFiles.SearchMaxMatches}, maxFiles <= ${HostFiles.SearchMaxFiles}, maxLinesPerFile <= ${HostFiles.SearchMaxLinesPerFile}, maxLineChars <= ${HostFiles.SearchMaxLineChars}, maxCharsPerFile <= ${HostFiles.SearchMaxCharsPerFile})"
       )
     val regex = Pattern.compile(pattern).nn
-    val entries = filesNamed(dir, glob, classified = false, operation = "search")
+    val entries = filesNamed(dir, glob, classified = false, operation = "search", allowFile = true)
     val matches = List.newBuilder[GrepMatch]
     var matchCount = 0
     var scanned = 0
@@ -371,18 +406,35 @@ private[host] trait HostFiles:
       catch case _: IOException => ()
     SearchResult(matches.result(), scanned, limited || entries.hasNext)
 
-  /** Select the files of [[FileEntryImpl.files]] by filename or relative-path glob. */
-  private def filesNamed(dir: String, glob: String, classified: Boolean, operation: String)(using
+  /** Select the files of [[FileEntryImpl.files]] by filename or relative-path glob.
+    * When `allowFile` is true and `dir` names a single readable regular file, search that file directly. */
+  private def filesNamed(
+    dir: String,
+    glob: String,
+    classified: Boolean,
+    operation: String,
+    allowFile: Boolean = false,
+  )(using
     fs: FileSystem
   ): Iterator[FileEntryImpl] =
-    val files = impl(fs.access(dir)).files(classified, operation)
+    val target = impl(fs.access(dir))
     val pattern = PathGlob.pattern(glob)
-    if glob.contains('/') || glob.contains("**") then
-      val base = canonical(dir)
-      files.filter: entry =>
-        val relative = PlatformPath.portable(base.relativize(entry.rawPath).nn)
-        pattern.matcher(Interruptible(relative)).matches()
-    else files.filter(entry => pattern.matcher(Interruptible(entry.name)).matches())
+    if allowFile && java.nio.file.Files.isRegularFile(canonical(dir)) then
+      val p = canonical(dir)
+      val perm = requireRead(scopeOf(fs), p, operation)
+      if perm.classified then
+        throw SecurityException(s"Access denied: '${fromCwd(p)}' is classified; use readClassified")
+      if glob == "*" || glob == "**" || pattern.matcher(Interruptible(target.name)).matches() then
+        Iterator.single(target)
+      else Iterator.empty
+    else
+      val files = target.files(classified, operation)
+      if glob.contains('/') || glob.contains("**") then
+        val base = canonical(dir)
+        files.filter: entry =>
+          val relative = PlatformPath.portable(base.relativize(entry.rawPath).nn)
+          pattern.matcher(Interruptible(relative)).matches()
+      else files.filter(entry => pattern.matcher(Interruptible(entry.name)).matches())
 
   def readClassified(path: String)(using fs: FileSystem): Classified[String] = fs.access(path).readClassified()
 

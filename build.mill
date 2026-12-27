@@ -1,4 +1,4 @@
-//| mill-version: 1.4.1
+//| mill-version: 1.4.2
 //| mill-jvm-version: system
 package build
 
@@ -8,14 +8,14 @@ import mill.scalalib.scalafmt.ScalafmtModule
 
 object Versions:
   val atc = "0.3.1"
-  val scala = "3.11.0-RC1-bin-20261218-8c93bd5-NIGHTLY"
+  val scala = "3.11.0-RC1-bin-20261227-771e216-NIGHTLY"
   // Scala Native's compiler plugin is published for releases only, not for the nightly above.
   val scalaForNative = "3.10.1"
   val scalaNative = "0.5.14"
   val jline = "4.7.1"
   val upickle = "4.4.3"
-  val openai = "5.10.0"
-  val anthropic = "3.26.0"
+  val openai = "5.12.1"
+  val anthropic = "3.27.0"
   val okhttp = "4.12.1" // Matches the provider SDKs; call cancellation needs its public API.
   val ox = "1.1.3"
   val munit = "1.3.7"

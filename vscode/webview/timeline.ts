@@ -90,14 +90,6 @@ export class TimelineController {
     return this.expandedView;
   }
 
-  get hasActiveTool(): boolean {
-    return this.activeTool !== undefined;
-  }
-
-  get currentTurnRail(): HTMLDivElement | undefined {
-    return this.activeTurnRail;
-  }
-
   /** Only a conversation turn replaces the welcome page. Notices and prompts can accompany it. */
   private hideEmptyState(): void {
     this.emptyState.classList.add('hidden');
@@ -316,9 +308,11 @@ export class TimelineController {
       const toggle = document.createElement('button');
       toggle.type = 'button';
       toggle.className = 'thinking-toggle';
+      toggle.setAttribute('aria-expanded', String(this.expandedView));
       toggle.innerHTML = '<span class="thinking-label">Thinking…</span><span class="thinking-chevron">›</span>';
       toggle.addEventListener('click', () => {
-        step.classList.toggle('is-open');
+        const isOpen = step.classList.toggle('is-open');
+        toggle.setAttribute('aria-expanded', String(isOpen));
       });
 
       const body = document.createElement('div');
@@ -461,8 +455,8 @@ export class TimelineController {
     this.scheduleScroll(false);
   }
 
-  appendFileChange(filePath: string, summary: string, preview: string): void {
-    const item = createFileDiffItemEl(filePath, summary, preview, (msg) => this.host.postHost(msg));
+  appendFileChange(filePath: string, summary: string, preview: string, hasDiff = true): void {
+    const item = createFileDiffItemEl(filePath, summary, preview, (msg) => this.host.postHost(msg), hasDiff);
     if (this.activeTool) {
       this.activeTool.diffCount += 1;
       this.activeTool.diffRow.classList.remove('hidden');
@@ -499,6 +493,18 @@ export class TimelineController {
     );
     this.activeTool = undefined;
     this.scheduleScroll(false);
+  }
+
+  /** Finalize active streaming timers and running tool state when the backend disconnects. */
+  handleDisconnect(label: string): void {
+    this.flushLiveOutput();
+    this.finishAssistantStep();
+    if (this.activeTool) {
+      this.activeTool.dot.className = 'rail-dot is-fail';
+      this.activeTool.timeEl.textContent = label;
+      this.activeTool = undefined;
+    }
+    this.activeTurnRail = undefined;
   }
 
   finishTurn(outcome: string, label: string, durationSeconds: number): void {
@@ -558,6 +564,7 @@ export class TimelineController {
     this.timeline.classList.toggle('expanded-mode', this.expandedView);
     for (const step of Array.from(this.timeline.querySelectorAll<HTMLElement>('.tool-step'))) {
       step.classList.toggle('collapsed', !this.expandedView);
+      step.querySelector('.tool-row-header')?.setAttribute('aria-expanded', String(this.expandedView));
     }
     for (const mon of Array.from(this.timeline.querySelectorAll<HTMLElement>('.monitor-card'))) {
       mon.classList.toggle('collapsed', !this.expandedView);
@@ -565,6 +572,7 @@ export class TimelineController {
     }
     for (const think of Array.from(this.timeline.querySelectorAll<HTMLElement>('.thinking-step'))) {
       think.classList.toggle('is-open', this.expandedView);
+      think.querySelector('.thinking-toggle')?.setAttribute('aria-expanded', String(this.expandedView));
     }
   }
 
@@ -674,17 +682,23 @@ export class TimelineController {
         }
       }
 
+      const copyWithFeedback = (btn: HTMLButtonElement, text: string) => {
+        void navigator.clipboard
+          .writeText(text)
+          .then(() => {
+            const prev = btn.textContent;
+            btn.textContent = 'Copied';
+            window.setTimeout(() => {
+              btn.textContent = prev;
+            }, 1200);
+          })
+          .catch(() => {});
+      };
+
       const copyBtn = target.closest<HTMLButtonElement>('[data-copy-code]');
       if (copyBtn) {
         e.stopPropagation();
-        const raw = this.resolveCodeForAction(copyBtn);
-        void navigator.clipboard.writeText(raw).then(() => {
-          const prev = copyBtn.textContent;
-          copyBtn.textContent = 'Copied';
-          window.setTimeout(() => {
-            copyBtn.textContent = prev;
-          }, 1200);
-        });
+        copyWithFeedback(copyBtn, this.resolveCodeForAction(copyBtn));
         return;
       }
 
@@ -701,14 +715,7 @@ export class TimelineController {
               chunks.push(text);
             }
           }
-          const raw = chunks.join('\n').trimEnd();
-          void navigator.clipboard.writeText(raw).then(() => {
-            const prev = copyOutBtn.textContent;
-            copyOutBtn.textContent = 'Copied';
-            window.setTimeout(() => {
-              copyOutBtn.textContent = prev;
-            }, 1200);
-          });
+          copyWithFeedback(copyOutBtn, chunks.join('\n').trimEnd());
         }
         return;
       }

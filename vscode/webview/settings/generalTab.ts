@@ -30,6 +30,7 @@ export function renderGeneralTabHtml(params: {
             <span class="config-key-tag">${escapeHtml(spec.key)}</span>
           </div>
           <button type="button" class="config-toggle${isOn ? ' is-on' : ''}" role="switch" aria-checked="${isOn}"
+            aria-label="Toggle ${escapeHtml(spec.label)}"
             data-config-toggle="${escapeHtml(spec.key)}" data-current="${isOn ? 'true' : 'false'}"
             data-tip="Toggle ${escapeHtml(spec.key)} (${configScope})"
             data-tip-sub="${escapeHtml(spec.help)}"></button>

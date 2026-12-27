@@ -58,6 +58,13 @@ body.vscode-high-contrast-light {
   --tok-cap: #af00db;
 }
 
+body.vscode-high-contrast,
+body.vscode-high-contrast-light {
+  --atc-border: var(--vscode-contrastBorder, var(--atc-border-strong));
+  --atc-border-subtle: var(--vscode-contrastBorder, var(--atc-border));
+  --atc-border-strong: var(--vscode-contrastBorder, var(--atc-border-strong));
+}
+
 body.vscode-high-contrast {
   --tok-kw: #569cd6;
   --tok-ctrl: #d670d6;
@@ -165,4 +172,28 @@ pre code {
 
 .btn-danger:hover {
   background: color-mix(in srgb, var(--atc-red) 26%, transparent);
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+button:focus-visible,
+[role='button']:focus-visible,
+a:focus-visible,
+select:focus-visible,
+summary:focus-visible {
+  outline: 1.5px solid var(--vscode-focusBorder, var(--atc-accent));
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

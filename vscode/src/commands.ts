@@ -7,7 +7,8 @@ import { AtcChatViewProvider, BackendStarter } from './chatViewProvider';
 import { sanitizeUiText } from './hostSecurity';
 import { buildLaunchSpec, LaunchOptions } from './launcher';
 import { confirmEditorContentAccess } from './pathPolicyGuard';
-import { ModeArg, SavedSessionSummary, ServerEvent } from './protocol';
+import { ConnectionStatus, ModeArg, SavedSessionSummary, ServerEvent } from './protocol';
+import { formatEditorSelection } from './workspaceContext';
 
 export interface CommandDeps {
   client: AtcClient;
@@ -54,7 +55,33 @@ let listSessionsSeq = 0;
 export function registerCommands(context: vscode.ExtensionContext, deps: CommandDeps): void {
   const { client, chatView, starter, outputChannel, getLaunchOptions, pendingResumeRequests } = deps;
 
-  const ensureReady = async (): Promise<boolean> => {
+  const waitForInitialState = (timeoutMs = 4000): Promise<boolean> => {
+    if (client.state) {
+      return Promise.resolve(true);
+    }
+    if (!client.isRunning || client.status === 'error' || client.status === 'stopped') {
+      return Promise.resolve(false);
+    }
+    return new Promise((resolve) => {
+      const done = (ok: boolean) => {
+        clearTimeout(timer);
+        client.off('state', onState);
+        client.off('status', onStatus);
+        resolve(ok);
+      };
+      const onState = () => done(true);
+      const onStatus = (status: ConnectionStatus) => {
+        if (status === 'error' || status === 'stopped') {
+          done(false);
+        }
+      };
+      const timer = setTimeout(() => done(Boolean(client.state)), timeoutMs);
+      client.on('state', onState);
+      client.on('status', onStatus);
+    });
+  };
+
+  const ensureReady = async (needState = false): Promise<boolean> => {
     if (!client.isRunning) {
       try {
         await starter.ensureStarted();
@@ -62,22 +89,10 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
         return false;
       }
     }
+    if (needState && !client.state) {
+      await waitForInitialState();
+    }
     return true;
-  };
-
-  const formatEditorSelection = (editor: vscode.TextEditor): { label: string; block: string; rawCode: string } => {
-    const root = starter.getWorkspaceRoot();
-    const rel = root
-      ? path.relative(root, editor.document.uri.fsPath).replace(/\\/g, '/')
-      : editor.document.uri.fsPath;
-    const sel = editor.selection;
-    const startLine = sel.start.line + 1;
-    const endLine = sel.end.line + 1;
-    const lang = editor.document.languageId;
-    const rawCode = editor.document.getText(sel);
-    const label = `${rel}:${startLine}-${endLine}`;
-    const block = `\`${label}\`:\n\`\`\`${lang}\n${rawCode}\n\`\`\``;
-    return { label, block, rawCode };
   };
 
   context.subscriptions.push(
@@ -107,7 +122,7 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
       if (!allowed) {
         return;
       }
-      const { block } = formatEditorSelection(editor);
+      const { block } = formatEditorSelection(editor, starter.getWorkspaceRoot());
       await chatView.reveal();
       chatView.insertInput(`Regarding ${block}\n\n`, false);
     }),
@@ -131,7 +146,7 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
       if (!allowed) {
         return;
       }
-      const { block } = formatEditorSelection(editor);
+      const { block } = formatEditorSelection(editor, starter.getWorkspaceRoot());
       client.send({ type: 'prompt', text: `Explain this code in ${block}` });
     }),
 
@@ -237,7 +252,7 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
     }),
 
     vscode.commands.registerCommand('atc.switchModel', async () => {
-      if (!(await ensureReady())) {
+      if (!(await ensureReady(true))) {
         return;
       }
       const state = client.state;
@@ -268,7 +283,7 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
     }),
 
     vscode.commands.registerCommand('atc.switchEffort', async () => {
-      if (!(await ensureReady())) {
+      if (!(await ensureReady(true))) {
         return;
       }
       const model = client.state?.model;
@@ -292,7 +307,7 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
     }),
 
     vscode.commands.registerCommand('atc.switchClassifiedModel', async () => {
-      if (!(await ensureReady())) {
+      if (!(await ensureReady(true))) {
         return;
       }
       const state = client.state;
@@ -340,7 +355,7 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
     }),
 
     vscode.commands.registerCommand('atc.configureSettings', async () => {
-      if (!(await ensureReady())) {
+      if (!(await ensureReady(true))) {
         return;
       }
       const current = client.state?.settings ?? {};
@@ -353,6 +368,7 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
               choices: spec.kind === 'toggle' ? ['true', 'false'] : (spec.choices ?? []),
             }))
           : [
+              { key: 'startup', help: 'On startup: resume the last session, start fresh, or ask', choices: ['resume', 'fresh', 'ask'] },
               { key: 'predictInput', help: 'Suggest the next request after each turn', choices: ['true', 'false'] },
               { key: 'webSearch', help: 'Provider web search unless model overrides', choices: ['true', 'false'] },
               { key: 'apiReference', help: 'API docs verbosity in system prompt', choices: ['compact', 'full'] },
@@ -383,7 +399,7 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
         return;
       }
       const scopes = [
-        { label: 'session', description: 'This session only' },
+        ...(setting.def.key === 'startup' ? [] : [{ label: 'session', description: 'This session only' }]),
         ...(client.state?.projectConfigExists ? [{ label: 'project', description: 'Save to .atc/config.json' }] : []),
         { label: 'global', description: 'Save to ~/.atc/config.json' },
       ];
@@ -495,7 +511,7 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
     }),
 
     vscode.commands.registerCommand('atc.manageBackground', async () => {
-      if (!(await ensureReady())) {
+      if (!(await ensureReady(true))) {
         return;
       }
       const state = client.state;
@@ -590,12 +606,16 @@ export function registerCommands(context: vscode.ExtensionContext, deps: Command
           return;
         }
         const spec = buildLaunchSpec(opts, false);
+        const terminalEnv: Record<string, string> = { ATC_CHECK_UPDATES: '0' };
+        if (spec.env.ATC_SKIP_BUILD !== undefined) {
+          terminalEnv.ATC_SKIP_BUILD = spec.env.ATC_SKIP_BUILD;
+        }
         const terminal = vscode.window.createTerminal({
           name: 'ATC',
           cwd: spec.cwd,
           shellPath: spec.command,
           shellArgs: spec.args,
-          env: { ATC_CHECK_UPDATES: '0' },
+          env: terminalEnv,
         });
         terminal.show();
       } catch (err) {

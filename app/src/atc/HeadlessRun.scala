@@ -6,7 +6,7 @@ import atc.config.{Config, ProjectTrust}
 import atc.host.FileChange
 import atc.llm.{CancelledException, ChatGPTAuth, TokenUsage}
 import atc.memory.MemoryStore
-import atc.perms.{Decision, PermissionRequest}
+import atc.perms.{Decision, PermissionAnswer, PermissionRequest}
 import atc.platform.PlatformPath
 import atc.skills.{Skill, Skills, SkillWritePreview}
 import atc.ui.Ansi
@@ -34,6 +34,7 @@ private[atc] object HeadlessRun:
       val classified = models.classified: message =>
         startupWarnings += s"$message. Classified data is not sent to any model until /classifiedmodel chooses one."
       val projectRoot = Skills.projectRoot(args.cwd, globalDir)
+      val cachedSkills = Skills.load(globalDir, Some(projectRoot), SlashCommand.reservedNames)
       val runtime = SessionCore.Runtime(
         args = args,
         cwd = args.cwd,
@@ -49,11 +50,12 @@ private[atc] object HeadlessRun:
         memoryStore = MemoryStore(globalDir, projectRoot),
         frontend = new SessionCore.Frontend:
           // Never reached: non-interactive runs decide these without prompting.
-          def askPermission(request: PermissionRequest, timeout: Option[FiniteDuration]): Decision = Decision.Deny
+          def askPermission(request: PermissionRequest, timeout: Option[FiniteDuration]): PermissionAnswer =
+            PermissionAnswer(Decision.Deny)
           def confirmSkill(preview: SkillWritePreview, timeout: Option[FiniteDuration]): Decision = Decision.Deny
           def askUser(question: String, options: List[String], multiple: Boolean): Option[String] = None
           def isInterrupted: Boolean = false
-          def skills(): List[Skill] = Skills.load(globalDir, Some(projectRoot), SlashCommand.reservedNames)
+          def skills(): List[Skill] = cachedSkills
           override def onSandboxStatus(text: String): Unit = reporter.status(text)
           override def onSandboxError(message: String): Unit = reporter.error(message)
           override def onFileChanged(change: FileChange): Unit = reporter.fileChanged(change)
@@ -87,7 +89,7 @@ private[atc] object HeadlessRun:
         cleanup(runtime.host.killProcesses())
         cleanup(runtime.host.stopMonitors())
       cleanup(models.close())
-      cleanup(ChatGPTAuth.closeDefault())
+      if globalDir == Config.globalDir then cleanup(ChatGPTAuth.closeDefault())
 
   /** Non-interactive setup UI: prints notices to `out` and declines all prompts. */
   private final class SetupMessages(out: PrintStream) extends Setup.Ui:

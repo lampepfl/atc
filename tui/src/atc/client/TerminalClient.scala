@@ -80,10 +80,12 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
     tui,
     load = req => ask(req, ImageMillis),
     confirmClassified = question =>
-      if lock.withLock(over) then false
-      else
-        tui.clearDismissal()
-        tui.confirm(question),
+      val proceed = lock.withLock:
+        if over then false
+        else
+          tui.clearDismissal()
+          true
+      proceed && tui.confirm(question),
   )
 
   /** Drive the interactive or `-p` session until the user or server ends it; returns the exit code. */
@@ -185,16 +187,18 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
       case Some(Tui.Input.Sent(text, pasted)) => submit(text, pasted)
     if goesOn && !lock.withLock(over) then converse()
 
+  private def modePrefix: String = state.map(_.mode).filter(_ != Tui.FullMode).fold("")(_ + " ")
+
+  private def autoRejectLabel(seconds: Option[Int]): Option[String] = seconds.map:
+    case 0 => "auto-reject"
+    case n => s"auto-reject:${n}s"
+
   /** Prompt prefix showing non-full sandbox modes, active auto-reject, and any staged image count. */
   private def promptText: String =
     val count = images.count
-    val autoRejectTag = state.flatMap(_.autoRejectSeconds) match
-      case Some(0) => "auto-reject "
-      case Some(n) => s"auto-reject:${n}s "
-      case None => ""
+    val autoRejectTag = autoRejectLabel(state.flatMap(_.autoRejectSeconds)).fold("")(_ + " ")
     val tag = autoRejectTag + (if count == 0 then "" else s"[${Format.plural(count, "image")}] ")
-    val mode = state.map(_.mode).filter(_ != Tui.FullMode).fold("")(_ + " ")
-    s"$mode$tag> "
+    s"$modePrefix$tag> "
 
   /** Handle a submitted prompt line; returns `false` if it ends the session. */
   private def submit(text: String, pasted: List[atc.protocol.ImageInfo]): Boolean =
@@ -226,18 +230,20 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
   private def command(line: String): Boolean =
     import SlashCommand as Cmd
     SlashCommand.parse(line) match
-      case Right((Cmd.Quit, _)) => return false
-      case Right((Cmd.Help, _)) => tui.showHelpSections(SlashCommand.helpSections(skillHelp))
-      case Right((Cmd.Todos, _)) => tui.showTodosNow(todos)
-      case Right((Cmd.Output, arg)) => showOutput(arg)
-      case Right((Cmd.Image, arg)) => images.run(arg)
-      case Right((Cmd.Run, arg)) =>
-        val code = if arg.nonEmpty then arg else readCode()
-        if code.trim.nonEmpty then sendRequest(id => ClientMessage.RunScala(code, Some(id)))
-      // Forward staged images along with skill invocations.
-      case Left(typed) if images.count > 0 && isSkill(typed) => sendPrompt(line, images.staged)
-      case _ => sendRequest(id => ClientMessage.Command(line, Some(id)))
-    true
+      case Right((Cmd.Quit, _)) => false
+      case other =>
+        other match
+          case Right((Cmd.Help, _)) => tui.showHelpSections(SlashCommand.helpSections(skillHelp))
+          case Right((Cmd.Todos, _)) => tui.showTodosNow(todos)
+          case Right((Cmd.Output, arg)) => showOutput(arg)
+          case Right((Cmd.Image, arg)) => images.run(arg)
+          case Right((Cmd.Run, arg)) =>
+            val code = if arg.nonEmpty then arg else readCode()
+            if code.trim.nonEmpty then sendRequest(id => ClientMessage.RunScala(code, Some(id)))
+          // Forward staged images along with skill invocations.
+          case Left(typed) if images.count > 0 && isSkill(typed) => sendPrompt(line, images.staged)
+          case _ => sendRequest(id => ClientMessage.Command(line, Some(id)))
+        true
 
   private def isSkill(typed: String): Boolean = state.exists(_.commands.exists(c => c.isSkill && c.name == typed))
   private def skillHelp: List[(String, String)] =
@@ -247,10 +253,9 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
   private def readCode(): String =
     tui.info("Scala code; Enter on an empty line runs it, Ctrl-C cancels")
     tui.suggest(None) // suppress ghost text while editing code
-    val mode = state.map(_.mode).filter(_ != Tui.FullMode).fold("")(_ + " ")
-    withPrompt(tui.readBlock(s"$mode> ")).getOrElse("")
+    withPrompt(tui.readBlock(s"$modePrefix> ")).getOrElse("")
 
-  /** `/output [id|last] [line]`: list retained tool results or show one starting at `line`. */
+  /** `/output [number|last] [line]`: list retained tool results or show one starting at `line`. */
   private def showOutput(arg: String): Unit =
     val history = tui.outputHistory
     def positive(word: String): Boolean = word.toIntOption.exists(_ >= 1)
@@ -260,7 +265,7 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
         (if id.equalsIgnoreCase("last") then history.latest else history.get(id.toInt)) match
           case Some(entry) => tui.showOutput(entry, line.headOption.fold(1)(_.toInt))
           case None => tui.error("Output is unavailable. Use /output to list retained results.")
-      case _ => tui.error("Use /output <id|last> [line], with a positive line number.")
+      case _ => tui.error("Use /output <number|last> [line], with a positive line number.")
 
   // ── requests ──────────────────────────────────────────────────────
 
@@ -347,7 +352,9 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
       case e: FileChanged => tui.fileChanged(e)
       case e: ToolEnd => tui.toolEnd(atc.ui.ToolResult(e.success, e.output, e.error, e.modelOutput), e.millis)
       case InputAccepted(text, _) => tui.inputAccepted(text)
-      case InputReturned(text) => tui.draft(text)
+      case InputReturned(text, attached) =>
+        attached.foreach(images.keep)
+        tui.draft(text)
       case MonitorMessage(text) => tui.monitorMessage(text)
       case ProcessEvent(text) => tui.processEvent(text)
       case Todos(items) =>
@@ -408,10 +415,7 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
     val model = next.model
     val effort = if model.effort.isEmpty || model.effort == DefaultEffort then "" else s" (${model.effort})"
     val warning = if model.unavailableReason.isDefined then " [unavailable]" else ""
-    val autoRejectTag = next.autoRejectSeconds match
-      case Some(0) => " auto-reject"
-      case Some(n) => s" auto-reject:${n}s"
-      case None => ""
+    val autoRejectTag = autoRejectLabel(next.autoRejectSeconds).fold("")(" " + _)
     tui.setContext(next.mode + autoRejectTag, model.label + effort + warning, directory)
     tui.setContextUsage(next.context.tokens, next.context.window)
     tui.backgroundChanged(next.processes.count, next.monitors.count)

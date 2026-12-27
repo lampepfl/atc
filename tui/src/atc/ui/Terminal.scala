@@ -97,7 +97,7 @@ object Terminal:
   /** Terminal reporting modes enabled while an interactive terminal is open, and their cleanup. */
   private[ui] def reportsOn(focus: Boolean): String = Ansi.PasteOn + (if focus then Ansi.FocusOn else "")
   private[ui] def reportsOff(focus: Boolean): String =
-    (if focus then Ansi.FocusOff else "") + Ansi.PasteOff + Ansi.ShowCursor
+    s"${Ansi.Esc}7${Ansi.Esc}[r${Ansi.Esc}8" + (if focus then Ansi.FocusOff else "") + Ansi.PasteOff + Ansi.ShowCursor
 
   /** Whether terminals of type `term` support focus reporting. */
   private[ui] def reportsFocus(term: String): Boolean = term.startsWith("xterm")

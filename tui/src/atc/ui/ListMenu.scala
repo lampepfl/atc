@@ -165,11 +165,20 @@ private[ui] final class ListMenu(
 ):
   import screen.styled
 
-  private var activeRedraw: Option[() => Unit] = None
+  private final case class ActiveMenu(suspend: () => Unit, resume: () => Unit, redraw: () => Unit)
+  private var activeMenu: Option[ActiveMenu] = None
+
+  /** Clear the active menu before Ctrl-Z suspension so resuming does not cursor-up into shell output. */
+  def beforeSuspend(): Unit = screen.withLock:
+    activeMenu.foreach(_.suspend())
+
+  /** Re-hide the cursor and redraw the active menu after resuming from Ctrl-Z. */
+  def resume(): Unit = screen.withLock:
+    activeMenu.foreach(_.resume())
 
   /** Redraw the active menu immediately on terminal resize (called inside [[Tui]]'s resize frame). */
   def resize(): Unit = screen.withLock:
-    activeRedraw.foreach(_())
+    activeMenu.foreach(_.redraw())
 
   /** The chosen items, `None` when the menu was left without a choice. Every row starts
     * with `indent`; an empty `title` draws no title row, for a menu under its question. */
@@ -222,14 +231,23 @@ private[ui] final class ListMenu(
         draw()
       val outcome = status.withHint(keys):
         screen.withLock:
-          activeRedraw = Some(() => draw(force = true))
+          activeMenu = Some(
+            ActiveMenu(
+              suspend = () => region.clear(),
+              resume = () => {
+                screen.writeStyle(Ansi.HideCursor)
+                draw(force = true)
+              },
+              redraw = () => draw(force = true),
+            )
+          )
         try
           screen.frame(screen.writeStyle(Ansi.HideCursor))
           draw()
           read(state, () => page, () => drawnSize, draw, countdown, () => showKeys())
         finally
           screen.withLock:
-            activeRedraw = None
+            activeMenu = None
           screen.frame(screen.writeStyle(Ansi.ShowCursor))
       screen.frame:
         outcome match

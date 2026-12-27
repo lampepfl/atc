@@ -126,6 +126,18 @@ class AgentServerSuite extends munit.FunSuite, ServerFixture:
     assertEquals(ServerProtocol.parseSkillDecision(ujson.Obj("decision" -> "allow_session")), Decision.Deny)
     assertEquals(ServerProtocol.parseSkillDecision(ujson.Obj("decision" -> "allow_once")), Decision.AllowOnce)
 
+  test("a new session reports a checkpoint it could not remove after clearing the timeline"):
+    val (project, globalDir) = setupEchoProject()
+    val harness = ServerHarness(Cli.Args(cwd = project, server = true), globalDir)
+    try
+      harness.collectUntil(_("type").str == "ready")
+      val file = SessionStore.autoSavePath(globalDir.getParent.nn, project)
+      Files.createDirectories(file.resolve("keep"))
+      harness.send(ujson.Obj("type" -> "new_session"))
+      harness.collectUntil(_("type").str == "session_cleared", 15)
+      harness.collectUntil(e => e("type").str == "warn" && e("message").str.contains("checkpoint"), 15)
+    finally harness.close()
+
   test("startup choices persist across IDE launches and never replay a saved turn"):
     val (project, globalDir) = setupEchoProject()
     val file = SessionStore.autoSavePath(globalDir.getParent.nn, project)
@@ -1233,6 +1245,28 @@ class AgentServerSuite extends munit.FunSuite, ServerFixture:
       harness.send(ujson.Obj("type" -> "ask_response", "id" -> delAsk("id").str, "answer" -> "Delete"))
       val delSuccess = harness.collectUntil(e => e("type").str == "success" && e("message").str.contains("Deleted"))
       assert(delSuccess.nonEmpty)
+    finally harness.close()
+
+  test("interrupting a turn returns an image-only correction to the draft"):
+    val (project, globalDir) = setupEchoProject()
+    val harness = ServerHarness(Cli.Args(cwd = project, server = true), globalDir)
+    try
+      harness.collectUntil(_("type").str == "ready")
+      harness.send(ujson.Obj("type" -> "run_scala", "code" -> """ask("Wait?")"""))
+      harness.collectUntil(_("type").str == "ask_request")
+      val data = java.util.Base64.getEncoder.nn.encodeToString(TestImages.pngBytes(4, 3))
+      harness.send(ujson.Obj(
+        "type" -> "steer",
+        "text" -> "",
+        "images" -> ujson.Arr(ujson.Obj("mediaType" -> "image/png", "data" -> data, "label" -> "plot.png")),
+      ))
+      harness.collectUntil(e => e("type").str == "state" && e("queuedInputs").num == 1)
+      harness.send(ujson.Obj("type" -> "cancel"))
+      val events = harness.collectUntil(_("type").str == "turn_end")
+      val returned = events.find(_("type").str == "input_returned").get
+      assertEquals(returned("text").str, "")
+      assertEquals(returned("images")(0)("label").str, "plot.png")
+      assert(returned("images")(0)("dataUri").str.startsWith("data:image/png;base64,"))
     finally harness.close()
 
   test(

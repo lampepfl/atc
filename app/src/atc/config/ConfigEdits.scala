@@ -159,7 +159,7 @@ private[atc] object ConfigEdits:
       target -> Files.readAllBytes(target).nn
     val created =
       if uniqueFiles.exists(normalized(_) == global) && !Files.exists(global) then Config.ensureGlobal(global) else Nil
-    val project = Config.projectRoot(cwd).map(Config.projectPath)
+    val project = Config.nonGlobalProjectRoot(cwd, atcDir).map(Config.projectPath)
     val trusted = project.exists(p => uniqueFiles.exists(Config.samePath(_, p))) &&
       ProjectTrust.pending(cwd, atcDir).isEmpty
     def retrust(): Unit = if trusted then ProjectTrust.trust(cwd, atcDir)

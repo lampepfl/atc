@@ -101,3 +101,13 @@ class StagedImagesSuite extends munit.FunSuite:
     assertEquals(StagedImages.describe(sample("b.png", 100, 50, 2048)), "b.png (image/png, 100x50, 2.0 KB)")
     assertEquals(StagedImages.describe(sample("c.png", 0, 0, 2 * 1024 * 1024)), "c.png (image/png, 2.0 MB)")
     assertEquals(StagedImages.describe(sample("d.png", 0, 0, 0)), "d.png (image/png)")
+
+  test("keep caps retained images at max and attach reports overflow only once"):
+    withStaged(max = 2)(req => Some(ServerEvent.ImagesLoaded(req.requestId, req.paths.map(sample(_))))):
+      (imgs, _, screen, _) =>
+        imgs.keep(List(sample("1.png"), sample("2.png"), sample("3.png")))
+        assertEquals(imgs.staged.map(_.label), List("1.png", "2.png"))
+        imgs.clear()
+        imgs.attach(List("a.png", "b.png", "c.png", "d.png"))
+        assertEquals(imgs.staged.map(_.label), List("a.png", "b.png"))
+        assertEquals("At most 2 images".r.findAllIn(screen()).size, 1, screen())

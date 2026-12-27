@@ -123,6 +123,10 @@ private[atc] object Cli:
         if !Files.isDirectory(args.cwd) then
           throw IllegalArgumentException(s"Working directory is not a directory: ${args.cwd}")
       if args.prompt.exists(_.trim.isEmpty) then throw IllegalArgumentException("-p needs a request (try --help)")
+      if args.init && args.initGlobal then
+        throw IllegalArgumentException("--init and --init-global cannot be used together (try --help)")
+      if (args.init || args.initGlobal) && args.prompt.isDefined then
+        throw IllegalArgumentException("--init / --init-global cannot be used with -p / --prompt (try --help)")
       if args.server && args.prompt.isDefined && args.client == Client.Panels then
         throw IllegalArgumentException("--server cannot be used with -p / --prompt (try --help)")
       if args.server && args.outputJson then

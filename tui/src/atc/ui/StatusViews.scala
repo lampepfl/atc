@@ -168,10 +168,10 @@ private[ui] object StatusViews:
         out ++= wrapGuttered(screen, row, valueIndent, valueIndent)
 
     val footerHint = breakdown.window match
-      case Some(_) =>
+      case Some(w) if w > 0 =>
         val compactNote = if hasAutoCompact then s"auto-compact at $autoPct%" else "auto-compact off"
         s"$compactNote ${g.dot} /compact to compact now"
-      case None =>
+      case _ =>
         s"set contextWindow on a model to track % ${g.dot} /compact to compact now"
     out ++= footerLine(screen, footerHint)
     out.result()
@@ -389,7 +389,7 @@ private[ui] object StatusViews:
 
     // 4. Network
     val netNote =
-      if mode != Tui.FullMode then "  " + styled(s"blocked by $mode mode", Yellow)
+      if cleanMode != Tui.FullMode then "  " + styled(s"blocked by $cleanMode mode", Yellow)
       else ""
     out ++= wrapGuttered(screen, styled("Network", Bold) + netNote)
     out ++= renderRuleList(screen, "allowed", snapshot.hosts, "(prompt every time)", Cyan)

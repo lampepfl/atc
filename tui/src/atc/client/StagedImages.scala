@@ -24,7 +24,8 @@ private[client] final class StagedImages(
   /** Remaining image slots for the next message, accounting for staged and inline prompt images. */
   def room: Int = (max - count - tui.pastedImageCount).max(0)
   def clear(): Int = waiting.getAndSet(Vector.empty).size
-  def keep(images: List[ImageInfo]): Unit = waiting.update(_ ++ images)
+  def keep(images: List[ImageInfo]): Unit =
+    if images.nonEmpty then waiting.update(current => (current ++ images).take(max))
 
   /** Completion targets for `/image`. */
   def complete(words: List[String]): List[String] = words match
@@ -41,7 +42,7 @@ private[client] final class StagedImages(
         else
           read(ClientMessage.LoadImages(_, clipboard = true), confirm = true) match
             case Left(why) => tui.info(why)
-            case Right(images) => images.foreach(stage)
+            case Right(images) => stageAll(images)
       case "clear" :: Nil => clearAll()
       case sub :: target :: Nil if isRemove(sub) => remove(target)
       case sub :: _ if isRemove(sub) => tui.println("Usage: /image rm <number|all>")
@@ -57,7 +58,7 @@ private[client] final class StagedImages(
     else
       read(ClientMessage.LoadImages(_, paths = paths, literal = literal), confirm = confirm) match
         case Left(why) => tui.error(why)
-        case Right(images) => images.foreach(stage)
+        case Right(images) => stageAll(images)
 
   private def clearAll(): Unit = clear() match
     case 0 => tui.info("No images staged.")
@@ -82,12 +83,20 @@ private[client] final class StagedImages(
             case Some(image) => tui.info(s"Removed image #$n: ${image.label}")
             case None => tui.error(s"No staged image #$n (staged: $count).")
 
-  private def stage(image: ImageInfo): Unit =
+  private def stageAll(images: List[ImageInfo]): Unit =
+    var overflowed = false
+    images.foreach: image =>
+      if !stage(image) then overflowed = true
+    if overflowed then tui.error(s"At most $max images can be attached to one message.")
+
+  private def stage(image: ImageInfo): Boolean =
     val added = waiting.modify: images =>
       if images.size >= max then (images, None) else (images :+ image, Some(images.size + 1))
     added match
-      case None => tui.error(s"At most $max images can be attached to one message.")
-      case Some(number) => tui.success(s"Attached #$number: ${describe(image)}")
+      case None => false
+      case Some(number) =>
+        tui.success(s"Attached #$number: ${describe(image)}")
+        true
 
   /** Ctrl-V: read an image from the clipboard (cannot open a modal prompt mid-line-edit). */
   def paste(): Either[String, ImageInfo] =

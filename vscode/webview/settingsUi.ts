@@ -100,10 +100,6 @@ export class SettingsUiController {
     return !this.els.onboardingView.classList.contains('hidden');
   }
 
-  get tab(): ConfigTab {
-    return this.activeTab;
-  }
-
   setCapabilities(caps: { settingSpecs?: SettingSpecInfo[]; reasoningEfforts?: string[] }): void {
     if (caps.settingSpecs) {
       this.serverSettingSpecs = caps.settingSpecs;
@@ -186,7 +182,7 @@ export class SettingsUiController {
     this.renderConfigSheet();
   }
 
-  openModelEditorByRef(ref: string): boolean {
+  openModelEditorByRef(ref: string, render = true): boolean {
     if (!this.state) {
       return false;
     }
@@ -199,7 +195,9 @@ export class SettingsUiController {
     this.addProviderWizard = undefined;
     this.editingModel = buildModelEditStateFromSpec(this.state, spec);
     this.syncTabButtons();
-    this.renderConfigSheet();
+    if (render) {
+      this.renderConfigSheet();
+    }
     return true;
   }
 
@@ -425,7 +423,9 @@ export class SettingsUiController {
 
   private syncTabButtons(): void {
     for (const btn of Array.from(this.els.configPanel.querySelectorAll<HTMLButtonElement>('[data-config-tab]'))) {
-      btn.classList.toggle('active', btn.dataset.configTab === this.activeTab);
+      const active = btn.dataset.configTab === this.activeTab;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
     }
   }
 
@@ -690,13 +690,16 @@ export class SettingsUiController {
 
     const copyTxt = target.closest<HTMLButtonElement>('[data-copy-text]');
     if (copyTxt?.dataset.copyText) {
-      void navigator.clipboard.writeText(decodeURIComponent(copyTxt.dataset.copyText)).then(() => {
-        const prev = copyTxt.textContent;
-        copyTxt.textContent = 'Copied';
-        window.setTimeout(() => {
-          copyTxt.textContent = prev;
-        }, 1200);
-      });
+      void navigator.clipboard
+        .writeText(decodeURIComponent(copyTxt.dataset.copyText))
+        .then(() => {
+          const prev = copyTxt.textContent;
+          copyTxt.textContent = 'Copied';
+          window.setTimeout(() => {
+            copyTxt.textContent = prev;
+          }, 1200);
+        })
+        .catch(() => {});
       return true;
     }
 

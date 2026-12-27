@@ -448,12 +448,17 @@ private[ui] final class ToolBlock(
     throttle.reset()
     headed = false
     outputStarted = false
-    shownFrom = output.lineCount
+    shownFrom = output.completedLines
 
   /** The turn is over: what the block shows stays, and no block is open. */
   def endTurn(): Unit =
     endOutput()
     resetState()
+
+  /** Clear the live region before Ctrl-Z suspension so resuming draws cleanly below shell output. */
+  def beforeSuspend(): Unit = region.foreach: live =>
+    live.clear()
+    throttle.reset()
 
   def resize(): Unit = if region.isDefined then redraw(force = true)
 
@@ -519,7 +524,9 @@ private[ui] final class ToolBlock(
         (Some(section(result, resultBar)), resultBar, lines(e.output)) ::
         Option.when(e.live.nonEmpty)((Some(section("command output", Dim)), Dim, lines(e.live))).toList :::
         e.changes.map: c =>
-          (Some(section(changeLabel(c), Cyan)), Dim, lines(c.preview).map(diffLine))
+          val previewLines = lines(c.preview).map(diffLine)
+          val body = if previewLines.nonEmpty then previewLines else List(styled("(no diff preview)", Dim))
+          (Some(section(changeLabel(c), Cyan)), Dim, body)
     val total = parts.map(_._3.size).sum
     val start = from.max(1)
     if start <= total then

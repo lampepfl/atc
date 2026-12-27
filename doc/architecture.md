@@ -78,15 +78,17 @@ never rescanned redundantly across compaction, fitting, and completion. Session 
 reported in tool results so they do not change the prompt prefix. Repository-derived scalar
 values are JSON-quoted; larger instruction and permission blocks are marked as data.
 
-`CompletionPolicy` selects tool execution, continuation or completion. Calls from truncated
-or blocked responses are not executed. A response that resumes says so in its assistant
-message even when it has text, or the model only sends the calls again; a blocked response
-keeps its text as the provider sent it, and only the user is warned. Output limits add
-`Msg.Continuation`; server-side pauses can resume directly. A tool call the output limit cut
-gets its own continuation (`AgentMessages.truncatedToolCall`: the call did not run, split it),
-since after a plain continuation models send the same call again, and at most
-`Agent.MaxTruncatedCalls` retries. Resume and tool-budget rejection counts bound repeated
-work. The interactive tool budget may be extended by the user; non-interactive runs stop at it.
+`CompletionPolicy` decides whether to execute tools, continue, or end the turn. It discards
+tool calls from truncated or blocked responses, and requires every complete batch to carry
+distinct, non-blank call IDs — an invalid batch fails the turn before any call runs or enters
+the conversation. When a response can resume, its assistant message records any discarded
+calls so the model knows they never ran; a blocked response keeps the provider's text and
+shows its warning only to the user. Output limits append a `Msg.Continuation`, while
+server-side pauses resume directly. If an output limit cuts a tool call short, the
+continuation asks the model to split the work into smaller calls
+(`AgentMessages.truncatedToolCall`), bounded by `Agent.MaxTruncatedCalls` retries alongside
+resume and tool-budget rejection limits. The interactive tool budget may be extended by the
+user, whereas non-interactive runs stop when it is reached.
 
 `TurnOutcome` records why the loop ended. `Finished` means the model produced a final
 response, not that the user's overall objective was independently verified or that every
@@ -133,10 +135,11 @@ generating, it cancels that request without a marker; while Scala is running, it
 the call to return, and the remaining calls of that completion receive skipped results.
 `Conversation.steer` then adds the correction as a user message, closing the open edge and
 inserting an assistant bridge after tool results when needed, so the next model request
-sees the correction before choosing another operation. When the user interrupts the turn
-instead, queued text goes back to the prompt as a draft (`Agent.takeQueuedInput`,
-`Tui.draft`), with text typed but not sent on a line after it, rather than starting another
-turn.
+sees the correction before choosing another operation. On interruption the server drains
+`Agent.takeQueuedSteering` and sends an `input_returned` event. Clients prepend the
+queued text to the draft and restore its optional images. When several queued messages
+exceed the image limit for a single draft, the server returns the first ten images and
+warns the user.
 
 When a permission prompt returns feedback, `ScalaToolRunner` sets `ToolResult.needsReplan`
 from the recorded decision, even if the snippet caught the permission exception. `Agent`
@@ -150,7 +153,7 @@ inside the same snippet after catching the permission exception.
 
 `ContextManager` estimates tokens from text and replay payloads, then calibrates against
 provider counts. It reserves output capacity and drops complete older exchanges at real user
-boundaries, computing message sizes and prefix sums once. It never cuts between a tool
+boundaries, estimating each message once per fit. It never cuts between a tool
 request and its results or drops part of the latest exchange, and `Msg.Continuation` is not
 a boundary, so an automatic resume cannot remove the user request it continues. A cut
 rewrites the first message, which ends every cached prompt prefix, so it goes down to three
@@ -169,7 +172,8 @@ is an estimate, not provider tokenization.
 
 `HostInteraction` retains immutable `TaskNotes` (goal, constraints, completed work and
 remaining steps), limited to 16000 characters, which `/task` shows. The agent prompt asks
-the model to maintain these alongside TODOs. `Conversation` separately retains the first
+the model to maintain these alongside TODOs. Live and saved TODO lists accept up to
+500 items of 2000 characters each. `Conversation` separately retains the first
 user request and up to eight recent requests, bounded to 8000 characters each. When history
 is cut, `ContextManager` reserves room for a JSON representation of the task notes, bounded
 recent instructions and TODO state, and inserts it with the cut notice. This leaves the
@@ -208,11 +212,13 @@ largest suffix of whole user exchanges within
 `((inputAllowance / calibration) - fixedTokens) * compactKeepRatio` (where `inputAllowance`
 is the context window minus the output reserve). The ratio defaults to `0.2`, accepts `[0, 1]`,
 and follows normal layer precedence. Estimates include native payloads replayable by the current
-model. Tool results and continuations cannot create cut boundaries. An oversized latest exchange
-is summarized too; an unknown window or zero ratio retains no verbatim suffix. When all
-history fits, no summary request is made. The replacement summary precedes the untouched
-suffix, and (together with any mid-turn continuation message) must be smaller than the older
-prefix.
+model. Tool results and continuations cannot create cut boundaries. Automatic compaction
+keeps the latest exchange intact when a new request, monitor message, tool image or
+permission correction still needs to reach the agent. Otherwise an oversized latest exchange
+can also be summarized, and an unknown window or zero ratio retains no verbatim suffix.
+When all history fits, no summary request is made. The replacement summary precedes
+the untouched suffix and, together with any mid-turn continuation message, must be
+smaller than the older prefix.
 
 An automatic attempt that fails or produces no smaller summary warns once, leaves the
 request to ordinary trimming, and is not repeated until calibrated usage has grown by a tenth
@@ -226,10 +232,10 @@ next round can accept it first.
 `SessionStore` writes versioned JSON snapshots with neutral messages, an optional custom
 title, pending notes, task notes and TODOs. It excludes SDK replay payloads, REPL definitions
 and permission grants. Files are limited to 8 MiB, created exclusively and owner-only
-on POSIX systems. `listSaved`
-sorts session files by modification time before parsing so listing scales with the displayed
-top 20 rather than every historical save. `/save [file]` writes a new file and never
-overwrites one; without a name it writes beside the automatic saves, outside the project,
+on POSIX systems. For the resume picker, `listSaved` puts this directory's checkpoint
+first and sorts other files by modification time. It stops parsing after 20 valid,
+nonempty sessions. `/save [file]` always creates a new file. Without a name it writes
+beside the automatic saves, outside the project,
 where a transcript cannot be committed with the repository. `/resume [file]` validates the
 file before clearing current state and checks tool-call/result pairing. Both frontends show
 the saved conversation, title, task notes and TODOs. A missing title resets the display to

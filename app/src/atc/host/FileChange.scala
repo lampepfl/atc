@@ -45,8 +45,13 @@ private[atc] object FileChange:
           val removed = a.slice(prefix, a.size - suffix)
           val added = b.slice(prefix, b.size - suffix)
           val totalLines = removed.size + added.size
+          // Share the preview budget when both sides are large so added lines stay visible.
+          val half = MaxPreviewLines / 2
+          val removedBudget =
+            if removed.size > half && added.size > half then half
+            else (MaxPreviewLines - added.size.min(half)).max(MaxPreviewLines - added.size)
           val shownRemoved =
-            removed.take(MaxPreviewLines).map(line => TextFiles.takeChars("- " + line, MaxPreviewLineChars))
+            removed.take(removedBudget).map(line => TextFiles.takeChars("- " + line, MaxPreviewLineChars))
           val shownAdded = added
             .take(MaxPreviewLines - shownRemoved.size)
             .map(line => TextFiles.takeChars("+ " + line, MaxPreviewLineChars))

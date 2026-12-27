@@ -186,6 +186,11 @@ those. ↑/↓ move the selection; Enter runs the selection, so no alias may be 
 another command's name. A line recalled from history is not listed until edited, so ↑/↓ keep
 browsing history. Answers, block input and dumb terminals get no popup.
 
+Ctrl-R previews a history match. Press Ctrl-R again for an older match or Ctrl-G to
+restore the draft and history position. A failed search displays `no match` and ignores
+Enter until the query matches or the user leaves search. Secret fields use a separate
+edit buffer so Ctrl-Y and undo cannot carry deleted text into another prompt.
+
 `PastedText` and `PastedImages` provide numbered inline placeholders for long pastes and
 images. A bracketed paste exceeding
 three lines or 800 characters (`PastedText.isLong`) displays a numbered placeholder such as
@@ -252,8 +257,8 @@ The TypeScript VS Code extension lives in `vscode/`:
 - **Extension host (`vscode/src/`, compiled with `tsconfig.host.json`):** `extension.ts`,
   `atcClient.ts` (typed `AtcClientEvents`, 64 MiB JSONL buffer, POSIX process-group kill,
   protocol-version mismatch stop), `launcher.ts` (matching JVM flags/Java 23–24 options and
-  strict Windows `.cmd`/`.bat` quoting), `chatViewProvider.ts` (strict nonce CSP, external
-  `webview/index.html`, delegating pre-mount replay to `pendingEventQueue.ts` and workspace
+  strict Windows `.cmd`/`.bat` quoting), `chatViewProvider.ts` (strict nonce CSP, generated
+  HTML shell via `webviewHtml.ts`, delegating pre-mount replay to `pendingEventQueue.ts` and workspace
   file/image operations to `workspaceContext.ts`), `commands.ts` (every editor-content
   command including `runSelectionInRepl` and `fixDiagnostics` guarded by
   `confirmEditorContentAccess` / `pathPolicyGuard.ts`), `hostSecurity.ts`, and `protocol.ts`.

@@ -91,3 +91,14 @@ class JsonReporterSuite extends munit.FunSuite:
       val ev = ujson.read(buffer.toString(UTF_8).trim)
       assertEquals(ev("outcome").str, wire)
       assertEquals(ev("exitCode").num.toInt, outcome.exitCode)
+
+  test("inserts a paragraph break between multi-round assistant responses in result.text"):
+    val buffer = ByteArrayOutputStream()
+    val reporter = JsonReporter(PrintStream(buffer, true, UTF_8))
+    reporter.assistantDelta("Round one.")
+    reporter.assistantEnd()
+    reporter.assistantDelta("Round two.")
+    reporter.assistantEnd()
+    reporter.result(TurnOutcome.Finished, 0.5, 1, TokenUsage(), ContextManager.ContextUsage(0, None))
+    val result = buffer.toString(UTF_8).linesIterator.filter(_.nonEmpty).map(ujson.read(_)).toList.last
+    assertEquals(result("text").str, "Round one.\n\nRound two.")

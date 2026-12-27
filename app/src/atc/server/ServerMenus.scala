@@ -3,7 +3,9 @@ package atc.server
 import atc.{Debug, FirstRun, Models, SessionCore}
 import atc.agent.Agent
 import atc.commands.{ConfigCommands, MemoryCommands, MenuUi, ModelCommands, SessionCommands, SkillCommands}
-import atc.config.{Config, ModelCatalog, ModelConfig, ModelSpec, ProviderConfig, ProviderEdits, ProviderPreset}
+import atc.config.{
+  Config, ModelCatalog, ModelConfig, ModelPresets, ModelSpec, ProviderConfig, ProviderEdits, ProviderPreset
+}
 import atc.llm.ChatModel
 import atc.memory.{MemoryStore, StoredMemory}
 import atc.perms.{PermissionRequest, Policy, SessionGrant}
@@ -331,13 +333,14 @@ private[server] final class ServerMenus(
           ui.error(s"Could not list models from $name; showing its configured ones (${Debug.message(e)})")
           Nil
     val choices = ProviderEdits.choices(p, listed)
+    val presets = ModelPresets.load(globalPath.getParent.nn)
     val used = SessionCore.modelsInUse(models, agent).filter(_._1.provider == name)
     val labels = choices.map:
       case Choice.Configured(alias, m) =>
         val label = s"$alias  ${m.displayName.orElse(m.name).getOrElse("")}".trim
         val issue = models.catalog.modelUnavailable(name, m.name.getOrElse(alias))
         issue.fold(label)(reason => s"$label  [unavailable ($reason)]")
-      case Choice.Listed(spec) => spec.displayName.fold(spec.modelId)(n => s"$n  (${spec.modelId})")
+      case Choice.Listed(spec) => presets(spec).displayName.fold(spec.modelId)(n => s"$n  (${spec.modelId})")
     val checked = choices.indices.filter: i =>
       choices(i) match
         case Choice.Configured(_, m) => m.enabled

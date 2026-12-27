@@ -24,6 +24,8 @@ private[ui] final class TailBuffer(cap: Int):
   def text: String = sb.toString
   /** Whether the retained buffer ends with a newline, in O(1) without copying. */
   def endsWithNewline: Boolean = sb.nonEmpty && sb.charAt(sb.length - 1) == '\n'
+  /** Complete newline-terminated lines ever appended (excludes any unfinished trailing line). */
+  def completedLines: Long = newlines
   /** Lines ever appended (each `\n` ends one), plus an unfinished last line. */
   def lineCount: Long = newlines + (if sb.nonEmpty && sb.charAt(sb.length - 1) != '\n' then 1 else 0)
   /** Up to `max` leading retained lines together with the total number of retained lines,
