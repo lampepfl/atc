@@ -4,6 +4,7 @@ import atc.config.{ModelSpec, Tokens}
 import atc.llm.SdkJson.{arrField, numField, strField, trimmedField}
 
 import com.openai.models.responses.{Response, ResponseCreateParams}
+import com.openai.services.blocking.{ResponseService, ResponseServiceImpl}
 
 import java.io.IOException
 import scala.util.Using
@@ -54,7 +55,8 @@ final class ChatGPTModel(configured: ModelSpec, auth: ChatGPTAuth)
       if params.instructions().isPresent then params
       else params.toBuilder().instructions(Providers.DefaultInstructions).build()
     val acc = OpenAIResponsesModel.Accumulator()
-    Using.resource(client.responses().createStreaming(complete))(_.stream().forEach: ev =>
+    val responses: ResponseService = ResponseServiceImpl(clientOptions)
+    Using.resource(responses.createStreaming(complete))(_.stream().forEach: ev =>
       acc.accumulate(ev)
       OpenAIResponsesModel.failOn(ev))
     acc.response()
