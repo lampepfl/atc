@@ -1372,3 +1372,94 @@ class AgentServerSuite extends munit.FunSuite, ServerFixture:
         s"expected refreshed smoke skill before open_panel: ${events.map(_("type").str)}",
       )
     finally harness.close()
+
+  test("ServerProtocol.parsePermissionAnswer decodes optional hosts and fails closed on malformed hosts"):
+    assertEquals(
+      ServerProtocol.parsePermissionAnswer(
+        ujson.Obj("decision" -> "allow_always", "hosts" -> ujson.Arr("https://github.com/lampepfl/atc")),
+        allowAlwaysPermitted = true,
+      ),
+      atc.perms.PermissionAnswer(Decision.AllowAlways, Some(List("https://github.com/lampepfl/atc"))),
+    )
+    assertEquals(
+      ServerProtocol.parsePermissionAnswer(
+        ujson.Obj("decision" -> "deny", "hosts" -> ujson.Arr("https://github.com/lampepfl/atc")),
+        allowAlwaysPermitted = true,
+      ),
+      atc.perms.PermissionAnswer(Decision.Deny, None),
+    )
+    assertEquals(
+      ServerProtocol.parsePermissionAnswer(
+        ujson.Obj("decision" -> "allow_once", "hosts" -> ujson.Str("not-an-array")),
+        allowAlwaysPermitted = true,
+      ),
+      atc.perms.PermissionAnswer(Decision.AllowOnce, Some(Nil)),
+    )
+
+  test("network permission prompt supports narrowing hosts to URLs on Allow Always and rejects invalid edits"):
+    val (project, globalDir) = setupEchoProject()
+    val projectCfg = project.resolve(".atc/config.json").nn
+    // Add a denyHosts entry so we can verify an edited grant colliding with denyHosts is rejected before saving.
+    Files.writeString(
+      projectCfg,
+      """{ "files": [{ "path": ".", "access": "write" }], "denyHosts": ["https://blocked.example/secret/*"] }""",
+    )
+    val harness = ServerHarness(Cli.Args(cwd = project, server = true), globalDir)
+    try
+      harness.collectUntil(_("type").str == "ready")
+      // 1. Agent asks for broad FQDNs; user narrows them to specific repo URLs and chooses allow_always.
+      harness.send(
+        ujson.Obj(
+          "type" -> "run_scala",
+          "code" -> """requestNetwork(List("github.com", "raw.githubusercontent.com"), "read ATC") { "ok" }""",
+        )
+      )
+      val permEvent = harness.collectUntil(_("type").str == "permission_request").last
+      assertEquals(permEvent("kind").str, "network")
+      assertEquals(permEvent("hosts").arr.map(_.str).toList, List("github.com", "raw.githubusercontent.com"))
+      harness.send(
+        ujson.Obj(
+          "type" -> "permission_response",
+          "id" -> permEvent("id").str,
+          "decision" -> "allow_always",
+          "hosts" -> ujson.Arr(
+            "https://github.com/lampepfl/atc/",
+            "https://raw.githubusercontent.com/lampepfl/atc",
+          ),
+        )
+      )
+      val done = harness.collectUntil(_("type").str == "turn_end")
+      val toolEnd = done.find(_("type").str == "tool_end").get
+      assertEquals(toolEnd("success").bool, true)
+      val savedHosts = ujson.read(Files.readString(projectCfg).nn)("hosts").arr.map(_.str).toList
+      assertEquals(
+        savedHosts,
+        List("https://github.com/lampepfl/atc", "https://raw.githubusercontent.com/lampepfl/atc"),
+      )
+
+      // 2. An edited grant colliding with denyHosts is rejected without modifying .atc/config.json.
+      harness.send(
+        ujson.Obj(
+          "type" -> "run_scala",
+          "code" -> """requestNetwork(List("example.com"), "fetch") { "ok" }""",
+        )
+      )
+      val perm2 = harness.collectUntil(_("type").str == "permission_request").last
+      harness.send(
+        ujson.Obj(
+          "type" -> "permission_response",
+          "id" -> perm2("id").str,
+          "decision" -> "allow_always",
+          "hosts" -> ujson.Arr("https://blocked.example/secret/key"),
+        )
+      )
+      val done2 = harness.collectUntil(_("type").str == "turn_end")
+      assert(done2.exists(e => e("type").str == "error" && e("message").str.contains("rejected")), done2.toString)
+      val toolEnd2 = done2.find(_("type").str == "tool_end").get
+      assertEquals(toolEnd2("success").bool, false)
+      assertEquals(
+        ujson.read(Files.readString(projectCfg).nn)("hosts").arr.map(_.str).toList,
+        savedHosts,
+        "rejected edit must not be written to .atc/config.json",
+      )
+    finally harness.close()

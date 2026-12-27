@@ -2,10 +2,10 @@ package atc.host
 
 import atc.{ScalaSource, TextFiles}
 import atc.lib.*
-import atc.perms.GlobMatcher
+import atc.perms.{NetworkPattern, NetworkTarget}
 
 import java.io.InputStream
-import java.net.URI
+import java.net.{URI, URISyntaxException}
 import java.net.http.{HttpClient, HttpRequest, HttpResponse as JHttpResponse}
 import java.nio.charset.StandardCharsets
 import java.time.Duration
@@ -25,24 +25,32 @@ private[host] trait HostNetwork:
   ): T =
     inScope(policy.requestNet(scopeOf(parent), hosts.toList, reason))(id => op(using NetworkImpl(id)))
 
-  private def requireAllowedHost(net: Network, uri: URI, originalUrl: String): Unit =
-    val host = Option(uri.getHost)
-      .map(GlobMatcher.normalizeHost)
-      .getOrElse(throw SecurityException(s"Invalid URL (no host): $originalUrl"))
-    policy.hostDenied(host) match
+  private def requireAllowedTarget(net: Network, target: NetworkTarget): Unit =
+    policy.urlDenied(target) match
       case Some(pattern) =>
         throw SecurityException(
-          s"Access denied: host '$host' is refused by the configuration (denyHosts pattern '$pattern'). It cannot be granted; do not retry it or work around it, tell the user instead."
+          s"Access denied: URL '${target.display}' is refused by the configuration (denyHosts pattern '$pattern'). It cannot be granted; do not retry it or work around it, tell the user instead."
         )
-      case None if !policy.hostAllowed(scopeOf(net), host) =>
-        throw SecurityException(
-          s"Access denied: host '$host' matches no permitted pattern. Use requestNetwork(Set(${ScalaSource.stringLiteral(host)}), reason) { ... } to ask the user."
-        )
+      case None if !policy.urlAllowed(scopeOf(net), target) =>
+        if target.strictPath.isEmpty then
+          throw SecurityException(
+            s"Access denied: URL '${target.display}' contains an ambiguous or unnormalized path (such as '.', '..', '//', '\\', or encoded slashes) that cannot match path-scoped rules."
+          )
+        else
+          val suggested = target.suggestedPattern
+          val prefixHint =
+            if target.hasSubpath then
+              " (or a shorter URL prefix such as the repository or API base URL when multiple paths are needed)"
+            else ""
+          throw SecurityException(
+            s"Access denied: URL '${target.display}' matches no permitted pattern. " +
+              s"Use requestNetwork(Set(${ScalaSource.stringLiteral(suggested)}), reason) { ... }$prefixHint to ask the user."
+          )
       case None => ()
 
   private final case class PreparedRequest(uri: URI, method: String)
 
-  /** Validate URL, scheme, allowed host, method normalization, and duplicate header names. */
+  /** Validate URL, scheme, allowed host/URL, method normalization, and duplicate header names. */
   private def validateRequestMetadata(
     net: Network,
     method: String,
@@ -50,11 +58,11 @@ private[host] trait HostNetwork:
     headers: Map[String, String],
     secretHeaderNames: Iterable[String],
   ): PreparedRequest =
-    val uri = URI(url)
-    val scheme = Option(uri.getScheme).map(_.toLowerCase(Locale.ROOT)).getOrElse("")
-    if scheme != "http" && scheme != "https" then
-      throw SecurityException(s"Invalid URL (only http/https are supported): $url")
-    requireAllowedHost(net, uri, url)
+    val uri =
+      try URI(url)
+      catch case e: URISyntaxException => throw SecurityException(s"Invalid URL ($url): ${e.getReason}")
+    val target = NetworkPattern.parseTarget(uri, url)
+    requireAllowedTarget(net, target)
 
     val normalizedMethod = method.toUpperCase(Locale.ROOT)
 

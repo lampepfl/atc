@@ -965,6 +965,45 @@ class PermissionSuite extends munit.FunSuite, ReplAssertions:
     assertEquals(env.requests.head.asInstanceOf[NetRequest].hosts, List(host))
     intercept[SecurityException](env.host.httpGet(url("/ok")))
 
+  test("URL-scoped hosts restrict HTTP calls to the approved URL prefix and suggest narrow URLs on denial"):
+    val env = TestEnv(hosts = List(url("/ok")))
+    import env.given
+    assertEquals(env.host.httpGet(url("/ok")), "hello")
+    assertEquals(env.host.httpGet(url("/ok?tab=1")), "hello")
+    // Different path on the same host is refused, and the hint suggests the canonical URL without query.
+    val denied = intercept[SecurityException](env.host.httpGet(url("/method?unused=1")))
+    assert(denied.getMessage.nn.contains(s"""requestNetwork(Set("${url("/method")}")"""), denied.getMessage)
+    assert(!denied.getMessage.nn.contains("unused=1"), denied.getMessage)
+    // Traversal out of the allowed URL prefix fails closed.
+    val trav = intercept[SecurityException](env.host.httpGet(url("/ok/../method")))
+    assert(trav.getMessage.nn.contains("unnormalized path"), trav.getMessage)
+    val encTrav = intercept[SecurityException](env.host.httpGet(url("/ok/%2e%2e/method")))
+    assert(encTrav.getMessage.nn.contains("unnormalized path"), encTrav.getMessage)
+    // Embedded credentials in URLs are rejected.
+    val creds = intercept[SecurityException](env.host.httpGet(s"http://user:pass@$host:$port/ok"))
+    assert(creds.getMessage.nn.contains("credentials"), creds.getMessage)
+
+  test("URL-scoped denyHosts block specific paths even when the whole host is allowed"):
+    val env = TestEnv(hosts = List(host), denyHosts = List(url("/method")))
+    import env.given
+    assertEquals(env.host.httpGet(url("/ok")), "hello")
+    for blocked <- List(url("/method"), url("/METHOD"), url("/ok/../method"), url("/%6dethod")) do
+      val e = intercept[SecurityException](env.host.httpGet(blocked))
+      assert(e.getMessage.nn.contains("denyHosts"), s"$blocked -> ${e.getMessage}")
+
+  test("requestNetwork with a URL prefix allows only that URL subtree for its block"):
+    val env = TestEnv(hosts = Nil)
+    import env.given
+    env.decisions = List(Decision.AllowOnce)
+    val out = env.host.requestNetwork(Set(url("/ok")), "read /ok") {
+      val okBody = env.host.httpGet(url("/ok"))
+      intercept[SecurityException](env.host.httpGet(url("/method")))
+      okBody
+    }
+    assertEquals(out, "hello")
+    assertEquals(env.requests.head.asInstanceOf[NetRequest].hosts, List(url("/ok")))
+    intercept[SecurityException](env.host.httpGet(url("/ok")))
+
   // ── End-to-end through a sandbox REPL ───────────────────────────
 
   private lazy val sharedReplEnv: TestEnv = TestEnv(
@@ -1046,6 +1085,23 @@ class PermissionSuite extends munit.FunSuite, ReplAssertions:
         s.run(s"""requestNetwork(Set(${env.scalaString(host)}), "fetch") { httpGet(${env.scalaString(url("/ok"))}) }""")
       )
       assert(ok.output.contains("hello"), ok.output)
+
+  test("REPL: requestNetwork accepts URL prefixes and enforces them inside the block"):
+    withSharedSession: (env, s) =>
+      env.decisions = List(Decision.AllowOnce)
+      val ok = assertOk(
+        s.run(s"""requestNetwork(Set(${env.scalaString(url("/ok"))}), "fetch ok") {
+                 |  httpGet(${env.scalaString(url("/ok"))})
+                 |}""".stripMargin)
+      )
+      assert(ok.output.contains("hello"), ok.output)
+      env.decisions = List(Decision.AllowOnce)
+      assertFails(
+        s.run(s"""requestNetwork(Set(${env.scalaString(url("/ok"))}), "fetch ok") {
+                 |  httpGet(${env.scalaString(url("/method"))})
+                 |}""".stripMargin),
+        "no permitted pattern",
+      )
 
   test("REPL: a server cannot launder a classified request header through its response"):
     withIsolatedSession(hosts = List(host)): (env, s) =>

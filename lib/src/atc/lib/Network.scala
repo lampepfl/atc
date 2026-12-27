@@ -17,7 +17,12 @@ object HttpResponse
 @assumeSafe
 trait NetworkApi:
   // @api requestNetwork
-  // @short Ask the user for permission to reach `hosts` (`*` wildcard, e.g. `"*.github.com"`).
+  // @short Ask the user for permission to reach URL prefixes or hosts (prefer narrow URLs on shared hosts).
+  // @full Ask the user for permission to reach URL prefixes (e.g. `"https://github.com/lampepfl/atc"`,
+  //   `"https://raw.githubusercontent.com/lampepfl/atc"`, `"http://localhost:8080/api"`) or bare host
+  //   patterns (`*` wildcard, e.g. `"docs.scala-lang.org"`, `"*.example.com"`). A literal URL path
+  //   covers that path and its segment-bounded subpaths; prefer URL prefixes over whole domains on
+  //   multi-tenant hosts such as GitHub, GitLab, or cloud storage.
   // @code def requestNetwork[T](hosts: Iterable[String], reason: String = "")(op: Network^ ?=> T)(using UserIO^, Network^): T
   def requestNetwork[T](hosts: Iterable[String])(op: Network^ ?=> T)(using UserIO^, Network^): T
   def requestNetwork[T](hosts: Iterable[String], reason: String)(op: Network^ ?=> T)(using UserIO^, Network^): T

@@ -19,6 +19,9 @@ enum Decision:
     case Revise(instructions) => ("revise", Some(instructions))
     case TimedOut => ("timed_out", None)
 
+/** A permission decision paired with optional user-edited network URL patterns. */
+final case class PermissionDecision(decision: Decision, hosts: Option[List[String]] = None)
+
 /** Shared labels for dialog menus, plus plain-terminal permission reply parsing. */
 private[ui] object Menus:
   val AllowOnce = "Allow once"
@@ -27,6 +30,7 @@ private[ui] object Menus:
   def allowAlways(target: String): String = s"Always allow in this project (save to $target)"
   val ApproveSkill = "Approve and save"
   val DenyLabel = "Deny this request"
+  val EditUrlsLabel = "Edit URLs / narrow scope"
   val ReviseLabel = "Tell the agent what to change"
   val OtherLabel = "Write a different answer"
   val AddAnswerLabel = "Add an answer or instructions"

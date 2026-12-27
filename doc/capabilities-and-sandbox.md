@@ -515,10 +515,21 @@ request scopes); a symlinked `.gitignore` is authorized by its target. Denial is
 only until session grants change, so a `.gitignore` takes effect on the first listing
 after a session grant.
 
-Host patterns are case-insensitive and normalize numeric IP literals (including octal and
-hexadecimal IPv4 forms and IPv6 zone identifiers). DNS resolution is never performed, so a
-`denyHosts` entry for an IP address does not cover hostnames resolving to that address.
-Deny rules are enforced at every use, even if a matching pattern was previously granted.
+Network patterns (`hosts` / `denyHosts`, parsed by `NetworkPattern`) support both bare host globs
+and component-matched URL prefixes (`scheme`, normalized `host`, `port`, and segment-bounded
+`path`). Hostnames are case-insensitive and normalize numeric IP literals (including octal and
+hexadecimal IPv4 forms and IPv6 zone identifiers); DNS resolution is never performed, so a
+`denyHosts` entry for an IP address does not cover hostnames resolving to that address. For
+path-scoped allow rules, requests fail closed on unnormalized or ambiguous paths (`.` / `..`
+segments including `%2e`, double slashes `//`, backslashes `\`, encoded slashes `%2f`, encoded
+backslashes `%5c`, control characters, or malformed percent escapes), while `denyHosts`
+aggressively resolves traversal and collapses slashes and case so deny rules cannot be evaded.
+Deny rules are enforced at every use, even if a matching pattern was previously granted, and
+`requestNetwork` rejects any requested pattern that overlaps a `denyHosts` entry before prompting.
+In both the terminal and VS Code permission prompts, users can edit or narrow requested hosts to
+URL prefixes before choosing **Allow once**, **Allow for this session**, or **Always allow**;
+edited patterns are re-validated against `NetworkPattern` and `denyHosts` on the server before
+persisting or opening the scope.
 Each permission decision is included in tool output so the model knows whether access was
 granted once, granted for the session, saved to the project config, or denied.
 

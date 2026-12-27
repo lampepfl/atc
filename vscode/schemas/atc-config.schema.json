@@ -51,7 +51,7 @@
     },
     "hosts": {
       "type": "array",
-      "description": "Hostname glob patterns pre-approved for outbound HTTP requests.",
+      "description": "Hostname globs or URL prefix patterns pre-approved for outbound HTTP requests (e.g. `docs.scala-lang.org`, `https://github.com/owner/repo`, `http://localhost:8080/api`).",
       "items": {
         "type": "string"
       }
@@ -65,7 +65,7 @@
     },
     "denyHosts": {
       "type": "array",
-      "description": "Hostname patterns unconditionally refused, overriding allow rules, session grants, open scopes, and --approve-all.",
+      "description": "Hostname or URL patterns unconditionally refused, overriding allow rules, session grants, open scopes, and --approve-all.",
       "items": {
         "type": "string"
       }

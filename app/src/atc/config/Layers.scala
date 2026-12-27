@@ -111,6 +111,12 @@ object ConfigLayer:
     try
       val config = upickle.default.read[Config](json)
       ConfigValidation.requireExact(json, config)
+      config.hosts.zipWithIndex.foreach((pattern, index) =>
+        ConfigValidation.validateNetworkPattern(pattern, s"hosts[$index]")
+      )
+      config.denyHosts.zipWithIndex.foreach((pattern, index) =>
+        ConfigValidation.validateNetworkPattern(pattern, s"denyHosts[$index]")
+      )
       config.env.foreach((name, value) => atc.perms.EnvironmentRule.parse(name, value))
       config.denyEnv.zipWithIndex.foreach((pattern, index) =>
         atc.perms.EnvironmentRule.validateNamePattern(pattern, s"denyEnv[$index]")

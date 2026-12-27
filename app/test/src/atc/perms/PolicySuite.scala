@@ -806,3 +806,188 @@ class PolicySuite extends munit.FunSuite:
     assertEquals(env.requests.size, 2, "asked normally once auto-reject is off")
     env.policy.resetSession()
     assert(env.policy.rejected.isEmpty)
+
+  test("URL patterns enforce scheme, port, host, segment boundaries, and path canonicalization"):
+    val p = Policy(
+      Nil,
+      Nil,
+      List(
+        "https://github.com/lampepfl/atc",
+        "https://raw.githubusercontent.com/lampepfl/atc/*",
+        "http://localhost:8080/api",
+        "http://[::1]:8080/v1",
+        "https://*.example.com/public",
+        "gitlab.com/org/repo",
+      ),
+      _ => Decision.Deny,
+    )
+    // Segment-bounded subtree match, default port equivalence, normalized host, query strings.
+    assert(p.urlAllowed(ScopeId.Base, "https://github.com/lampepfl/atc"))
+    assert(p.urlAllowed(ScopeId.Base, "https://github.com/lampepfl/atc/"))
+    assert(p.urlAllowed(ScopeId.Base, "https://github.com/lampepfl/atc/blob/main/README.md"))
+    assert(p.urlAllowed(ScopeId.Base, "https://github.com/lampepfl/atc/issues/63?state=open"))
+    assert(p.urlAllowed(ScopeId.Base, "https://GITHUB.COM.:443/lampepfl/atc/pulls"))
+    // Sibling prefix, unrelated repo, scheme downgrade, non-default port, case mismatch on path.
+    assert(!p.urlAllowed(ScopeId.Base, "https://github.com/lampepfl/atc-evil"))
+    assert(!p.urlAllowed(ScopeId.Base, "https://github.com/lampepfl/atcpwn/file"))
+    assert(!p.urlAllowed(ScopeId.Base, "https://github.com/other/repo"))
+    assert(!p.urlAllowed(ScopeId.Base, "https://github.com/"))
+    assert(!p.urlAllowed(ScopeId.Base, "http://github.com/lampepfl/atc"))
+    assert(!p.urlAllowed(ScopeId.Base, "https://github.com:8443/lampepfl/atc"))
+    assert(!p.urlAllowed(ScopeId.Base, "https://github.com/LAMPEPFL/atc"))
+    // Traversal, encoded dots, encoded slashes, and double slashes fail closed on path-scoped rules.
+    assert(!p.urlAllowed(ScopeId.Base, "https://github.com/lampepfl/atc/../other/repo"))
+    assert(!p.urlAllowed(ScopeId.Base, "https://github.com/lampepfl/atc/%2e%2e/other/repo"))
+    assert(!p.urlAllowed(ScopeId.Base, "https://github.com/lampepfl/atc%2f..%2fother"))
+    assert(!p.urlAllowed(ScopeId.Base, "https://github.com/lampepfl/atc//issues"))
+    // Path glob (`/*` requires a subpath and covers descendants).
+    assert(p.urlAllowed(ScopeId.Base, "https://raw.githubusercontent.com/lampepfl/atc/main/README.md"))
+    assert(!p.urlAllowed(ScopeId.Base, "https://raw.githubusercontent.com/lampepfl/atc"))
+    assert(!p.urlAllowed(ScopeId.Base, "https://raw.githubusercontent.com/attacker/repo/main/x"))
+    // Explicit ports and IPv6 normalization.
+    assert(p.urlAllowed(ScopeId.Base, "http://localhost:8080/api/items"))
+    assert(!p.urlAllowed(ScopeId.Base, "http://localhost:9090/api/items"))
+    assert(!p.urlAllowed(ScopeId.Base, "https://localhost:8080/api/items"))
+    assert(p.urlAllowed(ScopeId.Base, "http://[0:0:0:0:0:0:0:1]:8080/v1/health"))
+    // Host wildcard cannot span into the path.
+    assert(p.urlAllowed(ScopeId.Base, "https://api.example.com/public/v1"))
+    assert(!p.urlAllowed(ScopeId.Base, "https://evil.com/x.example.com/public/v1"))
+    // Scheme-less host+path allows http and https on any port within that path.
+    assert(p.urlAllowed(ScopeId.Base, "https://gitlab.com/org/repo/issues"))
+    assert(p.urlAllowed(ScopeId.Base, "http://gitlab.com:8080/org/repo/issues"))
+    assert(!p.urlAllowed(ScopeId.Base, "https://gitlab.com/org/other"))
+    // Embedded credentials (`userInfo`) are rejected at target parsing.
+    intercept[SecurityException](p.urlAllowed(ScopeId.Base, "https://github.com@evil.com/lampepfl/atc"))
+
+  test("URL denyHosts override broader allow rules and resist traversal, case, and port evasion"):
+    val p = Policy(
+      Nil,
+      Nil,
+      List("github.com", "example.com"),
+      _ => Decision.Deny,
+      denyHosts = List("https://github.com/lampepfl/atc/settings", "http://*"),
+    )
+    assert(p.urlAllowed(ScopeId.Base, "https://github.com/lampepfl/atc/issues"))
+    assert(!p.urlAllowed(ScopeId.Base, "https://github.com/lampepfl/atc/settings"))
+    assert(!p.urlAllowed(ScopeId.Base, "https://github.com/lampepfl/atc/SETTINGS/keys"))
+    assert(!p.urlAllowed(ScopeId.Base, "https://github.com/lampepfl/atc/foo/../settings"))
+    assert(!p.urlAllowed(ScopeId.Base, "https://github.com/lampepfl/atc/%2e%2e/atc/settings"))
+    assert(!p.urlAllowed(ScopeId.Base, "https://github.com/lampepfl/atc%2Fsettings"))
+    assert(!p.urlAllowed(ScopeId.Base, "https://github.com:8443/lampepfl/atc/settings"))
+    // Scheme-wide plaintext HTTP deny blocks all ports while allowing HTTPS.
+    assert(!p.urlAllowed(ScopeId.Base, "http://example.com/docs"))
+    assert(!p.urlAllowed(ScopeId.Base, "http://example.com:8080/docs"))
+    assert(p.urlAllowed(ScopeId.Base, "https://example.com/docs"))
+
+  test("requestNet directional coverage, deny collisions, revocation, and pattern validation"):
+    val prompter = ScriptedPrompter(List.fill(10)(Decision.AllowSession))
+    val p = Policy(
+      Nil,
+      Nil,
+      List("https://github.com/lampepfl/atc"),
+      prompter,
+      denyHosts = List("https://github.com/evil/*", "https://github.com/lampepfl/other*", "http://*", "*.internal"),
+    )
+    // Already covered by the standing URL prefix: no prompt.
+    p.closeScope(p.requestNet(ScopeId.Base, List("https://github.com/lampepfl/atc/issues/63"), "read issue"))
+    p.closeScope(p.requestNet(ScopeId.Base, List("HTTPS://GitHub.COM:443/lampepfl/atc/"), "canonical same"))
+    assert(prompter.requests.isEmpty, prompter.requests.toString)
+
+    // Broader or sibling URLs are NOT covered and prompt; disjoint from denyHosts so prompting succeeds.
+    p.closeScope(p.requestNet(ScopeId.Base, List("https://raw.githubusercontent.com/lampepfl/atc/"), "raw docs"))
+    assertEquals(prompter.requests.size, 1)
+    val req = prompter.requests.head.asInstanceOf[NetRequest]
+    assertEquals(req.hosts, List("https://raw.githubusercontent.com/lampepfl/atc"))
+    assert(req.details.exists(_.startsWith("url 1:")), req.details)
+    assert(!req.details.exists(_.startsWith("note:")), s"narrow URL should emit no warning: ${req.details}")
+    assert(p.urlAllowed(ScopeId.Base, "https://raw.githubusercontent.com/lampepfl/atc/main/README.md"))
+    assert(!p.urlAllowed(ScopeId.Base, "https://raw.githubusercontent.com/attacker/repo/main/x"))
+    assertEquals(
+      p.sessionGrants.map(_.describe),
+      List("url: https://raw.githubusercontent.com/lampepfl/atc"),
+    )
+    p.revoke(SessionGrant.Host("https://raw.githubusercontent.com/lampepfl/atc"))
+    assert(!p.urlAllowed(ScopeId.Base, "https://raw.githubusercontent.com/lampepfl/atc/main/README.md"))
+
+    // Disjoint path under same host (`lampepfl/tacit` vs deny `lampepfl/other*` and `evil/*`) is allowed to prompt.
+    p.closeScope(p.requestNet(ScopeId.Base, List("https://github.com/lampepfl/tacit"), "sibling repo"))
+    assertEquals(prompter.requests.size, 2)
+
+    // Collisions with denyHosts are refused without prompting:
+    //  - bare `github.com` overlaps both `http://*` and `https://github.com/evil/*`
+    //  - `https://github.com/evil/repo` overlaps `https://github.com/evil/*`
+    //  - `https://github.com/lampepfl/other-repo` overlaps `https://github.com/lampepfl/other*`
+    //  - `https://api.*/v1` overlaps `*.internal` (two-glob intersection)
+    for blocked <- List(
+        "github.com",
+        "https://github.com/evil/repo",
+        "https://github.com/lampepfl/other-repo",
+        "https://api.*/v1",
+        "http://example.com/docs",
+      )
+    do
+      intercept[SecurityException](p.requestNet(ScopeId.Base, List(blocked), "blocked"))
+    assertEquals(prompter.requests.size, 2, "denied collisions must not prompt")
+
+    // Invalid patterns are rejected before prompting.
+    for invalid <- List(
+        "ftp://github.com/lampepfl/atc",
+        "https://user:pass@github.com/lampepfl/atc",
+        "https://github.com/lampepfl/atc?x=1",
+        "https://github.com/lampepfl/atc#top",
+        "https://github.com/lampepfl/../evil",
+        "https://github.com/lampepfl/%2e%2e/evil",
+        "https://github.com/lampepfl%2fevil",
+        "https://github.com/lampepfl//atc",
+        "https://::1/api",
+        "localhost:8080/api",
+      )
+    do intercept[IllegalArgumentException](p.requestNet(ScopeId.Base, List(invalid), "bad"))
+
+  test("NetRequest labels URLs vs bare hosts and warns on wildcards and pathless hosts"):
+    val bareReq = NetRequest(List("github.com", "raw.githubusercontent.com"), "read repo")
+    assert(bareReq.details.exists(_.startsWith("host 1:")), bareReq.details)
+    assert(bareReq.details.exists(_.startsWith("host 2:")), bareReq.details)
+    assert(bareReq.details.exists(_.contains("without a path")), bareReq.details)
+    assert(!bareReq.details.exists(_.contains("multiple domains")), bareReq.details)
+
+    val wildReq = NetRequest(List("*.github.com"), "any subdomain")
+    assert(wildReq.details.exists(_.contains("multiple domains")), wildReq.details)
+    assert(wildReq.details.exists(_.contains("without a path")), wildReq.details)
+
+    val urlReq = NetRequest(List("https://github.com/lampepfl/atc"), "read atc")
+    assert(urlReq.details.exists(_.startsWith("url 1:")), urlReq.details)
+    assert(!urlReq.details.exists(_.startsWith("note:")), urlReq.details)
+
+  test("prompt-time URL narrowing scopes grants to edited URLs and rejects denied or invalid edits"):
+    val narrowingPrompter = new PermissionPrompter:
+      def ask(request: PermissionRequest): Decision = Decision.Deny
+      override def askAnswer(
+        request: PermissionRequest,
+        timeout: Option[scala.concurrent.duration.FiniteDuration],
+      ): PermissionAnswer =
+        PermissionAnswer(Decision.AllowSession, Some(List("https://github.com/lampepfl/atc/")))
+
+    val p = Policy(Nil, Nil, Nil, narrowingPrompter, denyHosts = List("https://blocked.example/secret/*"))
+    val scope = p.requestNet(ScopeId.Base, List("github.com"), "read repo")
+    assert(p.urlAllowed(scope, "https://github.com/lampepfl/atc/issues/63"))
+    assert(!p.urlAllowed(scope, "https://github.com/other/repo"))
+    p.closeScope(scope)
+    assert(p.urlAllowed(ScopeId.Base, "https://github.com/lampepfl/atc/README.md"))
+    assert(!p.urlAllowed(ScopeId.Base, "https://github.com/other/repo"))
+    assertEquals(p.sessionGrants, List(SessionGrant.Host("https://github.com/lampepfl/atc")))
+    assertEquals(p.decisionsSince(0), List(Decision.AllowSession -> "URLs https://github.com/lampepfl/atc"))
+
+    // Edited pattern colliding with denyHosts or syntactically invalid fails closed and opens no scope.
+    for badEdited <- List(List("https://blocked.example/secret/key"), List("ftp://github.com/lampepfl/atc"), Nil) do
+      val badPrompter = new PermissionPrompter:
+        def ask(request: PermissionRequest): Decision = Decision.Deny
+        override def askAnswer(
+          request: PermissionRequest,
+          timeout: Option[scala.concurrent.duration.FiniteDuration],
+        ): PermissionAnswer = PermissionAnswer(Decision.AllowOnce, Some(badEdited))
+      val p2 = Policy(Nil, Nil, Nil, badPrompter, denyHosts = List("https://blocked.example/secret/*"))
+      intercept[SecurityException](p2.requestNet(ScopeId.Base, List("example.com"), "fetch"))
+      assertEquals(p2.openScopeCount, 0)
+      assert(p2.sessionGrants.isEmpty)
+      assertEquals(p2.decisionsSince(0).map(_._1), List(Decision.Deny))

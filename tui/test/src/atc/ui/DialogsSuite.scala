@@ -350,3 +350,34 @@ class DialogsSuite extends munit.FunSuite:
         assertEquals(d.confirmSkill(preview, Some(countdown)), Decision.TimedOut)
         assert(written(out).contains("→ auto-rejected: no answer within 1 min 0 s"), written(out))
       finally driver.join(2000)
+
+  test("network permission dialogs allow editing URLs before approving and drop edits on deny"):
+    val netReq = PermissionRequest(
+      id = "p-net",
+      kind = "network",
+      title = "Network access",
+      reason = "read ATC docs",
+      details = List("reason: read ATC docs", "host 1: github.com", "host 2: raw.githubusercontent.com"),
+      saveTarget = Some(".atc/config.json"),
+      hosts = Some(List("github.com", "raw.githubusercontent.com")),
+    )
+    // Option 5 is "Edit URLs / narrow scope" (1=Once, 2=Session, 3=Always, 4=Deny, 5=Edit, 6=Revise);
+    // enter narrowed URLs, then pick option 3 (Always allow).
+    withDialogs("5https://github.com/lampepfl/atc, https://raw.githubusercontent.com/lampepfl/atc\r3", width = 100):
+      (d, out) =>
+        assertEquals(
+          d.permissionAnswer(netReq),
+          PermissionDecision(
+            Decision.AllowAlways,
+            Some(List("https://github.com/lampepfl/atc", "https://raw.githubusercontent.com/lampepfl/atc")),
+          ),
+        )
+        assert(written(out).contains("targets: https://github.com/lampepfl/atc"), written(out))
+
+    // Empty edit returns to the Edit row (Enter does not approve), then Esc denies without edited hosts.
+    withDialogs("5\r\u001b", width = 100): (d, _) =>
+      assertEquals(d.permissionAnswer(netReq), PermissionDecision(Decision.Deny, None))
+
+    // Editing then denying discards the edited hosts.
+    withDialogs("5https://github.com/lampepfl/atc\r4", width = 100): (d, _) =>
+      assertEquals(d.permissionAnswer(netReq), PermissionDecision(Decision.Deny, None))

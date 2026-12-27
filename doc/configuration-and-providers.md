@@ -402,8 +402,20 @@ A program word of the form `NAME=…` is refused, which keeps these lines distin
 On Windows the name in such a line (and in `env` / `denyEnv` rules) ignores case and the command
 after it is normalized like a bare one.
 
-`hosts` are glob patterns on host names; only `http`/`https` URLs are accepted and redirects
-are not followed. `denyCommands`, `denyHosts`, and `denyEnv` override every allow rule,
+`hosts` and `denyHosts` accept both bare hostname globs (`docs.scala-lang.org`, `*.example.com`)
+and URL / URL-prefix patterns (`https://github.com/lampepfl/atc`,
+`https://raw.githubusercontent.com/lampepfl/atc/*`, `http://localhost:8080/api`, or scheme-less
+`github.com/lampepfl/atc`). Only `http`/`https` URLs without embedded credentials (`user@host`)
+are accepted, and redirects are not followed. URL patterns match component-by-component (scheme,
+normalized host, port, and path) so a host wildcard cannot cross into a path. A scheme-qualified
+URL allow pattern pins its scheme and defaults to port `80` (`http`) or `443` (`https`) unless an
+explicit `:port` or `:*` is written; an omitted port in `denyHosts` matches any port (so
+`"denyHosts": ["http://*"]` blocks plaintext HTTP on every port). Literal URL paths match the
+path and its segment-bounded descendants (`/lampepfl/atc` matches `/lampepfl/atc` and
+`/lampepfl/atc/...`, never `/lampepfl/atc-evil`), and path globs (`*`, `**`, `?`, `[...]`,
+`{a,b}`) use platform-independent case sensitivity (case-sensitive on allow, case-insensitive on
+deny). Query strings and fragments are ignored when matching requests and are rejected in patterns.
+`denyCommands`, `denyHosts`, and `denyEnv` override every allow rule,
 including a session grant, an open `request*` scope, and `--approve-all`.
 The template's shell denials are bare names: `"bash"` blocks both `bash` and `bash -c ...`,
 but not an explicit `/bin/bash`, a wrapper, or a renamed interpreter; no finite deny list

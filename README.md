@@ -403,7 +403,7 @@ Nothing is allowed by default. Keep real API keys out of config files by referen
   ],
   "commands": ["git status", "git log"],
   "denyCommands": ["git push*", "rm -rf *", "sudo", "sh", "bash", "zsh", "powershell"],
-  "hosts": ["docs.scala-lang.org"],
+  "hosts": ["docs.scala-lang.org", "https://github.com/lampepfl/atc"],
   "mode": "full"
 }
 ```

@@ -535,8 +535,9 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
     import ServerEvent.*
     question match
       case q: PermissionRequest =>
-        val (decision, instructions) = tui.askPermission(q).answer
-        ClientMessage.PermissionResponse(q.id, decision, instructions)
+        val answer = tui.askPermissionAnswer(q)
+        val (decision, instructions) = answer.decision.answer
+        ClientMessage.PermissionResponse(q.id, decision, instructions, answer.hosts)
       case q: SkillRequest =>
         val (decision, instructions) = tui.confirmSkill(q).answer
         ClientMessage.SkillResponse(q.id, decision, instructions)

@@ -124,7 +124,16 @@ final case class ExecRequest(
 final case class NetRequest(hosts: List[String], reason: String) extends PermissionRequest:
   def title: String = "Network access"
   protected def fields: List[(String, String)] =
-    hosts.zipWithIndex.map((host, index) => s"host ${index + 1}" -> host)
+    val entries = hosts.zipWithIndex.map: (entry, index) =>
+      val kind = if NetworkPattern.isUrlPattern(entry) then "url" else "host"
+      s"$kind ${index + 1}" -> entry
+    entries ++
+      Option.when(hosts.exists(NetworkPattern.hasHostWildcard))(
+        "note" -> "* in a host matches multiple domains; confirm every matching host is trusted"
+      ) ++
+      Option.when(hosts.exists(NetworkPattern.isUnrestrictedPath))(
+        "note" -> "without a path, this permits any path on that host (use a URL like https://host/path to restrict it)"
+      )
 
 /** `ceiling` is the most that configured rules allow at `namespace`: a rule saved for it can grant no more. */
 final case class MemoryRequest(
@@ -142,8 +151,15 @@ final case class MemoryRequest(
         "note" -> s"approving this also changes configured access under this namespace: ${alsoChanges.mkString(", ")}"
       )
 
+/** A user's reply to a permission prompt. For a [[NetRequest]], `hosts` may carry
+  * user-edited (e.g. URL-narrowed) patterns to approve instead of the originally requested ones. */
+final case class PermissionAnswer(decision: Decision, hosts: Option[List[String]] = None)
+
 /** Shows the permission pop-up to the user. */
 trait PermissionPrompter:
   def ask(request: PermissionRequest): Decision
   /** Ask with an optional auto-reject timeout; defaults to ignoring the timeout. */
   def ask(request: PermissionRequest, timeout: Option[FiniteDuration]): Decision = ask(request)
+  /** Ask returning a [[PermissionAnswer]] that may carry user-edited network targets. */
+  def askAnswer(request: PermissionRequest, timeout: Option[FiniteDuration]): PermissionAnswer =
+    PermissionAnswer(ask(request, timeout))

@@ -19,7 +19,17 @@ import atc.host.{FileChange, Host, HostLlm, HostOutput, HostUi}
 import atc.lib.Todo
 import atc.llm.{ChatModel, ImageInput, Images}
 import atc.memory.MemoryStore
-import atc.perms.{Decision, GitIgnore, Mode, PermissionPrompter, PermissionRequest, Policy, ScopeId}
+import atc.perms.{
+  Decision,
+  GitIgnore,
+  Mode,
+  NetRequest,
+  PermissionAnswer,
+  PermissionPrompter,
+  PermissionRequest,
+  Policy,
+  ScopeId,
+}
 import atc.platform.{OwnerOnlyFiles, PlatformPath}
 import atc.platform.PlatformPath./
 import atc.skills.{Skill, SkillWritePreview}
@@ -68,6 +78,20 @@ private[atc] object SessionCore:
         override def ask(request: PermissionRequest, timeout: Option[FiniteDuration]): Decision =
           interactive(request, timeout)
 
+  /** As [[permissionPrompter]], returning a [[PermissionAnswer]] so interactive clients may
+    * narrow/edit network URL patterns before approving. */
+  def permissionPrompterAnswer(
+    args: Cli.Args,
+    interactive: (PermissionRequest, Option[FiniteDuration]) => PermissionAnswer,
+  ): PermissionPrompter =
+    if args.approveAll || args.prompt.isDefined then permissionPrompter(args, (_, _) => Decision.Deny)
+    else
+      new PermissionPrompter:
+        def ask(request: PermissionRequest): Decision = interactive(request, None).decision
+        override def ask(request: PermissionRequest, timeout: Option[FiniteDuration]): Decision =
+          interactive(request, timeout).decision
+        override def askAnswer(request: PermissionRequest, timeout: Option[FiniteDuration]): PermissionAnswer =
+          interactive(request, timeout)
   /** Load `-i` images for a scripted (`-p`) run; classified files require `--approve-all`. */
   def scriptedImages(args: Cli.Args, policy: Policy): List[ImageInput] =
     args.images.map: path =>
@@ -98,17 +122,50 @@ private[atc] object SessionCore:
     info: String => Unit,
     error: String => Unit,
   ): Decision =
+    askAndPersistAnswer(
+      request,
+      planTarget,
+      (req, target) => PermissionAnswer(ask(req, target)),
+      Right(_),
+      save,
+      info,
+      error,
+    ).decision
+
+  /** As [[askAndPersist]], validating user-edited network URL patterns before saving or returning. */
+  def askAndPersistAnswer(
+    request: PermissionRequest,
+    planTarget: PermissionRequest => Option[String],
+    ask: (PermissionRequest, Option[String]) => PermissionAnswer,
+    validateEditedHosts: List[String] => Either[String, List[String]],
+    save: PermissionRequest => String,
+    info: String => Unit,
+    error: String => Unit,
+  ): PermissionAnswer =
     val target = planTarget(request)
-    val decision = ask(request, target)
-    if decision == Decision.AllowAlways then
+    val answer = ask(request, target)
+    val isAllow =
+      answer.decision == Decision.AllowOnce ||
+        answer.decision == Decision.AllowSession ||
+        answer.decision == Decision.AllowAlways
+    val (effectiveRequest, validatedAnswer) = (request, answer.hosts) match
+      case (net: NetRequest, Some(edited)) if isAllow =>
+        validateEditedHosts(edited) match
+          case Left(reason) =>
+            error(s"Edited network pattern was rejected: $reason")
+            (request, PermissionAnswer(Decision.Deny))
+          case Right(canonical) =>
+            (NetRequest(canonical, net.reason), answer.copy(hosts = Some(canonical)))
+      case _ => (request, answer.copy(hosts = None))
+    if validatedAnswer.decision == Decision.AllowAlways then
       try
-        info(save(request))
-        Decision.AllowAlways
+        info(save(effectiveRequest))
+        validatedAnswer
       catch
         case NonFatal(e) =>
           error(s"The grant holds for this session but could not be saved: ${Debug.message(e)}")
-          Decision.AllowSession
-    else decision
+          validatedAnswer.copy(decision = Decision.AllowSession)
+    else validatedAnswer
 
   /** Non-interactive gating for project skill creation/updates: fail closed unless
     * `--approve-all` is explicitly passed in a trusted scripted setup, and never
@@ -133,6 +190,8 @@ private[atc] object SessionCore:
   trait Frontend:
     // Blocking prompts & execution control
     def askPermission(request: PermissionRequest, timeout: Option[FiniteDuration] = None): Decision
+    def askPermissionAnswer(request: PermissionRequest, timeout: Option[FiniteDuration] = None): PermissionAnswer =
+      PermissionAnswer(askPermission(request, timeout))
     def confirmSkill(preview: SkillWritePreview, timeout: Option[FiniteDuration] = None): Decision
     def askUser(question: String, options: List[String], multiple: Boolean): Option[String]
     def isInterrupted: Boolean
@@ -192,7 +251,7 @@ private[atc] object SessionCore:
         configuration.fileRules(cwd),
         config.commands,
         config.hosts,
-        permissionPrompter(args, (req, timeout) => withClockPaused(frontend.askPermission(req, timeout))),
+        permissionPrompterAnswer(args, (req, timeout) => withClockPaused(frontend.askPermissionAnswer(req, timeout))),
         config.denyCommands,
         config.denyHosts,
         configuration.environmentRules,
