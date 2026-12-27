@@ -1,5 +1,6 @@
-import { ClientMessage, ConnectionStatus } from '../../src/protocol';
+import { BlockingPromptEvent, ClientMessage, ConnectionStatus } from '../../src/protocol';
 import { isImeComposing } from '../dom';
+import { escapeHtml } from '../highlight';
 
 export type PromptOutcome =
   | 'allow'
@@ -32,7 +33,98 @@ export function parseDetailRow(line: string): { key: string; value: string; isNo
   return { key: '', value: line, isNote: false };
 }
 
-export function applyPromptOutcome(
+interface PromptResult {
+  label: string;
+  outcome: PromptOutcome;
+  icon?: string;
+  note?: string;
+  noteLabel?: string;
+}
+
+/** Each card owns its controls until the first reply or withdrawal. Trust prompts
+ * may arrive during setup, before the server emits ready. */
+export function createPromptCard(ctx: PromptCardContext, ev: BlockingPromptEvent, title: string, icon?: string) {
+  const { id } = ev;
+  const trust = ev.type === 'trust_request';
+  const startup = ev.type === 'ask_request' && ev.startupRememberLabel;
+  const budget = ev.type === 'continue_request';
+  const kind = budget ? 'permission' : ev.type.replace('_request', '');
+  const card = document.createElement('div');
+  card.className = `prompt-card kind-${kind}`;
+  const header = document.createElement('div');
+  header.className = 'prompt-card-header';
+  const text = escapeHtml(title);
+  let heading = `<span>${text}</span>`;
+  if (ev.type === 'ask_request') {
+    heading = `<span class="prompt-card-title"><span class="ask-header-dot" aria-hidden="true">?</span>${text}</span>`;
+  } else if (icon) {
+    heading =
+      `<span class="prompt-card-title"><span class="prompt-card-icon" aria-hidden="true">${escapeHtml(icon)}</span>` +
+      `<span class="prompt-card-title-text">${text}</span></span>`;
+  }
+  header.innerHTML = heading + '<span class="prompt-resolved-badge"></span>';
+  card.appendChild(header);
+  const body = document.createElement('div');
+  body.className = 'prompt-card-body';
+  const controls = budget ? body : document.createElement('div');
+  if (!budget) {
+    controls.className = ev.type === 'ask_request' ? 'ask-controls' : 'prompt-controls';
+  }
+
+  function finish(result: PromptResult, expired = false) {
+    ctx.openPromptCards.delete(id);
+    if (startup) {
+      ctx.finishPromptOverlayCard(card);
+      card.remove();
+      return;
+    }
+    if (expired) {
+      card.classList.add('is-expired');
+    }
+    controls.remove();
+    applyPromptOutcome(card, header, result.label, result.outcome, result.icon);
+    if (result.note?.trim()) {
+      appendPromptAnswerBox(body, result.noteLabel ?? 'Instructions', result.note);
+    }
+    ctx.finishPromptOverlayCard(card);
+  }
+
+  const entry: OpenPromptEntry = {
+    kind: trust ? 'trust' : 'turn',
+    expire: (label) => finish({ label, outcome: 'muted', icon: '–' }, true),
+  };
+
+  function mount() {
+    if (!budget) {
+      body.appendChild(controls);
+    }
+    card.appendChild(body);
+    ctx.openPromptCards.set(id, entry);
+    ctx.mountPromptCard(card);
+  }
+
+  function reply(message: Extract<ClientMessage, { id: string }>, result: PromptResult) {
+    if (ctx.openPromptCards.get(id) !== entry || (!trust && ctx.getConnectionStatus() !== 'ready')) {
+      return;
+    }
+    ctx.sendAtc(message);
+    finish(result);
+  }
+
+  return { card, body, controls, mount, reply };
+}
+
+export function actionButton(parent: HTMLElement, label: string, className: string, click: () => void) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = className;
+  button.textContent = label;
+  button.addEventListener('click', click);
+  parent.appendChild(button);
+  return button;
+}
+
+function applyPromptOutcome(
   card: HTMLElement,
   header: HTMLElement,
   label: string,
@@ -63,7 +155,7 @@ export function applyPromptOutcome(
   }
 }
 
-export function appendPromptAnswerBox(body: HTMLElement, label: string, text: string): void {
+function appendPromptAnswerBox(body: HTMLElement, label: string, text: string): void {
   const answerBox = document.createElement('div');
   answerBox.className = 'ask-answer-box';
   const answerLabel = document.createElement('span');
@@ -165,7 +257,7 @@ export function networkPrefixSuggestions(raw: string): NetworkPrefixSuggestion[]
     return [];
   }
   const out: NetworkPrefixSuggestion[] = [];
-  const depths = Array.from(new Set([2, 1, 0].filter((d) => d < segments.length)));
+  const depths = [2, 1, 0].filter((d) => d < segments.length);
   for (const depth of depths) {
     const value =
       depth === 0 ? `${prefix}${authority}` : `${prefix}${authority}/${segments.slice(0, depth).join('/')}`;

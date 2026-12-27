@@ -794,6 +794,7 @@ class PermissionSuite extends munit.FunSuite, ReplAssertions:
     assert(e3.getMessage.nn.contains("kill()"), e3.getMessage)
     assertEquals(env.host.runningProcesses.size, Host.MaxProcesses)
     assertEquals(env.host.killProcess("p1"), Left("no running process 'p1' (see /ps)")) // p1 (the sleeper) is gone
+    assert(env.host.killProcess(s"m${many.head.id}").isLeft)
     assert(env.host.killProcess(s"p${many.head.id}").exists(_.startsWith("killed p")))
     assert(env.host.processSummary.linesIterator.size == Host.MaxProcesses - 1)
     // A bare /kill stops nothing: stopping every process takes the word.

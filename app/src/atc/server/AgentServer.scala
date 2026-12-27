@@ -62,7 +62,7 @@ private[atc] final class AgentServer(
           catch case NonFatal(_) => ()
 
   private def newSession(configuration: Configuration): ServerSession =
-    ServerSession(args, cwd, globalDir, autoSaveFile, configuration, transport, onboarding)
+    ServerSession(args, globalDir, autoSaveFile, configuration, transport, onboarding)
 
   private def serve(session: ServerSession): Int =
     transport.attachSession(session)

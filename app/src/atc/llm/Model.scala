@@ -108,6 +108,7 @@ enum Msg:
 
 final case class TokenUsage(input: Long = 0, output: Long = 0, cacheRead: Long = 0):
   def +(o: TokenUsage): TokenUsage = TokenUsage(input + o.input, output + o.output, cacheRead + o.cacheRead)
+  def -(o: TokenUsage): TokenUsage = TokenUsage(input - o.input, output - o.output, cacheRead - o.cacheRead)
 
 /** Why a provider stopped producing the current assistant turn.
   *

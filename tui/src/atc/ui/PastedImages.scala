@@ -9,17 +9,10 @@ import atc.protocol.ImageInfo
 private[ui] final class PastedImages:
   private val held = Placeholders[ImageInfo]()
 
-  /** Forget the images: a new read begins. */
-  def clear(): Unit = held.clear()
-  def size: Int = held.size
+  export held.{clear, endingWith, size, spans}
 
   /** Record `image` and return its chip for the buffer. */
   def add(image: ImageInfo): String = held.add(image)(PastedImages.placeholder(_, image))
-
-  def endingWith(prefix: String): Option[String] = held.endingWith(prefix)
-
-  /** Where chips are in `line`, to highlight them. */
-  def spans(line: String): List[(Int, Int)] = held.in(line).map((from, until, _) => (from, until))
 
   /** The images whose chips are left in `line`, in order, and the text to send with them.
     * When `keepChips` is true (normal submission), chips stay in `line` as references unless

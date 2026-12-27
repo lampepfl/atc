@@ -33,10 +33,12 @@ ServerSession → SessionCore.Runtime → Agent → ChatModel.complete → Compl
                                        ↑ execution result and permission decisions
 ```
 
-`SessionCore.Runtime` constructs the `Policy`, `MemoryStore`, `Host`, `SandboxRepl`, `Agent`,
-and `InputPredictor` once for the agent server (`ServerSession`) and `--output json` (`HeadlessRun`), binding
-their callbacks through `SessionCore.Frontend` and wrapping blocking user prompts
-with `sandbox.withClockPaused`.
+`ServerSession` and `HeadlessRun` each open one `SessionCore.Runtime`. It selects the
+initial models, loads skills, and owns the policy, memory store, host, sandbox, agent,
+and input predictor. The runtime pauses the sandbox clock during blocking prompts and
+checks edited network grants against the policy's deny list before saving them.
+`SessionCore.Frontend` supplies the UI callbacks. Closing the runtime stops prediction,
+the REPL, background processes and monitors, then closes the model clients.
 
 `Agent` controls turn state. `Conversation` owns history and protocol repair;
 `ContextManager` owns token estimates and history fitting. `ScalaToolRunner` decodes

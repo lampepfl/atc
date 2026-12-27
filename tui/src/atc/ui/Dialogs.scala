@@ -25,14 +25,7 @@ private[ui] final class Dialogs(
 
   private val menus = ListMenu(screen, status, alerts, enterDelayNanos, dismissed = dismissed)
 
-  /** Clear any open menu before Ctrl-Z suspension. */
-  def beforeSuspend(): Unit = menus.beforeSuspend()
-
-  /** Re-hide the cursor and redraw any open menu after resuming from Ctrl-Z. */
-  def resume(): Unit = menus.resume()
-
-  /** Redraw any open menu after a terminal resize. */
-  def resize(): Unit = menus.resize()
+  export menus.{beforeSuspend, resume, resize}
 
   /** A single-choice menu, its cursor on `initial` at first: the index of the chosen label. */
   def menuIndex(message: String, labels: List[String], escape: String, initial: Int): Option[Int] =

@@ -1,3 +1,4 @@
+import { projectSettingsTarget } from '../../src/format';
 import { ConfigScope, SettingSpecInfo, StateEvent } from '../../src/protocol';
 import { escapeHtml } from '../highlight';
 import { renderScopeGroupHtml, resolveConfigSpecs } from './types';
@@ -15,7 +16,7 @@ export function renderGeneralTabHtml(params: {
   const rows: string[] = [
     `<div class="scope-bar-row">
       <span class="config-key-tag">Save edits to</span>
-      ${renderScopeGroupHtml(configScope, 'cfg-scope', state.projectConfigExists)}
+      ${renderScopeGroupHtml(configScope, 'cfg-scope', state)}
     </div>`,
   ];
 
@@ -39,7 +40,7 @@ export function renderGeneralTabHtml(params: {
     } else {
       const needsScope = spec.key === 'startup' && configScope === 'session';
       const hint = needsScope
-        ? (state.projectConfigExists ? 'Choose Project or Global above' : 'Choose Global above')
+        ? (projectSettingsTarget(state) ? 'Choose Project or Global above' : 'Choose Global above')
         : spec.key;
       const choices = spec.choices ?? [];
       const allChoices = cur && !choices.includes(cur) ? [cur, ...choices] : choices;

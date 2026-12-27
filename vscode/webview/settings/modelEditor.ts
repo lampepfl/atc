@@ -76,7 +76,7 @@ export function renderModelsTabHtml(params: {
   return `
     <div class="scope-bar-row">
       <span class="config-key-tag">Save model &amp; effort to</span>
-      ${renderScopeGroupHtml(effortScope, 'effort-scope', state.projectConfigExists)}
+      ${renderScopeGroupHtml(effortScope, 'effort-scope', state)}
     </div>
     <div class="active-model-box">
       <div class="config-row">

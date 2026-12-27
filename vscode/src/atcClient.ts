@@ -36,7 +36,7 @@ export interface ReadyCapabilities {
  */
 export class JsonlLineSplitter {
   private buffer = '';
-  private discarding = false;
+  /** Once over the limit, retain only the length until the next newline. */
   private discardedChars = 0;
 
   constructor(
@@ -45,71 +45,45 @@ export class JsonlLineSplitter {
   ) {}
 
   push(chunk: string): string[] {
-    if (!chunk) {
-      return [];
-    }
     const lines: string[] = [];
     let pos = 0;
-
     while (pos < chunk.length) {
-      if (this.discarding) {
-        const nl = chunk.indexOf('\n', pos);
-        if (nl === -1) {
-          this.discardedChars += chunk.length - pos;
-          return lines;
-        }
-        this.discardedChars += nl - pos;
-        const dropped = this.discardedChars;
-        this.discarding = false;
-        this.discardedChars = 0;
-        this.onOverflow?.(dropped);
-        pos = nl + 1;
-        continue;
-      }
-
-      const nl = chunk.indexOf('\n', pos);
-      if (nl === -1) {
-        const remaining = chunk.slice(pos);
-        if (this.buffer.length + remaining.length > this.maxLineChars) {
-          this.discarding = true;
-          this.discardedChars = this.buffer.length + remaining.length;
-          this.buffer = '';
-        } else {
-          this.buffer += remaining;
-        }
-        return lines;
-      }
-
-      const segment = chunk.slice(pos, nl);
-      if (this.buffer.length + segment.length > this.maxLineChars) {
-        const dropped = this.buffer.length + segment.length;
+      const newline = chunk.indexOf('\n', pos);
+      const end = newline < 0 ? chunk.length : newline;
+      const length = this.buffer.length + this.discardedChars + (end - pos);
+      if (length > this.maxLineChars) {
+        this.discardedChars = length;
         this.buffer = '';
-        this.onOverflow?.(dropped);
       } else {
-        const raw = this.buffer.length > 0 ? this.buffer + segment : segment;
-        this.buffer = '';
-        const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
-        if (line.trim().length > 0) {
-          lines.push(line);
-        }
+        this.buffer += chunk.slice(pos, end);
       }
-      pos = nl + 1;
+      if (newline < 0) {
+        break;
+      }
+      const line = this.finishLine();
+      if (line.trim()) {
+        lines.push(line);
+      }
+      pos = end + 1;
     }
-
     return lines;
   }
 
-  flush(): string[] {
-    if (this.discarding) {
+  private finishLine(): string {
+    if (this.discardedChars) {
       const dropped = this.discardedChars;
-      this.discarding = false;
       this.discardedChars = 0;
       this.onOverflow?.(dropped);
-      return [];
+      return '';
     }
-    const rest = this.buffer.replace(/\r$/, '').trim();
+    const line = this.buffer;
     this.buffer = '';
-    return rest.length > 0 ? [rest] : [];
+    return line.endsWith('\r') ? line.slice(0, -1) : line;
+  }
+
+  flush(): string[] {
+    const rest = this.finishLine().trim();
+    return rest ? [rest] : [];
   }
 }
 
@@ -255,11 +229,7 @@ export class AtcClient extends EventEmitter<AtcClientEvents> {
 
     child.on('error', (err) => {
       if (this.child === child) {
-        this.child = undefined;
-        this._state = undefined;
-        this._setupState = undefined;
-        this._readyCaps = undefined;
-        this.lastStateRevision = -1;
+        this.clearSession();
         this.setStatus('error', `Failed to launch ATC: ${err.message}`);
       }
     });
@@ -269,11 +239,7 @@ export class AtcClient extends EventEmitter<AtcClientEvents> {
         for (const line of splitter.flush()) {
           this.handleLine(line);
         }
-        this.child = undefined;
-        this._state = undefined;
-        this._setupState = undefined;
-        this._readyCaps = undefined;
-        this.lastStateRevision = -1;
+        this.clearSession();
         if (this.stopping) {
           if (!this.preserveErrorOnStop) {
             this.setStatus('stopped');
@@ -327,10 +293,7 @@ export class AtcClient extends EventEmitter<AtcClientEvents> {
     const child = this.child;
     const preserveError = this.preserveErrorOnStop;
     if (!child) {
-      this._state = undefined;
-      this._setupState = undefined;
-      this._readyCaps = undefined;
-      this.lastStateRevision = -1;
+      this.clearSession();
       if (!preserveError) {
         this.setStatus('stopped');
       }
@@ -386,16 +349,22 @@ export class AtcClient extends EventEmitter<AtcClientEvents> {
       child.once('close', finish);
     });
 
-    if (this.child === child) {
-      this.child = undefined;
+    // A new backend may have started while the previous child was shutting down.
+    if (this.child && this.child !== child) {
+      return;
     }
+    this.clearSession();
+    if (!preserveError) {
+      this.setStatus('stopped');
+    }
+  }
+
+  private clearSession(): void {
+    this.child = undefined;
     this._state = undefined;
     this._setupState = undefined;
     this._readyCaps = undefined;
     this.lastStateRevision = -1;
-    if (!preserveError) {
-      this.setStatus('stopped');
-    }
   }
 
   private setStatus(status: ConnectionStatus, message?: string): void {

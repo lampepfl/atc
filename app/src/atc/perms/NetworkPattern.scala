@@ -217,34 +217,19 @@ object NetworkPattern:
       invalid("query strings and fragments are not supported; specify scheme, host, and path only")
 
     val schemeSep = trimmed.indexOf("://")
-    if schemeSep >= 0 then
-      val scheme = trimmed.substring(0, schemeSep).toLowerCase(Locale.ROOT)
-      if scheme != "http" && scheme != "https" then invalid("only http:// and https:// are supported")
-      val afterScheme = trimmed.substring(schemeSep + 3)
-      if afterScheme.isEmpty then invalid("missing host")
-      val slash = afterScheme.indexOf('/')
-      val authority = if slash < 0 then afterScheme else afterScheme.substring(0, slash)
-      val rawPath = if slash < 0 then "" else afterScheme.substring(slash)
-      if authority.isEmpty then invalid("missing host")
+    if trimmed.contains('/') then
+      val scheme = Option.when(schemeSep >= 0)(trimmed.substring(0, schemeSep).toLowerCase(Locale.ROOT))
+      if scheme.exists(s => s != "http" && s != "https") then invalid("only http:// and https:// are supported")
+      val rest = if scheme.isDefined then trimmed.substring(schemeSep + 3) else trimmed
+      val (authority, rawPath) = rest.span(_ != '/')
+      if authority.isEmpty then invalid(if scheme.isDefined then "missing host" else "missing host before '/'")
       if authority.contains('@') then invalid("credentials/userInfo ('@') are not allowed")
-      val (hostPart, portSpec) = parseUrlAuthority(authority, invalid)
-      val normHost = GlobMatcher.normalizeHost(hostPart)
+      val (host, port) = parseAuthority(authority, scheme.isDefined, invalid)
+      val normHost = GlobMatcher.normalizeHost(host)
       if normHost.isEmpty then invalid("missing host")
-      val pathSpec = parsePathSpec(raw, rawPath)
-      val canonical = formatCanonical(Some(scheme), normHost, portSpec, pathSpec)
-      new NetworkPattern(raw, canonical, Some(scheme), hostPart, normHost, portSpec, pathSpec)
-    else if trimmed.contains('/') then
-      val slash = trimmed.indexOf('/')
-      val authority = trimmed.substring(0, slash)
-      val rawPath = trimmed.substring(slash)
-      if authority.isEmpty then invalid("missing host before '/'")
-      if authority.contains('@') then invalid("credentials/userInfo ('@') are not allowed")
-      val hostPart = parseSchemelessAuthority(authority, invalid)
-      val normHost = GlobMatcher.normalizeHost(hostPart)
-      if normHost.isEmpty then invalid("missing host")
-      val pathSpec = parsePathSpec(raw, rawPath)
-      val canonical = formatCanonical(None, normHost, PortSpec.Any, pathSpec)
-      new NetworkPattern(raw, canonical, None, hostPart, normHost, PortSpec.Any, pathSpec)
+      val path = parsePathSpec(raw, rawPath)
+      val canonical = formatCanonical(scheme, normHost, port, path)
+      new NetworkPattern(raw, canonical, scheme, host, normHost, port, path)
     else
       if trimmed.contains('@') then invalid("credentials/userInfo ('@') are not allowed")
       if trimmed.startsWith("[") then
@@ -282,47 +267,30 @@ object NetworkPattern:
 
   // ── authority & port parsing ──────────────────────────────────────
 
-  private def parseUrlAuthority(authority: String, invalid: String => Nothing): (String, PortSpec) =
-    if authority.startsWith("[") then
-      val close = authority.indexOf(']')
-      if close < 0 then invalid("unclosed '[' in IPv6 host")
-      val hostPart = authority.substring(0, close + 1)
-      if hostPart == "[]" then invalid("empty IPv6 host")
-      val rest = authority.substring(close + 1)
-      if rest.isEmpty then (hostPart, PortSpec.Default)
-      else if rest.startsWith(":") then (hostPart, parsePort(rest.substring(1), invalid))
-      else invalid(s"unexpected text '$rest' after IPv6 host")
-    else
-      if authority.contains('[') || authority.contains(']') then invalid("unexpected bracket in host")
-      val firstColon = authority.indexOf(':')
-      if firstColon < 0 then (authority, PortSpec.Default)
+  /** With a scheme, an omitted port means that scheme's default. A schemeless path
+    * covers all ports and may never specify one explicitly. */
+  private def parseAuthority(authority: String, hasScheme: Boolean, invalid: String => Nothing): (String, PortSpec) =
+    val ipv6 = authority.startsWith("[")
+    val (host, suffix) =
+      if ipv6 then
+        val close = authority.indexOf(']')
+        if close < 0 then invalid("unclosed '[' in IPv6 host")
+        if close == 1 then invalid("empty IPv6 host")
+        authority.splitAt(close + 1)
       else
-        val lastColon = authority.lastIndexOf(':')
-        if firstColon != lastColon then invalid("wrap IPv6 addresses in brackets in URL patterns, e.g. https://[::1]/")
-        val hostPart = authority.substring(0, firstColon)
-        if hostPart.isEmpty then invalid("missing host before ':'")
-        (hostPart, parsePort(authority.substring(firstColon + 1), invalid))
+        if authority.contains('[') || authority.contains(']') then invalid("unexpected bracket in host")
+        if authority.indexOf(':') != authority.lastIndexOf(':') then
+          if hasScheme then invalid("wrap IPv6 addresses in brackets in URL patterns, e.g. https://[::1]/")
+          else invalid("wrap IPv6 addresses in brackets when adding a path, e.g. [::1]/api")
+        authority.span(_ != ':')
 
-  private def parseSchemelessAuthority(authority: String, invalid: String => Nothing): String =
-    if authority.startsWith("[") then
-      val close = authority.indexOf(']')
-      if close < 0 then invalid("unclosed '[' in IPv6 host")
-      val hostPart = authority.substring(0, close + 1)
-      if hostPart == "[]" then invalid("empty IPv6 host")
-      val rest = authority.substring(close + 1)
-      if rest.isEmpty then hostPart
-      else if rest.startsWith(":") then
-        invalid("specify http:// or https:// when setting a port, e.g. http://[::1]:8080/api")
-      else invalid(s"unexpected text '$rest' after IPv6 host")
-    else
-      if authority.contains('[') || authority.contains(']') then invalid("unexpected bracket in host")
-      val firstColon = authority.indexOf(':')
-      if firstColon >= 0 then
-        val lastColon = authority.lastIndexOf(':')
-        if firstColon == lastColon then
-          invalid("specify http:// or https:// when setting a port, e.g. http://localhost:8080/api")
-        else invalid("wrap IPv6 addresses in brackets when adding a path, e.g. [::1]/api")
-      authority
+    if suffix.isEmpty then (host, if hasScheme then PortSpec.Default else PortSpec.Any)
+    else if !suffix.startsWith(":") then invalid(s"unexpected text '$suffix' after IPv6 host")
+    else if !hasScheme then
+      val example = if ipv6 then "[::1]" else "localhost"
+      invalid(s"specify http:// or https:// when setting a port, e.g. http://$example:8080/api")
+    else if host.isEmpty then invalid("missing host before ':'")
+    else (host, parsePort(suffix.substring(1), invalid))
 
   private def parsePort(portText: String, invalid: String => Nothing): PortSpec =
     if portText == "*" then PortSpec.Any

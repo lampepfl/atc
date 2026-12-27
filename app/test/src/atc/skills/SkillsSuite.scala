@@ -378,6 +378,15 @@ class SkillsSuite extends munit.FunSuite, ReplAssertions:
       SkillWriter.prepare(projectRoot, globalDir, SlashCommand.reservedNames, valid)
     )
 
+  test("skill diff keeps old and new line numbers across separate insertion and deletion hunks"):
+    def headers(before: String, after: String) =
+      SkillDiff.diffLines(before, after)._3.collect { case SkillDiffLine(DiffLineKind.Hunk, text) => text }
+    val shared = (1 to 8).mkString("\n")
+    assertEquals(headers(s"$shared\nold", s"extra\n$shared"), List("@@ -1,2 +1,3 @@", "@@ -7,3 +8,2 @@"))
+    assertEquals(headers("", "new\n"), List("@@ -0,0 +1,1 @@"))
+    assertEquals(headers("old\r\n", ""), List("@@ -1,1 +0,0 @@"))
+    assertEquals(headers("a\nb\nc\nd", "x\na\nb\nc\nd\ny"), List("@@ -1,4 +1,6 @@"))
+
   test("SkillWriter computes targeted unified diffs, handles companion deletions, and notes shadowing"):
     val globalDir = TestEnv.tempDir("atc-sw-diff-g")
     val projectRoot = TestEnv.tempDir("atc-sw-diff-p")

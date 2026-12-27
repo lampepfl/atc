@@ -27,6 +27,24 @@ class WireSuite extends munit.FunSuite:
     val perm = ServerEvent.PermissionRequest("p1", "file", "Read", "why", Nil, saveTarget = None)
     assertEquals(Wire.encode(perm)("saveTarget"), ujson.Null)
 
+  test("server questions retain the original discriminator and response id"):
+    import ServerEvent.*
+    val questions: List[(String, Question)] = List(
+      "permission_request" -> PermissionRequest("p", "file", "Read", "why", Nil, None),
+      "skill_request" -> SkillRequest("s", "review", false, "dir", false, "", Nil, Nil),
+      "ask_request" -> AskRequest("a", "Why?", Nil, false),
+      "continue_request" -> ContinueRequest("c", 1, 2),
+      "trust_request" -> TrustRequest("t", "config", "path", false, Nil, Nil),
+      "menu_request" -> MenuRequest("m", "Choose", List("one")),
+      "confirm_request" -> ConfirmRequest("ok", "Sure?"),
+      "input_request" -> InputRequest("i", "Key?", secret = true),
+    )
+    for (tag, question) <- questions do
+      val json = Wire.encode(question)
+      assertEquals(json("type").str, tag)
+      assertEquals(json("id").str, question.id)
+      assertEquals(Wire.decodeEvent(ujson.write(json)), Right(question))
+
   test("Usage always serializes zero fields on turn_end"):
     val turnEnd = ServerEvent.TurnEnd("finished", "finished", 0, 1.0, 0, Usage(), ContextInfo(0L))
     assertEquals(

@@ -6,8 +6,7 @@ package atc.ui
 private[ui] final class PastedText:
   private val held = Placeholders[String]()
 
-  /** Forget the pastes: a new read begins. */
-  def clear(): Unit = held.clear()
+  export held.{clear, endingWith, spans}
 
   /** The placeholder to show instead of the pasted `text`, when it is long
     * ([[PastedText.isLong]]); a short paste is shown as it is. */
@@ -23,11 +22,6 @@ private[ui] final class PastedText:
       out.append(line.substring(end, from)).append(text)
       end = until
     out.append(line.substring(end)).toString
-
-  def endingWith(prefix: String): Option[String] = held.endingWith(prefix)
-
-  /** Where placeholders are in `line`, to highlight them. */
-  def spans(line: String): List[(Int, Int)] = held.in(line).map((from, until, _) => (from, until))
 
 private[ui] object PastedText:
   /** A paste with more characters or more lines than these gets a placeholder. */

@@ -48,25 +48,12 @@ final class Tui(
         None
   private val prompt = PromptReader(screen, safeHistory, alerts, () => dismissed.get())
 
-  /** Notifies the user when a turn ends or a question waits (config `notifications`). */
-  def notifier: Notifier = alerts.notifier
-  def notifier_=(value: Notifier): Unit = alerts.notifier = value
-
-  /** Tab completion for slash commands (see [[PromptReader.completions]]). */
-  def completions: List[String] => List[String] = prompt.completions
-  def completions_=(value: List[String] => List[String]): Unit = prompt.completions = value
-
-  /** The commands listed under a prompt holding a partial command (see [[PromptReader.commandList]]). */
-  def commandList: List[Tui.CommandEntry] = prompt.commandList
-  def commandList_=(value: List[Tui.CommandEntry]): Unit = prompt.commandList = value
-
-  /** Ctrl-V at the main prompt: read an image from the OS clipboard. */
-  def onPasteImage: () => Either[String, ImageInfo] = prompt.onPasteImage
-  def onPasteImage_=(value: () => Either[String, ImageInfo]): Unit = prompt.onPasteImage = value
-
-  /** Bracketed paste at the main prompt: detect dragged/pasted local image file paths. */
-  def onPastedPaths: String => Option[Either[String, List[ImageInfo]]] = prompt.onPastedPaths
-  def onPastedPaths_=(value: String => Option[Either[String, List[ImageInfo]]]): Unit = prompt.onPastedPaths = value
+  export alerts.{notifier, notifier_=}
+  export prompt.{
+    completions, completions_=, commandList, commandList_=,
+    onPasteImage, onPasteImage_=, onPastedPaths, onPastedPaths_=,
+    wake, clearWake,
+  }
 
   /** Inline images currently attached in the active prompt read. */
   private[atc] def pastedImageCount: Int = prompt.pastedImageCount
@@ -178,12 +165,7 @@ final class Tui(
     statusLine.contextUsage = Option.when(tokens > 0)(tokens -> window)
     statusLine.refresh()
 
-  /** Whether atc names the terminal tab, and the tmux window (config `terminalTitle`). */
-  def terminalTitle: Boolean = statusLine.terminalTitle
-  def terminalTitle_=(on: Boolean): Unit = statusLine.terminalTitle = on
-
-  /** The session's title, which names the terminal tab. */
-  def nameTab(name: String): Unit = statusLine.nameTab(name)
+  export statusLine.{terminalTitle, terminalTitle_=, nameTab}
 
   def inputAccepted(text: String): Unit = frame:
     beginBlock()
@@ -601,27 +583,22 @@ final class Tui(
   def dismissPopup(): Unit = dismissed.set(true)
   def clearDismissal(): Unit = dismissed.set(false)
 
+  private def menu[A](title: String, options: List[String])(choose: => Option[A]): Option[A] =
+    if plain || options.isEmpty then None else popupBlock("question", title)(choose)
+
   /** Choose one action, optionally ticking the checkbox below the actions. */
   def chooseWithToggle(title: String, options: List[String], toggle: String): Option[(Int, Boolean)] =
-    if plain || options.isEmpty then None
-    else popupBlock("question", title)(dialogs.menuWithToggle(title, options, toggle))
+    menu(title, options)(dialogs.menuWithToggle(title, options, toggle))
 
   /** Single-choice popup opening on `initial`; returns the chosen index, or `None` if dismissed
     * or when menus are unavailable. */
   def chooseIndex(title: String, options: List[String], initial: Int = 0, escape: String = "back"): Option[Int] =
-    if plain || options.isEmpty then None
-    else
-      popupBlock("question", title):
-        dialogs.menuIndex(title, options, escape = escape, initial)
+    menu(title, options)(dialogs.menuIndex(title, options, escape, initial))
 
   /** A multi-choice pop-up with the `checked` options ticked at first: the
     * indices ticked when confirmed, `None` when left with Esc or without menus. */
   def chooseMany(title: String, options: List[String], checked: Set[Int]): Option[Set[Int]] =
-    if plain || options.isEmpty then None
-    else
-      val ticked = popupBlock("question", title):
-        dialogs.checkboxIndices(title, options, checked, escape = "back")
-      ticked.map(_.toSet)
+    menu(title, options)(dialogs.checkboxIndices(title, options, checked, escape = "back")).map(_.toSet)
 
   // The operation is set inside the pop-up, under its lock: pop-ups that `parallel` tasks
   // open take turns, and each restores the operation it found when its turn came.
@@ -699,11 +676,6 @@ final class Tui(
 
   /** Ctrl-C at the main prompt, where it otherwise only clears the line. */
   @volatile var onPromptInterrupt: () => Unit = () => ()
-
-  /** Interrupt the active prompt read when a server turn or dialog needs the terminal. */
-  def wake(): Unit = prompt.wake()
-  /** Clear a pending [[wake]] that was not consumed by a prompt read. */
-  def clearWake(): Unit = prompt.clearWake()
 
   /** Queue `text` as the initial draft for the next prompt. */
   def draft(text: String): Unit =

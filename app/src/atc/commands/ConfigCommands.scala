@@ -4,7 +4,7 @@ import atc.{Debug, Models}
 import atc.config.{Config, ConfigEdits, Configuration, Origin}
 import atc.platform.PlatformPath
 
-import java.nio.file.Path
+import java.nio.file.{Files, Path}
 import java.util.Locale
 import scala.util.control.NonFatal
 
@@ -16,10 +16,17 @@ object ConfigCommands:
 
   private[atc] final case class Scope(name: String, label: String, path: Option[Path])
 
+  /** Prefer the loaded project layer, including an enclosing one. A local config
+    * created during setup may not be in the loaded layers yet. */
+  private[atc] def projectSettingsPath(configuration: Configuration, cwd: Path, globalPath: Path): Option[Path] =
+    val candidate =
+      configuration.layers.find(_.origin == Origin.Project).flatMap(_.path).getOrElse(Config.projectPath(cwd))
+    Option.when(Files.isRegularFile(candidate) && !Config.samePath(candidate, globalPath))(candidate)
+
   /** Where a setting can be kept: this session, the project config in force (when
     * there is one) and the global config. */
   private[atc] def availableScopes(configuration: Configuration, cwd: Path, globalPath: Path): List[Scope] =
-    val project = configuration.layers.find(_.origin == Origin.Project).flatMap(_.path)
+    val project = projectSettingsPath(configuration, cwd, globalPath)
     List(Scope("session", "This session only", None)) ++
       project.map(p => Scope("project", s"Project config  ${ConfigEdits.display(cwd, p)}", Some(p))) :+
       Scope("global", s"Global config  ${PlatformPath.display(globalPath)}", Some(globalPath))

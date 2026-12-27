@@ -28,6 +28,7 @@ import scala.util.control.NonFatal
   * any partial input as the steering draft. */
 final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOptions):
   import TerminalClient.*
+  import ServerEvent.Question
 
   private val connection = ServerConnection(server.events, server.messages)
 
@@ -37,9 +38,8 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
   /** Request ID whose `request_done` the main thread is waiting on. */
   private var request = Option.empty[String]
   private var turnOpen = false
-  /** Pending server questions not yet completed, including the currently displayed one. */
-  private var questions = 0
   private var shownQuestion = Option.empty[String]
+  /** All pending request ids, including the question on screen. */
   private val pendingQuestions = mutable.Set[String]()
   private val withdrawn = mutable.Set[String]()
   private var atPrompt = false
@@ -69,7 +69,7 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
     while !condition do changed.await()
 
   private def over: Boolean = serverEnded || leaving
-  private def idle: Boolean = request.isEmpty && !turnOpen && questions == 0
+  private def idle: Boolean = request.isEmpty && !turnOpen && pendingQuestions.isEmpty
 
   private val ids = AtomicLong()
   private def nextId(): String = s"c${ids.incrementAndGet()}"
@@ -384,8 +384,7 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
         if language == "scala" then tui.showScala(content) else tui.println(content)
 
       case PromptCancelled(ids, _) => withdraw(ids)
-      case q: (PermissionRequest | AskRequest | SkillRequest | ContinueRequest | TrustRequest | MenuRequest |
-            ConfirmRequest | InputRequest) => enqueue(q)
+      case q: Question => enqueue(q)
       // Events meant for editor extensions with dedicated panels.
       case _: (SetupRequired | ConfigWritten | ProviderModels | ProviderSaved | ChatGptLoginStarted |
             ChatGptLoginResult | SessionsList | PathPolicy) => ()
@@ -491,11 +490,7 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
   private val waiting = LinkedBlockingQueue[Option[Question]]()
 
   private def enqueue(question: Question): Unit =
-    val id = idOf(question)
-    update:
-      questions += 1
-      pendingQuestions += id
-    waiting.put(Some(question))
+    if update(pendingQuestions.add(question.id)) then waiting.put(Some(question))
 
   private def withdraw(ids: List[String]): Unit = update:
     for id <- ids if pendingQuestions.contains(id) do withdrawn += id
@@ -508,7 +503,7 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
       waiting.take().nn match
         case None => running = false
         case Some(question) =>
-          val id = idOf(question)
+          val id = question.id
           val active = lock.withLock(!withdrawn.contains(id) && !serverEnded)
           if active then
             takeTerminal()
@@ -533,7 +528,6 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
           update:
             pendingQuestions -= id
             withdrawn -= id
-            questions -= 1
 
   private def show(question: Question): ClientMessage =
     import ServerEvent.*
@@ -581,21 +575,6 @@ final class TerminalClient(tui: Tui, server: AgentProcess, options: ClientOption
     else "without"
 
 private object TerminalClient:
-  import ServerEvent.*
-  private type Question =
-    PermissionRequest | AskRequest | SkillRequest | ContinueRequest | TrustRequest | MenuRequest | ConfirmRequest |
-      InputRequest
-
-  private def idOf(question: Question): String = question match
-    case q: PermissionRequest => q.id
-    case q: AskRequest => q.id
-    case q: SkillRequest => q.id
-    case q: ContinueRequest => q.id
-    case q: TrustRequest => q.id
-    case q: MenuRequest => q.id
-    case q: ConfirmRequest => q.id
-    case q: InputRequest => q.id
-
   /** Common bare exit words accepted like `/quit`. */
   private val QuitWords: Set[String] = Set(":q", "exit", "quit")
   private val DefaultEffort = "default"

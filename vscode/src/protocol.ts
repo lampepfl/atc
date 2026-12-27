@@ -266,6 +266,8 @@ export interface StateEvent {
   cwdReadable: boolean;
   projectConfigExists: boolean;
   parentProjectConfig?: string;
+  /** Includes an enclosing project config. Older servers only report the two fields above. */
+  projectScopeAvailable?: boolean;
   /** Whether ATC is allowed to update the terminal tab title (defaults to true when omitted). */
   terminalTitle?: boolean;
   /** Auto-reject timeout in seconds (0 = immediate, > 0 = countdown, null/omitted = off). */
@@ -489,6 +491,10 @@ export interface RestoredMessage {
   calls?: Array<{ id: string; name: string; code: string; texts?: ToolTextInfo[] }>;
   results?: Array<{ callId: string; output: string; isError: boolean }>;
 }
+
+/** Server questions have a string id used for replies and prompt_cancelled. */
+export type QuestionEvent = Extract<ServerEvent, { type: `${string}_request` }>;
+export type BlockingPromptEvent = Exclude<QuestionEvent, TerminalEvent>;
 
 /** Events not used by the VS Code extension: responses to terminal-only requests and
  * interactive prompts sent to terminal clients (`--client menus` / `plain`). */

@@ -49,8 +49,7 @@ private[ui] final class PromptReader(
 
   private val popup = CommandPopup()
   /** The slash commands and skills offered under the prompt while typing a `/` command. */
-  def commandList: List[Tui.CommandEntry] = popup.commandList
-  def commandList_=(value: List[Tui.CommandEntry]): Unit = popup.commandList = value
+  export popup.{commandList, commandList_=}
 
   // ── the read in progress ──────────────────────────────────────────
 

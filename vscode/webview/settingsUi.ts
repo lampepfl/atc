@@ -1,3 +1,4 @@
+import { projectSettingsTarget } from '../src/format';
 import {
   ChatGptLoginResultEvent,
   ChatGptLoginStartedEvent,
@@ -116,30 +117,26 @@ export class SettingsUiController {
       this.renderVisibleSheets(false);
       return;
     }
-    if (state.settingSpecs) {
-      this.serverSettingSpecs = state.settingSpecs;
-    }
-    if (state.reasoningEfforts) {
-      this.serverReasoningEfforts = state.reasoningEfforts;
-    }
+    this.setCapabilities(state);
     this.setupState = undefined;
     this.launchError = undefined;
     this.onboardingWizard = undefined;
-    if (!state.projectConfigExists && this.configScope === 'project') {
-      this.configScope = 'session';
-    }
-    if (!state.projectConfigExists && this.effortScope === 'project') {
-      this.effortScope = 'global';
+    if (!projectSettingsTarget(state)) {
+      if (this.configScope === 'project') {
+        this.configScope = 'session';
+      }
+      if (this.effortScope === 'project') {
+        this.effortScope = 'global';
+      }
     }
 
     // Clear the model editor only after an updated state acknowledges a pending save.
-    let ackedModelSave = false;
-    if (this.editingModel?.saving) {
+    const ackedModelSave = this.editingModel?.saving;
+    if (ackedModelSave) {
       this.editingModel = undefined;
       if (this.providerDetail && this.providerDetail.subview === 'add_model') {
         this.providerDetail.subview = 'main';
       }
-      ackedModelSave = true;
     }
 
     this.syncOnboardingVisibility();
@@ -270,16 +267,16 @@ export class SettingsUiController {
       this.renderConfigSheet();
       return;
     }
-    if (this.onboardingWizard) {
-      this.onboardingWizard.saving = false;
-      this.onboardingWizard.probing = false;
-      this.onboardingWizard.probeError = message;
-      this.renderOnboarding();
-    } else if (this.addProviderWizard) {
-      this.addProviderWizard.saving = false;
-      this.addProviderWizard.probing = false;
-      this.addProviderWizard.probeError = message;
-      this.renderConfigSheet();
+    const wizard = this.onboardingWizard ?? this.addProviderWizard;
+    if (wizard) {
+      wizard.saving = false;
+      wizard.probing = false;
+      wizard.probeError = message;
+      if (wizard === this.onboardingWizard) {
+        this.renderOnboarding();
+      } else {
+        this.renderConfigSheet();
+      }
     }
   }
 

@@ -73,13 +73,6 @@ private[atc] final class JsonReporter(out: PrintStream) extends AgentUI:
   def error(message: String): Unit =
     emit(ujson.Obj("type" -> "error", "message" -> message))
 
-  private def outcomeWireName(outcome: TurnOutcome): String = outcome match
-    case TurnOutcome.Finished => "finished"
-    case TurnOutcome.Interrupted => "interrupted"
-    case TurnOutcome.Blocked => "blocked"
-    case TurnOutcome.LimitReached => "limitreached"
-    case TurnOutcome.Failed => "failed"
-
   def result(
     outcome: TurnOutcome,
     durationSeconds: Double,
@@ -92,7 +85,7 @@ private[atc] final class JsonReporter(out: PrintStream) extends AgentUI:
     context.window.foreach(w => ctx("window") = w)
     emit(ujson.Obj(
       "type" -> "result",
-      "outcome" -> outcomeWireName(outcome),
+      "outcome" -> outcome.wireName,
       "exitCode" -> outcome.exitCode,
       "text" -> text,
       "durationSeconds" -> durationSeconds,

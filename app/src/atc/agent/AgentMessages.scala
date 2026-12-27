@@ -28,6 +28,10 @@ object AgentMessages:
     "Not executed: the user supplied new instructions. Revise the plan before requesting more tools."
   val missingCodeArgument: String = "Missing 'code' argument."
 
+  def unexpectedArguments(unknown: List[String]): String =
+    val names = unknown.map(k => s"'$k'").mkString(", ")
+    s"Unexpected argument(s) $names for '${Prompts.ToolName}'; only 'code' and optional 'texts' are accepted."
+
   /** The `texts` argument was not an object of strings; `problem` says what it was instead. */
   def badTextsArgument(problem: String): String =
     s"The 'texts' argument must be a JSON object mapping names to strings, but $problem; nothing ran. " +

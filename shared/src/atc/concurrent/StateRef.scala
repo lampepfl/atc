@@ -22,22 +22,10 @@ private[atc] final class StateRef[S](initial: S):
   def getAndSet(next: S): S = ref.getAndSet(next).nn
 
   /** Atomically apply `f` and return the previous snapshot. */
-  def getAndUpdate(f: S => S): S =
-    @tailrec def loop(): S =
-      val current = ref.get().nn
-      val next = f(current)
-      if sameRef(next, current) || ref.compareAndSet(current, next) then current
-      else loop()
-    loop()
+  def getAndUpdate(f: S => S): S = ref.getAndUpdate(s => f(s)).nn
 
   /** Atomically apply `f` and return the updated snapshot. */
-  def updateAndGet(f: S => S): S =
-    @tailrec def loop(): S =
-      val current = ref.get().nn
-      val next = f(current)
-      if sameRef(next, current) || ref.compareAndSet(current, next) then next
-      else loop()
-    loop()
+  def updateAndGet(f: S => S): S = ref.updateAndGet(s => f(s)).nn
 
   /** Atomically apply `f`, discarding the resulting snapshot. */
   def update(f: S => S): Unit =

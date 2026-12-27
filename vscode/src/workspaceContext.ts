@@ -31,13 +31,16 @@ function isRelativeInsideRoot(rel: string): boolean {
   return rel !== '..' && !rel.startsWith('../') && !path.isAbsolute(rel);
 }
 
+export function editorPath(editor: vscode.TextEditor, root?: string): string {
+  const file = editor.document.uri.fsPath;
+  return root ? path.relative(root, file).replace(/\\/g, '/') : file;
+}
+
 export function formatEditorSelection(
   editor: vscode.TextEditor,
   root?: string
 ): { label: string; block: string; rawCode: string } {
-  const rel = root
-    ? path.relative(root, editor.document.uri.fsPath).replace(/\\/g, '/')
-    : editor.document.uri.fsPath;
+  const rel = editorPath(editor, root);
   const sel = editor.selection;
   const startLine = sel.start.line + 1;
   const endLine = sel.end.line + 1;
@@ -146,6 +149,24 @@ export class WorkspaceContextHelper implements vscode.Disposable {
     this.workspaceWatcher = watcher;
   }
 
+  private async findWorkspaceFiles(
+    root: string,
+    pattern: string,
+    limit: number,
+    token: vscode.CancellationToken
+  ): Promise<WorkspaceFileMatch[]> {
+    const uris = await vscode.workspace.findFiles(
+      new vscode.RelativePattern(root, pattern), WORKSPACE_EXCLUDE_GLOB, limit, token
+    );
+    if (token.isCancellationRequested) {
+      return [];
+    }
+    return uris
+      .map((uri) => path.relative(root, uri.fsPath).replace(/\\/g, '/'))
+      .filter(isRelativeInsideRoot)
+      .map((relativePath) => ({ relativePath, label: path.basename(relativePath) }));
+  }
+
   private async getCachedBroadWorkspaceFiles(
     root: string,
     token: vscode.CancellationToken
@@ -158,21 +179,9 @@ export class WorkspaceContextHelper implements vscode.Disposable {
     ) {
       return this.workspaceFileCache.files;
     }
-    const uris = await vscode.workspace.findFiles(
-      new vscode.RelativePattern(root, '**/*'),
-      WORKSPACE_EXCLUDE_GLOB,
-      500,
-      token
-    );
+    const files = await this.findWorkspaceFiles(root, '**/*', 500, token);
     if (token.isCancellationRequested) {
       return undefined;
-    }
-    const files: WorkspaceFileMatch[] = [];
-    for (const uri of uris) {
-      const rel = path.relative(root, uri.fsPath).replace(/\\/g, '/');
-      if (isRelativeInsideRoot(rel)) {
-        files.push({ relativePath: rel, label: path.basename(rel) });
-      }
     }
     this.workspaceFileCache = { root, files, fetchedAt: Date.now() };
     return files;
@@ -200,39 +209,14 @@ export class WorkspaceContextHelper implements vscode.Disposable {
     const qLower = q.toLowerCase();
 
     try {
-      let candidates: WorkspaceFileMatch[] = [];
-
-      if (q.length > 0) {
-        const safe = escapeGlobLiteral(q);
-        const uris = await vscode.workspace.findFiles(
-          new vscode.RelativePattern(root, `**/*${safe}*`),
-          WORKSPACE_EXCLUDE_GLOB,
-          200,
-          token
-        );
-        if (token.isCancellationRequested) {
-          return;
-        }
-        for (const uri of uris) {
-          const rel = path.relative(root, uri.fsPath).replace(/\\/g, '/');
-          if (isRelativeInsideRoot(rel)) {
-            candidates.push({ relativePath: rel, label: path.basename(rel) });
-          }
-        }
-        // Fall back to the cached broad scan for case-insensitive or cross-segment queries.
-        if (candidates.length === 0) {
-          const broad = await this.getCachedBroadWorkspaceFiles(root, token);
-          if (!broad || token.isCancellationRequested) {
-            return;
-          }
-          candidates = broad;
-        }
-      } else {
-        const broad = await this.getCachedBroadWorkspaceFiles(root, token);
-        if (!broad || token.isCancellationRequested) {
-          return;
-        }
-        candidates = broad;
+      const direct = q ? await this.findWorkspaceFiles(root, `**/*${escapeGlobLiteral(q)}*`, 200, token) : [];
+      if (token.isCancellationRequested) {
+        return;
+      }
+      // The broad scan also catches case-insensitive and cross-segment queries.
+      const candidates = direct.length ? direct : await this.getCachedBroadWorkspaceFiles(root, token);
+      if (!candidates || token.isCancellationRequested) {
+        return;
       }
 
       const matches = qLower
@@ -279,14 +263,10 @@ export class WorkspaceContextHelper implements vscode.Disposable {
       if (!allowed) {
         return;
       }
-    }
-    if (!sel.isEmpty) {
       const { label, block } = formatEditorSelection(editor, root);
       this.postToWebview({ type: 'active_editor_context', label, snippet: `Regarding ${block}\n` });
     } else {
-      const rel = root
-        ? path.relative(root, editor.document.uri.fsPath).replace(/\\/g, '/')
-        : editor.document.uri.fsPath;
+      const rel = editorPath(editor, root);
       const line = sel.active.line + 1;
       const label = `${rel}:${line}`;
       const snippet = `\`${rel}\` (line ${line}) `;
@@ -302,7 +282,7 @@ export class WorkspaceContextHelper implements vscode.Disposable {
       openLabel: 'Attach Image',
       defaultUri,
       filters: {
-        Images: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'tif', 'tiff'],
+        Images: Object.keys(EXT_MIME).map((ext) => ext.slice(1)),
       },
     });
     if (!picked || picked.length === 0) {

@@ -15,7 +15,6 @@ import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.{HexFormat, Locale}
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
@@ -54,7 +53,6 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
   import MemoryStore.*
 
   private val lock = ReentrantLock()
-  private val rev = AtomicLong(0L)
   private var cachedPlainEntries: Option[(PlainSignature, List[StoredMemory])] = None
   private var cachedPromptIndex: Option[PromptIndexCache] = None
   private val canonicalProject: Path = PlatformPath.canonical(projectRoot)
@@ -74,8 +72,7 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
   private def entryFile(normalizedKey: String, classified: Boolean): Path =
     partitionDir(MemoryKey.scopeOf(normalizedKey), classified) / s"${hashHex(normalizedKey)}.json"
 
-  private def bumpRevision(): Unit =
-    rev.incrementAndGet()
+  private def invalidateCaches(): Unit =
     cachedPlainEntries = None
     cachedPromptIndex = None
 
@@ -114,23 +111,9 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
         s"Access denied: memory '$normalizedKey' is classified; plain 'remember' cannot overwrite it. Use rememberClassified or forget first."
       )
     val plainPath = entryFile(normalizedKey, classified = false)
-    val isNew = !isReadableRegularFile(plainPath)
-    if isNew then checkScopeCapacity(MemoryKey.scopeOf(normalizedKey))
-    val summary =
-      if validOpts.summary.nonEmpty then validOpts.summary
-      else deriveSummary(cleanContent)
-    val record = StoredMemory(
-      key = normalizedKey,
-      content = cleanContent,
-      kind = validOpts.kind,
-      summary = summary,
-      tags = validOpts.tags,
-      classified = false,
-      updatedAt = formatTimestamp(now),
-    )
-    writeEntry(plainPath, record)
-    bumpRevision()
-    record
+    if !isReadableRegularFile(plainPath) then checkScopeCapacity(MemoryKey.scopeOf(normalizedKey))
+    val opts = if validOpts.summary.nonEmpty then validOpts else validOpts.copy(summary = deriveSummary(cleanContent))
+    writeEntry(normalizedKey, cleanContent, opts, classified = false, now)
 
   /** Prepare the classified partition slot for `normalizedKey` BEFORE inspecting a `Classified`
     * computation. Validates public `options`, enforces scope capacity, deletes any prior plain
@@ -150,19 +133,9 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
     if hasPlain then
       checkSafeEntryPath(plainPath)
       Files.deleteIfExists(plainPath)
-      bumpRevision()
+      invalidateCaches()
     if !hasClassified then
-      val placeholder = StoredMemory(
-        key = normalizedKey,
-        content = "",
-        kind = validOpts.kind,
-        summary = validOpts.summary,
-        tags = validOpts.tags,
-        classified = true,
-        updatedAt = formatTimestamp(now),
-      )
-      writeEntry(classifiedPath, placeholder)
-      bumpRevision()
+      writeEntry(normalizedKey, "", validOpts, classified = true, now)
     validOpts
 
   /** Commit validated classified `content` into the `classified/` partition. Must run inside
@@ -175,17 +148,8 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
     now: Instant = Instant.now().nn,
   ): Unit = lock.withLock:
     val cleanContent = validateClassifiedContent(content)
-    val record = StoredMemory(
-      key = normalizedKey,
-      content = cleanContent,
-      kind = validOpts.kind,
-      summary = validOpts.summary,
-      tags = validOpts.tags,
-      classified = true,
-      updatedAt = formatTimestamp(now),
-    )
-    writeEntry(entryFile(normalizedKey, classified = true), record)
-    bumpRevision()
+    writeEntry(normalizedKey, cleanContent, validOpts, classified = true, now)
+    ()
 
   /** Delete any plain or classified entry stored at `normalizedKey`. */
   def delete(normalizedKey: String): Boolean = lock.withLock:
@@ -196,7 +160,7 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
       if Files.exists(p, LinkOption.NOFOLLOW_LINKS) then
         checkSafeEntryPath(p)
         if Files.deleteIfExists(p) then removed = true
-    if removed then bumpRevision()
+    if removed then invalidateCaches()
     removed
 
   /** List stored memories in `scopeOpt` (or both scopes when `None`). When `includeClassified`
@@ -239,7 +203,7 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
             then
               if Files.deleteIfExists(f) then deleted += 1
         catch case NonFatal(e) => Debug.trace(e)
-    if deleted > 0 then bumpRevision()
+    if deleted > 0 then invalidateCaches()
     deleted
 
   /** Compact, bounded index of accessible, unclassified memories for the system prompt.
@@ -277,37 +241,21 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
     val globalClassified = listJsonFileNames(partitionDir(MemoryScope.Global, classified = true))
     val projPlain = statPlainPartition(partitionDir(MemoryScope.Project, classified = false), projClassified)
     val globalPlain = statPlainPartition(partitionDir(MemoryScope.Global, classified = false), globalClassified)
-    PlainSignature(rev.get(), projClassified, globalClassified, projPlain, globalPlain)
+    PlainSignature(projClassified, globalClassified, projPlain, globalPlain)
 
   private def statPlainPartition(dir: Path, skipFileNames: Set[String]): List[FileStamp] =
-    if !Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS) || OwnerOnlyFiles.foreignOwner(dir).nonEmpty then Nil
-    else
+    partitionFiles(dir, skipFileNames).flatMap: path =>
       try
-        Using.resource(Files.list(dir).nn): stream =>
-          stream.iterator().nn.asScala
-            .flatMap: p =>
-              val name = p.getFileName.toString
-              if !name.endsWith(".json") || skipFileNames.contains(name) then None
-              else
-                try
-                  val attrs = Files.readAttributes(p, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS).nn
-                  if !attrs.isRegularFile || attrs.isSymbolicLink || attrs.isOther then None
-                  else
-                    Some(
-                      FileStamp(
-                        name,
-                        attrs.size(),
-                        attrs.lastModifiedTime().nn.to(TimeUnit.NANOSECONDS),
-                        Option(attrs.fileKey(): AnyRef | Null),
-                      )
-                    )
-                catch case NonFatal(_) => None
-            .toList
-            .sortBy(_.name)
-      catch
-        case NonFatal(e) =>
-          Debug.trace(e)
-          Nil
+        val attrs = Files.readAttributes(path, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS).nn
+        Option.when(attrs.isRegularFile && !attrs.isSymbolicLink && !attrs.isOther):
+          FileStamp(
+            path.getFileName.toString,
+            attrs.size(),
+            attrs.lastModifiedTime().nn.to(TimeUnit.NANOSECONDS),
+            Option(attrs.fileKey(): AnyRef | Null),
+          )
+      catch case NonFatal(_) => None
+    .sortBy(_.name)
 
   private def computePromptIndex(entries: List[StoredMemory], policy: Policy): List[MemoryMeta] =
     val accessible = entries.filter: entry =>
@@ -345,7 +293,17 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
           stream.iterator().nn.asScala.count(p => p.getFileName.toString.endsWith(".json"))
       catch case NonFatal(_) => 0
 
-  private def writeEntry(target: Path, record: StoredMemory): Unit =
+  /** The caller supplies public metadata. Only putPlain may derive a summary from content. */
+  private def writeEntry(
+    key: String,
+    content: String,
+    options: ValidatedOptions,
+    classified: Boolean,
+    now: Instant,
+  ): StoredMemory =
+    val record =
+      StoredMemory(key, content, options.kind, options.summary, options.tags, classified, formatTimestamp(now))
+    val target = entryFile(key, classified)
     val dir = target.getParent.nn
     OwnerOnlyFiles.createDirectories(dir)
     if record.scope == MemoryScope.Project then ensureProjectMeta()
@@ -354,6 +312,8 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
     if bytes.length > MaxEntryBytes then
       throw IllegalArgumentException(s"Encoded memory entry exceeds ${MaxEntryBytes / 1024} KiB limit.")
     OwnerOnlyFiles.replace(target, bytes, keepPermissions = false)
+    invalidateCaches()
+    record
 
   private def ensureProjectMeta(): Unit =
     val metaFile = projectScopeDir / "meta.json"
@@ -368,41 +328,29 @@ final class MemoryStore(val globalDir: Path, projectRoot: Path):
         )
       catch case NonFatal(e) => Debug.trace(e)
 
-  private def listJsonFileNames(dir: Path): Set[String] =
-    if !Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS) || OwnerOnlyFiles.foreignOwner(dir).nonEmpty then Set.empty
+  /** Exclude shadowed names before any stat or read of the corresponding plain entry. */
+  private def partitionFiles(dir: Path, skipFileNames: Set[String] = Set.empty): List[Path] =
+    if !Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS) || OwnerOnlyFiles.foreignOwner(dir).nonEmpty then Nil
     else
       try
         Using.resource(Files.list(dir).nn): stream =>
-          stream.iterator().nn.asScala
-            .map(_.getFileName.toString)
-            .filter(_.endsWith(".json"))
-            .toSet
+          stream.iterator().nn.asScala.filter: path =>
+            val name = path.getFileName.toString
+            name.endsWith(".json") && !skipFileNames.contains(name)
+          .toList
       catch
         case NonFatal(e) =>
           Debug.trace(e)
-          Set.empty
+          Nil
+
+  private def listJsonFileNames(dir: Path): Set[String] = partitionFiles(dir).iterator.map(_.getFileName.toString).toSet
 
   private def scanPartition(
     dir: Path,
     forceClassified: Boolean,
     skipFileNames: Set[String] = Set.empty,
   ): List[StoredMemory] =
-    if !Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS) || OwnerOnlyFiles.foreignOwner(dir).nonEmpty then Nil
-    else
-      val files =
-        try
-          Using.resource(Files.list(dir).nn): stream =>
-            stream.iterator().nn.asScala
-              .filter: p =>
-                val name = p.getFileName.toString
-                name.endsWith(".json") && !skipFileNames.contains(name)
-              .toList
-              .sortBy(_.getFileName.toString)
-        catch
-          case NonFatal(e) =>
-            Debug.trace(e)
-            Nil
-      files.flatMap(readEntry(_, forceClassified))
+    partitionFiles(dir, skipFileNames).sortBy(_.getFileName.toString).flatMap(readEntry(_, forceClassified))
 
   private def isReadableRegularFile(path: Path): Boolean =
     try
@@ -449,7 +397,6 @@ object MemoryStore:
 
   private final case class FileStamp(name: String, size: Long, mtimeNanos: Long, fileKey: Option[AnyRef])
   private final case class PlainSignature(
-    revision: Long,
     projectClassified: Set[String],
     globalClassified: Set[String],
     projectPlain: List[FileStamp],

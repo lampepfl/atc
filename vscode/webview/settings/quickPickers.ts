@@ -97,7 +97,7 @@ export function renderEffortQuickSheetHtml(state: StateEvent | undefined, effort
     <div class="effort-pill-grid">${pills}</div>
     <div class="effort-scope-row">
       <span class="config-key-tag">Save to</span>
-      ${renderScopeGroupHtml(effortScope, 'effort-scope', state.projectConfigExists)}
+      ${renderScopeGroupHtml(effortScope, 'effort-scope', state)}
     </div>
   `;
 }

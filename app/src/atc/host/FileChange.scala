@@ -1,6 +1,6 @@
 package atc.host
 
-import atc.TextFiles
+import atc.{LineChanges, TextFiles}
 import atc.platform.PlatformPath
 
 import java.nio.file.{Files, Path}
@@ -35,21 +35,10 @@ private[atc] object FileChange:
     else
       (before.text, after.text) match
         case (Some(old), Some(updated)) =>
-          val a = TextFiles.splitLines(old).lines.toVector
-          val b = TextFiles.splitLines(updated).lines.toVector
-          val minLen = math.min(a.size, b.size)
-          var prefix = 0
-          while prefix < minLen && a(prefix) == b(prefix) do prefix += 1
-          var suffix = 0
-          while suffix < minLen - prefix && a(a.size - 1 - suffix) == b(b.size - 1 - suffix) do suffix += 1
-          val removed = a.slice(prefix, a.size - suffix)
-          val added = b.slice(prefix, b.size - suffix)
+          val LineChanges(prefix, removed, added, _) = LineChanges.between(old, updated)
           val totalLines = removed.size + added.size
-          // Share the preview budget when both sides are large so added lines stay visible.
-          val half = MaxPreviewLines / 2
-          val removedBudget =
-            if removed.size > half && added.size > half then half
-            else (MaxPreviewLines - added.size.min(half)).max(MaxPreviewLines - added.size)
+          // Reserve up to half of the preview for additions.
+          val removedBudget = MaxPreviewLines - added.size.min(MaxPreviewLines / 2)
           val shownRemoved =
             removed.take(removedBudget).map(line => TextFiles.takeChars("- " + line, MaxPreviewLineChars))
           val shownAdded = added
@@ -61,7 +50,11 @@ private[atc] object FileChange:
             else (shownRemoved ++ shownAdded).mkString("\n")
           val note = if totalLines > MaxPreviewLines then "\n[diff preview truncated]" else ""
           val action = if !before.exists then "created" else if !after.exists then "deleted" else "updated"
-          Some(FileChange(path, s"$action (+${added.size} -${removed.size})", s"@@ line ${prefix + 1} @@\n$body$note"))
+          Some(FileChange(
+            path,
+            s"$action (+${added.size} -${removed.size})",
+            s"@@ line ${prefix.size + 1} @@\n$body$note"
+          ))
         case _ =>
           Some(
             FileChange(

@@ -118,24 +118,12 @@ final class Host(
       throw UnsupportedOperationException("viewImage cannot be called from a background monitor")
     if ClassifiedImpl.running then
       throw SecurityException("viewImage cannot be called inside a classified computation")
-    imageCollection.get match
-      case Host.ImageCollection.Idle =>
-        throw UnsupportedOperationException("viewImage is only available during a tool evaluation")
-      case Host.ImageCollection.Collecting(imgs) if imgs.size >= Images.MaxImagesPerMessage =>
-        throw IllegalStateException(
-          s"viewImage: at most ${Images.MaxImagesPerMessage} images may be attached in one tool call"
-        )
-      case _ => ()
+    // Reject before decoding, then check again atomically in case parallel tasks filled the last slot.
+    imageCollection.get.requireRoom()
     val evaluated = image
-    imageCollection.modify:
-      case Host.ImageCollection.Idle =>
-        throw UnsupportedOperationException("viewImage is only available during a tool evaluation")
-      case Host.ImageCollection.Collecting(imgs) if imgs.size >= Images.MaxImagesPerMessage =>
-        throw IllegalStateException(
-          s"viewImage: at most ${Images.MaxImagesPerMessage} images may be attached in one tool call"
-        )
-      case Host.ImageCollection.Collecting(imgs) =>
-        (Host.ImageCollection.Collecting(imgs :+ evaluated), evaluated)
+    imageCollection.update: current =>
+      Host.ImageCollection.Collecting(current.requireRoom() :+ evaluated)
+    evaluated
 
   // Read-only and full access use the same runtime objects; their Scala types
   // expose different operations to agent code.
@@ -236,3 +224,11 @@ object Host:
   private enum ImageCollection:
     case Idle
     case Collecting(images: Vector[ImageInput])
+
+    def requireRoom(): Vector[ImageInput] = this match
+      case Idle => throw UnsupportedOperationException("viewImage is only available during a tool evaluation")
+      case Collecting(images) if images.size >= Images.MaxImagesPerMessage =>
+        throw IllegalStateException(
+          s"viewImage: at most ${Images.MaxImagesPerMessage} images may be attached in one tool call"
+        )
+      case Collecting(images) => images

@@ -26,14 +26,11 @@ private[server] trait StateEncoding:
       calibration = Some(breakdown.calibration),
     )
 
-  def sessionUsage(usage: TokenUsage, toolCalls: Int, byPurpose: List[(String, TokenUsage)]): Usage.Session =
-    Usage.Session(
-      usage.input,
-      usage.output,
-      usage.cacheRead,
-      toolCalls,
-      byPurpose.map((purpose, u) => Usage.ByPurpose(purpose, u.input, u.output, u.cacheRead)),
-    )
+  /** Prediction can update usage concurrently. Derive the total from the same snapshot as the rows. */
+  def sessionUsage(byPurpose: List[(String, TokenUsage)], toolCalls: Int): Usage.Session =
+    val rows = byPurpose.map((purpose, u) => Usage.ByPurpose(purpose, u.input, u.output, u.cacheRead))
+    val total = rows.foldLeft(Usage.Zero)(_ + _.usage)
+    Usage.Session(total.input, total.output, total.cacheRead, toolCalls, rows)
 
   def modelSpecInfo(spec: ModelSpec, catalog: ModelCatalog): ModelSpecInfo =
     val settings = spec.settings

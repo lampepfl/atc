@@ -69,39 +69,31 @@ private[ui] final class StatusLine(
   /** Whether there is a footer to show progress in (otherwise a spinner line shows it). */
   def shown: Boolean = footer.isDefined
 
-  def terminalTitle: Boolean = state.get.showTerminalTitle
-  def terminalTitle_=(on: Boolean): Unit = screen.withLock:
-    state.update(_.copy(showTerminalTitle = on).withSyncedTitle)
+  private def update(change: StatusLine.ViewState => StatusLine.ViewState): Unit = screen.withLock:
+    state.update(change)
     refresh()
+
+  def terminalTitle: Boolean = state.get.showTerminalTitle
+  def terminalTitle_=(on: Boolean): Unit = update(_.copy(showTerminalTitle = on).withSyncedTitle)
 
   /** The session's title, which names the terminal tab where [[terminalTitle]] is on. */
-  def nameTab(name: String): Unit = screen.withLock:
-    state.update(_.copy(sessionTitle = Ansi.headline(name)).withSyncedTitle)
-    refresh()
+  def nameTab(name: String): Unit = update(_.copy(sessionTitle = Ansi.headline(name)).withSyncedTitle)
 
   /** What the footer shows between turns: a plain label. */
-  def setContext(label: String): Unit = screen.withLock:
-    state.update(_.copy(context = label, contextFields = None))
-    refresh()
+  def setContext(label: String): Unit = update(_.copy(context = label, contextFields = None))
 
   /** What the footer shows between turns: the mode, model and directory, styled individually. */
-  def setContext(mode: String, model: String, directory: String): Unit = screen.withLock:
-    state.update: s =>
-      s.copy(
-        context = s"$mode ${g.dot} $model ${g.dot} $directory",
-        contextFields = Some((mode, model, directory)),
-      )
-    refresh()
+  def setContext(mode: String, model: String, directory: String): Unit = update: s =>
+    s.copy(
+      context = s"$mode ${g.dot} $model ${g.dot} $directory",
+      contextFields = Some((mode, model, directory)),
+    )
 
   /** Name the tab `title`; `None` leaves the terminal's title and the tmux window's name alone. */
-  def setTitle(title: Option[String]): Unit = screen.withLock:
-    state.update(_.copy(titleBase = title))
-    refresh()
+  def setTitle(title: Option[String]): Unit = update(_.copy(titleBase = title))
 
   /** A turn starts: the elapsed time counts from now. */
-  def beginTurn(): Unit = screen.withLock:
-    state.update(_.copy(turnStarted = System.nanoTime(), operation = "starting turn"))
-    refresh()
+  def beginTurn(): Unit = update(_.copy(turnStarted = System.nanoTime(), operation = "starting turn"))
 
   def setOperation(label: String, delta: String = ""): Unit = screen.withLock:
     val sampled = streamRate.record(delta)
@@ -122,9 +114,7 @@ private[ui] final class StatusLine(
 
   /** Show `keys` in place of what the [[withHint]] in progress shows, as when a countdown
     * in them ticks; that `withHint` still restores what was there before it. */
-  def changeHint(keys: String): Unit = screen.withLock:
-    state.update(_.copy(hint = keys))
-    refresh()
+  def changeHint(keys: String): Unit = update(_.copy(hint = keys))
 
   /** Run `body` with the footer field that `set` changes showing `value`, then what it held before. */
   private def showing[A](
@@ -137,9 +127,7 @@ private[ui] final class StatusLine(
       refresh()
       old
     try body
-    finally screen.withLock:
-        state.update(set(_, previous))
-        refresh()
+    finally update(set(_, previous))
 
   /** Redraw the window title and send the program status where they changed. */
   def refreshTitle(): Unit = screen.withLock:

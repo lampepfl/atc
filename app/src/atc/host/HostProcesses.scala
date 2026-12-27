@@ -291,7 +291,7 @@ private[host] trait HostProcesses:
     val started = spawnLock.withLock:
       policy.requireScopeOpen(scopeOf(ex))
       checkProcessRoom() // a parallel task may have spawned one while `prepare` ran
-      val id = registry.get.nextId + 1
+      val id = registry.get.nextId
       val managed = Processes.ManagedProcess.start(
         prepared.pbs,
         prepared.stageLines,
@@ -307,7 +307,7 @@ private[host] trait HostProcesses:
           reportBackground(),
       )
       val handle = ProcessImpl(id, managed, port, scopeOf(ex), policy)
-      registry.update(r => r.copy(processes = r.processes.updated(id, handle), nextId = id))
+      registry.update(r => r.copy(processes = r.processes.updated(id, handle), lastId = id))
       handle
     try port.processStarted(started.id, prepared.line)
     finally announced.countDown()
@@ -370,7 +370,7 @@ private[host] trait HostProcesses:
         val target = spawnLock.withLock:
           registry.modify: r =>
             val live = r.reaped
-            value.stripPrefix("p").toIntOption.flatMap(id => live.processes.get(id).map(id -> _)) match
+            HostProcesses.parseId(value).flatMap(id => live.processes.get(id).map(id -> _)) match
               case Some((id, process)) => (live.copy(processes = live.processes.removed(id)), Some(process))
               case None => (live, None)
         target match
@@ -413,10 +413,15 @@ private[host] trait HostProcesses:
     result.stdout
 
 private[host] object HostProcesses:
+  opaque type ProcessId <: Int = Int
+  private def parseId(ref: String): Option[ProcessId] = ref.stripPrefix("p").toIntOption
+
   private final case class Registry(
-    processes: VectorMap[Int, ProcessImpl] = VectorMap.empty,
-    nextId: Int = 0,
+    processes: VectorMap[ProcessId, ProcessImpl] = VectorMap.empty,
+    lastId: Int = 0,
   ):
+    def nextId: ProcessId = lastId + 1
+
     def reaped: Registry =
       val live = processes.filter((_, p) => p.managed.isAlive)
       if live.size == processes.size then this else copy(processes = live)

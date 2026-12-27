@@ -10,6 +10,7 @@ import {
   StateEvent,
   WebviewToHostMessage,
 } from '../../src/protocol';
+import { projectSettingsTarget } from '../../src/format';
 import { escapeHtml } from '../highlight';
 
 export type ConfigTab = 'general' | 'providers' | 'models';
@@ -221,12 +222,13 @@ export function defaultEffortOptions(choice?: ProviderModelChoice): string[] {
   return [];
 }
 
-export function renderScopeGroupHtml(active: ConfigScope, attrName: string, projectExists: boolean): string {
+export function renderScopeGroupHtml(active: ConfigScope, attrName: string, state: StateEvent): string {
+  const project = projectSettingsTarget(state);
   return `<div class="config-scope-group" role="radiogroup" aria-label="Save scope">
     <button type="button" role="radio" aria-checked="${active === 'session'}" class="scope-btn${active === 'session' ? ' active' : ''}" data-${attrName}="session"
       data-tip="Apply to this session only" data-tip-sub="Resets when ATC restarts">Session</button>
-    <button type="button" role="radio" aria-checked="${active === 'project'}" class="scope-btn${active === 'project' ? ' active' : ''}" data-${attrName}="project"${projectExists ? '' : ' disabled'}
-      data-tip="Save to .atc/config.json" data-tip-sub="${projectExists ? 'Persists for this workspace' : 'No .atc/config.json in this workspace'}">Project</button>
+    <button type="button" role="radio" aria-checked="${active === 'project'}" class="scope-btn${active === 'project' ? ' active' : ''}" data-${attrName}="project"${project ? '' : ' disabled'}
+      data-tip="${project ? 'Save to ' + escapeHtml(project) : 'No project config'}" data-tip-sub="${project ? 'Persists for this project' : 'No project config is available'}">Project</button>
     <button type="button" role="radio" aria-checked="${active === 'global'}" class="scope-btn${active === 'global' ? ' active' : ''}" data-${attrName}="global"
       data-tip="Save to ~/.atc/config.json" data-tip-sub="Default across all workspaces">Global</button>
   </div>`;

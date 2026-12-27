@@ -1,8 +1,8 @@
 import { ContinueRequestEvent, SkillRequestEvent, TrustRequestEvent } from '../../src/protocol';
 import { escapeHtml } from '../highlight';
 import {
-  appendPromptAnswerBox,
-  applyPromptOutcome,
+  actionButton,
+  createPromptCard,
   createReviseSection,
   PromptCardContext,
   PromptOutcome,
@@ -12,17 +12,8 @@ export function renderSkillCardView(ev: SkillRequestEvent, ctx: PromptCardContex
   if (ctx.openPromptCards.has(ev.id)) {
     return;
   }
-  const card = document.createElement('div');
-  card.className = 'prompt-card kind-skill';
-
   const verb = ev.isUpdate ? 'Update' : 'Create';
-  const header = document.createElement('div');
-  header.className = 'prompt-card-header';
-  header.innerHTML = `<span>${verb} Skill /${escapeHtml(ev.name)}</span><span class="prompt-resolved-badge"></span>`;
-  card.appendChild(header);
-
-  const body = document.createElement('div');
-  body.className = 'prompt-card-body';
+  const { body, controls, mount, reply } = createPromptCard(ctx, ev, `${verb} Skill /${ev.name}`);
 
   const invocationText = ev.disableModelInvocation
     ? `Manual /${ev.name} only (disabled from model catalog)`
@@ -79,62 +70,17 @@ export function renderSkillCardView(ev: SkillRequestEvent, ctx: PromptCardContex
     body.appendChild(fWrap);
   }
 
-  const controls = document.createElement('div');
-  controls.className = 'prompt-controls';
-
   const actionGrid = document.createElement('div');
   actionGrid.className = 'action-grid';
-
-  let settled = false;
-  const finalizeCard = (label: string, outcome: PromptOutcome, noteText?: string, expired = false) => {
-    if (settled) {
-      return;
-    }
-    settled = true;
-    ctx.openPromptCards.delete(ev.id);
-    if (expired) {
-      card.classList.add('is-expired');
-    }
-    controls.remove();
-    applyPromptOutcome(card, header, label, outcome);
-    if (noteText && noteText.trim().length > 0) {
-      appendPromptAnswerBox(body, 'Instructions', noteText);
-    }
-    ctx.finishPromptOverlayCard(card);
-  };
-
   const resolve = (
     decision: 'allow_once' | 'deny' | 'revise',
     label: string,
     outcome: PromptOutcome,
     instructions?: string
-  ) => {
-    if (settled || ctx.getConnectionStatus() !== 'ready') {
-      return;
-    }
-    ctx.sendAtc({ type: 'skill_response', id: ev.id, decision, instructions });
-    finalizeCard(label, outcome, instructions);
-  };
+  ) => reply({ type: 'skill_response', id: ev.id, decision, instructions }, { label, outcome, note: instructions });
 
-  ctx.openPromptCards.set(ev.id, {
-    kind: 'turn',
-    expire: (label) => finalizeCard(label, 'muted', undefined, true),
-  });
-
-  const approveBtn = document.createElement('button');
-  approveBtn.type = 'button';
-  approveBtn.className = 'btn btn-primary btn-sm';
-  approveBtn.textContent = 'Approve & Save';
-  approveBtn.addEventListener('click', () => resolve('allow_once', 'Approved', 'allow'));
-
-  const denyBtn = document.createElement('button');
-  denyBtn.type = 'button';
-  denyBtn.className = 'btn btn-danger btn-sm';
-  denyBtn.textContent = 'Deny';
-  denyBtn.addEventListener('click', () => resolve('deny', 'Denied', 'deny'));
-
-  actionGrid.appendChild(approveBtn);
-  actionGrid.appendChild(denyBtn);
+  actionButton(actionGrid, 'Approve & Save', 'btn btn-primary btn-sm', () => resolve('allow_once', 'Approved', 'allow'));
+  actionButton(actionGrid, 'Deny', 'btn btn-danger btn-sm', () => resolve('deny', 'Denied', 'deny'));
 
   const { linkRow, reviseBox } = createReviseSection(
     'Request changes to this skill…',
@@ -145,95 +91,32 @@ export function renderSkillCardView(ev: SkillRequestEvent, ctx: PromptCardContex
   controls.appendChild(actionGrid);
   controls.appendChild(linkRow);
   controls.appendChild(reviseBox);
-  body.appendChild(controls);
-  card.appendChild(body);
-  ctx.mountPromptCard(card);
+  mount();
 }
 
 export function renderContinueCardView(ev: ContinueRequestEvent, ctx: PromptCardContext): void {
   if (ctx.openPromptCards.has(ev.id)) {
     return;
   }
-  const card = document.createElement('div');
-  card.className = 'prompt-card kind-permission';
-
-  const header = document.createElement('div');
-  header.className = 'prompt-card-header';
-  header.innerHTML = `<span>Tool call budget reached (${ev.used} calls)</span><span class="prompt-resolved-badge"></span>`;
-  card.appendChild(header);
-
-  const body = document.createElement('div');
-  body.className = 'prompt-card-body';
-
+  const { controls, mount, reply } = createPromptCard(ctx, ev, `Tool call budget reached (${ev.used} calls)`);
   const grid = document.createElement('div');
   grid.className = 'action-grid';
-
-  let settled = false;
-  const finalizeCard = (label: string, outcome: PromptOutcome, expired = false) => {
-    if (settled) {
-      return;
-    }
-    settled = true;
-    ctx.openPromptCards.delete(ev.id);
-    if (expired) {
-      card.classList.add('is-expired');
-    }
-    body.remove();
-    applyPromptOutcome(card, header, label, outcome);
-    ctx.finishPromptOverlayCard(card);
-  };
-
-  const resolve = (allow: boolean) => {
-    if (settled || ctx.getConnectionStatus() !== 'ready') {
-      return;
-    }
-    ctx.sendAtc({ type: 'continue_response', id: ev.id, allow });
-    finalizeCard(allow ? `+${ev.budget} calls` : 'Stopped', allow ? 'allow' : 'deny');
-  };
-
-  ctx.openPromptCards.set(ev.id, {
-    kind: 'turn',
-    expire: (label) => finalizeCard(label, 'muted', true),
-  });
-
-  const allowBtn = document.createElement('button');
-  allowBtn.type = 'button';
-  allowBtn.className = 'btn btn-primary btn-sm';
-  allowBtn.textContent = `Allow +${ev.budget} Calls`;
-  allowBtn.addEventListener('click', () => resolve(true));
-
-  const stopBtnEl = document.createElement('button');
-  stopBtnEl.type = 'button';
-  stopBtnEl.className = 'btn btn-secondary btn-sm';
-  stopBtnEl.textContent = 'Stop Here';
-  stopBtnEl.addEventListener('click', () => resolve(false));
-
-  grid.appendChild(allowBtn);
-  grid.appendChild(stopBtnEl);
-  body.appendChild(grid);
-  card.appendChild(body);
-  ctx.mountPromptCard(card);
+  const resolve = (allow: boolean) => reply(
+    { type: 'continue_response', id: ev.id, allow },
+    { label: allow ? `+${ev.budget} calls` : 'Stopped', outcome: allow ? 'allow' : 'deny' }
+  );
+  actionButton(grid, `Allow +${ev.budget} Calls`, 'btn btn-primary btn-sm', () => resolve(true));
+  actionButton(grid, 'Stop Here', 'btn btn-secondary btn-sm', () => resolve(false));
+  controls.appendChild(grid);
+  mount();
 }
 
 export function renderTrustCardView(ev: TrustRequestEvent, ctx: PromptCardContext): void {
   if (ctx.openPromptCards.has(ev.id)) {
     return;
   }
-  const card = document.createElement('div');
-  card.className = 'prompt-card kind-trust';
-
+  const { body, controls, mount, reply } = createPromptCard(ctx, ev, `Untrusted ${ev.what}`, '⚠');
   const statePhrase = ev.changed ? 'has changed since you last trusted it' : 'is not yet trusted';
-  const header = document.createElement('div');
-  header.className = 'prompt-card-header';
-  header.innerHTML =
-    `<span class="prompt-card-title"><span class="prompt-card-icon" aria-hidden="true">⚠</span>` +
-    `<span class="prompt-card-title-text">Untrusted ${escapeHtml(ev.what)}</span></span>` +
-    '<span class="prompt-resolved-badge"></span>';
-  card.appendChild(header);
-
-  const body = document.createElement('div');
-  body.className = 'prompt-card-body';
-
   const sub = document.createElement('div');
   sub.className = 'prompt-sub';
   sub.innerHTML = `<code class="inline-code">${escapeHtml(ev.configPath)}</code> ${statePhrase}. This file:`;
@@ -245,7 +128,7 @@ export function renderTrustCardView(ev: TrustRequestEvent, ctx: PromptCardContex
     .map(
       (row) =>
         `<div class="trust-diff-row">${row
-          .map((span) => `<span class="trust-span-${span.kind}">${escapeHtml(span.text)}</span>`)
+          .map((span) => `<span class="trust-span-${escapeHtml(span.kind)}">${escapeHtml(span.text)}</span>`)
           .join('')}</div>`
     )
     .join('');
@@ -258,67 +141,18 @@ export function renderTrustCardView(ev: TrustRequestEvent, ctx: PromptCardContex
     body.appendChild(ul);
   }
 
-  const controls = document.createElement('div');
-  controls.className = 'prompt-controls';
-
   const grid = document.createElement('div');
   grid.className = 'action-grid';
+  const resolve = (choice: 'trust' | 'without' | 'quit', label: string, outcome: PromptOutcome, icon: string) =>
+    reply({ type: 'trust_response', id: ev.id, choice }, { label, outcome, icon });
 
-  let settled = false;
-  const finalizeCard = (label: string, outcome: PromptOutcome, icon: string, expired = false) => {
-    if (settled) {
-      return;
-    }
-    settled = true;
-    ctx.openPromptCards.delete(ev.id);
-    if (expired) {
-      card.classList.add('is-expired');
-    }
-    controls.remove();
-    applyPromptOutcome(card, header, label, outcome, icon);
-    ctx.finishPromptOverlayCard(card);
-  };
-
-  const resolve = (choice: 'trust' | 'without' | 'quit', label: string, outcome: PromptOutcome, icon: string) => {
-    if (settled) {
-      return;
-    }
-    ctx.sendAtc({ type: 'trust_response', id: ev.id, choice });
-    finalizeCard(label, outcome, icon);
-  };
-
-  ctx.openPromptCards.set(ev.id, {
-    kind: 'trust',
-    expire: (label) => finalizeCard(label, 'muted', '–', true),
-  });
-
-  const withoutBtn = document.createElement('button');
-  withoutBtn.type = 'button';
-  withoutBtn.className = 'btn btn-primary btn-sm';
-  withoutBtn.textContent = 'Run Without Grants';
-  withoutBtn.addEventListener('click', () => resolve('without', 'Without grants', 'caution', '–'));
-
-  const trustBtn = document.createElement('button');
-  trustBtn.type = 'button';
-  trustBtn.className = 'btn btn-secondary btn-sm';
-  trustBtn.textContent = 'Trust Config';
-  trustBtn.addEventListener('click', () => resolve('trust', 'Trusted', 'allow', '✓'));
-
-  grid.appendChild(withoutBtn);
-  grid.appendChild(trustBtn);
-
+  actionButton(grid, 'Run Without Grants', 'btn btn-primary btn-sm', () =>
+    resolve('without', 'Without grants', 'caution', '–'));
+  actionButton(grid, 'Trust Config', 'btn btn-secondary btn-sm', () => resolve('trust', 'Trusted', 'allow', '✓'));
   const cancelRow = document.createElement('div');
   cancelRow.className = 'action-link-row';
-  const quitBtn = document.createElement('button');
-  quitBtn.type = 'button';
-  quitBtn.className = 'text-link-btn';
-  quitBtn.textContent = 'Cancel startup';
-  quitBtn.addEventListener('click', () => resolve('quit', 'Cancelled', 'deny', '✕'));
-  cancelRow.appendChild(quitBtn);
-
+  actionButton(cancelRow, 'Cancel startup', 'text-link-btn', () => resolve('quit', 'Cancelled', 'deny', '✕'));
   controls.appendChild(grid);
   controls.appendChild(cancelRow);
-  body.appendChild(controls);
-  card.appendChild(body);
-  ctx.mountPromptCard(card);
+  mount();
 }

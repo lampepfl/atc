@@ -111,7 +111,7 @@ private[ui] object StatusViews:
     out ++= headerLine(screen, "Usage & Context", modelSub, Cyan)
     out += blankGutter(screen)
 
-    // 1. Context section
+    // Context section
     val hasAutoCompact = autoCompactThreshold > 0.0 && autoCompactThreshold < 1.0
     val autoPct = math.round(autoCompactThreshold * 100)
     breakdown.window match
@@ -143,7 +143,7 @@ private[ui] object StatusViews:
 
     out += blankGutter(screen)
 
-    // 2. Session token summary
+    // Session token summary
     val total = byPurpose.foldLeft(Usage())((acc, entry) => acc + entry._2)
     val totalSum = total.input + total.output
     val totalText =
@@ -327,7 +327,7 @@ private[ui] object StatusViews:
       )
       out += blankGutter(screen)
 
-    // 1. Session Grants
+    // Session Grants
     if grants.isEmpty then
       out ++= wrapGuttered(screen, s"${styled("Session grants", Bold)}  ${styled("none", Dim)}")
     else
@@ -344,7 +344,7 @@ private[ui] object StatusViews:
 
     out += blankGutter(screen)
 
-    // 2. Files
+    // Files
     val fileRows = snapshot.fileRules.map: r =>
       Ansi.sanitizeInline(r.pattern) ->
         formatRuleBadges(screen, r.access, r.classified, r.locked, r.projectScoped.isDefined)
@@ -358,7 +358,7 @@ private[ui] object StatusViews:
       bodyRoom = bodyRoom,
     )
 
-    // 2b. Memory (when configured)
+    // Memory (when configured)
     if snapshot.memoryRules.nonEmpty || snapshot.classifiedMemoryPatterns.nonEmpty then
       out += blankGutter(screen)
       val memRows = snapshot.memoryRules.map: r =>
@@ -374,29 +374,17 @@ private[ui] object StatusViews:
         bodyRoom = bodyRoom,
       )
 
-    out += blankGutter(screen)
+    def accessList(title: String, allowed: List[String], denied: List[String], blocked: Boolean): Unit =
+      out += blankGutter(screen)
+      val note = if blocked then "  " + styled(s"blocked by $cleanMode mode", Yellow) else ""
+      out ++= wrapGuttered(screen, styled(title, Bold) + note)
+      out ++= renderRuleList(screen, "allowed", allowed, "(prompt every time)", Cyan)
+      if denied.nonEmpty then out ++= renderRuleList(screen, "refused", denied, "", Red)
 
-    // 3. Commands
-    val cmdNote =
-      if mode == Tui.ReadOnlyMode then "  " + styled("blocked by read-only mode", Yellow)
-      else ""
-    out ++= wrapGuttered(screen, styled("Commands", Bold) + cmdNote)
-    out ++= renderRuleList(screen, "allowed", snapshot.commands, "(prompt every time)", Cyan)
-    if snapshot.denyCommands.nonEmpty then
-      out ++= renderRuleList(screen, "refused", snapshot.denyCommands, "", Red)
+    accessList("Commands", snapshot.commands, snapshot.denyCommands, mode == Tui.ReadOnlyMode)
+    accessList("Network", snapshot.hosts, snapshot.denyHosts, cleanMode != Tui.FullMode)
 
-    out += blankGutter(screen)
-
-    // 4. Network
-    val netNote =
-      if cleanMode != Tui.FullMode then "  " + styled(s"blocked by $cleanMode mode", Yellow)
-      else ""
-    out ++= wrapGuttered(screen, styled("Network", Bold) + netNote)
-    out ++= renderRuleList(screen, "allowed", snapshot.hosts, "(prompt every time)", Cyan)
-    if snapshot.denyHosts.nonEmpty then
-      out ++= renderRuleList(screen, "refused", snapshot.denyHosts, "", Red)
-
-    // 5. Environment (only when configured)
+    // Environment (only when configured)
     if snapshot.environment.isDefined || snapshot.denyEnvironment.nonEmpty then
       out += blankGutter(screen)
       out ++= wrapGuttered(screen, styled("Environment", Bold))

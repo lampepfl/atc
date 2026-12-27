@@ -7,8 +7,32 @@ import atc.sandbox.ExecutionResult
 
 import java.io.{ByteArrayOutputStream, PrintStream}
 import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.Files
 
 class JsonReporterSuite extends munit.FunSuite:
+
+  test("headless turns emit startup warnings after start and decline unapproved writes"):
+    val cwd = TestEnv.tempDir("atc-json-project")
+    val globalDir = TestEnv.tempDir("atc-json-global")
+    Files.writeString(
+      globalDir.resolve("config.json"),
+      """{"providers":{"echo":{"api":"echo","models":{"echo":{}}}},"model":"echo","classifiedModel":"missing"}""",
+    )
+    val prompt = """run: requestFiles("note.txt", Access.Write, "save") { write("note.txt", "hello") }"""
+    val args = Cli.Args(cwd = cwd, prompt = Some(prompt), output = Cli.OutputFormat.Json)
+    val buffer = ByteArrayOutputStream()
+    val reporter = JsonReporter(PrintStream(buffer, true, UTF_8))
+    val exitCode = HeadlessRun(args, reporter, PrintStream(ByteArrayOutputStream()), globalDir)
+    val events = buffer.toString(UTF_8).linesIterator.map(ujson.read(_)).toList
+    assertEquals(events.head("type").str, "start")
+    assert(events.exists(e => e("type").str == "warn" && e("message").str.contains("classifiedModel")))
+    assert(!Files.exists(cwd.resolve("note.txt")))
+    assert(events.exists(e => e("type").str == "tool_end" && !e("success").bool))
+    val result = events.last
+    assertEquals(result("type").str, "result")
+    assertEquals(result("exitCode").num.toInt, exitCode)
+    assert(result("text").str.contains("non-interactive run cannot ask"), result)
+    assertEquals(result("usage")("input").num.toInt, 2)
 
   test("emits well-formed JSONL events covering the full turn lifecycle"):
     val buffer = ByteArrayOutputStream()

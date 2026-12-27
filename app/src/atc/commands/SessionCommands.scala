@@ -1,10 +1,10 @@
 package atc.commands
 
-import atc.{Debug, Models, SandboxRepl, SessionCore, TextFiles}
-import atc.agent.{Agent, AgentMessages, InputPredictor, SessionSnapshot, SessionStore}
+import atc.{Debug, Models, SessionCore, TextFiles}
+import atc.agent.{Agent, AgentMessages, SessionSnapshot, SessionStore}
 import atc.config.{ConfigEdits, ConfigValidation, ProjectTrust}
 import atc.host.Host
-import atc.perms.{Mode, Policy}
+import atc.perms.Mode
 import atc.platform.PlatformPath
 import atc.platform.PlatformPath./
 import atc.ui.Format
@@ -102,14 +102,8 @@ object SessionCommands:
       CompactNotice.Warn("The summary did not reduce context size; history unchanged.")
 
   /** Cycle (when `arg` is blank) or parse `arg` as a sandbox mode, restarting the REPL on change. */
-  def switchMode(
-    policy: Policy,
-    sandbox: SandboxRepl,
-    agent: Agent,
-    predictor: InputPredictor,
-    models: Models,
-    arg: String,
-  ): ModeResult =
+  private[atc] def switchMode(runtime: SessionCore.Runtime, arg: String): ModeResult =
+    import runtime.{models, policy}
     val target =
       if arg.trim.isEmpty then Right(policy.mode.next)
       else
@@ -121,7 +115,7 @@ object SessionCommands:
       case Right(m) =>
         val previous = policy.mode
         policy.mode = m
-        if SessionCore.restartRepl(sandbox, agent, predictor, s"the sandbox mode changed to ${m.label}") then
+        if runtime.restartRepl(s"the sandbox mode changed to ${m.label}") then
           models.useMode(m)
           ModeResult.Changed(m, s"mode -> ${m.describe} (fresh REPL)")
         else

@@ -197,39 +197,27 @@ final class Policy(
     scopeGrants: Scope => List[(K, Access)],
   ):
     def ceiling(key: K): Access =
-      var ceil = Access.Write
-      var rest = matchingFor(key)
-      while rest.nonEmpty do
-        rest.head.access.foreach(acc => if acc < ceil then ceil = acc)
-        rest = rest.tail
-      ceil
+      matchingFor(key).foldLeft(Access.Write)((limit, rule) => rule.access.fold(limit)(limit.min))
 
     def configPerm(key: K): Perm =
       var granted = Access.None
-      var ceil = Access.Write
+      var limit = Access.Write
       var classified = false
       var locked = false
-      var rest = matchingFor(key)
-      while rest.nonEmpty do
-        val r = rest.head
-        r.access.foreach: acc =>
-          if acc < ceil then ceil = acc
-          if r.grants(key) && granted < acc then granted = acc
-        if r.classified.contains(true) then classified = true
-        if r.locked then locked = true
-        rest = rest.tail
-      Perm(granted.min(ceil), classified = classified, locked = locked)
+      matchingFor(key).foreach: rule =>
+        rule.access.foreach: access =>
+          // Project rules outside their root still restrict access, but cannot grant it.
+          limit = limit.min(access)
+          if rule.grants(key) then granted = granted.max(access)
+        if rule.classified.contains(true) then classified = true
+        if rule.locked then locked = true
+      Perm(granted.min(limit), classified, locked)
 
-    def grantedAccess(s: Scope, key: K): Access =
+    private def grantedAccess(s: Scope, key: K): Access =
       var best = Access.None
-      var chain = s.chain
-      while chain.nonEmpty do
-        var gs = scopeGrants(chain.head)
-        while gs.nonEmpty do
-          val (grantedKey, acc) = gs.head
-          if best < acc && within(key, grantedKey) then best = acc
-          gs = gs.tail
-        chain = chain.tail
+      s.chain.foreach: ancestor =>
+        scopeGrants(ancestor).foreach: (grantedKey, access) =>
+          if best < access && within(key, grantedKey) then best = access
       best
 
     def effective(scopeId: ScopeId, key: K): Perm =
@@ -239,6 +227,20 @@ final class Policy(
         if configured.locked then configured
         else configured.copy(access = configured.access.max(grantedAccess(currentScope, key)))
       if mode.allowsWrite then perm else perm.copy(access = perm.access.min(Access.Read))
+
+    /** A redundant grant on the parent would widen stricter descendants. Only
+      * attach a grant to the child after an actual approval. */
+    def request(parentId: ScopeId, key: K, access: Access, subject: String)(approve: Perm => ScopeGrants): ScopeId =
+      val parent = scope(parentId)
+      if access == Access.Write && !mode.allowsWrite then
+        throw SecurityException(
+          s"Access denied: the sandbox is in ${mode.label} mode; writing $subject cannot be granted"
+        )
+      val current = effective(parentId, key)
+      if current.access >= access then openScope(parent)
+      else if current.locked then
+        throw SecurityException(s"Access denied: $subject is locked to ${current.access.label} by the configuration")
+      else openScope(parent, approve(current))
 
     def widenedSubpaths(parentId: ScopeId, access: Access)(descendant: R => Option[Descendant[K]]): List[String] =
       val exactTargets = mutable.LinkedHashSet[K]()
@@ -322,26 +324,15 @@ final class Policy(
   def effective(scopeId: ScopeId, p: Path): Perm = fileDomain.effective(scopeId, p)
 
   def requestFile(parentId: ScopeId, p: Path, access: Access, reason: String): ScopeId =
-    val parent = scope(parentId)
     val shown = PlatformPath.portable(p)
-    if access == Access.Write && !mode.allowsWrite then
-      throw SecurityException(
-        s"Access denied: the sandbox is in ${mode.label} mode; writing '$shown' cannot be granted"
-      )
-    val current = effective(parentId, p)
-    // A grant on `p` would also raise every stricter unlocked rule below it, so
-    // a request that needs no approval opens its scope without one.
-    if current.access >= access then openScope(parent)
-    else
-      if current.locked then
-        throw SecurityException(s"Access denied: '$shown' is locked to ${current.access.label} by the configuration")
+    fileDomain.request(parentId, p, access, s"'$shown'"): current =>
       val alsoChanges =
         if Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS) then Nil
         else
           val isDir = Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)
           fileDomain.widenedSubpaths(parentId, access)(_.pattern.descendantUnder(p, isDir))
       decide(FileRequest(p, access, current, reason, alsoChanges, ceiling(p)), s"${access.label} on '$shown'")
-      openScope(parent, fileGrants = List(p -> access))
+      ScopeGrants(files = List(p -> access))
 
   // ── memory ────────────────────────────────────────────────────────
 
@@ -378,24 +369,13 @@ final class Policy(
 
   def requestMemory(parentId: ScopeId, rawNamespace: String, access: Access, reason: String): ScopeId =
     val namespace = MemoryKey.normalizeNamespace(rawNamespace)
-    val parent = scope(parentId)
-    if access == Access.Write && !mode.allowsWrite then
-      throw SecurityException(
-        s"Access denied: the sandbox is in ${mode.label} mode; writing memory '$namespace' cannot be granted"
-      )
-    val current = effectiveMemory(parentId, namespace)
-    if current.access >= access then openScope(parent)
-    else
-      if current.locked then
-        throw SecurityException(
-          s"Access denied: memory '$namespace' is locked to ${current.access.label} by the configuration"
-        )
+    memoryDomain.request(parentId, namespace, access, s"memory '$namespace'"): current =>
       val alsoChanges = memoryDomain.widenedSubpaths(parentId, access)(_.pattern.descendantUnder(namespace))
       decide(
         MemoryRequest(namespace, access, current, reason, alsoChanges, memoryCeiling(namespace)),
         s"memory ${access.label} on '$namespace'",
       )
-      openScope(parent, memoryGrants = List(namespace -> access))
+      ScopeGrants(memory = List(namespace -> access))
 
   // ── commands ──────────────────────────────────────────────────────
 
@@ -430,7 +410,7 @@ final class Policy(
 
   /** Refuse any pattern in `requested` that collides with `denyCommands` (in either direction). */
   private[atc] def refuseDeniedCommands(requested: List[String]): Unit =
-    refuseDenied("command", normalized(requested), denyCommands, GlobMatcher.matchesCommand)
+    checkCommandPatterns(normalized(requested))
 
   def requestExec(
     parentId: ScopeId,
@@ -447,7 +427,7 @@ final class Policy(
     val checkedCommands = commands.flatMap: cmd =>
       val bare = GlobMatcher.stripLeadingAssignments(cmd)
       if bare.nonEmpty && bare != cmd then List(cmd, bare) else List(cmd)
-    refuseDenied("command", checkedCommands.distinct, denyCommands, GlobMatcher.matchesCommand)
+    checkCommandPatterns(checkedCommands.distinct)
     // A pattern counts as held when its own spelling is permitted, which does not make
     // it a subset: `./run.sh` is held under `*.sh` yet would also permit `./run.sh -x`.
     // The scope therefore holds only the patterns the user approved.
@@ -465,7 +445,7 @@ final class Policy(
           stages.filter: stage =>
             missingSet.contains(stage) || shownEnv.exists(assignment => missingSet.contains(s"$assignment $stage"))
       decide(ExecRequest(missing, reason, shownEnv, shownStages), s"commands ${missing.mkString(", ")}")
-    openScope(parent, commands = missing)
+    openScope(parent, ScopeGrants(commands = missing.map(GlobMatcher.compileCommandPattern)))
 
   /** Refuse a `requestExec` whose leading `NAME=` pattern collides with `denyEnv`. */
   private def refuseDeniedEnv(requested: List[String]): Unit =
@@ -476,12 +456,7 @@ final class Policy(
         denied <- denyEnv
         if EnvironmentRule.matchesName(name, denied) || EnvironmentRule.matchesName(denied, name)
       yield s"'$pattern' (denyEnv pattern '$denied')"
-    if hits.nonEmpty then
-      throw SecurityException(
-        s"Access denied by the configuration: the command ${if hits.size == 1 then "pattern" else "patterns"} " +
-          s"${hits.distinct.mkString(", ")} may not be granted, so the user is not asked. " +
-          "Do not retry: report this to the user instead."
-      )
+    refuseConflicts("command", hits)
 
   // ── network ───────────────────────────────────────────────────────
 
@@ -535,23 +510,14 @@ final class Policy(
     if !mode.allowsNetwork then
       throw SecurityException(s"Access denied: the sandbox is in ${mode.label} mode; the network is not reachable")
     val patterns = NetworkPattern.parseAll(requested)
-    refuseDeniedNetwork(patterns)
+    refuseConflicts("network", NetworkPattern.denyOverlapHits(patterns, compiledDenyHosts))
     // Coverage is directional: a standing grant covers a requested pattern only
     // when every concrete URL permitted by the request is already permitted.
     val missing = patterns.filterNot(patternCovered(parent, _))
     val granted =
       if missing.isEmpty then Nil
       else decideNet(NetRequest(missing.map(_.canonical), reason), missing)
-    openScope(parent, hosts = granted)
-
-  private def refuseDeniedNetwork(requested: List[NetworkPattern]): Unit =
-    val hits = NetworkPattern.denyOverlapHits(requested, compiledDenyHosts)
-    if hits.nonEmpty then
-      throw SecurityException(
-        s"Access denied by the configuration: the network ${if hits.size == 1 then "pattern" else "patterns"} " +
-          s"${hits.mkString(", ")} may not be granted, so the user is not asked. " +
-          "Do not retry: report this to the user instead."
-      )
+    openScope(parent, ScopeGrants(hosts = granted))
 
   /** Requested patterns trimmed, without blanks or duplicates, and sorted, so that the
     * prompt and the decision notes list them in the same order. */
@@ -563,18 +529,16 @@ final class Policy(
     * concrete command line, matches the other. With `denyCommands: ["rm *"]` that
     * refuses `requestExec(Set("rm -rf build"))`, which the deny pattern covers, and
     * `requestExec(Set("rm*"))`, which would cover the deny pattern. */
-  private def refuseDenied(
-    what: String,
-    requested: List[String],
-    denied: List[String],
-    matches: (String, String) => Boolean
-  ): Unit =
+  private def checkCommandPatterns(requested: List[String]): Unit =
     val hits =
       for
-        requestedPattern <- requested
-        deniedPattern <- denied
-        if matches(requestedPattern, deniedPattern) || matches(deniedPattern, requestedPattern)
-      yield s"'$requestedPattern' (deny pattern '$deniedPattern')"
+        pattern <- requested
+        denied <- denyCommands
+        if GlobMatcher.matchesCommand(pattern, denied) || GlobMatcher.matchesCommand(denied, pattern)
+      yield s"'$pattern' (deny pattern '$denied')"
+    refuseConflicts("command", hits)
+
+  private def refuseConflicts(what: String, hits: List[String]): Unit =
     if hits.nonEmpty then
       throw SecurityException(
         s"Access denied by the configuration: the $what ${if hits.size == 1 then "pattern" else "patterns"} " +
@@ -592,27 +556,21 @@ final class Policy(
           "Do not retry it; work within the current permissions and say what you need."
       )
 
-  private def applyDecision(
-    decision: Decision,
-    originalRequest: PermissionRequest,
-    originalWhat: String,
-    effectiveRequest: PermissionRequest,
-    effectiveWhat: String,
-  ): Unit =
-    recordDecision(decision, effectiveWhat)
+  private def applyDecision(decision: Decision, request: PermissionRequest, what: String): Unit =
+    recordDecision(decision, what)
     decision match
-      case Decision.Deny => throw SecurityException(s"Access denied by the user: $effectiveWhat")
+      case Decision.Deny => throw SecurityException(s"Access denied by the user: $what")
       case Decision.TimedOut =>
-        recordRejection(originalRequest, originalWhat)
+        recordRejection(request, what)
         throw SecurityException(
-          s"Access denied: nobody answered the permission request for $originalWhat in time, so it was auto-rejected"
+          s"Access denied: nobody answered the permission request for $what in time, so it was auto-rejected"
         )
       case Decision.Revise(_) =>
         throw SecurityException(
-          s"Permission request not approved: $originalWhat. The user supplied instructions to revise it."
+          s"Permission request not approved: $what. The user supplied instructions to revise it."
         )
       case Decision.AllowOnce => ()
-      case Decision.AllowSession | Decision.AllowAlways => remember(effectiveRequest)
+      case Decision.AllowSession | Decision.AllowAlways => remember(request)
 
   /** Put `request` to the user, or with `autoReject = Some(0)` reject it without asking.
     * Denial (by the user or on timeout) throws (`what` names what was refused); "allow for
@@ -620,8 +578,7 @@ final class Policy(
     * may open its scope. */
   private def decide(request: PermissionRequest, what: String): Unit =
     checkAutoRejectImmediate(request, what)
-    val decision = prompter.ask(request, autoRejectTimeout)
-    applyDecision(decision, request, what, request, what)
+    applyDecision(prompter.ask(request, autoRejectTimeout), request, what)
 
   /** Network-specific variant of [[decide]] that supports user-edited (e.g. URL-narrowed)
     * patterns returned in [[PermissionAnswer.hosts]], validating them against `denyHosts` before
@@ -630,18 +587,19 @@ final class Policy(
     val initialWhat = networkPhrase(requestedPatterns)
     checkAutoRejectImmediate(request, initialWhat)
     val answer = prompter.askAnswer(request, autoRejectTimeout)
-    val (effectiveRequest, effectivePatterns, effectiveWhat) = answer.hosts match
+    // Only an approval may replace the original targets. A timeout always records the original request.
+    answer.hosts match
       case Some(edited) if answer.decision.allows =>
         NetworkPattern.validateGrant(edited, compiledDenyHosts) match
-          case Right(pats) =>
-            val canon = pats.map(_.canonical)
-            (NetRequest(canon, request.reason), pats, networkPhrase(pats))
+          case Right(patterns) =>
+            applyDecision(answer.decision, request.copy(hosts = patterns.map(_.canonical)), networkPhrase(patterns))
+            patterns
           case Left(err) =>
             recordDecision(Decision.Deny, initialWhat)
             throw SecurityException(s"Access denied: edited network grant rejected ($err)")
-      case _ => (request, requestedPatterns, initialWhat)
-    applyDecision(answer.decision, request, initialWhat, effectiveRequest, effectiveWhat)
-    effectivePatterns
+      case _ =>
+        applyDecision(answer.decision, request, initialWhat)
+        requestedPatterns
 
   /** Record `request`'s grant on the base scope, for the rest of the session. */
   private def remember(request: PermissionRequest): Unit = base.updateGrants: g =>
@@ -670,15 +628,12 @@ final class Policy(
   def rejectionCount: Int = rejections.get.nextSeq
   def rejectedSince(count: Int): List[(PermissionRequest, String)] =
     rejections.get.entries.collect { case (seq, req, what) if seq >= count => (req, what) }.toList
-  def rejected: List[(PermissionRequest, String)] =
-    rejections.get.entries.map((_, req, what) => (req, what)).toList
+  def rejected: List[(PermissionRequest, String)] = rejectedSince(0)
 
   /** Whether a previously rejected request is still allowed to be granted in the active mode. */
   private def grantableInMode(request: PermissionRequest): Boolean = request match
-    case r: FileRequest if r.access == Access.Write => mode.allowsWrite
-    case _: FileRequest => true
-    case r: MemoryRequest if r.access == Access.Write => mode.allowsWrite
-    case _: MemoryRequest => true
+    case r: FileRequest => r.access != Access.Write || mode.allowsWrite
+    case r: MemoryRequest => r.access != Access.Write || mode.allowsWrite
     case _: ExecRequest => mode.allowsExec
     case _: NetRequest => mode.allowsNetwork
 
@@ -688,8 +643,8 @@ final class Policy(
     if !grantableInMode(request) then false
     else
       val removed = rejections.modify: log =>
-        val granted = log.entries.collect { case (_, r, what) if r == request => what }.toSet
-        (log.copy(entries = log.entries.filterNot((_, _, what) => granted.contains(what))), granted.nonEmpty)
+        val remaining = log.entries.filterNot(_._2 == request)
+        (log.copy(entries = remaining), remaining.size != log.entries.size)
       if removed then remember(request)
       removed
 
@@ -711,19 +666,8 @@ final class Policy(
 
   def decisionsSince(count: Int): List[(Decision, String)] = decisionLog.get.drop(count).toList
 
-  private def openScope(
-    parent: Scope,
-    fileGrants: List[(Path, Access)] = Nil,
-    memoryGrants: List[(String, Access)] = Nil,
-    commands: List[String] = Nil,
-    hosts: List[NetworkPattern] = Nil
-  ): ScopeId =
-    val s =
-      Scope(
-        ScopeId(nextId.getAndIncrement()),
-        Some(parent),
-        ScopeGrants(fileGrants, memoryGrants, commands.map(GlobMatcher.compileCommandPattern), hosts),
-      )
+  private def openScope(parent: Scope, grants: ScopeGrants = ScopeGrants()): ScopeId =
+    val s = Scope(ScopeId(nextId.getAndIncrement()), Some(parent), grants)
     scopes.put(s.id, s)
     s.id
 
@@ -741,10 +685,12 @@ final class Policy(
 
   def openScopeCount: Int = scopes.keysIterator.count(id => id != ScopeId.Base && isScopeOpen(id))
 
+  // Both the model summary and the client snapshot group classification-only rules.
+  private val (classifiedOnly, explicit) = rules.partition(_.classifiedOnly)
+  private val (classifiedMemOnly, explicitMem) = memoryRules.partition(_.classifiedOnly)
+
   /** Structured, read-only view of the configured policy rules for IDE clients. */
   private[atc] def snapshot: Policy.Snapshot =
-    val (classifiedOnly, explicit) = rules.partition(_.classifiedOnly)
-    val (classifiedMemOnly, explicitMem) = memoryRules.partition(_.classifiedOnly)
     val envDesc =
       if environmentRules.isEmpty then None
       else Some(PermissionRequest.visible(EnvironmentRule.describe(environmentRules)))
@@ -798,9 +744,6 @@ final class Policy(
 
   private def renderSummary(withSession: Boolean): String =
     val g = base.grants
-    // Rules that only mark paths classified are folded into one line; there are
-    // a dozen of them in a normal config and each says the same thing.
-    val (classifiedOnly, explicit) = rules.partition(_.classifiedOnly)
     def listOf(patterns: List[String]) = if patterns.isEmpty then "(none)" else patterns.mkString(", ")
     def session(patterns: List[String]) =
       val unique = patterns.distinct
@@ -818,7 +761,6 @@ final class Policy(
     if withSession && g.files.nonEmpty then
       lines += "Session file grants:"
       lines ++= g.files.reverse.distinct.map((p, a) => s"  ${PlatformPath.portable(p)}: ${a.label}")
-    val (classifiedMemOnly, explicitMem) = memoryRules.partition(_.classifiedOnly)
     if explicitMem.nonEmpty || classifiedMemOnly.nonEmpty || (withSession && g.memory.nonEmpty) then
       lines += "Memory rules (strictest matching rule wins; unmatched namespaces are inaccessible):"
       lines ++= explicitMem.map(r => s"  ${r.describe}")

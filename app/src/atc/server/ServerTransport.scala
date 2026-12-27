@@ -26,6 +26,11 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, At
 import java.util.concurrent.locks.ReentrantLock
 import scala.util.control.NonFatal
 
+/** Client-supplied correlation ids are distinct from server-generated prompt ids. */
+private[server] opaque type ClientRequestId <: String = String
+private[server] object ClientRequestId:
+  def from(raw: Option[String]): Option[ClientRequestId] = raw.filter(_.nonEmpty)
+
 /** Sequential actions enqueued by [[ServerTransport]] for the setup or session loop thread. */
 private[server] enum ServerAction:
   case Prompt(text: String, rawImages: Option[ujson.Value], generation: Long)
@@ -80,14 +85,14 @@ private[server] enum ServerAction:
   case Compact(instructions: String, generation: Long)
   case SaveSession(path: String)
   case ResumeSession(path: String)
-  case ListSessions(requestId: Option[String])
+  case ListSessions(requestId: Option[ClientRequestId])
   case ToggleSkill(name: String, source: String, enabled: Boolean)
   case DeleteSkill(name: String, source: String)
   case InitProject
   case GetState
   case WakeMonitor
   /** Wraps `action` so `takeAction` emits `request_done` with `requestId` once it (and any follow-up turns) finish. */
-  case Tracked(action: ServerAction, requestId: String)
+  case Tracked(action: ServerAction, requestId: ClientRequestId)
   case Quit
 
 /** Reusable buffered line reader that scans 8 KiB chunks for `\n`, strips `\r`, enforces
@@ -100,52 +105,30 @@ private[server] final class BoundedLineReader(reader: Reader, maxChars: Int):
   /** Read the next `\n`-terminated line (or EOF tail). Returns `Right(None)` at EOF,
     * `Right(Some(line))` when within `maxChars`, or `Left(totalChars)` when oversized. */
   def nextLine(): Either[Long, Option[String]] =
-    val sb = java.lang.StringBuilder()
-    var overflow: Long = 0L
-    var sawAny = false
+    val line = java.lang.StringBuilder()
+    var length = 0L
+    var sawInput = false
     var done = false
     while !done do
       if pos >= len then
-        len = reader.read(buf, 0, buf.length)
+        len = reader.read(buf)
         pos = 0
-        if len == -1 then
-          len = 0
-          done = true
-      if !done then
-        sawAny = true
+        if len < 0 then done = true
+      if pos < len then
+        sawInput = true
         val start = pos
-        var nl = -1
-        var i = start
-        while i < len && nl < 0 do
-          if buf(i) == '\n' then nl = i
-          i += 1
-        val chunkEnd = if nl >= 0 then nl else len
-        pos = if nl >= 0 then nl + 1 else len
-        if nl >= 0 then done = true
-        if overflow > 0L then overflow += (chunkEnd - start).toLong
-        else
-          var segStart = start
-          var j = start
-          while j < chunkEnd && overflow == 0L do
-            if buf(j) == '\r' then
-              val segLen = j - segStart
-              if segLen > 0 then
-                if sb.length.toLong + segLen.toLong <= maxChars.toLong then sb.append(buf, segStart, segLen)
-                else
-                  overflow = sb.length.toLong + (chunkEnd - segStart).toLong
-                  sb.setLength(0)
-              segStart = j + 1
-            j += 1
-          if overflow == 0L then
-            val segLen = chunkEnd - segStart
-            if segLen > 0 then
-              if sb.length.toLong + segLen.toLong <= maxChars.toLong then sb.append(buf, segStart, segLen)
-              else
-                overflow = sb.length.toLong + segLen.toLong
-                sb.setLength(0)
-    if !sawAny then Right(None)
-    else if overflow > 0L then Left(overflow)
-    else Right(Some(sb.toString))
+        while pos < len && buf(pos) != '\n' && buf(pos) != '\r' do pos += 1
+        length += pos - start
+        if length <= maxChars then line.append(buf, start, pos - start)
+        else line.setLength(0)
+        if pos < len then
+          done = buf(pos) == '\n'
+          if !done && length > maxChars then length += 1 // Count raw characters once discarding.
+          pos += 1
+
+    if !sawInput then Right(None)
+    else if length > maxChars then Left(length)
+    else Right(Some(line.toString))
 
 /** Non-blocking JSONL stdio transport for [[AgentServer]].
   *
@@ -212,7 +195,7 @@ private[server] final class ServerTransport(
     val _ = actions.sendOrClosed(action)
 
   /** Tracks the `requestId` of the action currently being handled; accessed only on the loop thread. */
-  private var activeRequest: Option[String] = None
+  private var activeRequest: Option[ClientRequestId] = None
 
   /** Dequeue the next action, first emitting `request_done` for the previously tracked action (if any). */
   def takeAction(): ServerAction =
@@ -403,7 +386,7 @@ private[server] final class ServerTransport(
         case Some(session) => action(session)
         case None => emit(ServerEvent.Info("Finish setting up a model provider first to start a session."))
 
-    val requestId = strOpt("requestId").filter(_.nonEmpty)
+    val requestId = ClientRequestId.from(strOpt("requestId"))
     def offerTracked(action: ServerAction): Unit =
       offerAction(requestId.fold(action)(ServerAction.Tracked(action, _)))
 
@@ -488,7 +471,7 @@ private[server] final class ServerTransport(
       case "compact" => offerAction(ServerAction.Compact(str("instructions"), cancelGeneration.get()))
       case "save_session" => offerAction(ServerAction.SaveSession(str("path")))
       case "resume_session" => offerAction(ServerAction.ResumeSession(str("path")))
-      case "list_sessions" => offerAction(ServerAction.ListSessions(strOpt("requestId").filter(_.nonEmpty)))
+      case "list_sessions" => offerAction(ServerAction.ListSessions(requestId))
       case "revoke_grant" =>
         val (kind, target, access, idx, all) =
           (strOpt("kind"), strOpt("target"), strOpt("access"), intOpt("index"), bool("all"))
@@ -559,7 +542,7 @@ private[server] final class ServerTransport(
   private def dispatchPromptOrSteer(
     text: String,
     rawImages: Option[ujson.Value],
-    requestId: Option[String],
+    requestId: Option[ClientRequestId],
   ): Unit =
     val hasImages = rawImages.exists:
       case arr: ujson.Arr => arr.value.nonEmpty

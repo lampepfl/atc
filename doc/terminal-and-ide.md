@@ -42,6 +42,13 @@ when to open the next prompt. `complete` and `load_images` reply directly with `
 policy checks are enforced centrally; classified paths are returned by name without being read
 until the user confirms.
 
+In a `state` event, `projectConfigExists` controls whether to offer initialization in the
+working directory. The optional `projectScopeAvailable` flag controls the Project save
+option for settings, models, and effort. It includes an enclosing project's configuration
+and excludes the global file. Older servers expose only `projectConfigExists` and
+`parentProjectConfig`. An explicit Project choice without a project file applies only
+to the current session and leaves the last selected model unchanged.
+
 The modules under `app/src/atc/server/`:
 
 - `AgentServer` — entry point orchestrating `ServerTransport`, `Onboarding`, and `ServerSession`.

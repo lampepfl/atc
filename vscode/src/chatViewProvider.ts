@@ -8,8 +8,9 @@ import {
   isAllowedWebviewCommand,
   sanitizeUiText,
 } from './hostSecurity';
-import { BlockingPromptEvent, isBlockingPromptEvent, PendingEventQueue } from './pendingEventQueue';
+import { isBlockingPromptEvent, PendingEventQueue } from './pendingEventQueue';
 import {
+  BlockingPromptEvent,
   ConnectionStatus,
   HostToWebviewMessage,
   SavedSessionSummary,

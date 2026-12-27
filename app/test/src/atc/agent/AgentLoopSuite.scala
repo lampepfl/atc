@@ -189,6 +189,23 @@ class AgentLoopSuite extends munit.FunSuite:
     assert(tr.output.contains("Missing 'code'"), tr.output)
     assert(env.session.isEmpty, "the REPL was started")
 
+  test("invalid tool arguments report the first problem without starting the REPL"):
+    val calls = List(
+      ToolCall("a", Prompts.ToolName, """{"extra":0,"other":1,"code":false}"""),
+      ToolCall("b", Prompts.ToolName, """{"code":7,"texts":false}"""),
+      ToolCall("c", Prompts.ToolName, """{"code":"   "}"""),
+      ToolCall("d", Prompts.ToolName, """{"code":null}"""),
+    )
+    withLoop(ScriptedModel("m", Seq(ScriptedModel.Comp(completion("x", calls, reason = "tool_use"))))): loop =>
+      loop.turn("go")
+      val results = loop.toolResults.head.results
+      assertEquals(results.map(_.callId), calls.map(_.id))
+      assert(results.forall(_.isError))
+      assert(results.head.output.contains("Unexpected argument(s) 'extra', 'other'"))
+      assert(results(1).output.contains("The 'code' argument must be a string"))
+      assert(results.drop(2).forall(_.output.contains("Missing 'code'")))
+      assert(loop.env.session.isEmpty)
+
   /** A `run_scala` call with `texts`, its arguments built as a provider would send them. */
   private def withTexts(id: String, code: String, texts: ujson.Value): ToolCall =
     ToolCall(id, Prompts.ToolName, ujson.write(ujson.Obj("code" -> code, "texts" -> texts)))
