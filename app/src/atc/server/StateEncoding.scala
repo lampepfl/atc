@@ -91,13 +91,13 @@ private[server] trait StateEncoding:
     offeredSummary: String,
     chatGptEmail: Option[String],
     catalog: Option[ModelCatalog],
+    configFiles: List[String],
   ): ProviderInfo =
     val api = provider.api.getOrElse("")
     val canonical = ProviderConfig.canonicalApi(api).getOrElse(api)
     val isChatGpt = canonical == "chatgpt"
     val preset = ProviderPreset.all.find(_.name == name)
-    val keyVar =
-      provider.key.flatMap(KeyBindings.envRefName).orElse(provider.keyEnv).orElse(preset.flatMap(_.keyVariable))
+    val keyVar = provider.keyVariable.orElse(preset.flatMap(_.keyVariable))
     val apiKey = keys.apiKey(provider)
     // A disabled provider or model has no availability to report.
     val live = catalog.filter(_ => provider.enabled)
@@ -122,6 +122,7 @@ private[server] trait StateEncoding:
       keyUrl = preset.flatMap(_.keyUrl),
       chatGPTEmail = chatGptEmail.filter(_ => isChatGpt),
       unavailableReason = live.flatMap(_.providerUnavailable(name)),
+      configFiles = configFiles,
     )
 
   def providerChoice(choice: ProviderEdits.Choice, inUse: Boolean): ProviderChoiceInfo =

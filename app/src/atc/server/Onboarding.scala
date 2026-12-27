@@ -124,7 +124,12 @@ private[server] final class Onboarding(
         offered,
         email,
         catalog,
+        editedFiles(configuration, ProviderEdits.remove(name)),
       )
+
+  /** The config files `edits` would change, as shown to the user. */
+  def editedFiles(configuration: Configuration, edits: List[ProviderEdits.Edit]): List[String] =
+    SessionCore.providerEditFiles(configuration.layers, edits, globalPath).keys.toList.map(PlatformPath.display).sorted
 
   def parentProjectConfigDisplay: Option[String] =
     Config.projectRoot(cwd)
@@ -327,8 +332,7 @@ private[server] final class Onboarding(
             case None =>
               if existingOpt.exists(_.models.nonEmpty) && sameServer then Nil
               else
-                val keyVar = base.key.flatMap(KeyBindings.envRefName).orElse(base.keyEnv)
-                val varHint = keyVar.fold("API key")(v => s"API key ($v)")
+                val varHint = base.keyVariable.fold("API key")(v => s"API key ($v)")
                 throw IllegalArgumentException(s"Enter an $varHint to fetch models for $providerName.")
             case Some(spec) =>
               val fetched =
@@ -430,7 +434,11 @@ private[server] final class Onboarding(
     lists: ModelListStore,
   ): Either[String, (String, Option[String], Boolean)] =
     val globalMissing = !Files.isRegularFile(globalPath)
-    val providers = if globalMissing then Map.empty[String, ProviderConfig] else configuration.settings.providers
+    // Without a global config the starter's providers are in use. Adding one starts a config with
+    // that provider alone, but one named with neither preset nor api is being reconfigured.
+    val adding = save.preset.trimmedOption.isDefined || save.api.trimmedOption.isDefined
+    val providers =
+      if globalMissing && adding then Map.empty[String, ProviderConfig] else configuration.settings.providers
     save.validateProvider(providers, configuration.keys).flatMap: change =>
       val providerName = change.name
       val keyBinding = change.keyVariable.zip(save.apiKey.trimmedOption)

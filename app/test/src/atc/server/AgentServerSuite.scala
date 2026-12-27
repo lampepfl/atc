@@ -7,6 +7,7 @@ import atc.config.{ModelConfig, ModelSpec, ProviderEdits}
 import atc.lib.{TaskNotes, Todo, TodoStatus}
 import atc.llm.{ImageInput, Images, LocalServer, Msg, TokenUsage, ToolCall, ToolResult}
 import atc.perms.{Access, Decision, ExecRequest, FileRequest, MemoryRequest, NetRequest, Perm, PermissionRequest}
+import atc.platform.PlatformPath
 import atc.protocol.Wire
 import atc.skills.{DiffLineKind, SkillDiffLine, SkillFileAction, SkillFilePreview, SkillWritePreview}
 
@@ -637,6 +638,7 @@ class AgentServerSuite extends munit.FunSuite, ServerFixture:
 
   test("in-session provider, model, key, and scoped effort configuration never leaks API keys"):
     val (project, globalDir) = setupEchoProject()
+    val globalConfig = globalDir.resolve("config.json").nn
     val harness = ServerHarness(Cli.Args(cwd = project, server = true), globalDir)
     try
       val ready = harness.collectUntil(_("type").str == "ready").last
@@ -694,10 +696,15 @@ class AgentServerSuite extends munit.FunSuite, ServerFixture:
       val effState = harness.collectUntil(e => e("type").str == "state" && e("model")("effort").str == "low").last
       assertEquals(effState("defaultEffort").str, "low")
 
-      // 4. Attempting to disable active provider fails safely; switching back allows disabling it.
-      harness.send(ujson.Obj("type" -> "toggle_provider", "name" -> "ollama", "enabled" -> false))
-      val blockedErr = harness.collectUntil(_("type").str == "error").last
-      assert(blockedErr("message").str.contains("switch to another model"), blockedErr("message").str)
+      // 4. Attempting to disable or remove the active provider fails safely; switching back allows both.
+      for request <- List(
+          ujson.Obj("type" -> "toggle_provider", "name" -> "ollama", "enabled" -> false),
+          ujson.Obj("type" -> "remove_provider", "name" -> "ollama"),
+        )
+      do
+        harness.send(request)
+        val blockedErr = harness.collectUntil(_("type").str == "error").last
+        assert(blockedErr("message").str.contains("switch to another model"), blockedErr("message").str)
 
       harness.send(ujson.Obj("type" -> "set_model", "model" -> "echo/echo", "scope" -> "session"))
       harness.collectUntil(e => e("type").str == "state" && e("model")("ref").str == "echo/echo")
@@ -726,6 +733,16 @@ class AgentServerSuite extends munit.FunSuite, ServerFixture:
       harness.send(ujson.Obj("type" -> "command", "line" -> "/perms"))
       val permsPanelEvt = harness.collectUntil(_("type").str == "open_panel").last
       assertEquals(permsPanelEvt("panel").str, "permissions")
+
+      // 6. The state names the config file a removal changes; removing keeps the saved key.
+      val listed = disabledState("providers").arr.find(_("name").str == "ollama").get
+      assertEquals(listed("configFiles").arr.map(_.str).toList, List(PlatformPath.display(globalConfig)))
+      harness.send(ujson.Obj("type" -> "remove_provider", "name" -> "ollama"))
+      harness.collectUntil(e => e("type").str == "state" && !e("providers").arr.exists(_("name").str == "ollama"))
+      assertEquals(ujson.read(Files.readString(globalConfig).nn)("providers").obj.keySet.toSet, Set("echo"))
+      assert(Files.readString(globalDir.resolve("keys.properties")).nn.contains(secretValue))
+      harness.send(ujson.Obj("type" -> "remove_provider", "name" -> "ollama"))
+      assertEquals(harness.collectUntil(_("type").str == "error").last("message").str, "Unknown provider 'ollama'.")
     finally harness.close()
 
   test("mismatched response types are rejected, cancel emits prompt_cancelled, and EOF exits cleanly"):

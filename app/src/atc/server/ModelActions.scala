@@ -4,7 +4,7 @@ import atc.protocol.{ModelRefreshInfo, ServerEvent}
 import atc.{Debug, SessionCore}
 import atc.commands.{ConfigCommands, ModelCommands, SessionCommands}
 import atc.config.{Config, ConfigEdits, ModelCatalog, ModelConfig, ModelSpec, ObjectText, ProviderConfig, ProviderEdits}
-import atc.server.ProviderChanges.modelEdit
+import atc.server.ProviderChanges.{modelEdit, trimmedOption}
 import atc.platform.PlatformPath
 import atc.ui.Format
 
@@ -130,7 +130,8 @@ private[server] final class ModelActions(
       case Left(err) =>
         transport.emit(ServerEvent.Error(err))
 
-  def saveProvider(save: ServerAction.SaveProvider): Unit =
+  /** Add or reconfigure a provider. Returns true once it is saved and reloaded. */
+  def saveProvider(save: ServerAction.SaveProvider): Boolean =
     onboarding.handleSaveProvider(save, models.configuration, models.lists) match
       case Right((providerName, modelRefOpt, createdGlobal)) =>
         try
@@ -144,14 +145,26 @@ private[server] final class ModelActions(
               predictor.start()
           transport.emit(ServerEvent.ProviderSaved(providerName, createdGlobal, modelRefOpt))
           transport.emit(ServerEvent.Success(s"Saved provider '$providerName'."))
+          // The key goes to the global key file, and a project's key file is read before it.
+          val keys = models.configuration.keys
+          val effective = models.configuration.settings.providers.get(providerName).flatMap(keys.apiKey)
+          if save.apiKey.trimmedOption.exists(typed => effective.exists(_ != typed)) then
+            transport.emit(
+              ServerEvent.Warn(
+                s"This project's ${Config.KeysFile} sets another key for $providerName, which is used here."
+              )
+            )
           state.emitState()
+          true
         catch
           case NonFatal(e) =>
             transport.emit(
               ServerEvent.Error(s"Saved provider '$providerName' but reload failed: ${Debug.message(e)}")
             )
+            false
       case Left(err) =>
         transport.emit(ServerEvent.Error(err))
+        false
 
   /** Model belonging to `provider` currently referenced by the session or config, with its role. */
   def usedModel(provider: String): Option[(ModelSpec, String)] =
@@ -178,6 +191,19 @@ private[server] final class ModelActions(
               s"$name turned ${if enabled then "on" else "off"}",
               emitOnError = true,
             )
+
+  /** Delete a provider from every config file naming it. Its key stays bound, since another
+    * provider may share it. Returns true if it was removed. */
+  def removeProvider(name: String): Boolean =
+    if !models.configuration.settings.providers.contains(name) then
+      transport.emit(ServerEvent.Error(s"Unknown provider '$name'."))
+      false
+    else
+      usedModel(name) match
+        case Some((m, role)) =>
+          transport.emit(ServerEvent.Error(s"${m.ref} is $role; switch to another model before removing $name."))
+          false
+        case None => applyProviderEdit(ProviderEdits.remove(name), s"$name removed")
 
   /** Restrict a provider to `selectedIds`, or drop its model entries (`mode == "all"`) to offer
     * every listed model. Returns true if the change succeeded. */

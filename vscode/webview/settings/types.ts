@@ -155,6 +155,7 @@ export interface ProviderDetailState {
   draftApiKey: string;
   draftUrl: string;
   dirtyUrl: boolean;
+  confirmingRemove?: boolean;
 }
 
 export interface ChatGptOAuthState {

@@ -272,22 +272,23 @@ private[server] final class ServerMenus(
       case Some(p) =>
         val toggle = (if p.enabled then "Turn off" else "Turn on") ->
           (() => modelActions.toggleProvider(name, !p.enabled))
+        val api = p.api.flatMap(ProviderConfig.canonicalApi)
         // Dropping the entries removes every alias of the provider, so none of its models may be in use.
         val showAll = "Offer every model it lists (drop its model entries)" ->
           (() =>
-            modelActions.usedModel(name) match
-              case Some((m, role)) =>
-                ui.error(s"${m.ref} is $role; switch to another model before dropping model entries.")
-                false
-              case None =>
-                val files = SessionCore
-                  .providerEditFiles(models.configuration.layers, ProviderEdits.showAll(name), globalPath)
-                  .keys.toList.map(PlatformPath.display).sorted.mkString(" and ")
-                val entriesLabel = Format.plural(p.models.size, "model entry", "model entries")
-                val question = s"Remove $name's $entriesLabel (and their settings) from $files?"
-                ui.chooseOrBack(question, List("Drop them")).isDefined &&
-                modelActions.shortlistProviderModels(name, "all", Nil)
+            !refusedInUse(name, "dropping model entries") && {
+              val files = filesOf(ProviderEdits.showAll(name))
+              val question = s"Remove $name's ${entriesLabel(p)} (and their settings) from $files?"
+              ui.chooseOrBack(question, List("Drop them")).isDefined &&
+              modelActions.shortlistProviderModels(name, "all", Nil)
+            }
           )
+        val setKey = (if models.configuration.keys.apiKey(p).isDefined then "Replace" else "Set") + " API key" +
+          p.keyVariable.fold("")(v => s" ($v)")
+        val reconfigure = List(
+          setKey -> (() => changeKey(name)),
+          s"Change base URL (${p.url.getOrElse("provider default")})" -> (() => changeUrl(name, p)),
+        )
         val signIn = "Sign in with ChatGPT" ->
           (() =>
             val signedIn = onboarding.signIn(ui, again = true)
@@ -297,16 +298,68 @@ private[server] final class ServerMenus(
             signedIn
           )
         val offered = List(toggle, "Select models" -> (() => chooseModels(name, p))) ++
-          Option.when(models.catalog.refreshable.exists(_.provider == name))("Refresh models" ->
+          Option.when(canRefresh(name))("Refresh models" ->
             (() =>
               modelActions.refreshModels(name, waitForResult = true)
               true
             )) ++
           Option.when(p.models.nonEmpty)(showAll) ++
-          Option.when(p.api.flatMap(ProviderConfig.canonicalApi).contains("chatgpt"))(signIn)
+          Option.when(api.contains("chatgpt"))(signIn) ++
+          (if api.exists(ProviderConfig.KeyApis.contains) then reconfigure else Nil) :+
+          ("Remove this provider" -> (() => removeProvider(name, p)))
         ui.chooseOrBack(name, offered.map(_._1)) match
           case Some(index) if !offered(index)._2() => providerActions(name)
           case _ => ()
+
+  private def canRefresh(name: String): Boolean = models.catalog.refreshable.exists(_.provider == name)
+
+  private def entriesLabel(p: ProviderConfig): String =
+    Format.plural(p.models.size, "model entry", "model entries")
+
+  /** Report a model of `provider` in use, which must be switched away from before `doing`. */
+  private def refusedInUse(provider: String, doing: String): Boolean =
+    val used = modelActions.usedModel(provider)
+    used.foreach((m, role) => ui.error(s"${m.ref} is $role; switch to another model before $doing."))
+    used.isDefined
+
+  /** The config files `edits` would change, for a confirmation. */
+  private def filesOf(edits: List[ProviderEdits.Edit]): String =
+    onboarding.editedFiles(models.configuration, edits).mkString(" and ")
+
+  private def removeProvider(name: String, p: ProviderConfig): Boolean =
+    !refusedInUse(name, s"removing $name") && {
+      val files = filesOf(ProviderEdits.remove(name))
+      val what = if p.models.isEmpty then name else s"$name and its ${entriesLabel(p)}"
+      val kept = p.keyVariable.filter(models.configuration.keys.names.contains)
+        .fold("")(v => s" Its key stays in ${Config.KeysFile} as $v.")
+      ui.chooseOrBack(s"Remove $what from $files?$kept", List("Remove")).isDefined &&
+      modelActions.removeProvider(name)
+    }
+
+  private def changeKey(name: String): Boolean =
+    ProviderPreset.all.find(_.name == name).flatMap(_.keyUrl).foreach(url => ui.info(s"Create a key at $url"))
+    val keyFile = PlatformPath.display(onboarding.globalKeysPath)
+    ui.askSecret(s"New API key for $name (saved in $keyFile, readable only by you)")
+      .exists(key => reconfigure(name, key = key))
+
+  /** Ask for another base URL, and for a new key when it names a different server. */
+  private def changeUrl(name: String, p: ProviderConfig): Boolean =
+    ui.askText(s"New base URL for $name (now ${p.url.getOrElse("the provider's default")})").exists: typed =>
+      ProviderEdits.validateHttpUrl(typed) match
+        case Left(err) =>
+          ui.error(err)
+          false
+        // Custom headers may hold credentials too: saving refuses to move those, whatever the key.
+        case Right(url) if p.headers.isEmpty && ProviderChanges.needsNewKey(p, url) =>
+          ui.askSecret(s"API key for $url (the stored key belongs to the previous server)")
+            .exists(key => reconfigure(name, url = url, key = key))
+        case Right(url) => reconfigure(name, url = url)
+
+  /** Save a new key or URL, then fetch the model list to show whether the server accepts it. */
+  private def reconfigure(name: String, url: String = "", key: String = ""): Boolean =
+    val saved = modelActions.saveProvider(ServerAction.SaveProvider(name = name, url = url, apiKey = key))
+    if saved && canRefresh(name) then modelActions.refreshModels(name, waitForResult = true)
+    saved
 
   private def listModels(spec: ModelSpec): List[ModelSpec] =
     ChatModel.listModels(spec, models.configuration.hiddenEnvironmentVariables)

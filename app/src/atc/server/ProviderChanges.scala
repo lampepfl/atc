@@ -38,6 +38,10 @@ private[server] object ProviderChanges:
       case (None, None) => true
       case _ => normalizedOrigin(a).exists(origin => normalizedOrigin(b).contains(origin))
 
+  /** True when `url` is another server than `provider`'s, which must not receive its stored key. */
+  def needsNewKey(provider: ProviderConfig, url: String): Boolean =
+    !sameOrigin(provider.url, Some(url)) && (provider.key.isDefined || provider.keyEnv.isDefined)
+
   /** Probing and saving must agree on which credentials may travel to a new server. */
   def providerUrl(
     provider: ProviderConfig,
@@ -50,7 +54,7 @@ private[server] object ProviderChanges:
         if sameOrigin(provider.url, Some(url)) then Right(Some(url))
         else if provider.api.flatMap(ProviderConfig.canonicalApi).contains("chatgpt") || provider.headers.nonEmpty then
           Left("This provider uses sign-in or custom headers. Add a separate provider for a different server.")
-        else if newKey.isEmpty && (provider.key.isDefined || provider.keyEnv.isDefined) then
+        else if newKey.isEmpty && needsNewKey(provider, url) then
           Left("Enter an API key for the new server. Stored keys belong to the previous server.")
         else Right(Some(url))
 
@@ -101,7 +105,7 @@ private[server] object ProviderChanges:
             api <- ProviderConfig.canonicalApi(save.api.trimmedOption.getOrElse("openai"))
               .toRight(s"Unknown provider API '${save.api}' (expected: ${ProviderConfig.apiNames}).")
             url <- requested match
-              case None if api == "openai" || api == "anthropic" || api == "openai-responses" =>
+              case None if ProviderConfig.KeyApis.contains(api) =>
                 Left("Base URL is required for custom providers.")
               case _ => providerUrl(ProviderConfig(api = Some(api)), requested, typedKey)
           yield

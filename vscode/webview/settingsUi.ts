@@ -353,6 +353,10 @@ export class SettingsUiController {
       return true;
     }
     if (this.providerDetail) {
+      const name = this.providerDetail.name;
+      if (!this.state?.providers?.some((p) => p.name === name)) {
+        return false; // Removed, so its drafts have nothing left to apply to.
+      }
       if (this.providerDetail.subview !== 'main') {
         return true;
       }
@@ -861,8 +865,19 @@ export class SettingsUiController {
       this.providerDetail.subview = subviewBtn.dataset.provSubview as 'main' | 'shortlist' | 'add_model';
       if (this.providerDetail.subview === 'main') {
         this.editingModel = undefined;
+        this.providerDetail.confirmingRemove = false;
       }
       this.renderConfigSheet();
+      return true;
+    }
+    const removeConfirmed = target.closest('[data-prov-remove-confirm]') !== null;
+    if (this.providerDetail && (removeConfirmed || target.closest('[data-prov-remove], [data-prov-remove-cancel]'))) {
+      this.providerDetail.confirmingRemove = target.closest('[data-prov-remove]') !== null;
+      this.renderConfigSheet();
+      if (removeConfirmed) {
+        // The page closes once a state without the provider arrives; a refusal leaves it open.
+        this.host.sendAtc({ type: 'remove_provider', name: this.providerDetail.name });
+      }
       return true;
     }
     const saveDetailBtn = target.closest<HTMLButtonElement>('[data-prov-save-detail]');

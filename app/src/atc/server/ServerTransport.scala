@@ -51,17 +51,19 @@ private[server] enum ServerAction:
     apiKey: String,
     isNew: Boolean,
   )
+  /** Add a provider, or change the key or URL of the one called `name`; blank fields are kept. */
   case SaveProvider(
     name: String,
-    preset: String,
-    api: String,
-    url: String,
-    apiKey: String,
-    selectModel: String,
-    selectEffort: String,
-    initProject: Boolean,
+    preset: String = "",
+    api: String = "",
+    url: String = "",
+    apiKey: String = "",
+    selectModel: String = "",
+    selectEffort: String = "",
+    initProject: Boolean = false,
   )
   case ToggleProvider(name: String, enabled: Boolean)
+  case RemoveProvider(name: String)
   case ShortlistProviderModels(name: String, mode: String, selectedIds: List[String])
   case ConfigureModel(
     provider: String,
@@ -441,6 +443,7 @@ private[server] final class ServerTransport(
         )
       case "toggle_provider" =>
         offerAction(ServerAction.ToggleProvider(str("name"), bool("enabled")))
+      case "remove_provider" => offerAction(ServerAction.RemoveProvider(str("name")))
       case "shortlist_provider_models" =>
         offerAction(ServerAction.ShortlistProviderModels(str("name"), str("mode"), strList("selectedIds")))
       case "configure_model" =>

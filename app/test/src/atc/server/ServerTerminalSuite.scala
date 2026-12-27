@@ -3,7 +3,7 @@ package atc.server
 import atc.{Cli, TestEnv, TestImages}
 import atc.agent.{SessionSnapshot, SessionStore}
 import atc.lib.{TaskNotes, Todo, TodoStatus}
-import atc.llm.Msg
+import atc.llm.{LocalServer, Msg}
 import atc.protocol.{ClientMessage, ServerEvent, Wire}
 
 import java.io.{ByteArrayOutputStream, PrintStream}
@@ -100,6 +100,133 @@ class ServerTerminalSuite extends munit.FunSuite, ServerFixture:
       val models = h.until { case m: ServerEvent.MenuRequest => m }
       h.tell(ClientMessage.MenuResponse(models.id, None))
       assert(h.finish("model").exists { case i: ServerEvent.Info => i.message.startsWith("model:"); case _ => false })
+
+  /** A config with the `echo` model in use and a `gateway` provider holding `fields`. */
+  private def gatewayConfig(fields: (String, ujson.Value)*): String =
+    ujson.write(
+      ujson.Obj(
+        "providers" -> ujson.Obj(
+          "echo" -> ujson.Obj("api" -> "echo", "models" -> ujson.Obj("echo" -> ujson.Obj())),
+          "gateway" -> ujson.Obj.from(("api" -> ujson.Str("openai")) :: fields.toList),
+        ),
+        "model" -> "echo",
+        "predictInput" -> false,
+      ),
+      indent = 2,
+    )
+
+  private def modelList = """{"object":"list","data":[{"id":"m","object":"model"}]}"""
+
+  test("/providers removes a provider from every config file, unless one of its models is in use"):
+    val (project, globalDir) = setupEchoProject(""" "providers": { "gateway": { "models": { "b": {} } } } """)
+    val files = List(globalDir.resolve("config.json").nn, project.resolve(".atc/config.json").nn)
+    val keys = globalDir.resolve("keys.properties").nn
+    Files.writeString(
+      files.head,
+      gatewayConfig(
+        "url" -> "http://127.0.0.1:9/v1",
+        "key" -> "${GATEWAY_KEY}",
+        "models" -> ujson.Obj("a" -> ujson.Obj()),
+      ),
+    )
+    Files.writeString(keys, "GATEWAY_KEY=secret\n")
+    def providers(file: Path) = ujson.read(Files.readString(file).nn)("providers").obj.keySet.toSet
+    withServer(menus(project), globalDir): h =>
+      h.command("/providers", "remove")
+      h.pick(_.startsWith("echo "))
+      h.pick(_ == "Remove this provider")
+      assert(h.until { case e: ServerEvent.Error => e }.message.contains("switch to another model"))
+      h.pick(_ == "Back")
+
+      h.pick(_.startsWith("gateway "))
+      h.pick(_ == "Remove this provider")
+      val question = h.pick(_ == "Back").title
+      assert(question.contains("gateway and its 2 model entries") && question.contains(" and "), question)
+      assert(question.contains("GATEWAY_KEY") && !question.contains("secret"), question)
+      assertEquals(files.map(providers), List(Set("echo", "gateway"), Set("gateway")), "nothing removed yet")
+
+      h.pick(_ == "Remove this provider")
+      h.pick(_ == "Remove")
+      assert(h.until { case s: ServerEvent.Success => s }.message.startsWith("gateway removed"))
+      assert(!h.pick(_ == "Done").options.exists(_.startsWith("gateway ")))
+      h.finish("remove")
+    assertEquals(files.map(providers), List(Set("echo"), Set.empty[String]))
+    assertEquals(Files.readString(keys).nn, "GATEWAY_KEY=secret\n")
+
+  test("/providers changes a provider's key and base URL, and asks for a new key for another server"):
+    LocalServer.withServer(_ => (200, "application/json", modelList)): (first, firstRequests) =>
+      LocalServer.withServer(_ => (200, "application/json", modelList)): (second, secondRequests) =>
+        val (project, globalDir) = setupEchoProject()
+        val config = globalDir.resolve("config.json").nn
+        Files.writeString(config, gatewayConfig("url" -> first, "key" -> "${ATC_TEST_GATEWAY_KEY}"))
+        def gateway = ujson.read(Files.readString(config).nn)("providers")("gateway")
+        withServer(menus(project), globalDir): h =>
+          def answer(text: Option[String]): ServerEvent.InputRequest =
+            val input = h.until { case i: ServerEvent.InputRequest => i }
+            h.tell(ClientMessage.InputResponse(input.id, text))
+            input
+          def refreshed(): Unit =
+            h.until { case s: ServerEvent.Success if s.message.startsWith("Refreshed models: gateway") => s }
+            ()
+
+          h.command("/providers", "edit")
+          h.pick(_.startsWith("gateway "))
+          h.pick(_ == "Set API key (ATC_TEST_GATEWAY_KEY)")
+          assert(answer(Some("first-key")).secret)
+          refreshed()
+          assertEquals(firstRequests().last.headers("authorization"), "Bearer first-key")
+
+          // Another path on the same server keeps the key.
+          h.pick(_.startsWith("gateway "))
+          h.pick(_ == s"Change base URL ($first)")
+          assert(!answer(Some(s"$first/v2")).secret)
+          refreshed()
+          assertEquals(gateway("url").str, s"$first/v2")
+          assertEquals(firstRequests().last.headers("authorization"), "Bearer first-key")
+
+          // Another server needs its own key; without one nothing changes.
+          h.pick(_.startsWith("gateway "))
+          h.pick(_.startsWith("Change base URL"))
+          answer(Some(second))
+          assert(answer(None).secret)
+          h.pick(_.startsWith("Change base URL"))
+          assertEquals(gateway("url").str, s"$first/v2")
+          assertEquals(secondRequests(), Nil)
+          answer(Some(second))
+          answer(Some("second-key"))
+          refreshed()
+          assertEquals(gateway("url").str, second)
+          assertEquals(secondRequests().map(_.headers("authorization")).distinct, List("Bearer second-key"))
+          h.pick(_ == "Done")
+          h.finish("edit")
+        val keys = atc.config.KeyBindings.load(List(globalDir.resolve("keys.properties").nn))
+        assertEquals(keys.get("ATC_TEST_GATEWAY_KEY"), Some("first-key"))
+        assertEquals(gateway("key").str, "${GATEWAY_API_KEY}")
+        assertEquals(keys.get("GATEWAY_API_KEY"), Some("second-key"))
+
+  test("a provider is reconfigured without a global config, and a project key that wins is reported"):
+    LocalServer.withServer(_ => (200, "application/json", modelList)): (url, _) =>
+      val (project, globalDir) = setupEchoProject()
+      Files.delete(globalDir.resolve("config.json"))
+      Files.writeString(project.resolve(".atc/keys.properties"), "ATC_TEST_GATEWAY_KEY=project-key\n")
+      val explicit = TestEnv.tempDir("atc-explicit").resolve("mine.json").nn
+      Files.writeString(explicit, gatewayConfig("url" -> url, "key" -> "${ATC_TEST_GATEWAY_KEY}"))
+      withServer(menus(project).copy(config = Some(explicit), approveAll = true), globalDir): h =>
+        h.command("/providers", "edit")
+        h.pick(_.startsWith("gateway "))
+        h.pick(_.startsWith("Change base URL"))
+        val address = h.until { case i: ServerEvent.InputRequest => i }
+        h.tell(ClientMessage.InputResponse(address.id, Some(s"$url/v2")))
+        h.pick(_.startsWith("gateway "))
+        h.pick(_ == "Replace API key (ATC_TEST_GATEWAY_KEY)")
+        val key = h.until { case i: ServerEvent.InputRequest => i }
+        h.tell(ClientMessage.InputResponse(key.id, Some("global-key")))
+        val warning = h.until { case w: ServerEvent.Warn => w }.message
+        assert(warning.contains("keys.properties") && !warning.contains("project-key"), warning)
+        h.pick(_ == "Done")
+        h.finish("edit")
+      assertEquals(ujson.read(Files.readString(explicit).nn)("providers")("gateway")("url").str, s"$url/v2")
+      assert(!Files.exists(globalDir.resolve("config.json")), "the edit belongs to the -c file")
 
   test("ClientUi.chooseMany filters out-of-range indices and askSecretOrWait withdraws when done completes"):
     val cwd = TestEnv.tempDir("atc-clientui").toRealPath().nn

@@ -2,6 +2,10 @@
 
 All notable changes to the **ATC — Agent with Tracked Capabilities** VS Code extension are documented here.
 
+## [0.3.1]
+
+- **Remove Provider** on a provider's detail page deletes it from your config after a confirmation (requires an ATC version that supports it).
+
 ## [0.3.0]
 
 - Live token streaming speed indicator (`tok/s`) during reasoning and reply streaming.

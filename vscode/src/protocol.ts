@@ -97,6 +97,8 @@ export interface ProviderSummary {
   offeredSummary: string;
   hasExplicitModels: boolean;
   models: ConfiguredModelEntry[];
+  /** Config files naming the provider. Older servers omit them and cannot remove a provider. */
+  configFiles?: string[];
 }
 
 export interface ProviderModelChoice {
@@ -641,6 +643,7 @@ export type ClientMessage =
       initProject?: boolean;
     }
   | { type: 'toggle_provider'; name: string; enabled: boolean }
+  | { type: 'remove_provider'; name: string }
   | { type: 'shortlist_provider_models'; name: string; mode: 'shortlist' | 'all'; selectedIds?: string[] }
   | {
       type: 'configure_model';
