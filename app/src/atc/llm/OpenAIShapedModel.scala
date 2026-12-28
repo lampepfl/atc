@@ -80,11 +80,11 @@ private[llm] abstract class OpenAIShapedModel(spec: ModelSpec) extends SpecModel
     * (`context_length`), vLLM (`max_model_len`) and DeepSeek (`context_window`) report,
     * the `name` OpenRouter and DeepSeek give, and the efforts DeepSeek lists with its
     * default. A reported output limit is not taken: it would be sent with every request
-    * and reserved from the window. */
+    * and reserved from the window. A model that says it does not answer in text is left out. */
   private[atc] def listModels(): List[ModelSpec] =
     val options = RequestOptions.builder().timeout(Providers.ListTimeout).build()
     val models: ModelService = ModelServiceImpl(clientOptions)
-    models.list(options).items().asScala.toList.map: m =>
+    models.list(options).items().asScala.toList.filter(OpenAIShapedModel.answersInText).map: m =>
       // Gemini's compatible list names models `models/<id>`; its chat endpoint takes the bare id.
       val id = m.idOrThrow().stripPrefix("models/")
       val extra = m._allProperties().asScala
@@ -131,6 +131,14 @@ private[llm] object OpenAIShapedModel:
     Providers.key(spec).fold(b.fromEnv())(b.apiKey)
     spec.baseUrl.foreach(b.baseUrl)
     b.build()
+
+  /** Whether a listed model can hold a conversation. A router such as TrustedRouter lists image,
+    * speech and embedding models too and names what each returns in `architecture.output_modalities`;
+    * a model without that field is kept. */
+  private def answersInText(m: com.openai.models.models.Model): Boolean =
+    m._allProperties().asScala.get("architecture").flatMap(_.asObject().toScala).map(_.asScala)
+      .flatMap(_.get("output_modalities")).flatMap(_.asArray().toScala)
+      .forall(_.asScala.exists(_.asString().toScala.contains("text")))
 
   /** The body of a `thinking` switch: `{"type": "enabled"}` / `{"type": "disabled"}`. */
   def thinkingSwitch(on: Boolean): JsonValue =

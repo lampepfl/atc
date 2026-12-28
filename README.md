@@ -99,7 +99,7 @@ atc
 
 On first run, ATC walks you through choosing a provider and authenticating:
 
-- **API keys:** Anthropic, OpenAI, Google Gemini, OpenRouter, OpenCode Go, DeepSeek, and Z.ai (saved in `~/.atc/keys.properties` with owner-only permissions).
+- **API keys:** Anthropic, OpenAI, Google Gemini, OpenRouter, TrustedRouter, OpenCode Go, DeepSeek, and Z.ai (saved in `~/.atc/keys.properties` with owner-only permissions).
 - **Account / CLI sign-in:** Browser sign-in with ChatGPT, or reuse signed-in Claude Code /
   Antigravity (`agy`) CLIs.
 - **Custom / local endpoints:** Any OpenAI-compatible or Anthropic-compatible server (e.g., Ollama).
