@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 44">
+  <style>
+    :root { color: #202421 }
+    @media (prefers-color-scheme: dark) { :root { color: #f6f4ee } }
+  </style>
+  <path fill="currentColor" d="M16.75 5h2.5v7h-2.5zM11 10h14l2.5 3h-19zM8 27h20v3H8zM13 29h10l2 13h-5l-1-10h-2l-1 10h-5z"/>
+  <path fill="currentColor" fill-rule="evenodd" d="M2 14h32l-4 11H6zM6 17h5l1 5H8zm8 0h8l-.5 5h-7zm11 0h5l-2 5h-4z"/>
+  <circle cx="18" cy="4" r="3.5" fill="#d44129"/>
+</svg>

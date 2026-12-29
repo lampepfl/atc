@@ -527,7 +527,8 @@
     initLanguageDropdown();
     initThemeToggle();
     initMobileMenu();
-    bindTabGroup('[data-mech]', '[data-mech-panel]', 'data-mech', 'data-mech-panel');
+    var showMechanism = bindTabGroup('[data-mech]', '[data-mech-panel]', 'data-mech', 'data-mech-panel');
+    if (location.hash === '#secrets') showMechanism('classified');
     initInstallTabs();
     initTuiShowcase();
     initVscodeShowcase();

@@ -1,0 +1,502 @@
+/* ==========================================================================
+   ATC — Swiss Institutional Style (inspired by CD Bund / CYD Campus)
+   White header, glacier-slate hero, crisp 0px geometry, deep federal footer.
+   ========================================================================== */
+
+:root {
+  --white: #ffffff;
+  --glacier: #e7edee;
+  --surface: #f2f5f6;
+  --slate: #2f4356;
+  --slate-dark: #1d2d3d;
+  --slate-mid: #46596b;
+
+  --ink: #1c2833;
+  --text: #2c3844;
+  --subtle: #556472;
+  --line: #d4dde1;
+  --line-strong: #9fb0ba;
+
+  --red: #dc0018;
+  --blue: #006699;
+
+  --footer-bg: #2f4356;
+  --footer-text: #d6e1e8;
+  --footer-ink: #ffffff;
+
+  --content-w: 74rem;
+  --gutter: max(min(5vw, 3rem), calc((100% - var(--content-w)) / 2));
+
+  font-family: var(--font-sans);
+  color: var(--text);
+  background: var(--footer-bg);
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+  color-scheme: light;
+}
+
+[data-theme="dark"] {
+  --white: #151d26;
+  --glacier: #223140;
+  --surface: #1d2834;
+  --slate: #3b556e;
+  --slate-dark: #2c4156;
+  --slate-mid: #9bb1c4;
+
+  --ink: #f1f5f8;
+  --text: #cedae4;
+  --subtle: #92a6b8;
+  --line: #2d3e4f;
+  --line-strong: #4a6278;
+
+  --red: #ff4757;
+  --blue: #6bc2ee;
+
+  --footer-bg: #0e141b;
+  --footer-text: #b2c3d2;
+  --footer-ink: #ffffff;
+
+  color-scheme: dark;
+}
+
+.only-dark { display: none; }
+[data-theme="dark"] .only-light { display: none; }
+[data-theme="dark"] .only-dark { display: block; }
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--white);
+}
+
+h1, h2, h3, p, pre { margin: 0; }
+p { text-wrap: pretty; }
+
+h1, h2, h3 {
+  font-family: var(--font-sans);
+  color: var(--ink);
+}
+
+a {
+  color: var(--blue);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: .22em;
+  text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+  transition: color .12s ease, text-decoration-color .12s ease;
+}
+
+a:hover {
+  color: var(--red);
+  text-decoration-color: var(--red);
+}
+
+a svg { vertical-align: -.08em; }
+:focus-visible { outline: 2px solid var(--red); outline-offset: 2px; }
+
+/* Full-bleed horizontal bands aligned to the same container width */
+header,
+.intro,
+.topics,
+footer {
+  padding-inline: var(--gutter);
+}
+
+header, footer, nav, .brand, .colophon {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+/* 1. White Institutional Header */
+header {
+  background: var(--white);
+  padding-block: 1.2rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.brand {
+  font-size: 1.38rem;
+  font-weight: 600;
+  letter-spacing: -.015em;
+  line-height: 1;
+  gap: .55rem;
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.brand:hover { color: var(--ink); }
+
+.brand span {
+  margin-left: .6rem;
+  padding-left: .75rem;
+  border-left: 1px solid var(--line);
+  color: var(--subtle);
+  font-size: .88rem;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+
+nav, .colophon { gap: 1.85rem; }
+
+header nav a {
+  text-decoration: none;
+  font-size: .92rem;
+  font-weight: 500;
+  color: var(--ink);
+  padding-block: .25rem;
+  border-bottom: 2px solid transparent;
+  transition: color .12s ease, border-color .12s ease;
+}
+
+header nav a:hover {
+  color: var(--red);
+  border-bottom-color: var(--red);
+  text-decoration: none;
+}
+
+.theme-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  min-height: 0;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink);
+}
+
+.theme-toggle:hover {
+  border-color: var(--slate);
+  background: var(--slate);
+  color: #ffffff;
+}
+
+.theme-toggle .icon-sun { display: none; }
+[data-theme="dark"] .theme-toggle .icon-sun { display: block; }
+[data-theme="dark"] .theme-toggle .icon-moon { display: none; }
+
+/* 2. Glacier-Slate Hero Band */
+.intro {
+  background: var(--glacier);
+  border-bottom: 1px solid var(--line);
+  display: grid;
+  grid-template-columns: 1fr 1.06fr;
+  gap: 2.75rem;
+  align-items: center;
+  padding-block: 3.1rem 3.25rem;
+}
+
+h1 {
+  font-size: clamp(2rem, 3.4vw, 2.75rem);
+  font-weight: 600;
+  line-height: 1.14;
+  letter-spacing: -.02em;
+  margin-bottom: .55rem;
+  color: var(--ink);
+}
+
+.intro p {
+  font-size: 1rem;
+  line-height: 1.62;
+  max-width: 31em;
+}
+
+.intro p + p { margin-top: .95rem; }
+
+.intro .continuation {
+  font-size: clamp(1.15rem, 1.75vw, 1.4rem);
+  font-weight: 400;
+  line-height: 1.32;
+  color: var(--slate-mid);
+}
+
+.intro .signature {
+  margin-top: 1.35rem;
+  font-size: .9rem;
+  color: var(--subtle);
+  max-width: none;
+}
+
+.signature span { display: inline-block; }
+.signature svg { vertical-align: -.16em; margin-left: .18em; }
+
+.intro a { white-space: nowrap; }
+
+.illustration {
+  width: 100%;
+  height: auto;
+}
+
+.illustration.only-light { display: block; }
+[data-theme="dark"] .illustration.only-light { display: none; }
+[data-theme="dark"] .illustration.only-dark { display: block; }
+
+/* 3. Pure White Content Sheet */
+.topics {
+  background: var(--white);
+  display: grid;
+  grid-template-columns: minmax(0, 1.38fr) minmax(21rem, 1fr);
+  gap: 2.5rem clamp(2.75rem, 6vw, 4.75rem);
+  padding-block: 3.25rem 3.75rem;
+}
+
+h2 {
+  font-size: clamp(1.28rem, 1.8vw, 1.48rem);
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -.015em;
+  color: var(--ink);
+}
+
+.features {
+  grid-column: 2;
+  grid-row: 1 / 3;
+}
+
+.features ul {
+  margin: 1.1rem 0 0;
+  padding: 0;
+  list-style: none;
+  line-height: 1.6;
+  font-size: .95rem;
+}
+
+.features li + li {
+  margin-top: 1rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--line);
+}
+
+.features strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+/* Swiss institutional bordered action button */
+.guide-link {
+  display: inline-flex;
+  align-items: center;
+  gap: .5em;
+  margin-top: 1.5rem;
+  padding: .55rem 1.05rem;
+  border: 1px solid var(--slate);
+  font-size: .9rem;
+  font-weight: 600;
+  color: var(--ink);
+  text-decoration: none;
+  background: transparent;
+  transition: background-color .14s ease, color .14s ease, border-color .14s ease;
+}
+
+.guide-link:hover {
+  background: var(--slate);
+  border-color: var(--slate);
+  color: #ffffff;
+  text-decoration: none;
+}
+
+/* Sponsors */
+.sponsors {
+  border-top: 1px solid var(--line);
+  padding-top: 2rem;
+}
+
+.sponsors h2 {
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--subtle);
+}
+
+.sponsors a { display: inline-block; margin-top: 1rem; }
+.sponsors img.only-light { display: block; }
+[data-theme="dark"] .sponsors img.only-light { display: none; }
+[data-theme="dark"] .sponsors img.only-dark { display: block; }
+
+/* Installation (crisp 0px Swiss tabs & clean technical code panel) */
+.installer { margin-top: .85rem; }
+
+.toolbar:not([hidden]), [role="tablist"], .copy {
+  display: flex;
+  align-items: center;
+}
+
+.toolbar {
+  justify-content: space-between;
+  gap: .5rem;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: .95rem;
+}
+
+[role="tablist"] { gap: clamp(1rem, 2.2vw, 1.6rem); }
+
+button {
+  background: none;
+  border: 0;
+  padding: 0;
+  font-family: var(--font-sans);
+  font-size: .9rem;
+  font-weight: 500;
+  color: var(--subtle);
+  cursor: pointer;
+  min-height: 2.7rem;
+  transition: color .12s ease, border-color .12s ease, background-color .12s ease;
+}
+
+button:hover { color: var(--ink); }
+
+[role="tab"] {
+  border-bottom: 3px solid transparent;
+  margin-bottom: -1px;
+  white-space: nowrap;
+}
+
+[aria-selected="true"] {
+  border-bottom-color: var(--red);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.copy {
+  gap: .4rem;
+  font-size: .82rem;
+  font-weight: 600;
+  min-height: 1.95rem;
+  padding: .25rem .7rem;
+  border: 1px solid var(--slate-mid);
+  background: var(--white);
+  color: var(--ink);
+}
+
+.copy:hover {
+  background: var(--slate);
+  border-color: var(--slate);
+  color: #ffffff;
+}
+
+h3 {
+  font-size: .95rem;
+  font-weight: 600;
+  margin-block: 1.25rem .45rem;
+}
+
+code {
+  font-family: var(--font-mono);
+  font-size: .86em;
+  color: var(--ink);
+  background: var(--surface);
+  padding: .08em .3em;
+}
+
+pre {
+  padding: 1.1rem 1.25rem;
+  font-size: .84rem;
+  line-height: 1.75;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+pre code {
+  background: none;
+  padding: 0;
+  font-size: inherit;
+}
+
+/* Indent wrapped lines without changing the copied command. */
+pre span {
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: top;
+  padding-left: 2ch;
+  text-indent: -2ch;
+}
+
+.method p {
+  margin-top: .85rem;
+  font-size: .9rem;
+  color: var(--subtle);
+}
+
+.method p code { font-size: .86em; }
+
+/* 4. Deep Federal Slate Footer */
+footer {
+  background: var(--footer-bg);
+  padding-block: 2rem 2.5rem;
+  color: var(--footer-text);
+  font-size: .88rem;
+}
+
+footer a {
+  color: var(--footer-text);
+  text-decoration: none;
+}
+
+footer a:hover {
+  color: var(--footer-ink);
+  text-decoration: underline;
+  text-decoration-color: var(--footer-ink);
+}
+
+.scala {
+  display: inline-flex;
+  align-items: center;
+  gap: .5rem;
+  color: var(--footer-ink);
+  font-weight: 600;
+}
+
+/* Responsive */
+@media (max-height: 50rem) and (min-width: 54rem) {
+  header { padding-block: 1rem; }
+  .intro { padding-block: 2.4rem 2.5rem; }
+  .topics { padding-block: 2.4rem 2.8rem; }
+}
+
+@media (max-width: 68rem) {
+  .intro { gap: 2rem; }
+  .topics { column-gap: 2.75rem; }
+  pre { font-size: .8rem; padding: .95rem 1.05rem; }
+}
+
+@media (max-width: 54rem) {
+  .brand span { display: none; }
+  .topics { display: block; }
+  .features { margin-top: 2.25rem; border-top: 1px solid var(--line); padding-top: 2.25rem; }
+  .sponsors { margin-top: 2rem; }
+}
+
+@media (max-width: 44rem) {
+  :root { --gutter: 6vw; }
+  header { padding-block: 1rem; flex-wrap: wrap; gap: .8rem; }
+  .brand { font-size: 1.25rem; gap: .4rem; }
+  .brand svg { width: 1.45rem; height: auto; }
+  nav, .colophon { gap: 4.3vw; }
+  header nav, footer { font-size: .875rem; }
+  .intro {
+    grid-template-columns: 100%;
+    padding-block: 2.25rem 2rem;
+    gap: 1.5rem;
+  }
+  .illustration { width: min(100%, 26rem); justify-self: center; }
+  h1 { font-size: min(9vw, 2.45rem); }
+  .intro .continuation { font-size: min(4.8vw, 1.25rem); }
+  .topics { padding-block: 2.15rem 2.5rem; }
+  #install { position: relative; }
+  [role="tablist"] { width: 100%; justify-content: space-between; gap: .35rem; }
+  button { font-size: .84rem; }
+  .copy { position: absolute; top: -.2rem; right: 0; }
+  footer { flex-direction: column; align-items: start; gap: .75rem; }
+}
+
+@media (max-width: 23rem) {
+  header nav { gap: 3vw; font-size: .8rem; }
+  footer { font-size: .8rem; }
+  pre { padding-inline: 3vw; font-size: .75rem; }
+  button { font-size: .78rem; }
+}
