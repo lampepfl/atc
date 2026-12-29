@@ -275,25 +275,25 @@ h2 {
   font-weight: 600;
 }
 
-/* Swiss institutional bordered action button */
+/* Swiss institutional primary action button */
 .guide-link {
   display: inline-flex;
   align-items: center;
   gap: .5em;
   margin-top: 1.5rem;
-  padding: .55rem 1.05rem;
-  border: 1px solid var(--slate);
+  padding: .6rem 1.15rem;
+  border: 1px solid var(--red);
   font-size: .9rem;
   font-weight: 600;
-  color: var(--ink);
+  color: #ffffff;
   text-decoration: none;
-  background: transparent;
+  background: var(--red);
   transition: background-color .14s ease, color .14s ease, border-color .14s ease;
 }
 
 .guide-link:hover {
-  background: var(--slate);
-  border-color: var(--slate);
+  background: color-mix(in srgb, var(--red) 84%, #000000);
+  border-color: color-mix(in srgb, var(--red) 84%, #000000);
   color: #ffffff;
   text-decoration: none;
 }
