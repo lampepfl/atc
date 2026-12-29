@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>ATC — Agent with Tracked Capabilities</title>
   <meta name="description" content="ATC (Agent with Tracked Capabilities) is a coding agent with compile-time capability checking in Scala 3, layered deny-by-default permissions, and type-enforced confidentiality.">
-  <link rel="icon" type="image/svg+xml" href="assets/atc-logo.svg">
+  <link rel="icon" type="image/svg+xml" href="assets/tower.svg">
   <link rel="stylesheet" href="css/guide-fonts.css">
   <script>
     (function () {
@@ -38,81 +38,63 @@
 <body id="top">
   <a class="skip-link" href="#main-content" data-i18n="a11y.skip">Skip to main content</a>
 
-  <!-- Top Navigation -->
+  <!-- Top Navigation (matches index.html) -->
   <header class="site-header">
-    <div class="container header-inner">
-      <a class="brand" href="index.html" aria-label="ATC Home" data-i18n-aria="a11y.home">
-        <img class="brand-mark" src="assets/atc-logo.svg" alt="" width="28" height="28">
-        <span class="brand-name">ATC</span>
-        <span class="brand-divider" aria-hidden="true">/</span>
-        <span class="brand-sub" data-i18n="brand.sub">Scala 3</span>
-      </a>
+    <a class="brand" href="index.html" aria-label="ATC Home" data-i18n-aria="a11y.home">
+      <svg class="brand-tower" viewBox="0 0 36 44" width="28" height="34" aria-hidden="true">
+        <path fill="currentColor" d="M16.75 5h2.5v7h-2.5zM11 10h14l2.5 3h-19zM8 27h20v3H8zM13 29h10l2 13h-5l-1-10h-2l-1 10h-5z"/>
+        <path fill="currentColor" fill-rule="evenodd" d="M2 14h32l-4 11H6zM6 17h5l1 5H8zm8 0h8l-.5 5h-7zm11 0h5l-2 5h-4z"/>
+        <circle cx="18" cy="4" r="3.5" fill="var(--accent)"/>
+      </svg>
+      ATC
+      <span>Agent with Tracked Capabilities</span>
+    </a>
 
-      <nav class="main-nav" aria-label="Primary navigation" data-i18n-aria="a11y.primaryNav">
-        <a href="#guarantees" data-i18n="nav.safety">Safety</a>
-        <a href="#mechanisms" data-i18n="nav.examples">Mechanisms</a>
-        <a href="#interfaces" data-i18n="nav.interfaces">Interfaces</a>
-        <a href="#architecture" data-i18n="nav.architecture">Capabilities</a>
-        <a href="#quickstart" data-i18n="nav.quickstart">Install</a>
-      </nav>
+    <nav class="site-nav" aria-label="Main">
+      <a href="index.html#install">Install</a>
+      <a href="details.html" aria-current="page">How it works</a>
+      <a href="https://github.com/lampepfl/atc">GitHub <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 13 13 3M4 3h9v9"/></svg></a>
+      <button type="button" class="theme-toggle" id="theme-toggle" aria-pressed="false" aria-label="Toggle light or dark theme" data-i18n-aria="a11y.theme">
+        <svg class="icon-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"/>
+          <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+        </svg>
+        <svg class="icon-moon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+        </svg>
+      </button>
+    </nav>
+  </header>
 
-      <div class="header-controls">
-        <!-- Compact Language Switcher -->
-        <div class="lang-dropdown" id="lang-dropdown">
-          <button type="button" class="ctrl-btn lang-trigger" id="lang-trigger" aria-expanded="false" aria-controls="lang-menu">
-            <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-              <circle cx="10" cy="10" r="7.5"/>
-              <path d="M2.8 10h14.4M10 2.5c2.2 2.2 3.2 4.8 3.2 7.5S12.2 15.3 10 17.5C7.8 15.3 6.8 12.7 6.8 10S7.8 4.7 10 2.5z"/>
-            </svg>
-            <span class="sr-only" data-i18n="a11y.langPrefix">Language:</span>
-            <span id="lang-current-label">EN</span>
-            <svg class="caret-icon" viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-              <path d="M2.5 4.5L6 8l3.5-3.5"/>
-            </svg>
-          </button>
-          <div class="lang-menu" id="lang-menu" role="group" aria-label="Select language" data-i18n-aria="a11y.selectLang" hidden>
-            <button type="button" class="lang-option is-active" aria-current="true" data-lang="en"><span>English</span><span class="lang-code">EN</span></button>
-            <button type="button" class="lang-option" aria-current="false" data-lang="zh"><span>简体中文</span><span class="lang-code">中文</span></button>
-            <button type="button" class="lang-option" aria-current="false" data-lang="jp"><span>日本語</span><span class="lang-code">日本語</span></button>
-          </div>
-        </div>
+  <!-- In-page section navigation + language selector -->
+  <div class="page-subnav">
+    <nav class="subnav-links" aria-label="Guide sections" data-i18n-aria="a11y.primaryNav">
+      <a href="#guarantees" data-i18n="nav.safety">Safety</a>
+      <a href="#mechanisms" data-i18n="nav.examples">Mechanisms</a>
+      <a href="#interfaces" data-i18n="nav.interfaces">Interfaces</a>
+      <a href="#architecture" data-i18n="nav.architecture">Capabilities</a>
+      <a href="#quickstart" data-i18n="nav.quickstart">Install</a>
+    </nav>
 
-        <button type="button" class="ctrl-btn icon-only theme-toggle" id="theme-toggle" aria-pressed="false" aria-label="Toggle light or dark theme" data-i18n-aria="a11y.theme">
-          <svg class="icon-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="4"/>
-            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
-          </svg>
-          <svg class="icon-moon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
-          </svg>
-        </button>
-
-        <a class="ctrl-btn github-btn" href="https://github.com/lampepfl/atc" target="_blank" rel="noopener noreferrer" aria-label="ATC on GitHub" data-i18n-aria="a11y.github">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
-            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2z"/>
-          </svg>
-          <span class="github-label">GitHub</span>
-        </a>
-
-        <button type="button" class="ctrl-btn icon-only menu-toggle" id="menu-toggle" aria-label="Open navigation menu" aria-expanded="false" aria-controls="mobile-drawer" data-i18n-aria="a11y.menuOpen">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-            <path d="M4 7h16M4 12h16M4 17h16"/>
-          </svg>
-        </button>
+    <div class="lang-dropdown" id="lang-dropdown">
+      <button type="button" class="ctrl-btn lang-trigger" id="lang-trigger" aria-expanded="false" aria-controls="lang-menu">
+        <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+          <circle cx="10" cy="10" r="7.5"/>
+          <path d="M2.8 10h14.4M10 2.5c2.2 2.2 3.2 4.8 3.2 7.5S12.2 15.3 10 17.5C7.8 15.3 6.8 12.7 6.8 10S7.8 4.7 10 2.5z"/>
+        </svg>
+        <span class="sr-only" data-i18n="a11y.langPrefix">Language:</span>
+        <span id="lang-current-label">EN</span>
+        <svg class="caret-icon" viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+          <path d="M2.5 4.5L6 8l3.5-3.5"/>
+        </svg>
+      </button>
+      <div class="lang-menu" id="lang-menu" role="group" aria-label="Select language" data-i18n-aria="a11y.selectLang" hidden>
+        <button type="button" class="lang-option is-active" aria-current="true" data-lang="en"><span>English</span><span class="lang-code">EN</span></button>
+        <button type="button" class="lang-option" aria-current="false" data-lang="zh"><span>简体中文</span><span class="lang-code">中文</span></button>
+        <button type="button" class="lang-option" aria-current="false" data-lang="jp"><span>日本語</span><span class="lang-code">日本語</span></button>
       </div>
     </div>
-
-    <!-- Mobile Navigation Drawer -->
-    <div class="mobile-drawer" id="mobile-drawer" hidden>
-      <nav class="mobile-nav" aria-label="Mobile navigation" data-i18n-aria="a11y.mobileNav">
-        <a href="#guarantees" data-i18n="nav.safety">Safety</a>
-        <a href="#mechanisms" data-i18n="nav.examples">Mechanisms</a>
-        <a href="#interfaces" data-i18n="nav.interfaces">Interfaces</a>
-        <a href="#architecture" data-i18n="nav.architecture">Capabilities</a>
-        <a href="#quickstart" data-i18n="nav.quickstart">Install</a>
-      </nav>
-    </div>
-  </header>
+  </div>
 
   <main id="main-content">
     <!-- Hero Section -->
@@ -1091,45 +1073,19 @@ Note that `rs$line$3` is a capability because it contains a field user: atc.lib.
     </section>
   </main>
 
-  <!-- Footer -->
+  <!-- Footer (matches index.html) -->
   <footer class="site-footer">
-    <div class="container footer-grid">
-      <div class="footer-brand">
-        <div class="footer-logo-row">
-          <img src="assets/atc-logo.svg" alt="" width="26" height="26">
-          <span class="footer-name">ATC</span>
-        </div>
-        <p class="footer-desc" data-i18n="footer.desc">
-          Agent with Tracked Capabilities — a coding agent built on Scala 3 capture checking.
-          Developed at LAMP, EPFL; derived from TACIT.
-        </p>
-      </div>
-
-      <div class="footer-col">
-        <h4 data-i18n="footer.colProject">Project</h4>
-        <ul>
-          <li><a href="https://github.com/lampepfl/atc" target="_blank" rel="noopener noreferrer" data-i18n="footer.repo">GitHub Repository</a></li>
-          <li><a href="https://dl.acm.org/doi/10.1145/3786335.3813127" target="_blank" rel="noopener noreferrer" data-i18n="footer.paper">Paper (ACM CAIS ’26)</a></li>
-          <li><a href="https://github.com/lampepfl/atc/releases" target="_blank" rel="noopener noreferrer" data-i18n="footer.releases">Releases &amp; VSIX</a></li>
-          <li><a href="https://github.com/lampepfl/atc#security-model" target="_blank" rel="noopener noreferrer" data-i18n="footer.security">Security Model</a></li>
-          <li><a href="https://marketplace.visualstudio.com/items?itemName=noti0na1.atc-vscode" target="_blank" rel="noopener noreferrer" data-i18n="footer.vscode">VS Code Marketplace</a></li>
-        </ul>
-      </div>
-
-      <div class="footer-col">
-        <h4 data-i18n="footer.colEcosystem">Ecosystem</h4>
-        <ul>
-          <li><a href="https://www.scala-lang.org/" target="_blank" rel="noopener noreferrer" data-i18n="footer.scala">Scala Language</a></li>
-          <li><a href="https://nightly.scala-lang.org/docs/reference/experimental/capture-checking/mutability.html" target="_blank" rel="noopener noreferrer" data-i18n="footer.cc">Scala 3 Capture Checking</a></li>
-          <li><a href="https://github.com/lampepfl/tacit" target="_blank" rel="noopener noreferrer" data-i18n="footer.tacit">TACIT (LAMP / EPFL)</a></li>
-        </ul>
-      </div>
+    <div class="colophon">
+      <a class="scala" href="https://www.scala-lang.org/">
+        <img src="assets/scala.svg" alt="" width="12" height="19"> Powered by Scala
+      </a>
+      <a href="https://github.com/lampepfl/atc/blob/main/LICENSE">Apache 2.0 license</a>
     </div>
-
-    <div class="container footer-bottom">
-      <span data-i18n="footer.license">Licensed under Apache-2.0 · LAMP / EPFL</span>
-      <a href="#top" data-i18n="footer.backTop">Back to top ↑</a>
-    </div>
+    <nav aria-label="Project">
+      <a href="https://github.com/lampepfl/atc#security-model">Security model</a>
+      <a href="https://github.com/lampepfl/atc/releases">Releases</a>
+      <a href="https://marketplace.visualstudio.com/items?itemName=noti0na1.atc-vscode">VS Code</a>
+    </nav>
   </footer>
 
   <script src="js/i18n.js"></script>
