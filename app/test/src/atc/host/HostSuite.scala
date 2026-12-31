@@ -755,32 +755,43 @@ class HostSuite extends munit.FunSuite:
     val outside = TestEnv.outsideDir()
     val chained = TestEnv()
     import chained.given
-    /** `name1 -> name2 -> ... -> name<length> -> target`; returns the first link's name. */
+    // If every link were in the root, ls would walk the same chain again from each intermediate link.
+    val links = chained.dir("links")
+
+    /** Places the head in `chained.root` and the rest of the chain in `links`. */
     def chain(name: String, length: Int, target: Path): String =
       assume(
-        TestEnv.trySymbolicLink(chained.root.resolve(s"$name$length"), target),
+        TestEnv.trySymbolicLink(links.resolve(s"$name$length"), target),
         "symbolic links are unavailable for this account",
       )
-      for i <- length - 1 to 1 by -1 do
-        Files.createSymbolicLink(chained.root.resolve(s"$name$i"), Path.of(s"$name${i + 1}"))
-      s"${name}1"
-    // More links than one lookup follows (32 on macOS, 40 on Linux): still the target itself.
+      for i <- length - 1 to 2 by -1 do
+        Files.createSymbolicLink(links.resolve(s"$name$i"), Path.of(s"$name${i + 1}"))
+      val head = s"${name}1"
+      Files.createSymbolicLink(chained.root.resolve(head), Path.of("links", s"${name}2"))
+      head
+
+    // The chain exceeds the OS lookup limit (32 links on macOS, 40 on Linux).
+    // ATC must still find the target and deny access.
     val long = chain("l", 45, outside.resolve("o.txt"))
     assertEquals(PlatformPath.canonical(chained.root.resolve(long)), outside.resolve("o.txt"))
     intercept[SecurityException](chained.host.read(long))
     intercept[SecurityException](chained.host.write(long, "changed"))
     assertEquals(Files.readString(outside.resolve("o.txt")), "outside")
-    // More than are followed at all: refused, not judged as the link the resolution stopped at.
+
+    // ATC hits the link limit (OS limit + 40) before reaching the file, so resolution must fail.
     val endless = chain("m", 200, outside.resolve("o.txt"))
     intercept[FileSystemException](PlatformPath.canonical(chained.root.resolve(endless)))
     intercept[FileSystemException](chained.host.read(endless))
-    // A loop is refused the same way, and neither kind stops a listing.
+
+    // Same for link cycles.
     Files.createSymbolicLink(chained.root.resolve("loop-a"), Path.of("loop-b"))
     Files.createSymbolicLink(chained.root.resolve("loop-b"), Path.of("loop-a"))
     intercept[FileSystemException](PlatformPath.canonical(chained.root.resolve("loop-a")))
     intercept[FileSystemException](chained.host.read("loop-a"))
+
+    // ls must skip both the forbidden targets and unresolvable links, but still return everything else.
     chained.file("plain.txt", "plain")
-    assertEquals(chained.host.ls("."), List("plain.txt"))
+    assertEquals(chained.host.ls("."), List("links", "plain.txt"))
 
   test("a path through more links than the OS follows is resolved name by name"):
     // `a -> .` repeated until the kernel gives up on the lookup, then `k -> kept`: every name
