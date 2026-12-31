@@ -189,9 +189,11 @@ lists its own, each named `provider/model-id`: the last list each provider retur
 in `~/.atc/model-lists.json`, a new one is fetched in the background once a session has
 started, and a provider that cannot be reached, or whose configured key is unset, is
 skipped. Anthropic's and DeepSeek's lists supply context windows and effort levels
-(DeepSeek's also the default effort), OpenRouter's and vLLM's the context window. A listed
-output limit is not taken, since it would be sent with every request and reserved from the
-window. Without `-m` or `model`, a session starts with the model last chosen with `/model`.
+(DeepSeek's also the default effort), OpenRouter's, TrustedRouter's and vLLM's the context
+window. A listed output limit is not taken, since it would be sent with every request and
+reserved from the window. A model whose `architecture.output_modalities` has no `text`, such
+as TrustedRouter's image and embedding models, is left out. Without `-m` or `model`, a
+session starts with the model last chosen with `/model`.
 
 ### The preset model catalog
 

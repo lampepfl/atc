@@ -241,6 +241,29 @@ class FirstRunSuite extends munit.FunSuite:
     )
     assertEquals(seen.map(_.headers).toList, List(Map("x-opencode-session" -> ProviderConfig.SessionRef)))
 
+  test("the TrustedRouter preset names ATC to TrustedRouter alone, with a key of its own"):
+    val path = TestEnv.tempDir("atc-first").resolve("config.json").nn
+    Config.writeGlobalConfig(path, List(preset("openrouter"), preset("trustedrouter")))
+    val written = upickle.default.read[Config](Files.readString(path).nn).providers
+    assertEquals(written("trustedrouter").key, Some("${TRUSTEDROUTER_API_KEY}"))
+    assertEquals(written("trustedrouter").headers, Map("X-Title" -> "ATC"))
+    assertEquals(written("openrouter").headers, Map.empty[String, String])
+    val bound = Map("OPENROUTER_API_KEY" -> "other", "TRUSTEDROUTER_API_KEY" -> "good")
+    val keys = KeyBindings(List(Path.of("keys.properties") -> bound))
+    val seen = mutable.ListBuffer[ModelSpec]()
+    val id = "deepseek/deepseek-v4-flash"
+    val ui = Script(Some("TrustedRouter"), Some(id))
+    val outcome =
+      FirstRun.run(ui, presets, keys, spec => { seen += spec; List(spec.copy(alias = id, modelId = id)) }, noSignIn)
+    ui.done()
+    assertEquals(
+      seen.map(s => (s.api, s.baseUrl, s.apiKey, s.headers)).toList,
+      List(("openai", Some("https://api.trustedrouter.com/v1"), Some("good"), Map("X-Title" -> "ATC")))
+    )
+    outcome match
+      case Outcome.Ready(_, _, _, _, model) => assertEquals(model.ref, s"trustedrouter/$id")
+      case other => fail(s"unexpected $other")
+
   test("binding a key keeps the other lines of the keys file and replaces the old binding"):
     val path = TestEnv.tempDir("atc-first").resolve("keys.properties").nn
     KeyBindings.bind(path, "A_KEY", "one")

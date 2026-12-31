@@ -327,6 +327,22 @@ class ProviderRequestSuite extends munit.FunSuite:
       assertEquals(models.head.settings.efforts, None)
       assertEquals(models.head.baseUrl, Some(url))
 
+  test("models that say they do not answer in text are left out of the list"):
+    def model(id: String, output: String) =
+      s"""{"id":"$id","object":"model","created":1,"owned_by":"x","architecture":{"output_modalities":[$output]}}"""
+    val list = List(
+      model("vendor/chat", "\"text\""),
+      model("vendor/draws-and-chats", "\"image\",\"text\""),
+      model("vendor/draws", "\"image\""),
+      model("vendor/embeds", "\"embeddings\""),
+      """{"id":"plain","object":"model","created":1,"owned_by":"x"}""",
+    ).mkString("""{"object":"list","data":[""", ",", "]}")
+    withServer(_ => (200, "application/json", list)): (url, _) =>
+      assertEquals(
+        ChatModel.listModels(endpoint("openai", url)).map(_.modelId),
+        List("vendor/chat", "vendor/draws-and-chats", "plain")
+      )
+
   test("an Anthropic provider's models come with their input limit, effort levels and thinking support"):
     def support(on: Boolean) = s"""{"supported":$on}"""
     def capabilities(effort: String, adaptive: Boolean) =
