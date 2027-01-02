@@ -24,5 +24,7 @@
     "key": "${OPENROUTER_API_KEY}", "keyUrl": "https://openrouter.ai/keys" },
   { "name": "opencode-go", "label": "OpenCode Go", "api": "openai", "url": "https://opencode.ai/zen/go/v1",
     "key": "${OPENCODE_GO_API_KEY}", "keyUrl": "https://opencode.ai/auth",
-    "headers": { "x-opencode-session": "${ATC_SESSION}" } }
+    "headers": { "x-opencode-session": "${ATC_SESSION}" } },
+  { "name": "aiapi-network", "label": "AI API (aiapi.network)", "api": "openai", "url": "https://api.aiapi.network/v1",
+    "key": "${AIAPI_NETWORK_API_KEY}", "keyUrl": "https://aiapi.network/keys" }
 ]
