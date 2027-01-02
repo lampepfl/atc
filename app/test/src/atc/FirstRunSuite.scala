@@ -241,6 +241,30 @@ class FirstRunSuite extends munit.FunSuite:
     )
     assertEquals(seen.map(_.headers).toList, List(Map("x-opencode-session" -> ProviderConfig.SessionRef)))
 
+  test("the AI API preset sends its own key, and no other provider's, to its own url"):
+    val path = TestEnv.tempDir("atc-first").resolve("config.json").nn
+    Config.writeGlobalConfig(path, List(preset("aiapi-network")))
+    val written = upickle.default.read[Config](Files.readString(path).nn).providers("aiapi-network")
+    assertEquals(written.api, Some("openai"))
+    assertEquals(written.url, Some("https://api.aiapi.network/v1"))
+    assertEquals(written.key, Some("${AIAPI_NETWORK_API_KEY}"))
+    assertEquals(written.headers, Map.empty[String, String])
+    val bound = Map("OPENAI_API_KEY" -> "other", "AIAPI_NETWORK_API_KEY" -> "good")
+    val keys = KeyBindings(List(Path.of("keys.properties") -> bound))
+    val seen = mutable.ListBuffer[ModelSpec]()
+    val id = "glm-5.3-flash"
+    val ui = Script(Some("AI API (aiapi.network)"), Some(id))
+    val outcome =
+      FirstRun.run(ui, presets, keys, spec => { seen += spec; List(spec.copy(alias = id, modelId = id)) }, noSignIn)
+    ui.done()
+    assertEquals(
+      seen.map(s => (s.api, s.baseUrl, s.apiKey)).toList,
+      List(("openai", Some("https://api.aiapi.network/v1"), Some("good")))
+    )
+    outcome match
+      case Outcome.Ready(_, _, _, _, model) => assertEquals(model.ref, s"aiapi-network/$id")
+      case other => fail(s"unexpected $other")
+
   test("binding a key keeps the other lines of the keys file and replaces the old binding"):
     val path = TestEnv.tempDir("atc-first").resolve("keys.properties").nn
     KeyBindings.bind(path, "A_KEY", "one")
